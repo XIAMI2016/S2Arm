@@ -865,7 +865,17 @@ static void thread_bind_host(thr_t *t) {
 }
 static void svc_exit(thr_t *t);
 static void samecore_init(void);
+#if (defined(__ANDROID__) || defined(__OHOS__))
+extern int s2a_android_guest_pac_disable(void) __attribute__((weak));
+extern void s2a_android_guest_pac_restore(void) __attribute__((weak));
+#endif
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__OHOS__))
+__attribute__((noinline, target("branch-protection=none")))
+#endif
 static void *thread_main(void *p) {
+#if (defined(__ANDROID__) || defined(__OHOS__))
+    if (s2a_android_guest_pac_disable) (void)s2a_android_guest_pac_disable();
+#endif
     thr_t *t = p;
 #if defined(__APPLE__)
     set_qos(guest_qos(0, t->mask));
@@ -1016,6 +1026,9 @@ static void thread_exit(thr_t *t) {
     pthread_mutex_unlock(&G);
 #ifndef S2A_UNIT_TEST
     s2a_det_release();
+#endif
+#if (defined(__ANDROID__) || defined(__OHOS__))
+    if (s2a_android_guest_pac_restore) s2a_android_guest_pac_restore();
 #endif
     pthread_exit(NULL);
 #endif

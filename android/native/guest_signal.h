@@ -68,6 +68,19 @@ int s2a_android_fault_esr_probe(char *report, size_t n);
 int s2a_android_redzone_check(char *report, size_t n);
 #endif
 
+// Guest thread hardware PAC control (Linux/Android arm64, PR_SET_PAC_ENABLED_KEYS):
+// Android Bionic (targetSdk >= 31) resets PR_PAC_APIAKEY per pthread_create, whereas
+// Switch 2 (Horizon OS) shares PAC keys process-wide (e.g. nn::os::DispatchFiberContext
+// signs lr on one thread and runs autiasp on another). Disabling PAC keys on guest
+// threads aligns them with macOS/iOS arm64 (non-arm64e) without re-packing games.
+// Callers on aarch64 must disable branch-protection on the entry frame that toggles PAC.
+int s2a_android_guest_pac_disable(void);
+void s2a_android_guest_pac_restore(void);
+
+typedef int (*s2a_pac_prctl_fn)(int option, unsigned long arg2, unsigned long arg3,
+                                unsigned long arg4, unsigned long arg5);
+void s2a_android_guest_pac_set_prctl_for_test(s2a_pac_prctl_fn fn);
+
 #ifdef __cplusplus
 }
 #endif

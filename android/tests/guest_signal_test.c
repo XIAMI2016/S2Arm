@@ -1,4 +1,5 @@
 #include "guest_signal.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -6,6 +7,92 @@
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+
+#ifndef PR_SET_PAC_ENABLED_KEYS
+#define PR_SET_PAC_ENABLED_KEYS 60
+#endif
+#ifndef PR_GET_PAC_ENABLED_KEYS
+#define PR_GET_PAC_ENABLED_KEYS 61
+#endif
+
+struct pac_fake_state {
+    unsigned long keys;
+    int get_errno;
+    int set_errno;
+    int get_calls;
+    int set_calls;
+    unsigned long last_mask;
+    unsigned long last_val;
+};
+static __thread struct pac_fake_state g_pac_fake;
+
+static int fake_pac_prctl(int option, unsigned long arg2, unsigned long arg3,
+                          unsigned long arg4, unsigned long arg5) {
+    (void)arg4; (void)arg5;
+    if (option == PR_GET_PAC_ENABLED_KEYS) {
+        g_pac_fake.get_calls++;
+        if (g_pac_fake.get_errno) { errno = g_pac_fake.get_errno; return -1; }
+        return (int)g_pac_fake.keys;
+    }
+    if (option == PR_SET_PAC_ENABLED_KEYS) {
+        g_pac_fake.set_calls++;
+        g_pac_fake.last_mask = arg2;
+        g_pac_fake.last_val = arg3;
+        if (g_pac_fake.set_errno) { errno = g_pac_fake.set_errno; return -1; }
+        g_pac_fake.keys = (g_pac_fake.keys & ~arg2) | (arg3 & arg2);
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+static void *pac_child_thread(void *arg) {
+    int *ok = arg;
+    g_pac_fake = (struct pac_fake_state){.keys = 0x05};
+    int rc = s2a_android_guest_pac_disable();
+    int after_disable = (rc == 0 && g_pac_fake.keys == 0 && g_pac_fake.set_calls == 1);
+    s2a_android_guest_pac_restore();
+    int after_restore = (g_pac_fake.keys == 0x05 && g_pac_fake.set_calls == 2);
+    *ok = after_disable && after_restore;
+    return NULL;
+}
+
+static void test_guest_pac_lifecycle(void) {
+    s2a_android_guest_pac_set_prctl_for_test(fake_pac_prctl);
+
+    // 1. All 4 keys enabled (Android 16 SM8650 default 0x0f): disable clears all, idempotent, restore puts 0x0f back.
+    g_pac_fake = (struct pac_fake_state){.keys = 0x0f};
+    CHECK(s2a_android_guest_pac_disable() == 0);
+    CHECK(g_pac_fake.keys == 0 && g_pac_fake.set_calls == 1 && g_pac_fake.last_mask == 0x0f && g_pac_fake.last_val == 0);
+    CHECK(s2a_android_guest_pac_disable() == 0);
+    CHECK(g_pac_fake.keys == 0 && g_pac_fake.set_calls == 1);
+
+    // 2. Thread isolation: child thread toggles its own __thread PAC state without disturbing parent's saved 0x0f.
+    pthread_t th;
+    int child_ok = 0;
+    CHECK(pthread_create(&th, NULL, pac_child_thread, &child_ok) == 0);
+    CHECK(pthread_join(th, NULL) == 0 && child_ok == 1);
+    CHECK(g_pac_fake.keys == 0);
+
+    s2a_android_guest_pac_restore();
+    CHECK(g_pac_fake.keys == 0x0f && g_pac_fake.set_calls == 2 && g_pac_fake.last_mask == 0x0f && g_pac_fake.last_val == 0x0f);
+    s2a_android_guest_pac_restore();
+    CHECK(g_pac_fake.set_calls == 2);
+
+    // 3. CPU/kernel without PAC (PR_GET_PAC_ENABLED_KEYS -> EINVAL): no-op, returns 0.
+    g_pac_fake = (struct pac_fake_state){.get_errno = EINVAL};
+    CHECK(s2a_android_guest_pac_disable() == 0 && g_pac_fake.set_calls == 0);
+    s2a_android_guest_pac_restore();
+    CHECK(g_pac_fake.set_calls == 0);
+
+    // 4. Kernel rejects PR_SET_PAC_ENABLED_KEYS (EPERM): surfaces errno, does not arm restore.
+    g_pac_fake = (struct pac_fake_state){.keys = 0x0f, .set_errno = EPERM};
+    CHECK(s2a_android_guest_pac_disable() == EPERM && g_pac_fake.keys == 0x0f && g_pac_fake.set_calls == 1);
+    s2a_android_guest_pac_restore();
+    CHECK(g_pac_fake.set_calls == 1);
+
+    s2a_android_guest_pac_set_prctl_for_test(NULL);
+}
 
 static volatile uintptr_t handler_sp;
 static void on_usr2(int sig, siginfo_t *si, void *uc) {
@@ -98,6 +185,7 @@ int main(void) {
     s2a_android_altstack_free();
     CHECK(sigaltstack(NULL, &cur) == 0 && (cur.ss_flags & SS_DISABLE));
     sigaction(SIGUSR2, &old, NULL);
+    test_guest_pac_lifecycle();
     if (failures) return 1;
     puts("guest signal stack: ok");
     return 0;

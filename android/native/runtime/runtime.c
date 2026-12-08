@@ -106,12 +106,23 @@ static int valid(const struct s2a_android_runtime_request *r, int allow_v2) {
     }
     return !strcmp(r->module_names[0], "main");
 }
+__attribute__((weak)) int s2a_android_guest_pac_disable(void);
+__attribute__((weak)) void s2a_android_guest_pac_restore(void);
+#if defined(__aarch64__)
+__attribute__((noinline, target("branch-protection=none")))
+#endif
 static void *enter_guest(void *args) {
     // 以实际 HostApi owner 的同锁准入排序，不能等 UI 消费 eventfd 后再转发停止。
     // 此点之后的停止属于已准入会话；不把一次 getter 检查冒充与进入 guest 原子排序。
     if (!s2a_android_host_try_enter_guest()) return NULL;
+    if (s2a_android_guest_pac_disable) {
+        int pac_err = s2a_android_guest_pac_disable();
+        if (pac_err) fprintf(stderr, "[s2a] 【黄】主 guest 线程关闭硬件 PAC 失败（errno=%d）\n", pac_err);
+    }
     phase(S2A_RUNTIME_GUEST_RUNNING);
-    return s2a_guest_main(args);
+    void *ret = s2a_guest_main(args);
+    if (s2a_android_guest_pac_restore) s2a_android_guest_pac_restore();
+    return ret;
 }
 
 // 未编入/未就绪的直连前端：direct 已 commit 时禁止继续跑 generic GPU。

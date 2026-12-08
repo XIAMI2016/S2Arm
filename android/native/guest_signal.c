@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #if defined(__aarch64__)
@@ -426,3 +427,63 @@ int s2a_android_redzone_check(char *report, size_t n) {
     return ok ? 0 : EPROTO;
 }
 #endif
+
+#ifndef PR_SET_PAC_ENABLED_KEYS
+#define PR_SET_PAC_ENABLED_KEYS 60
+#endif
+#ifndef PR_GET_PAC_ENABLED_KEYS
+#define PR_GET_PAC_ENABLED_KEYS 61
+#endif
+
+#if defined(__aarch64__)
+#define S2A_NO_PAC __attribute__((noinline, target("branch-protection=none")))
+#else
+#define S2A_NO_PAC
+#endif
+
+static s2a_pac_prctl_fn g_pac_prctl_override;
+static __thread unsigned long g_pac_saved_keys;
+static __thread int g_pac_saved_valid;
+static _Atomic int g_pac_warned;
+
+void s2a_android_guest_pac_set_prctl_for_test(s2a_pac_prctl_fn fn) {
+    g_pac_prctl_override = fn;
+    g_pac_saved_valid = 0;
+    g_pac_saved_keys = 0;
+}
+
+static S2A_NO_PAC int pac_prctl(int option, unsigned long arg2, unsigned long arg3) {
+    if (g_pac_prctl_override) return g_pac_prctl_override(option, arg2, arg3, 0, 0);
+    return prctl(option, arg2, arg3, 0, 0);
+}
+
+S2A_NO_PAC int s2a_android_guest_pac_disable(void) {
+    if (g_pac_saved_valid) return 0;
+    int enabled = pac_prctl(PR_GET_PAC_ENABLED_KEYS, 0, 0);
+    if (enabled < 0) {
+        int e = errno;
+        if (e == EINVAL || e == ENOSYS) return 0;
+        if (!atomic_exchange(&g_pac_warned, 1))
+            GS_LOG("【黄】guest PAC 查询失败（PR_GET_PAC_ENABLED_KEYS errno=%d）", e);
+        return e;
+    }
+    if (enabled == 0) return 0;
+    unsigned long mask = (unsigned long)enabled;
+    if (pac_prctl(PR_SET_PAC_ENABLED_KEYS, mask, 0) != 0) {
+        int e = errno;
+        if (!atomic_exchange(&g_pac_warned, 1))
+            GS_LOG("【黄】guest PAC 关闭失败（PR_SET_PAC_ENABLED_KEYS mask=0x%lx errno=%d）", mask, e);
+        return e;
+    }
+    g_pac_saved_keys = mask;
+    g_pac_saved_valid = 1;
+    return 0;
+}
+
+S2A_NO_PAC void s2a_android_guest_pac_restore(void) {
+    if (!g_pac_saved_valid) return;
+    unsigned long mask = g_pac_saved_keys;
+    g_pac_saved_valid = 0;
+    g_pac_saved_keys = 0;
+    (void)pac_prctl(PR_SET_PAC_ENABLED_KEYS, mask, mask);
+}
