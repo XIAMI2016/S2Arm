@@ -217,6 +217,7 @@ public class MainActivity extends Activity
                 @Override public void event(String line) { Log.i("S2Arm", line); }
             });
             systemTuning = new SystemTuning(this, lifecycleProbe);
+            systemTuning.setGameState(true, android.app.GameState.MODE_NONE);
             // P8：共用层（fps.c 60 帧降档、hle_nvn.c 帧步门）读到的热状态 / 省电在这里进来；变化时落一行 logcat 供对账
             powerState = new PowerStateSampler(this, lifecycleProbe, this::reportPowerState);
         }
@@ -698,6 +699,8 @@ public class MainActivity extends Activity
                     + (System.nanoTime() - gameSession.bootTiming.readyNanos));
             GameSessionService.begin(this);
             gameLifecycle("started");
+            if (systemTuning != null)
+                systemTuning.setGameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
             if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);   // 起局已受理：收起加载页，接着出游戏画面
@@ -824,7 +827,15 @@ public class MainActivity extends Activity
         library.scanImports();   // report the library; imports require an explicit staging target
         if (host != 0) NativeBridge.setForeground(host, true);   // the window, if any, is still the render thread's
         if (powerSampler != null) powerSampler.start();
-        if (systemTuning != null) systemTuning.start();
+        if (systemTuning != null) {
+            systemTuning.start();
+            if (!gameStopping) {
+                if (gameSession != null)
+                    systemTuning.setGameState(false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
+                else
+                    systemTuning.setGameState(true, android.app.GameState.MODE_NONE);
+            }
+        }
         if (powerState != null) powerState.start();
         if (phoneFeedback != null) phoneFeedback.resume();   // settings + rotation before the game can ask for six-axis
         if (padFeedback != null) padFeedback.resume();
@@ -863,7 +874,10 @@ public class MainActivity extends Activity
             if (gameMode && host != 0) NativeBridge.flushPlaytime();   // 进后台落盘：之后失焦不再计时（同 iOS 进后台）
         }
         if (powerSampler != null) powerSampler.stop();
-        if (systemTuning != null) systemTuning.stop();
+        if (systemTuning != null) {
+            systemTuning.setGameState(false, android.app.GameState.MODE_NONE);
+            systemTuning.stop();
+        }
         if (powerState != null) powerState.stop();
         if (phoneFeedback != null) phoneFeedback.pause();
         if (padFeedback != null) padFeedback.pause();

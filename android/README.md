@@ -16,6 +16,16 @@
 - A GPU that only supports Vulkan 1.0 is rejected when the Vulkan device is created (`android/native/direct/vk_device.c`), and the player sees a readable reason on the failed start. Nothing is checked before the start.
   只支持 Vulkan 1.0 的 GPU 在建 Vulkan 设备时具名拒绝（`android/native/direct/vk_device.c`），玩家在启动失败时看到看得懂的原因；启动前不做检查。
 
+### Samsung Game Booster / 三星游戏模式（侧载 APK）
+
+The APK declares standard Android game metadata (`android:appCategory="game"`, `android:isGame="true"`, `android.game_mode_config`) and reports standard AOSP `GameManager.setGameState(...)` lifecycle transitions (loading / gameplay / background). However, on Samsung Galaxy (One UI) devices, Game Optimizing Service (GOS) / Game Booster only auto-enrolls games installed from Google Play or Galaxy Store; sideloaded APKs (`installerPackageName=null`) are not enrolled automatically, and S2Arm does not spoof package names or installer metadata to bypass system policy.
+
+本 APK 已按 Android 标准声明游戏类别（`android:appCategory="game"`、`android:isGame="true"`、`android.game_mode_config`），并在游戏生命周期通过 `GameManager.setGameState(...)` 上报加载中 / 游玩中 / 离前台状态。三星 Galaxy（One UI）设备上的 GOS / 游戏助推器默认仅对通过 Google Play 或三星应用商店安装的游戏自动纳管，侧载 APK（`installerPackageName=null`）不会自动触发游戏模式；S2Arm 不通过伪造包名或安装来源绕过系统策略。
+
+To enable Samsung Game Booster / Game Mode manually on Galaxy devices / 在三星设备上手动开启游戏模式：
+- **Good Lock → Game Booster+ → Game category settings / 游戏类别设置**: toggle S2Arm (`org.s2arm.android` or the per-game `org.s2arm.game.t*` package) on as a game.
+- **Settings → Modes and Routines → Game / 设置 → 模式与日常程序 → 游戏**: add S2Arm to the trigger app list if you want Game Mode routines to activate automatically on launch.
+
 This directory follows the multi-platform plan.
 It builds an ARM64 diagnostic APK with Activity / SurfaceView lifecycle, JNI,
 memory and rewrite probes, a Vulkan test presenter, and a gamepad snapshot using

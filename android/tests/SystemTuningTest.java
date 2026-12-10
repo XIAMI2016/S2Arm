@@ -93,7 +93,34 @@ public final class SystemTuningTest {
         detach.invoke(tuning);
         check(surface.value == 0f, "detach clears the vote");
 
-        // API 30（安卓 11）：没有 GameManager，一次不查；省电档也不 cap；投票走两参 setFrameRate
+        // 标准 AOSP GameManager.setGameState 生命周期上报（API 33+）：加载中 -> 游玩中 -> 离前台，去重，异常不抛出
+        Method setGameState;
+        try { setGameState = type.getDeclaredMethod("setGameState", boolean.class, int.class); }
+        catch (NoSuchMethodException absent) { throw new AssertionError("game state reporter is missing", absent); }
+        setGameState.setAccessible(true);
+        setGameState.invoke(tuning, true, android.app.GameState.MODE_NONE);
+        check(context.gameManager.stateCalls == 1 && context.gameManager.lastState != null
+            && context.gameManager.lastState.isLoading
+            && context.gameManager.lastState.mode == android.app.GameState.MODE_NONE, "loading state reported");
+        setGameState.invoke(tuning, true, android.app.GameState.MODE_NONE);
+        check(context.gameManager.stateCalls == 1, "unchanged game state is deduplicated");
+        setGameState.invoke(tuning, false, android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
+        check(context.gameManager.stateCalls == 2 && !context.gameManager.lastState.isLoading
+            && context.gameManager.lastState.mode == android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE,
+            "gameplay state reported");
+        setGameState.invoke(tuning, false, android.app.GameState.MODE_NONE);
+        check(context.gameManager.stateCalls == 3 && !context.gameManager.lastState.isLoading
+            && context.gameManager.lastState.mode == android.app.GameState.MODE_NONE,
+            "background/none state reported");
+        context.gameManager.throwOnSetState = true;
+        setGameState.invoke(tuning, true, android.app.GameState.MODE_NONE);
+        context.gameManager.throwOnSetState = false;
+        // 失败的那次不应污染去重缓存，下次重试仍可上报
+        setGameState.invoke(tuning, true, android.app.GameState.MODE_NONE);
+        check(context.gameManager.stateCalls == 4 && context.gameManager.lastState.isLoading,
+            "failed setGameState does not poison dedup cache");
+
+        // API 30（安卓 11）：没有 GameManager / GameState，一次不查；省电档也不 cap；投票走两参 setFrameRate
         stop.invoke(tuning);
         Build.VERSION.SDK_INT = 30;
         android.content.Context eleven = new android.content.Context();
@@ -105,10 +132,11 @@ public final class SystemTuningTest {
         NativeBridge.periodNs = 16666666;
         start.invoke(t30);
         h30.runPending();
-        check(eleven.gameManager.queries == 0, "API 30 never queries GameManager");
+        setGameState.invoke(t30, true, android.app.GameState.MODE_NONE);
+        check(eleven.gameManager.queries == 0 && eleven.gameManager.stateCalls == 0, "API 30 never queries GameManager or GameState");
         check(!NativeBridge.cap, "API 30 battery mode does not cap");
         check(s30.calls == 1 && Math.abs(s30.value - 60f) < 0.01f && s30.strategy == -1, "API 30 still votes 60 (two-argument call)");
         detach.invoke(t30);
-        System.out.println("system tuning poll / vote / cap / switches / stop-resume / API 30 passed");
+        System.out.println("system tuning poll / vote / cap / switches / stop-resume / game-state / API 30 passed");
     }
 }
