@@ -427,4 +427,5 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">游戏会话</string>
     <string name="game_session_active">游戏运行中，切到后台保持运行</string>
+    <string name="game_back_confirm">再按一次返回键退出游戏</string>
 </resources>

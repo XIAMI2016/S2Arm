@@ -32,6 +32,7 @@ def method(source, signature):
 
 SCAFFOLD = r'''
 import java.util.*;
+import org.s2arm.android.BackExitGuard;
 class ParentActivity {
     boolean finishing;
     android.content.Intent baseIntent = new android.content.Intent();
@@ -46,6 +47,10 @@ class android {
     static class os {
         static class Bundle extends HashMap<String,Object> { }
         static class Looper { static Looper getMainLooper() { return new Looper(); } }
+        static class SystemClock {
+            static long nowMs = 1000L;
+            static long elapsedRealtime() { return nowMs; }
+        }
         static class Process {
             static int myPid() { return 42; }
             static void killProcess(int pid) { ParentActivity.events.add("process_kill"); }
@@ -80,13 +85,17 @@ class android {
     }
     static class widget {
         static class Toast {
-            static final int LENGTH_LONG=1;
+            static final int LENGTH_SHORT=0, LENGTH_LONG=1;
+            static int shown, cancelled;
             static Toast makeText(Object activity,String text,int duration) { return new Toast(); }
-            void show() { }
+            static Toast makeText(Object activity,int resId,int duration) { return new Toast(); }
+            void show() { ++shown; }
+            void cancel() { ++cancelled; }
         }
     }
 }
 public class ExitOrderFixture extends ParentActivity {
+    static class R { static class string { static final int game_back_confirm = 1; } }
     static ExitOrderFixture current;
     static List<Runnable> deferred = new ArrayList<>();
     boolean runtimeLoaded=true;
@@ -99,6 +108,8 @@ public class ExitOrderFixture extends ParentActivity {
     // 调试入口两道门（DebugGate.java）：生产 onCreate / onNewIntent 第一步剥调试参数。本夹具测方法边界，按「门开着」桩成不剥
     static class DebugGate { static int scrub(android.content.Intent intent) { return 0; } }
     Object gameBackCallback;
+    BackExitGuard backExitGuard = new BackExitGuard();
+    android.widget.Toast backExitToast;
     Surface surface=new Surface(), panel=new Surface();
     Probe lifecycleProbe=new Probe(); Runnable lifecycleSample=() -> {};
     Runnable playtimeTick=() -> {};   // 游玩时间 10 秒落盘（stopGame 先停它再落盘）
@@ -152,7 +163,9 @@ public class ExitOrderFixture extends ParentActivity {
     InputManager inputManager=new InputManager();
     static class Spec { String sessionId="fixture"; }
     static class Session { Spec spec=new Spec(); void stop() { events.add("session_stop"); } }
-    static class TouchPad { void setGameTouchEnabled(boolean enabled) { } }
+    static class TouchPad { void setGameTouchEnabled(boolean enabled) { } boolean editing() { return false; } }
+    void endTouchEdit() { }
+    void loadTouchLayout() { }
     static class Text { String text=""; void setTextColor(int color) { } void setText(String value) { text=value; } }
     static class InputManager { void unregisterInputDeviceListener(Object listener) { } }
     static class Log { static void e(String tag,String text,Throwable error) { } static void e(String tag,String text) { } static void i(String tag,String text) { } }
@@ -188,6 +201,8 @@ public class ExitOrderFixture extends ParentActivity {
     static ExitOrderFixture fresh() {
         GameSessionService.ended = false;
         events.clear(); deferred.clear(); NativeBridge.stops=NativeBridge.destroys=NativeBridge.debugRequests=0;
+        android.widget.Toast.shown=android.widget.Toast.cancelled=0;
+        android.os.SystemClock.nowMs=1000L;
         return current=new ExitOrderFixture();
     }
     static void check(boolean value,String message) {
@@ -277,6 +292,30 @@ public class ExitOrderFixture extends ParentActivity {
         check(events.isEmpty(), "a rejected runtime has no session to mark");
         ExitOrderFixture diagnosticMark=fresh(); diagnosticMark.gameMode=false; diagnosticMark.markSession(true);
         check(events.isEmpty(), "the diagnostic app never marks a game session");
+
+        // 游戏内返回键防误触：2 秒内连按两次才收局；首次/超时只弹 Toast；收局中忽略
+        ExitOrderFixture back=fresh(); back.gameSession=new Session();
+        android.os.SystemClock.nowMs=1000L;
+        back.onGameBack();
+        check(NativeBridge.stops==0 && !back.gameStopping && events.isEmpty() && android.widget.Toast.shown==1,
+            "first back press must show toast without stopping game");
+        android.os.SystemClock.nowMs=1000L + BackExitGuard.WINDOW_MS + 1L;
+        back.onGameBack();
+        check(NativeBridge.stops==0 && !back.gameStopping && events.isEmpty()
+                && android.widget.Toast.shown==2 && android.widget.Toast.cancelled==1,
+            "back press after confirm window must re-arm and show toast without stopping game");
+        android.os.SystemClock.nowMs=1000L + BackExitGuard.WINDOW_MS + 1001L;
+        back.onGameBack();
+        check(NativeBridge.stops==1 && back.gameStopping && NativeBridge.lastNormal
+                && android.widget.Toast.cancelled==2
+                && events.equals(List.of("mark_3","session_stop","native_stop_admitted","fallback_queued")),
+            "second back press within window must cancel toast and stop game cleanly");
+        int toastBefore=android.widget.Toast.shown;
+        back.onGameBack();
+        check(NativeBridge.stops==1 && android.widget.Toast.shown==toastBefore,
+            "back press while already stopping must be ignored");
+
+        System.out.println("PASS: double-back exit guard: first/expired back shows toast only, second within window stops cleanly, ignored while stopping");
         System.out.println("PASS: session marker: clean ends write end before native teardown, error/destroy/host-zero stops leave it, only live sessions write fg/bg");
         System.out.println("PASS: cold/live/callback native-first ordering and ten-second fallback, consumed control, deferred destroy idempotence, host-zero and diagnostic paths");
         System.out.println("BOUNDARY: actual source methods, fake Android task/native boundaries; no Android scheduling or GPU/cleanup proof");
@@ -377,7 +416,8 @@ def main():
         'private void requestDebugLifecycle(android.content.Intent intent)',
         'protected void onNewIntent(android.content.Intent intent)',
         'public void onSessionStop(int reason, String detail)',
-        'protected void onDestroy()']
+        'protected void onDestroy()',
+        'private void onGameBack()']
     actual=a.source.read_text()
     # 会话标记（#528 第 15 项）：原生收尾删 end 用的 files 目录只从这次调用来（lifecycle_android.c）；删掉或换参数，每次正常退局库页都会误报
     if actual.count('NativeBridge.configureGpuDriver(getFilesDir().getAbsolutePath(),') != 1:
@@ -398,7 +438,8 @@ def run(a, methods, out):
     callbacks = '\n'.join(method(source, signature) for signature in signatures)
     service = a.out/'ServiceFixture.java'
     service.write_text(SERVICE_FIXTURE.replace('// SERVICE_METHODS', callbacks))
-    subprocess.run([a.javac,'-d',str(a.out),str(harness),str(service)],check=True)
+    guard = a.source.parent/'BackExitGuard.java'
+    subprocess.run([a.javac,'-d',str(a.out),str(guard),str(harness),str(service)],check=True)
     subprocess.run([a.java,'-cp',str(a.out),'GameSessionService'],check=True)
     return subprocess.run([a.java,'-cp',str(a.out),'ExitOrderFixture']).returncode
 

@@ -407,4 +407,5 @@
     <string name="odpack_channel">Empaquetage</string>
     <string name="game_session_channel">Sessions de jeu</string>
     <string name="game_session_active">Jeu en cours ; reste actif en arrière-plan</string>
+    <string name="game_back_confirm">Appuyez de nouveau sur Retour pour quitter le jeu</string>
 </resources>

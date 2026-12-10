@@ -407,4 +407,5 @@
     <string name="odpack_channel">パック作成</string>
     <string name="game_session_channel">ゲームセッション</string>
     <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
+    <string name="game_back_confirm">もう一度戻るを押すとゲームを終了します</string>
 </resources>

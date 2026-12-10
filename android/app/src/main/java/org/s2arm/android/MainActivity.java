@@ -139,6 +139,8 @@ public class MainActivity extends Activity
     private SystemPowerSampler powerSampler;   // #48 A5：应用内电池净放电读数（仅游戏局）
     private PowerStateSampler powerState;      // #48 P8：热状态 / 省电模式进共用降档接缝（仅游戏局）
     private android.window.OnBackInvokedCallback gameBackCallback;
+    private final BackExitGuard backExitGuard = new BackExitGuard();
+    private android.widget.Toast backExitToast;
     /** #48 A3+A4：直连刷新率投票 + 省电档限帧；只有 :game 会话（gameMode）才起轮询。 */
     private SystemTuning systemTuning;
 
@@ -848,6 +850,8 @@ public class MainActivity extends Activity
     }
     @Override protected void onPause() {
         resumed = false;
+        backExitGuard.reset();
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         markSession(false);
         if (gameAudioFocus != null) gameAudioFocus.pause();
         if (legacyTextInput != null) legacyTextInput.pause();
@@ -1303,6 +1307,15 @@ public class MainActivity extends Activity
     //   对话框（金手指、触屏菜单、报修）有自己的窗口，返回先落在对话框上，不会到这里
     private void onGameBack() {
         if (touchPad != null && touchPad.editing()) { endTouchEdit(); loadTouchLayout(); return; }
+        if (gameStopping) return;
+        if (!backExitGuard.onBack(android.os.SystemClock.elapsedRealtime())) {
+            if (backExitToast != null) backExitToast.cancel();
+            backExitToast = android.widget.Toast.makeText(
+                this, R.string.game_back_confirm, android.widget.Toast.LENGTH_SHORT);
+            backExitToast.show();
+            return;
+        }
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         stopGame("back requested", true);
     }
 

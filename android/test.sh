@@ -49,6 +49,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PrivateFilesAccess.java" \
     "$android_dir/tests/PrivateFilesAccessTest.java"
 s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.PrivateFilesAccessTest
+# 游戏内返回键防误触状态机（2 秒窗口 / 边界 / 超时重武装 / reset / 时钟回拨保护）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/BackExitGuard.java" \
+    "$android_dir/tests/BackExitGuardTest.java"
+s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.BackExitGuardTest
 # Diagnostic archive preflight: synthetic names and sizes only; never reads logs.
 s2a_gate_step bash "$android_dir/tests/diagnostics/run.sh"
 # Capacity selection is shared by the production Android host implementation.

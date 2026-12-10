@@ -430,4 +430,5 @@
     <string name="odpack_channel">Packing</string>
     <string name="game_session_channel">Game sessions</string>
     <string name="game_session_active">Game running; stays active in background</string>
+    <string name="game_back_confirm">Press Back again to exit the game</string>
 </resources>

@@ -407,4 +407,5 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">遊戲工作階段</string>
     <string name="game_session_active">遊戲執行中，切到背景保持執行</string>
+    <string name="game_back_confirm">再按一次返回鍵退出遊戲</string>
 </resources>
