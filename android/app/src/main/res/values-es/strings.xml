@@ -407,4 +407,18 @@
     <string name="odpack_channel">Empaquetado</string>
     <string name="game_session_channel">Sesiones de juego</string>
     <string name="game_session_active">Juego en curso; sigue activo en segundo plano</string>
+    <string name="save_location_settings">Ubicación de partidas</string>
+    <string name="save_location_help">Elige dónde guardar las partidas. Con una carpeta externa, los juegos siguen usando el almacenamiento privado durante la partida y se sincronizan al iniciar y al salir correctamente (estructura games/&lt;Game&gt;/SaveData igual que en Mac/Windows), sin afectar a la partida en curso.</string>
+    <string name="save_location_running_note">Hay un juego en ejecución. El cambio surtirá efecto en el próximo inicio y no afectará a la sesión actual.</string>
+    <string name="save_location_default">Predeterminada (almacenamiento privado)</string>
+    <string name="save_location_external">Carpeta de almacenamiento externo</string>
+    <string name="save_location_none_picked">Aún no se ha seleccionado ninguna carpeta externa</string>
+    <string name="save_location_current_root">Carpeta seleccionada: %1$s</string>
+    <string name="save_location_pick">Elegir carpeta…</string>
+    <string name="save_location_pick_unsupported">Esta carpeta no está en el almacenamiento local del dispositivo. Elige una carpeta en el almacenamiento interno o en una tarjeta SD.</string>
+    <string name="save_location_perm_note">La sincronización externa requiere acceso a todos los archivos. Sin este permiso, los juegos seguirán usando el almacenamiento privado de forma segura.</string>
+    <string name="save_location_grant_perm">Conceder acceso a todos los archivos</string>
+    <string name="save_location_need_folder">Elige primero una carpeta externa.</string>
+    <string name="save_location_save">Guardar</string>
+    <string name="save_location_saved">Ubicación guardada. Tendrá efecto en el próximo inicio del juego.</string>
 </resources>

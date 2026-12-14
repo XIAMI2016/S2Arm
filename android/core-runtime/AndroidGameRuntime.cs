@@ -259,13 +259,16 @@ namespace S2A.Android.Aot
                 string game = AndroidHostApi.ReadPath(request->GameDataDirectory);
                 string state = AndroidHostApi.ReadPath(request->StateDirectory);
                 _metrics = AndroidRunMetrics.TryStart(state, request->Session);
+                string saveFolder = Environment.GetEnvironmentVariable("S2A_SAVE_FOLDER");
+                if (string.IsNullOrWhiteSpace(saveFolder)) saveFolder = null;
                 var configuration = new HostConfiguration(game, state,
                     SystemLocale.Map(languageTag) ?? SystemLanguage.AmericanEnglish,
                     Region(_host.Region), _host.TimeZone, request->ConsoleMode == 1,
                     hostUi,
                     MemoryBlock.ReserveShared, AndroidScreenshotEncoder.Encode,
                     saveDirectory: state, systemLanguageTag: () => languageTag,
-                    memoryFootprint: s2a_plat_android_memory_footprint);
+                    memoryFootprint: s2a_plat_android_memory_footprint,
+                    saveFolder: saveFolder);
                 EnsureStarting();
 
                 stage = ServiceError.Provider;

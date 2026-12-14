@@ -407,4 +407,18 @@
     <string name="odpack_channel">パック作成</string>
     <string name="game_session_channel">ゲームセッション</string>
     <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
+    <string name="save_location_settings">セーブデータの保存場所</string>
+    <string name="save_location_help">セーブデータの保存方法を選びます。外部フォルダーを使う場合も、ゲーム実行中はアプリ内領域のみを読み書きし、起動前と正常終了時にだけ同期します（Mac / Windows の games/&lt;Game&gt;/SaveData と同じ構成）。実行中のセーブデータには影響しません。</string>
+    <string name="save_location_running_note">ゲームが実行中です。新しい保存場所は次回の起動時から有効になり、現在のセッションには影響しません。</string>
+    <string name="save_location_default">デフォルト（アプリ内領域）</string>
+    <string name="save_location_external">外部ストレージのフォルダー</string>
+    <string name="save_location_none_picked">外部フォルダーが選択されていません</string>
+    <string name="save_location_current_root">選択中のフォルダー：%1$s</string>
+    <string name="save_location_pick">フォルダーを選択…</string>
+    <string name="save_location_pick_unsupported">端末のローカルストレージではないため使用できません。内部ストレージまたは SD カードのフォルダーを選択してください。</string>
+    <string name="save_location_perm_note">外部フォルダー同期には「すべてのファイルへのアクセス」権限が必要です。未許可の場合はアプリ内領域のセーブデータを安全に継続使用します。</string>
+    <string name="save_location_grant_perm">すべてのファイルへのアクセスを許可</string>
+    <string name="save_location_need_folder">先に外部フォルダーを選択してください。</string>
+    <string name="save_location_save">保存</string>
+    <string name="save_location_saved">保存場所を保存しました。次回のゲーム起動時から有効になります。</string>
 </resources>

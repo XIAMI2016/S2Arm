@@ -448,6 +448,8 @@ public class MainActivity extends Activity
                 GameLanguageSettings.apply(getIntent());
                 // 这款的游戏音量（同 iOS 按款 0–100）：不是 100 才设 S2A_AUDIO_VOLUME（共用 runtime/src/game_volume.c），一个进程只设一次
                 GameVolumeSettings.apply(this, getIntent());
+                // 存档位置（默认私有目录 / 自定义外部存储目录）：起局快照只设一次，运行中改设置不影响当前局
+                AndroidSaveLocationSettings.apply(getIntent());
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }

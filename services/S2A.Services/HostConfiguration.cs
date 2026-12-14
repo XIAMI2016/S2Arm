@@ -15,6 +15,8 @@ namespace S2A.Services
         // Optional platform-owned additions; legacy hosts retain their existing behavior.
         // SaveDirectory is persistent storage, never the destructive seed import source.
         public string SaveDirectory { get; }
+        // Optional external player-facing save exchange folder (SaveFolder.cs); null disables it.
+        public string SaveFolder { get; }
         public Func<string> SystemLanguageTag { get; }
         public Func<long> MemoryFootprint { get; }
         public SystemLanguage Language { get; }
@@ -53,7 +55,8 @@ namespace S2A.Services
             SystemLanguage language, RegionCode region, string timeZone, bool docked,
             IHostUIHandler userInterface, Func<ulong, MemoryBlock> serviceMemoryFactory = null,
             ScreenshotJpegEncoder screenshotEncoder = null, string saveDirectory = null,
-            Func<string> systemLanguageTag = null, Func<long> memoryFootprint = null)
+            Func<string> systemLanguageTag = null, Func<long> memoryFootprint = null,
+            string saveFolder = null)
         {
             ArgumentException.ThrowIfNullOrEmpty(gameDirectory);
             ArgumentException.ThrowIfNullOrEmpty(stateDirectory);
@@ -70,6 +73,9 @@ namespace S2A.Services
             if (saveDirectory != null && (!Path.IsPathFullyQualified(saveDirectory) || saveDirectory.Length == 0))
                 throw new ArgumentException("Persistent save directory must be an absolute path", nameof(saveDirectory));
             SaveDirectory = saveDirectory == null ? null : Path.GetFullPath(saveDirectory);
+            if (saveFolder != null && (!Path.IsPathFullyQualified(saveFolder) || saveFolder.Length == 0))
+                throw new ArgumentException("External save folder must be an absolute path", nameof(saveFolder));
+            SaveFolder = saveFolder == null ? null : Path.GetFullPath(saveFolder);
             SystemLanguageTag = systemLanguageTag;
             MemoryFootprint = memoryFootprint;
             // Compare resolved existing ancestors: Android and macOS commonly
@@ -80,15 +86,25 @@ namespace S2A.Services
             string realState = ResolveExistingAncestors(StateDirectory);
             StringComparison comparison = OperatingSystem.IsMacOS() || OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            string trimmedGame = Path.TrimEndingDirectorySeparator(realGame);
-            string gamePrefix = Path.EndsInDirectorySeparator(trimmedGame) ? trimmedGame : trimmedGame + Path.DirectorySeparatorChar;
-            bool InsideGame(string resolved) =>
-                string.Equals(Path.TrimEndingDirectorySeparator(realGame), Path.TrimEndingDirectorySeparator(resolved), comparison) ||
-                resolved.StartsWith(gamePrefix, comparison);
-            if (InsideGame(realState))
+            bool Contains(string parent, string child)
+            {
+                string trimmedParent = Path.TrimEndingDirectorySeparator(parent);
+                string prefix = Path.EndsInDirectorySeparator(trimmedParent) ? trimmedParent : trimmedParent + Path.DirectorySeparatorChar;
+                return string.Equals(trimmedParent, Path.TrimEndingDirectorySeparator(child), comparison) ||
+                    child.StartsWith(prefix, comparison);
+            }
+            if (Contains(realGame, realState))
                 throw new ArgumentException("Persistent session state must be outside immutable game data");
-            if (SaveDirectory != null && InsideGame(ResolveExistingAncestors(SaveDirectory)))
+            if (SaveDirectory != null && Contains(realGame, ResolveExistingAncestors(SaveDirectory)))
                 throw new ArgumentException("Persistent save directory must be outside immutable game data", nameof(saveDirectory));
+            if (SaveFolder != null)
+            {
+                string realFolder = ResolveExistingAncestors(SaveFolder);
+                if (Contains(realGame, realFolder))
+                    throw new ArgumentException("External save folder must be outside immutable game data", nameof(saveFolder));
+                if (Contains(realState, realFolder) || Contains(realFolder, realState))
+                    throw new ArgumentException("External save folder must not overlap persistent session state", nameof(saveFolder));
+            }
             Language = language;
             Region = region;
             TimeZone = timeZone;

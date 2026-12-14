@@ -56,7 +56,8 @@ public final class LibraryActivity extends Activity {
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final int SAVE_DIAGNOSTICS = 4,
-        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8;
+        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
+        PICK_SAVE_FOLDER = 10;
     private static final int REQUEST_GAME_NOTIFICATIONS = 9;
     private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
     private String pendingNotificationLaunch;
@@ -205,6 +206,10 @@ public final class LibraryActivity extends Activity {
         Button ldnButton = new Button(this); ldnButton.setText(R.string.ldn_settings);
         ldnButton.setOnClickListener(v -> AndroidLdnSettings.show(this));
         appSection.addView(ldnButton);
+        Button saveLocationButton = new Button(this); saveLocationButton.setText(R.string.save_location_settings);
+        saveLocationButton.setOnClickListener(v -> AndroidSaveLocationSettings.show(this,
+            () -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_SAVE_FOLDER)));
+        appSection.addView(saveLocationButton);
         // #528 item 15: works without any game; the bundle goes to whatever app the player picks.
         // 故障报修（同 iOS 设置里唯一的诊断入口）：上传换短码；导出 / 保存到文件放在报修页底部当退路
         //   （有的分享面板，比如小米的，没有「存成文件」，系统文件选择器总有），两条都用这颗钮显示忙碌状态。
@@ -1317,6 +1322,9 @@ public final class LibraryActivity extends Activity {
             pendingSaveTitle = null;
             if (title != null && result == RESULT_OK && data != null && data.getData() != null)
                 inspectSave(title, data.getData());
+        }
+        if (request == PICK_SAVE_FOLDER && result == RESULT_OK && data != null && data.getData() != null) {
+            AndroidSaveLocationSettings.deliverPickedFolder(this, data.getData());
         }
     }
 

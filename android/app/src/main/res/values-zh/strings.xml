@@ -427,4 +427,18 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">游戏会话</string>
     <string name="game_session_active">游戏运行中，切到后台保持运行</string>
+    <string name="save_location_settings">存档位置</string>
+    <string name="save_location_help">选择游戏存档的存放方式。使用外部存储目录时，游戏运行中仍只读写私有存档，仅在启动前读入、退出后写回（结构与 Mac / Windows 的 games/&lt;英文名&gt;/SaveData 一致），不会影响正在运行的存档。</string>
+    <string name="save_location_running_note">当前有游戏正在运行，新的存档位置将在下次启动游戏时生效，不影响当前局存档。</string>
+    <string name="save_location_default">默认存档（应用私有目录）</string>
+    <string name="save_location_external">外部存储位置</string>
+    <string name="save_location_none_picked">尚未选择外部文件夹</string>
+    <string name="save_location_current_root">已选文件夹：%1$s</string>
+    <string name="save_location_pick">选择文件夹…</string>
+    <string name="save_location_pick_unsupported">这个目录不在本机存储上，请选择手机内部存储或 SD 卡中的文件夹。</string>
+    <string name="save_location_perm_note">使用外部存档目录需要开启「所有文件访问」权限；未开启时游戏仍会安全沿用私有存档。</string>
+    <string name="save_location_grant_perm">去开启所有文件访问</string>
+    <string name="save_location_need_folder">请先选择一个外部文件夹。</string>
+    <string name="save_location_save">保存</string>
+    <string name="save_location_saved">存档位置已保存，下次启动游戏时生效。</string>
 </resources>

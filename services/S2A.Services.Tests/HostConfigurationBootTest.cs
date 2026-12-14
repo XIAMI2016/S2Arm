@@ -38,10 +38,11 @@ namespace S2A.Services.Tests
                     size => { requested = size; return new MemoryBlock(size, MemoryAllocationFlags.Reserve); },
                     saveDirectory: save, systemLanguageTag: () => "zh-Hans-CN", memoryFootprint: () => 28672);
                 Host.Boot(new StubRenderer(), new DummyHardwareDeviceDriver(), state, config);
-                // An inherited legacy seed path must not replace platform-owned persistent state.
+                // An inherited legacy seed path or S2A_SAVE_FOLDER env must not replace platform-owned persistent state.
                 Environment.SetEnvironmentVariable("S2A_SAVE_DIR", Path.Combine(root, "seed"));
-                bool seedDisabled = Saves.Dir() == null;
-                Console.WriteLine($"显式配置忽略继承的旧存档种子路径：{seedDisabled} {(seedDisabled ? "✓" : "✗")}");
+                Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", Path.Combine(root, "env-save-folder"));
+                bool seedDisabled = Saves.Dir() == null && SaveFolder.Folder() == null;
+                Console.WriteLine($"显式配置忽略继承的旧存档种子路径与环境变量 SaveFolder：{seedDisabled} {(seedDisabled ? "✓" : "✗")}");
                 bool platform = Host.Language == SystemLanguage.SimplifiedChinese && MemDiag.Footprint() == 28672 &&
                     Path.TrimEndingDirectorySeparator(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath) == Path.GetFullPath(save);
                 Console.WriteLine($"平台字段：语言跟系统标签 {Host.Language}、足迹走平台委托 {MemDiag.Footprint()}、数据根 {Ryujinx.Common.Configuration.AppDataManager.BaseDirPath} {(platform ? "✓" : "✗")}");
@@ -53,7 +54,12 @@ namespace S2A.Services.Tests
                 Console.WriteLine($"显式配置真实 Host.Boot：语言、地区、Docked、UI、服务内存工厂 {(ok ? "✓" : "✗")}");
                 return ok ? 0 : 1;
             }
-            finally { Environment.SetEnvironmentVariable("S2A_SAVE_DIR", oldSaveDir); try { Directory.Delete(root, true); } catch { } }
+            finally
+            {
+                Environment.SetEnvironmentVariable("S2A_SAVE_DIR", oldSaveDir);
+                Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", null);
+                try { Directory.Delete(root, true); } catch { }
+            }
         }
     }
 }

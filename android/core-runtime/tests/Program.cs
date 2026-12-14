@@ -484,6 +484,20 @@ internal static unsafe class Program
             var outsideSave = new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
                 saveDirectory: Path.Combine(outsideAlias, "saves"));
             Check(outsideSave.SaveDirectory == Path.Combine(outsideAlias, "saves"), "safe save symlink outside game remains accepted");
+            string externalFolder = Path.Combine(root, "external-saves", "games", "Hollow Knight", "SaveData");
+            var withExternal = new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveDirectory: state, saveFolder: externalFolder);
+            Check(withExternal.SaveFolder == Path.GetFullPath(externalFolder), "valid external save folder accepted");
+            Throws(() => new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveFolder: "relative/SaveData"), "relative external save folder rejected");
+            Throws(() => new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveFolder: Path.Combine(game, "SaveData")), "external save folder inside game data rejected");
+            Throws(() => new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveFolder: state), "external save folder equal to state rejected");
+            Throws(() => new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveFolder: Path.Combine(state, "SaveData")), "external save folder inside state rejected");
+            Throws(() => new HostConfiguration(game, state, SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui,
+                saveFolder: root), "external save folder enclosing state rejected");
             Throws(() => new HostConfiguration(game + Path.DirectorySeparatorChar,
                 Path.Combine(game, "state"), SystemLanguage.AmericanEnglish, RegionCode.USA, "UTC", false, ui),
                 "trailing separator cannot hide state below immutable game data");

@@ -407,4 +407,18 @@
     <string name="odpack_channel">Empaquetage</string>
     <string name="game_session_channel">Sessions de jeu</string>
     <string name="game_session_active">Jeu en cours ; reste actif en arrière-plan</string>
+    <string name="save_location_settings">Emplacement des sauvegardes</string>
+    <string name="save_location_help">Choisissez où conserver les sauvegardes. Avec un dossier externe, les jeux continuent d\'utiliser le stockage privé pendant la partie et se synchronisent au lancement et à la fermeture propre (structure games/&lt;Game&gt;/SaveData identique à Mac/Windows), sans jamais perturber une partie en cours.</string>
+    <string name="save_location_running_note">Un jeu est en cours. Ce réglage s\'appliquera au prochain lancement sans affecter la session active.</string>
+    <string name="save_location_default">Par défaut (stockage privé de l\'app)</string>
+    <string name="save_location_external">Dossier de stockage externe</string>
+    <string name="save_location_none_picked">Aucun dossier externe sélectionné</string>
+    <string name="save_location_current_root">Dossier sélectionné : %1$s</string>
+    <string name="save_location_pick">Choisir un dossier…</string>
+    <string name="save_location_pick_unsupported">Ce dossier n\'est pas sur le stockage local de l\'appareil. Choisissez un dossier dans le stockage interne ou sur une carte SD.</string>
+    <string name="save_location_perm_note">La synchronisation externe nécessite l\'accès à tous les fichiers. Sans cette autorisation, les jeux continueront d\'utiliser le stockage privé en toute sécurité.</string>
+    <string name="save_location_grant_perm">Autoriser l\'accès à tous les fichiers</string>
+    <string name="save_location_need_folder">Choisissez d\'abord un dossier externe.</string>
+    <string name="save_location_save">Enregistrer</string>
+    <string name="save_location_saved">Emplacement enregistré. Il prendra effet au prochain lancement.</string>
 </resources>

@@ -33,7 +33,7 @@ namespace S2A.Services
 
         public static string Folder()
         {
-            if (Host.Configuration != null) return null;   // 平台自管存档（安卓）不走这条
+            if (Host.Configuration != null) return Host.Configuration.SaveFolder;
             string dir = Environment.GetEnvironmentVariable("S2A_SAVE_FOLDER");
             return string.IsNullOrEmpty(dir) ? null : dir;
         }

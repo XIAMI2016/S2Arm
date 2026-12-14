@@ -430,4 +430,18 @@
     <string name="odpack_channel">Packing</string>
     <string name="game_session_channel">Game sessions</string>
     <string name="game_session_active">Game running; stays active in background</string>
+    <string name="save_location_settings">Save Location</string>
+    <string name="save_location_help">Choose where game saves are kept. When using an external folder, games still run against private storage and sync on launch and clean exit (matching Mac/Windows games/&lt;Game&gt;/SaveData layout), so external edits never disrupt a running game.</string>
+    <string name="save_location_running_note">A game is currently running. Changes will take effect on the next launch and will not affect the active session.</string>
+    <string name="save_location_default">Default (app private storage)</string>
+    <string name="save_location_external">External storage folder</string>
+    <string name="save_location_none_picked">No external folder selected yet</string>
+    <string name="save_location_current_root">Selected folder: %1$s</string>
+    <string name="save_location_pick">Choose folder…</string>
+    <string name="save_location_pick_unsupported">This folder is not on local device storage. Please pick a folder in internal storage or an SD card.</string>
+    <string name="save_location_perm_note">External save sync needs All files access. Without it, games will safely keep using private storage.</string>
+    <string name="save_location_grant_perm">Grant All files access</string>
+    <string name="save_location_need_folder">Choose an external folder first.</string>
+    <string name="save_location_save">Save</string>
+    <string name="save_location_saved">Save location updated. It takes effect on the next game launch.</string>
 </resources>
