@@ -1,4 +1,4 @@
-# Temporary manual workflow for building a testable Android debug APK on a fork.
+ # Temporary manual workflow for building a testable Android debug APK on a fork.
 # Remove this file before opening a PR to upstream.
 name: Build Android Test APK (Temp)
 
