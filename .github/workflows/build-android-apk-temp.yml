@@ -3,6 +3,9 @@
 name: Build Android Test APK (Temp)
 
 on:
+  push:
+    branches:
+      - feat/android-external-save-folder
   workflow_dispatch:
 
 permissions:
