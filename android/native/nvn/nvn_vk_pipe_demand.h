@@ -10,8 +10,13 @@
 //   管线（backend same_pipe_desc/pipe_hash 都比 st[].sh），只按状态/格式作键会把「状态相同、着色器不同」的两套
 //   配方合并成一条，第二套拿到第一套的对象（错管线上屏）。所有操作（state/wait/mark/marks）都要带同一身份。
 //
-// 开关：debug.s2a.nvk_pipe_async（缺省 1；release 包属性门关着→读不到→缺省开；调试包设 0 退回同步建）。三档上限沿用 iOS DM_NVN_PSO_*：
+// 开关：debug.s2a.nvk_pipe_async（缺省 1；release 包属性门关着→读不到→缺省开；调试包设 0 退回同步建）；
+//    debug.s2a.nvk_pipe_workers（缺省 1，上限 4：后台编译 worker 线程数）。三档上限沿用 iOS DM_NVN_PSO_*：
 //    debug.s2a.fu_item_ms（2000）/ fu_frame_ms（100）/ fu_unsafe_ms（10000）。
+// 急活与接管：
+//   nvn_vk_pipe_demand_kick_urgent：不可跳绘制或推演急活入优先队；若同键已在普通队列排队，原地升档至优先队（*fresh=0、urgent_ups+1）。
+//   nvn_vk_pipe_demand_claim：不可跳绘制若仍在待取队列（尚未被 worker 领走），由调用线程摘队当场建并发布：
+//     0 = 接管建好（写 *out）；1 = 已被领走/未在队/会话已停（继续 wait）；2 = 接管建失败（写 why 并发布 FAILED）。
 // 生命周期：会话 open 后 start；Stop/close 前 stop（有界等待；超时后保留 joinable worker，直到退出后回收）。
 #pragma once
 #include <stddef.h>
@@ -39,10 +44,14 @@ void nvn_vk_pipe_demand_test_set_on(int on);
 int  nvn_vk_pipe_demand_test_lifecycle_busy(void);
 int  nvn_vk_pipe_demand_test_lock_lifecycle(void);
 void nvn_vk_pipe_demand_test_unlock_lifecycle(void);
+void nvn_vk_pipe_demand_test_set_workers(int n);
 #endif
 int  nvn_vk_pipe_demand_on(void);
 
 int  nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
+int  nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached, int *fresh);
+int  nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *out, char *why, size_t why_cap);
+uint64_t nvn_vk_pipe_demand_urgent_ups(void);
 // Optional cold fragment variant. Results share the worker and lifetime
 // budget, but have a separate demand identity and never wait on the caller.
 int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],

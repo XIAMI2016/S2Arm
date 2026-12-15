@@ -35,9 +35,11 @@ int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out);
 
 // ---------- 开关：两组值（进程参数选） ----------
 static int g_reflect_override;
+static int g_claim_override;
 static int g_item_ms = 20, g_frame_ms = 100, g_unsafe_ms = 300;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fu_reflect_safe")) return g_reflect_override < 0 ? dflt : g_reflect_override;
+    if (!strcmp(name, "nvk_fu_claim")) return g_claim_override;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
     if (!strcmp(name, "fu_item_ms")) return g_item_ms;
     if (!strcmp(name, "fu_frame_ms")) return g_frame_ms;
@@ -314,6 +316,24 @@ static void c_reflect(int proof, int expected_draws) {
     session_end(); CASE_END("首用反射实际判决");
 }
 
+// 9) 开启 nvk_fu_claim=1：不可跳的笔排在被挡住的可跳队列后面时，由提交线程原地接管建好并立即绘制，不卡在 unsafe 上限。
+static void c_claim_unskippable(void) {
+    CASE_BEGIN(); g_claim_override = 1; session_begin();
+    steady_target();
+    const int k = bg_entered(); gate_hold(k);
+    const int skippable[] = {0, 1};
+    run_frame(3, F_CLEAR, skippable, 2);                          // prim 0 占住 worker 闸，prim 1 排在队列里，两笔均跳过
+    CHECK(g_gdraws == 2);
+    const int fg0 = g_fg_builds;
+    const int unskippable[] = {3};
+    const double ms = run_frame(4, F_CLEAR | F_SSBO, unskippable, 1);
+    CHECK(g_gdraws == 3 && g_bad_draw == 0);                      // 不可跳的笔当场接管建好并画出
+    CHECK(g_fg_builds == fg0 + 1);                                // 确实走了提交线程当场建（claim）
+    CHECK(ms < g_unsafe_ms / 2);                                  // 没被闸住的 worker 拖进 unsafe 等待
+    g_claim_override = 0;
+    session_end(); CASE_END("开启 nvk_fu_claim：不可跳的笔原地接管立即画出，不被队列堵死");
+}
+
 int main(int argc, char **argv) {
     g_main = pthread_self();
     const char *mode = argc > 1 ? argv[1] : "main";
@@ -328,7 +348,7 @@ int main(int argc, char **argv) {
         c_reflect(F_READONLY, 3);
     } else {
         g_item_ms = 30; g_frame_ms = 100; g_unsafe_ms = 300;
-        c_steady_skip(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
+        c_steady_skip(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards(); c_claim_unskippable();
     }
     CHECK(g_borrows == g_returns);
     printf("nvk_pipe_async_draw（%s）：%d 项检查，%d 项红，%d 个用例红\n", mode, g_checks, g_fail, g_case_fail);
