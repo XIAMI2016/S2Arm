@@ -214,8 +214,14 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
         (textures->count && !textures->items)) { REJECT("missing complete CS texture facts"); }
     for (int i = 0; i < textures->count; i++) {
         const struct s2a_compile_texture_src *t = &textures->items[i];
+        const unsigned ht = t->handle >> 28;
+        const unsigned hc0 = t->cbuf_slot >= 0 ? (unsigned)t->cbuf_slot & 0xFFFFu : 0u;
+        const unsigned hhi = t->cbuf_slot >= 0 ? (unsigned)t->cbuf_slot >> 16 : 0u;
+        const unsigned hc1 = hhi ? hhi - 1u : hc0;
+        const int packed_ubo = (ht == 1u || ht == 2u) && t->cbuf_slot >= 0 &&
+            hc0 >= 3u && hc0 <= 18u && hc1 >= 3u && hc1 <= 18u;
         if (!t->stage || strcmp(t->stage, "cs") || !t->format || !t->sampler_type ||
-            t->handle > (1u << 20) || t->cbuf_slot < -1 || t->cbuf_slot > (1 << 20) ||
+            (!packed_ubo && (t->handle > (1u << 20) || t->cbuf_slot < -1 || t->cbuf_slot > (1 << 20))) ||
             !t->array_length || t->array_length > 65536 ||
             (t->is_buffer != 0 && t->is_buffer != 1) || (t->normalized != 0 && t->normalized != 1) ||
             (t->separate != 0 && t->separate != 1)) { REJECT("invalid CS texture fact"); }

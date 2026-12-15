@@ -1059,10 +1059,13 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
         return failures != 0;
     }
     if (tbuf == 7) {
-        int rejected = rc == -1 && !prog && compiler_calls == 1 &&
-            nvn_unimpl_count("shader", "texture_buffer_replay_unsupported") == 1 && gs_loads[1] == 0;
-        fprintf(stderr, "%s: graphics TBUFU is rejected before shader load\n", rejected ? "PASS" : "FAIL");
-        return !rejected;
+        int found = 0;
+        if (prog) for (uint32_t i = 0; i < prog->nent[1]; i++)
+            if (prog->ent[1][i].cls == NVN_GPU_RES_TBUF && prog->ent[1][i].src_kind == NVN_RB_TBUFU) found++;
+        int accepted = rc == 0 && prog && compiler_calls == 1 &&
+            nvn_unimpl_count("shader", "texture_buffer_replay_unsupported") == 0 && gs_loads[1] == 1 && found == 1;
+        fprintf(stderr, "%s: graphics TBUFU is accepted and loaded\n", accepted ? "PASS" : "FAIL");
+        return !accepted;
     }
     if (tbuf == 3) {
         CHECK(!rc && prog && compiler_calls == 1, "real compiler result loads for dependency reuse");

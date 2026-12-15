@@ -284,8 +284,27 @@ namespace S2A.DirectCompiler
                 // Unknown = 采样专用贴图（BC / sRGB / 深度 …，不在 TextureFormat 枚举里）：采样器类型、归一化照用；图像读写查格式时才缺事实（DirectGpuAccessor.QueryTextureFormat）
                 if (!Enum.TryParse(formatText, false, out TextureFormat format))
                     throw new DirectCompileException("MISSING_FACT", tw + ".format is not a TextureFormat name");
-                var fact = new DirectTextureFact(stageName, JsonStrict.Int(t, "handle", tw, 0, 1 << 20),
-                    JsonStrict.Int(t, "cbufSlot", tw, -1, 1 << 20), ParseSamplerType(samplerText, tw),
+                int handle = JsonStrict.Int(t, "handle", tw, 0, int.MaxValue);
+                int cbufSlot = JsonStrict.Int(t, "cbufSlot", tw, -1, int.MaxValue);
+                bool packedUserUbo = false;
+                if (cbufSlot >= 0)
+                {
+                    (_, _, TextureHandleType hType) = TextureHandle.UnpackOffsets(handle);
+                    if (hType == TextureHandleType.SeparateSamplerHandle || hType == TextureHandleType.SeparateSamplerId)
+                    {
+                        (int cb0, int cb1) = TextureHandle.UnpackSlots(cbufSlot, -1);
+                        packedUserUbo = cb0 >= DirectShaderCompiler.UserUboFirstCbuf && cb0 <= DirectShaderCompiler.UserUboLastCbuf &&
+                                        cb1 >= DirectShaderCompiler.UserUboFirstCbuf && cb1 <= DirectShaderCompiler.UserUboLastCbuf;
+                    }
+                }
+                if (!packedUserUbo)
+                {
+                    if (handle > (1 << 20))
+                        throw new DirectCompileException("MISSING_FIELD", tw + ".handle is missing or outside 0.." + (1 << 20));
+                    if (cbufSlot > (1 << 20))
+                        throw new DirectCompileException("MISSING_FIELD", tw + ".cbufSlot is missing or outside -1.." + (1 << 20));
+                }
+                var fact = new DirectTextureFact(stageName, handle, cbufSlot, ParseSamplerType(samplerText, tw),
                     format, JsonStrict.Bool(t, "isBuffer", tw), JsonStrict.Bool(t, "normalized", tw),
                     JsonStrict.Bool(t, "separate", tw), JsonStrict.Int(t, "arrayLength", tw, 1, 65536));
                 textures.Add(fact);

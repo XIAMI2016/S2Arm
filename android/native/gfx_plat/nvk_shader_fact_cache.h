@@ -178,7 +178,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
         if (e->src_kind == NVN_RB_TEX) {
             if (e->count != 1 || e->src_reg >= 32 || e->src_reg2 != UINT16_MAX) pos_ok = 0;
             else mask[st] |= 1u << e->src_reg;
-        } else if (e->src_kind == NVN_RB_TBUF || e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) pos_ok = 0;
+        } else if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TBUFU || e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) pos_ok = 0;
     }
     unsigned npb = 0, ntf = 0; int pb_over = 0;   /* 探查 / 点名事实：线程内可增长缓冲（t_fp_pb / t_fp_tf），没有固定容量 */   /* texture-fact 来源点名的 (阶段, 句柄, cbuf)：探查键要求它们都在探查集合里 */
     /* Walk once: arr_item for every query would repeatedly scan long code-read

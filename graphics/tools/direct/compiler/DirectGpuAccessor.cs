@@ -40,8 +40,9 @@ namespace S2A.DirectCompiler
         // 贴图也用 UboSlot / UboOffset：句柄在游戏 UBO 里时的来源（NVN UBO 号、句柄字的字节偏移），此时 Slot = -1。
         public int CbSlot = -1, CbOffset = -1;
         public int NvnSlot = -1, UboPtr = -1, UboSlot = -1, UboOffset = -1;
-        // 类型 1 句柄两半都在游戏 UBO（D-H78E）：采样器那一半的 NVN UBO 号 / 字节偏移；有它时贴图按 uboHandle + pair 写，采样器取同一对字的高 12 位。
+        // 类型 1/2 句柄两半都在游戏 UBO（D-H78E）：采样器那一半的 NVN UBO 号 / 字节偏移；有它时贴图按 uboHandle + pair 写，非纹素缓冲时采样器取同一对字的高 12 位。
         public int UboSamplerSlot = -1, UboSamplerOffset = -1;
+        public bool UboSamplerSid;
         public bool Writable;
         public DirectBinding(string stage, string kind, string source, int set, int binding, int count, int slot = -1)
         { Stage = stage; Kind = kind; Source = source; Set = set; Binding = binding; Count = count; Slot = slot; }

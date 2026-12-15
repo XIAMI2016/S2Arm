@@ -1639,6 +1639,70 @@ internal static unsafe class Program
                 UboFact(256, 5) + "]", 1u << 4);
             Check(got.StartsWith("MISSING_FACT ", StringComparison.Ordinal) && got.EndsWith("has no source (stage=fs,handle=256,cbufSlot=4)", StringComparison.Ordinal),
                 "a c4 handle without its exact fact is MISSING_FACT at (fs, 256, 4): " + got);
+
+            // 文明六双用户 UBO 分离句柄（c15 字节 0x10 / 字 4、c16 字节 0x18 / 字 6，LOP.OR 拼成 SeparateSamplerHandle）：
+            //   打包坐标：cbufSlot = PackSlots(15, 16) = 1114127 (0x11000F)，handle = PackOffsets(4, 6, SeparateSamplerHandle) = 268533764 (0x10018004)。
+            //   必须走完整 DirectShaderCompiler.Compile（含 DirectProgram.Parse → 翻译 → ResolvePoolSlots → JSON 输出），不绕过请求解析。
+            {
+                int sepSlots = TextureHandle.PackSlots(15, 16);
+                int sepHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.SeparateSamplerHandle);
+                uint cbUse1516 = (1u << 15) | (1u << 16);
+                byte[] fsSep2D = Guest(true, new[] {
+                    Ldc(6, 0x10, 15), Ldc(7, 0x18, 16), LopOr(4, 6, 7),
+                    Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(0, 2, 4) });
+                string missSep = UboTextures("ubo-sep-missing", fsSep2D, "[]", cbUse1516);
+                Check(missSep.StartsWith("MISSING_FACT ", StringComparison.Ordinal) &&
+                      missSep.EndsWith("has no source (stage=fs,handle=4,cbufSlot=15)", StringComparison.Ordinal),
+                    "c15/c16 separate handle without fact reports unpacked MISSING_FACT: " + missSep);
+
+                string sep2DFact = "[" + UboFact(sepHandle, sepSlots) + "]";
+                using JsonDocument sep2DResult = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-2d", vs, fsSep2D, textureFacts: sep2DFact, fsCbUse: cbUse1516)));
+                JsonElement b2d = sep2DResult.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                    .Single(b => b.GetProperty("kind").GetString() == "texture");
+                Check(!b2d.TryGetProperty("slot", out _) && !b2d.TryGetProperty("uboSlot", out _) &&
+                      b2d.GetProperty("uboHandle").GetProperty("slot").GetInt32() == 12 &&
+                      b2d.GetProperty("uboHandle").GetProperty("offset").GetInt32() == 16 &&
+                      b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("offset").GetInt32() == 24 &&
+                      !b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("sid").GetBoolean() &&
+                      b2d.GetProperty("sampler").GetProperty("source").GetString() == "ubo" &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("slot").GetInt32() == 12 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("offset").GetInt32() == 16 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("pair").GetProperty("offset").GetInt32() == 24,
+                    "c15/c16 separate 2D compiles end-to-end to uboHandle(pair) + sampler(ubo): " + b2d.GetRawText());
+
+                // TLD 纹素缓冲（buffer-texture）：走同样的 c15/c16 分离句柄，输出 uboHandle(pair) 且不带 sampler
+                ulong tldBindless1D = 0xdd00000000000000UL | (7UL << 16) | (15UL << 31) | (4UL << 20) | (2UL << 8) | 0UL;
+                byte[] fsSepTbuf = Guest(true, new[] {
+                    Ldc(6, 0x10, 15), Ldc(7, 0x18, 16), LopOr(4, 6, 7),
+                    Fadd32i(2, 0.0f), tldBindless1D });
+                string sepTbufFact = "[{\"stage\":\"fs\",\"handle\":" + sepHandle + ",\"cbufSlot\":" + sepSlots +
+                    ",\"samplerType\":\"buffer\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":true,\"normalized\":false,\"separate\":false,\"arrayLength\":1}]";
+                using JsonDocument sepTbufResult = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-tbuf", vs, fsSepTbuf, textureFacts: sepTbufFact, fsCbUse: cbUse1516)));
+                JsonElement btb = sepTbufResult.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                    .Single(b => b.GetProperty("kind").GetString() == "texture");
+                Check(btb.GetProperty("source").GetString() == "buffer-texture" &&
+                      !btb.TryGetProperty("slot", out _) && !btb.TryGetProperty("uboSlot", out _) &&
+                      !btb.TryGetProperty("sampler", out _) &&
+                      btb.GetProperty("uboHandle").GetProperty("slot").GetInt32() == 12 &&
+                      btb.GetProperty("uboHandle").GetProperty("offset").GetInt32() == 16 &&
+                      btb.GetProperty("uboHandle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      btb.GetProperty("uboHandle").GetProperty("pair").GetProperty("offset").GetInt32() == 24,
+                    "c15/c16 separate buffer-texture compiles end-to-end to uboHandle(pair) without sampler: " + btb.GetRawText());
+
+                // 负对照：非法打包句柄（类型 4 或 cbuf 越界 c19）仍被 DirectProgram.Parse 按 MISSING_FIELD 拒收
+                int badTypeHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.Direct);
+                int badSlot = TextureHandle.PackSlots(15, 19);
+                Throws("MISSING_FIELD", () => DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-bad-type", vs, fsSep2D, textureFacts: "[" + UboFact(badTypeHandle, sepSlots) + "]", fsCbUse: cbUse1516)),
+                    "DirectProgram.Parse rejects invalid packed handle type 4");
+                Throws("MISSING_FIELD", () => DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-bad-slot", vs, fsSep2D, textureFacts: "[" + UboFact(sepHandle, badSlot) + "]", fsCbUse: cbUse1516)),
+                    "DirectProgram.Parse rejects packed cbufSlot outside c3..c18");
+            }
         }
 
         // C2 探针：c2 句柄表里的运行时句柄（先看现实现拒在哪一句）。
@@ -3306,9 +3370,21 @@ internal static unsafe class Program
             Check(UboShape("texture", "texture", 1, 18, 0x3FFF, 1, false) == "bound 15/65532/-1", "c18 last word of a 64 KiB UBO is bound");
             // 被拒消息尾巴（#999）：「 [kind=<绑定种类> handle=<HandleIndex 原值> word=<字偏移> count=<绑定个数> array=<数组长度> key=<程序键，没有写 ->]」；
             //   用例不给程序键，所以是 key=-；期望值手算：普通句柄 word = handle；count / array 就是 UboShape 传进去的两个数
+            Check(UboShape("texture", "buffer-texture", 1, 4, 256, 1, false) == "bound 1/1024/-1",
+                "user-UBO buffer-texture handle binds to uboSlot/uboOffset without a combined slot");
+            // 分离的贴图 / 采样器句柄在两个用户 UBO 里（如文明六 c15/c16：cbufSlot=0x11000F=1114127，handle=0x10030000 等）：
+            //   类型 1（SeparateSamplerHandle）与类型 2（SeparateSamplerId）均解包出两个 UBO 槽与字节偏移。
+            {
+                int civSlots = TextureHandle.PackSlots(15, 16); // 1114127 (0x11000F)
+                int civHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.SeparateSamplerHandle); // 0x10018004
+                int sidHandle = TextureHandle.PackOffsets(0, 12, TextureHandleType.SeparateSamplerId);    // 0x20030000
+                Check(UboShape("texture", "texture", 1, civSlots, civHandle, 1, false) == "bound 12/16/-1",
+                    "separate user-UBO c15/c16 texture handle binds to uboSlot 12 / uboOffset 16");
+                Check(UboShape("texture", "buffer-texture", 1, civSlots, sidHandle, 1, false) == "bound 12/0/-1",
+                    "separate user-UBO c15/c16 buffer-texture handle binds to uboSlot 12 / uboOffset 0");
+            }
             foreach (var (what, shape, tail, outcome) in new[] {
                 ("image", "image", "[kind=image handle=256 word=256 count=1 array=1 key=-]", UboShape("image", "image", 1, 4, 256, 1, false)),
-                ("buffer texture", "buffer texture", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "buffer-texture", 1, 4, 256, 1, false)),
                 ("separate", "separate", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 256, 1, true)),
                 ("array", "array", "[kind=texture handle=0 word=0 count=4 array=4 key=-]", UboShape("texture", "texture", 4, 4, 0, 4, false)),
                 ("offset past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16384 word=16384 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 0x4000, 1, false)) })

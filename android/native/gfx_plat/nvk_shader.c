@@ -875,11 +875,26 @@ static const uint8_t *stage_key(unsigned st);
 //   表满（未接 ubo_handle_need_table_full）的那几份同样永远编不出来。4096 项 × 约 200 字节 ≈ 0.8 MB（静态区，换局清零）；
 //   查找遇到空格就停，表稀疏时没登记的着色器探测一两步就返回
 enum { UBO_NEED_SLOTS = 4096, UBO_NEED_PROBE = 64, UBO_NEED_COORDS = 64 };
-struct ubo_need { uint8_t key[8], st, used, n; struct { uint16_t word; uint8_t cbuf; } c[UBO_NEED_COORDS]; };
+struct ubo_need { uint8_t key[8], st, used, n; struct { uint32_t handle; int32_t cbuf; } c[UBO_NEED_COORDS]; };
 static struct ubo_need g_ubo_need[UBO_NEED_SLOTS];
 static unsigned g_ubo_need_n;     // 有坐标的项数：0 时 input_sig / fill_facts 一步不多走（绝大多数游戏）
 static int g_ubo_learned;         // 本次现编学到了新坐标（resolve_slow 据此当场重编一次）
 static _Atomic uint64_t g_ubo_seeded, g_ubo_learnt;   // 程序累计行「句柄坐标 种 / 学」：种 = 照库补上的坐标数，学 = 编译器报缺后学到的
+static int ubo_coord_unpack(uint32_t handle, int32_t cbuf, unsigned *cb0, unsigned *w0, unsigned *cb1, unsigned *w1, unsigned *type) {
+    if (cbuf >= 3 && cbuf <= 18 && handle < 0x10000u / 4u) {
+        *cb0 = (unsigned)cbuf; *w0 = handle; *cb1 = 0; *w1 = 0; *type = 0;
+        return 1;
+    }
+    if (cbuf < 0) return 0;
+    const unsigned t = handle >> 28;
+    if (t != 1u && t != 2u) return 0;   // TextureHandleType: 1 = SeparateSamplerHandle, 2 = SeparateSamplerId
+    const unsigned c0 = (unsigned)cbuf & 0xFFFFu;
+    const unsigned hi = (unsigned)cbuf >> 16;
+    const unsigned c1 = hi ? hi - 1u : c0;
+    if (c0 < 3u || c0 > 18u || c1 < 3u || c1 > 18u) return 0;
+    *cb0 = c0; *w0 = handle & 0x3FFFu; *cb1 = c1; *w1 = (handle >> 14) & 0x3FFFu; *type = t;
+    return 1;
+}
 static struct ubo_need *ubo_need_at(int st, const uint8_t key[8], int add) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < 8; i++) { h ^= key[i]; h *= 1099511628211ull; }
@@ -900,7 +915,7 @@ static struct ubo_need *ubo_need_find(int st) {
     struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
     return e && e->n ? e : NULL;
 }
-// 现编失败的摘要里带编译器错误 JSON；只认 MISSING_FACT 且坐标是用户常量缓冲（cbufSlot 3..18）的那种。1 = 学到新坐标
+// 现编失败的摘要里带编译器错误 JSON；只认 MISSING_FACT 且坐标是用户常量缓冲（普通 c3..c18 或分离双槽类型 1/2 且两槽都在 c3..c18）的那种。1 = 学到新坐标
 // 阶段号 = NVN 阶段（0 顶点 / 1 片元 / 2 几何 / 5 计算）；keys[st] 是该阶段的键，nst 是 keys 的项数，st_mask 是调用方这份请求里有的阶段
 // （图形传 0x7 = 顶点 / 片元 / 几何，计算传 1 << 5）：编译器报的阶段不在里面的不学，免得把别的阶段的坐标记到不相干的键名下。
 static int ubo_need_learn(const char *summary, const uint8_t (*keys)[8], int nst, unsigned st_mask) {
@@ -913,12 +928,13 @@ static int ubo_need_learn(const char *summary, const uint8_t (*keys)[8], int nst
     const size_t nlen = (st == 3 || st == 4) ? 4u : 3u;
     unsigned word = 0; int cbuf = 0; char close = 0;
     if (st < 0 || st >= nst || !(st_mask >> st & 1u) || sscanf(m + nlen, "handle=%u,cbufSlot=%d%c", &word, &cbuf, &close) != 3 || close != ')') return 0;
-    if (cbuf < 3 || cbuf > 18 || word >= 0x10000 / 4) return 0;
+    unsigned cb0, w0, cb1, w1, type;
+    if (!ubo_coord_unpack(word, cbuf, &cb0, &w0, &cb1, &w1, &type)) return 0;
     struct ubo_need *e = ubo_need_at(st, keys[st], 1);
     if (!e) { red1("ubo_handle_need_table_full", "着色器的常量缓冲句柄坐标表满"); return 0; }
-    for (unsigned i = 0; i < e->n; i++) if (e->c[i].word == word && e->c[i].cbuf == cbuf) return 0;
+    for (unsigned i = 0; i < e->n; i++) if (e->c[i].handle == word && e->c[i].cbuf == cbuf) return 0;
     if (e->n == UBO_NEED_COORDS) { red1("ubo_handle_need_coords_full", "一份着色器读的常量缓冲句柄超过 64 个"); return 0; }
-    e->c[e->n].word = (uint16_t)word; e->c[e->n].cbuf = (uint8_t)cbuf; e->n++;
+    e->c[e->n].handle = word; e->c[e->n].cbuf = cbuf; e->n++;
     atomic_fetch_add_explicit(&g_ubo_learnt, 1, memory_order_relaxed);
     return 1;
 }
@@ -950,34 +966,58 @@ static void ubo_need_seed(int st, const uint8_t key[8]) {
     struct ubo_need *e = ubo_need_at(st, key, 1);
     if (!e) { red1("ubo_handle_need_table_full", "着色器的常量缓冲句柄坐标表满"); return; }
     for (int i = 0; i < n && e->n < UBO_NEED_COORDS; i++) {
-        e->c[e->n].word = wd[i]; e->c[e->n].cbuf = cb[i]; e->n++;
+        e->c[e->n].handle = wd[i]; e->c[e->n].cbuf = cb[i]; e->n++;
     }
     atomic_fetch_add_explicit(&g_ubo_seeded, (uint64_t)n, memory_order_relaxed);
 }
 static const char *ubo_st_name(int st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : st == 3 ? "tcs" : st == 4 ? "tes" : "cs"; }   // 用户常量缓冲句柄表里的阶段号（NVN 阶段）→ 编译器的阶段名
-// 常量缓冲 cbuf（c3 起 = 用户槽 cbuf − 3）字下标 word 处的句柄 → 贴图号。-1 = 槽没绑 / 越界 / 不在登记过的池里
-static long ubo_tex_id(int st, unsigned cbuf, unsigned word) {
+static int ubo_read_word(int st, unsigned cbuf, unsigned word, uint32_t *out) {
     const unsigned reg = cbuf - 3, off = word * 4;
-    if (reg >= 16) return -1;
+    if (reg >= 16) return 0;
     const p_bind_buf *u = &rp_S.ubo[st][reg];
-    if (!u->addr || (uint64_t)off + 4 > u->size || !rp_pool_find(u->addr + off, 4, NULL, NULL)) {
+    if (!u->addr || (uint64_t)off + 4 > u->size || !rp_pool_find(u->addr + off, 4, NULL, NULL)) return 0;
+    memcpy(out, (const void *)(uintptr_t)(u->addr + off), 4);
+    return 1;
+}
+// 常量缓冲 cbuf（普通 c3..c18 或分离双槽类型 1/2）字下标 handle 处的句柄 → 贴图号。-1 = 槽没绑 / 越界 / 不在登记过的池里
+static long ubo_tex_id(int st, int32_t cbuf, uint32_t handle) {
+    unsigned cb0, w0, cb1, w1, type;
+    if (!ubo_coord_unpack(handle, cbuf, &cb0, &w0, &cb1, &w1, &type)) return -1;
+    uint32_t v0 = 0, v1 = 0;
+    int ok0 = ubo_read_word(st, cb0, w0, &v0);
+    if (!type) {
+        if (!ok0) {
+            const p_bind_buf *u = &rp_S.ubo[st][cb0 - 3];
+            const unsigned off = w0 * 4;
+            char b[200];
+            snprintf(b, sizeof b, "常量缓冲句柄读不到：%s c%u 第 %u 字，槽地址 0x%llx 大小 %llu（%s）", ubo_st_name(st), cb0, w0,
+                     (unsigned long long)u->addr, (unsigned long long)u->size, !u->addr ? "槽没绑" : (uint64_t)off + 4 > u->size ? "越界" : "不在登记过的池里");
+            red1("ubo_handle_unreadable", b);
+            return -1;
+        }
+        return (long)(v0 & 0xFFFFFu) + rp_S.tex_base;
+    }
+    int ok1 = ubo_read_word(st, cb1, w1, &v1);
+    if (!ok0 && !ok1) {
+        const p_bind_buf *u = &rp_S.ubo[st][cb0 - 3];
+        const unsigned off = w0 * 4;
         char b[200];
-        snprintf(b, sizeof b, "常量缓冲句柄读不到：%s c%u 第 %u 字，槽地址 0x%llx 大小 %llu（%s）", ubo_st_name(st), cbuf, word,
+        snprintf(b, sizeof b, "常量缓冲句柄读不到：%s c%u/%u 第 %u/%u 字，槽地址 0x%llx 大小 %llu（%s）", ubo_st_name(st), cb0, cb1, w0, w1,
                  (unsigned long long)u->addr, (unsigned long long)u->size, !u->addr ? "槽没绑" : (uint64_t)off + 4 > u->size ? "越界" : "不在登记过的池里");
         red1("ubo_handle_unreadable", b);
         return -1;
     }
-    uint32_t h; memcpy(&h, (const void *)(uintptr_t)(u->addr + off), 4);
-    return (long)(h & 0xFFFFF) + rp_S.tex_base;
+    uint32_t h = (ok0 ? v0 : 0u) | (ok1 ? (type == 2u ? v1 << 20 : v1) : 0u);
+    return (long)(h & 0xFFFFFu) + rp_S.tex_base;
 }
 static int request_texture_fact(uint32_t fmt, uint32_t target, uint32_t layers, struct s2a_nvn_texture_fact *out, char *why, size_t why_size);
 // 常量缓冲句柄指向没登记的贴图号、按默认描述符给了事实的次数（信息计数，不是未接；换局清零）。每局首次打一行，带贴图号和池容量。
 static _Atomic uint64_t g_ubo_default_fact;
 uint64_t rp_shader_ubo_default_fact_count(void) { return atomic_load(&g_ubo_default_fact); }
-static void ubo_default_fact_note(int st, unsigned cbuf, unsigned word, long id) {
+static void ubo_default_fact_note(int st, int32_t cbuf, uint32_t word, long id) {
     if (atomic_fetch_add(&g_ubo_default_fact, 1) != 0) return;
     char b[240];
-    snprintf(b, sizeof b, "常量缓冲句柄指向没登记的贴图：%s c%u 第 %u 字 → 贴图号 %ld（贴图池基址 %d、容量 %d）：同 Ryujinx，按默认描述符给事实，整笔照常编译",
+    snprintf(b, sizeof b, "常量缓冲句柄指向没登记的贴图：%s c%d 第 %u 字 → 贴图号 %ld（贴图池基址 %d、容量 %d）：同 Ryujinx，按默认描述符给事实，整笔照常编译",
              ubo_st_name(st), cbuf, word, id, (int)rp_S.tex_base, (int)rp_S.tex_pool_n);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
 }
@@ -1028,7 +1068,7 @@ static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tf
     const struct ubo_need *e = ubo_need_find(st);
     int ntex = n0;
     for (unsigned i = 0; e && i < e->n && ntex < cap; i++) {
-        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].word);
+        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].handle);
         struct s2a_nvn_texture_fact nf; char why[96];
         if (id < 0) continue;   // ubo_tex_id 已具名报过
         struct texture_snapshot snap = lookup_texture_snapshot(cache, (int)id);
@@ -1036,14 +1076,14 @@ static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tf
             // 号没登记（越过池容量 / 池里没登记；0xFFFFF 常是游戏的「这一路不用贴图」哨兵）：Ryujinx 取到默认描述符、整笔照画。
             //   事实同组合槽（默认事实只此一份）。不是红行：计数 + 每局首次一行，号越界在读数里仍看得见
             s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &nf);
-            ubo_default_fact_note(st, e->c[i].cbuf, e->c[i].word, id);
+            ubo_default_fact_note(st, e->c[i].cbuf, e->c[i].handle, id);
         } else if (request_texture_fact(snap.format, snap.target, snap.layers, &nf, why, sizeof why)) {
             char b[240]; snprintf(b, sizeof b, "常量缓冲句柄的贴图出不了编译事实：贴图号 %ld 格式 0x%x 目标 %u：%s", id, snap.format, snap.target, why);
             red1("ubo_handle_no_fact", b); continue;
         }
         int n = ntex++;
         memcpy(tfmt[n], nf.format, sizeof tfmt[n]); memcpy(tsmp[n], nf.sampler_type, sizeof tsmp[n]);
-        tex[n] = (struct s2a_compile_texture_src){ubo_st_name(st), e->c[i].word, e->c[i].cbuf, tsmp[n], tfmt[n], nf.is_buffer, nf.normalized, 0, nf.array_length};
+        tex[n] = (struct s2a_compile_texture_src){ubo_st_name(st), e->c[i].handle, e->c[i].cbuf, tsmp[n], tfmt[n], nf.is_buffer, nf.normalized, 0, nf.array_length};
     }
     return ntex;
 }
@@ -1055,7 +1095,7 @@ static uint64_t ubo_fact_sig(int st) {
     uint64_t h = 1469598103934665603ull;
     #define UMIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
     for (unsigned i = 0; i < e->n; i++) {
-        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].word);
+        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].handle);
         tex_t t; view_t tv; int has_tv = 0;
         if (id >= 0 && rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) {
             UMIX(1); UMIX(has_tv && tv.set_format ? tv.format : t.d.format); UMIX(has_tv && tv.set_target ? tv.target : t.d.target); UMIX(t.d.depth);
@@ -1819,7 +1859,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                 red1(nm, wy); e->failed = 1; break;
             }
             if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
-            if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
+            if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
             le->stages = b->is_support ? stages : 1u << st;
             if (opt && opt->fixed && !lp_fixed_binding(le, &fp.stage[st], opt->v2)) opt->fixed = 0;
             if (le->src_kind == NVN_RB_FBC) e->prog.adv_blend = 1;   // 片元自算高级混合：管线对目标 0 不再混合（rp_draw.c）
@@ -4564,8 +4604,8 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
             red1(nm, wy); e->failed = 1; break; }
         // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）：同图形阶段，贴图字所在的常量槽 / 偏移和常量采样器来源进程序的 usrc 表（src_reg2 = 表下标），
         //   回放派发时从计算阶段绑的常量缓冲读贴图字（rp_draw.c rp_dispatch）
-        if (le->src_kind == NVN_RB_TEXU && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
-        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
+        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
+        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
         le->stages = 1u << NVN_GPU_SH_CS;
         if (b->kind == 2 || b->kind == 3) sampled_decl(&cp.stage, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式
             &e->prog.dtt[0][e->prog.nent[0]], &e->prog.dcls[0][e->prog.nent[0]], &e->prog.difmt[0][e->prog.nent[0]]);

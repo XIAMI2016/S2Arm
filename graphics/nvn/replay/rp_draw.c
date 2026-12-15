@@ -1701,20 +1701,28 @@ static void texel_wb_flush(nvn_gpu_cmd c) {
     g_ntwb = 0;
 }
 // 这一项的视图是本笔临时建的缓冲视图（编码完由调用方释放）
-static int texel_tmp(const nvn_gpu_layout_ent *e) { return e->src_kind == NVN_RB_TBUF || (e->src_kind == NVN_RB_IMG && e->cls == NVN_GPU_RES_IMAGE_TBUF); }
+static int texel_tmp(const nvn_gpu_layout_ent *e) { return e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TBUFU || (e->src_kind == NVN_RB_IMG && e->cls == NVN_GPU_RES_IMAGE_TBUF); }
 
 // Resolve the exact backing bytes before the pass. The view is temporary: the
 // backend retains it at bind, and the caller releases it after encoding.
 // lib：程序是出库版且本笔还没回退过。返回 1 = 取到；0 = 已具名跳过；-1 = 只有 lib 时才有：库版和实绑对不上，调用方换现编版重绑
-static int tbuf_prepare(nvn_gpu_cmd c, const nvn_gpu_layout_ent *e, int st, int lib_sourced, int lib_retry,
+static int tbuf_prepare(nvn_gpu_cmd c, const struct rp_prog *pg, const nvn_gpu_layout_ent *e, int st, int lib_sourced, int lib_retry,
                         uint8_t dtt, uint8_t dcls, nvn_gpu_view *out, const void *rec) {
     const int lib = lib_sourced && !lib_retry;
     *out = NULL;
-    if (e->cls != NVN_GPU_RES_TBUF || e->count != 1 || e->src_reg >= RP_NTEX ||
-        e->src_reg2 != UINT16_MAX || e->access != NVN_GPU_ACC_R)
+    if (e->cls != NVN_GPU_RES_TBUF || e->count != 1 || e->access != NVN_GPU_ACC_R)
         return skip("tbuf_binding_shape", rec);
-    uint64_t h = graphics_tex_handle(st, e->src_reg);
-    int id = h ? (int)(h & 0xfffff) : rp_S.tex_base;
+    int id = 0;
+    if (e->src_kind == NVN_RB_TBUFU) {
+        if (!pg || e->src_reg2 >= pg->nusrc) return skip("uniform_handle_shape", rec);
+        int sid = 0; const char *bad = usrc_ids(st, &pg->usrc[e->src_reg2], &id, &sid);
+        if (bad) return skip(bad, rec);
+    } else {
+        if (e->src_reg >= RP_NTEX || e->src_reg2 != UINT16_MAX)
+            return skip("tbuf_binding_shape", rec);
+        uint64_t h = graphics_tex_handle(st, e->src_reg);
+        id = h ? (int)(h & 0xfffff) : rp_S.tex_base;
+    }
     tex_t t; view_t v; int hv = 0;
     if (!rp_tex_snap_by_id(id, &t, &v, &hv)) return skip("tbuf_texture_unresolved", rec);
     if (t.d.target != NVN_TEXTURE_TARGET_BUFFER || (hv && v.set_target && v.target != NVN_TEXTURE_TARGET_BUFFER) ||
@@ -2108,6 +2116,7 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
             break;
         case NVN_RB_GMEM: return 0;   // 反馈表随本次提交轮换
         case NVN_RB_UBOA: case NVN_RB_SBUFQ: return 0;   // 每笔重读指针（UBO 里 / 推常量槽里）
+        case NVN_RB_TBUFU: return 0;
         case NVN_RB_TBUF: return 0;  // 临时缓冲视图每笔重新建并绑定
         case NVN_RB_FBC: return 0;   // 高级混合的目标快照：视图跟着这笔的颜色附件，后端每笔按需重拍快照
         case NVN_RB_TEXP: case NVN_RB_SAMPP: return 0;   // 池快照不在 b[] 里，每笔在普通绑定之后重发 pool_bind
@@ -2340,7 +2349,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         nvn_gpu_slice sl;
         if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ && e->src_kind != NVN_RB_GMEM &&
             e->src_kind != NVN_RB_UBOP &&
-            e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) {
+            e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF && e->src_kind != NVN_RB_TBUFU) {
             if (e->src_kind == NVN_RB_CBUF) { const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg]; CR_NOTE(ub->addr, cbuf_len(ub)); }
             *o = g_lb[pi].b[n]; n++; continue;
         }
@@ -2528,7 +2537,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             case NVN_RB_FBC:   // 高级混合的目标快照：当前颜色附件 0 的视图（后端反馈快照在画前拷成「本笔之前」的内容）
                 if (!tv[i] || !ts[i]) return skip("advanced_blend_target_unresolved", rec);
                 o->u.ts.view = tv[i]; o->u.ts.samp = ts[i]; break;
-            case NVN_RB_TBUF: {
+            case NVN_RB_TBUF: case NVN_RB_TBUFU: {
                 if (e->cls != NVN_GPU_RES_TBUF || !tv[i]) return skip("tbuf_view_unresolved", rec);
                 has_tbuf = 1; o->u.view = tv[i]; break; }
             case NVN_RB_TEX: case NVN_RB_TEXU: {
@@ -3154,7 +3163,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         for (unsigned st = 0; st < RP_PROG_STAGES; ++st) args_dirty |= rp_args_ubo[st];
     nvn_gpu_slice iq_args = {0};   // 换好的间接记录（iq）：出库回退换程序重来时不再换一次
     int vac_done = 0;    // 顶点存储拆分的计算版已派发（出库回退换程序重来时不派发第二次：同一份客体代码，写的是同样的值）
-    if (!g_prog || rp_pso_dirty || args_dirty) {
+    if (!g_prog || rp_pso_dirty || args_dirty || g_prog->nusrc) {
         struct rp_shader_req q; memset(&q, 0, sizeof q); q.prim = prim; q.rt_count = rt->n;
         for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i]) q.rt_format[i] = (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format);
         q.compile_defer_frame = rp_live_compile_defer_frame;
@@ -3560,8 +3569,8 @@ afbc_draw_rebind:;
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
         if (same_tex_kind(e)) tex_simple = 0;   // 缓冲贴图 / 目标快照 / 用户常量里的句柄 / 池数组 / 存储图像 / 贴图数组：每笔都有别的输入
-        if (e->src_kind == NVN_RB_TBUF) {
-            const int got = tbuf_prepare(c, e, st, g_prog->lib_sourced, lib_retry, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec);
+        if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TBUFU) {
+            const int got = tbuf_prepare(c, g_prog, e, st, g_prog->lib_sourced, lib_retry, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec);
             if (got < 0) {
                 const struct rp_prog *was = g_prog, *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
                 if (!np) { skip("tbuf_lib_fallback_failed", rec); goto draw_done; }
@@ -4517,9 +4526,9 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
                                  tex_t *img_snap, const tex_t **images, const void *rec) {
     const struct rp_prog *pg = *pgp;
     for (uint32_t i = 0; i < pg->nent[0]; i++) { const nvn_gpu_layout_ent *e = &pg->ent[0][i];
-        if (e->src_kind == NVN_RB_TBUF) {
+        if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TBUFU) {
             rp_pass_flush(c);
-            const int got = tbuf_prepare(c, e, st, pg->lib_sourced, *lib_retry, pg->dtt[0][i], pg->dcls[0][i], &tv[i], rec);
+            const int got = tbuf_prepare(c, pg, e, st, pg->lib_sourced, *lib_retry, pg->dtt[0][i], pg->dcls[0][i], &tv[i], rec);
             if (got < 0) {
                 const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
                 if (!np) return "tbuf_lib_fallback_failed";

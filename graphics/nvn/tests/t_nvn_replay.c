@@ -7588,6 +7588,60 @@ static void t_gmem_lookup(void) {
     pass_fresh();
 }
 
+static void t_tbufu_replay(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0;
+    g_bind_outside = g_draw_outside = g_pass_open = 0;
+    g_tbuf_created = g_tbuf_in_pass = 0; memset(g_tbuf_binds, 0, sizeof g_tbuf_binds);
+    memset(g_tbuf_bound, 0, sizeof g_tbuf_bound); memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint32_t v3[4] = {11, 22, 33, 44}, v4[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    memcpy(g_pmem + 2 * PG + 256, v3, sizeof v3);
+    memcpy(g_pmem + 3 * PG + 256, v4, sizeof v4);
+    static pool_t pool; memset(&pool, 0, sizeof pool); pool.mem = g_pmem; pool.size = sizeof g_pmem;
+    tex_t t3 = mk_tex(88811, 0, NVN_FORMAT_R32UI, 4, 1, 1, 0);
+    t3.d.target = NVN_TEXTURE_TARGET_BUFFER; t3.mem = g_pmem + 2 * PG + 256; t3.off = 2 * PG + 256; t3.pool = &pool;
+    nvn_tex_layout(&t3.d, &t3.L);
+    tex_t t4 = mk_tex(88812, 0, NVN_FORMAT_R32UI, 8, 1, 1, 0);
+    t4.d.target = NVN_TEXTURE_TARGET_BUFFER; t4.mem = g_pmem + 3 * PG + 256; t4.off = 3 * PG + 256; t4.pool = &pool;
+    nvn_tex_layout(&t4.d, &t4.L);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(3, &t3, NULL); nvn_be_reg_tex(4, &t4, NULL);
+    uint32_t h3 = 3u, h4 = 4u;
+    memcpy(g_pmem + PG + 16, &h3, 4);
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[1][0];
+    e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUFU; e->src_reg = 0; e->src_off = 16; e->src_reg2 = 0; e->count = 1; e->access = NVN_GPU_ACC_R;
+    g_fprog.nusrc = 1; g_fprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 0, .off = 16}};
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_BUFFER + 1; g_fprog.dcls[1][0] = 1;
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = (uint64_t)(uintptr_t)(g_pmem + PG); ub->size = 64;
+    q_draw(&s);
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 4); uint64_t d = (uint64_t)(uintptr_t)(g_pmem + PG + 16), n = 4; memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memcpy(r + 16, &h4, 4); }
+    q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 2 && g_tbuf_binds[NVN_GPU_SH_FS] == 2 && g_resolves == 2);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_FS].buf && g_tbuf_bound[NVN_GPU_SH_FS].off == 3 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_FS].bytes == 32 && g_tbuf_bound[NVN_GPU_SH_FS].format == NVN_FORMAT_R32UI);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 1;
+    e = &g_cprog.ent[0][0]; e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUFU; e->src_reg = 0; e->src_off = 16; e->src_reg2 = 0; e->count = 1; e->access = NVN_GPU_ACC_R;
+    g_cprog.nusrc = 1; g_cprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 0, .off = 16}};
+    g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_BUFFER + 1; g_cprog.dcls[0][0] = 1;
+    rp_S.ubo[5][0].addr = (uint64_t)(uintptr_t)(g_pmem + PG); rp_S.ubo[5][0].size = 64;
+    int n = g_ndisp; p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &dp, NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == n + 1 && g_tbuf_binds[NVN_GPU_SH_CS] == 1);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_CS].buf && g_tbuf_bound[NVN_GPU_SH_CS].off == 3 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_CS].bytes == 32 && g_tbuf_bound[NVN_GPU_SH_CS].format == NVN_FORMAT_R32UI);
+    // 分离双 UBO 句柄（如文明六 c15/c16）：槽 12 放采样器高 12 位（低 20 位为 0），槽 13 放真实缓冲贴图号 3；两字 OR 起来取贴图号
+    uint32_t s_word = 0x102u << 20;
+    memcpy(g_pmem + 4 * PG + 0, &s_word, 4);
+    memcpy(g_pmem + 5 * PG + 16, &h3, 4);
+    g_cprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 12, .off = 0, .pair = 1, .pair_reg = 13, .pair_off = 16}};
+    rp_S.ubo[5][12].addr = (uint64_t)(uintptr_t)(g_pmem + 4 * PG); rp_S.ubo[5][12].size = 64;
+    rp_S.ubo[5][13].addr = (uint64_t)(uintptr_t)(g_pmem + 5 * PG); rp_S.ubo[5][13].size = 64;
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &dp, NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == n + 2 && g_tbuf_binds[NVN_GPU_SH_CS] == 2);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_CS].buf && g_tbuf_bound[NVN_GPU_SH_CS].off == 2 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_CS].bytes == 16 && g_tbuf_bound[NVN_GPU_SH_CS].format == NVN_FORMAT_R32UI);
+    nvn_be_pool_del(g_pmem); pass_fresh();
+}
 // 存储缓冲的绑定窗口（同 Ryujinx AlignDown(基址, 宿主对齐)）：基址不对齐时窗口从 基址 & −对齐 起、长度补余数（着色器按这个起点取数）；
 // 长度夹到 maxStorageBufferRange，被夹短时具名记账、照画。图形（开通道前解析）与计算（发绑定时解析）两条路；UBOP 来源起点不动。
 static void sbuf_case(int stage, int kind, uint64_t addr, uint64_t size, uint32_t align, uint64_t range) {
@@ -15594,6 +15648,7 @@ int main(int argc, char **argv) {
     t_graphics_high_slots();
     t_graphics_pool();
     t_tbuf_replay();
+    t_tbufu_replay();
     t_image_tbuf_replay();
     t_decl_sampling();
     t_separate_sampler();

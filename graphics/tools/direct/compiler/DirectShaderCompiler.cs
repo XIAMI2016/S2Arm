@@ -591,7 +591,7 @@ namespace S2A.DirectCompiler
                 if (binding.Kind == "texture" && !resolved.Separate &&
                     entry.accessor.TrySeparateUbo(resolved.HandleIndex, resolved.CbufSlot, out int sepTexWord, out int sepTexCbuf, out int sepSampWord, out int sepSampCbuf))
                 {
-                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler {source:ubo, handle: 同一对}：
+                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler（非纹素缓冲时）：
                     //   宿主解析（nvn_vk_program_result.c ubo_texture_parse，离线库同一种写法）与回放（rp_draw.c ubo_packed）读两个字相或，
                     //   贴图号 = 低 20 位、采样器号 = 高 12 位，同 Ryujinx ReadPackedId。没有 slot / samp_slot / constSampler。数组具名报未接。
                     if (binding.Count != 1 || resolved.ArrayLength > 1)
@@ -603,16 +603,42 @@ namespace S2A.DirectCompiler
                     binding.UboOffset = sepTexWord * 4;
                     binding.UboSamplerSlot = sepSampCbuf - UserUboFirstCbuf;
                     binding.UboSamplerOffset = sepSampWord * 4;
+                    binding.UboSamplerSid = false;
                     continue;
+                }
+                if (resolved.CbufSlot >= 0)
+                {
+                    (int w0, int w1, TextureHandleType hType) = TextureHandle.UnpackOffsets(resolved.HandleIndex);
+                    if (hType == TextureHandleType.SeparateSamplerHandle || hType == TextureHandleType.SeparateSamplerId)
+                    {
+                        (int cb0, int cb1) = TextureHandle.UnpackSlots(resolved.CbufSlot, -1);
+                        if (cb0 >= UserUboFirstCbuf && cb0 <= UserUboLastCbuf &&
+                            cb1 >= UserUboFirstCbuf && cb1 <= UserUboLastCbuf)
+                        {
+                            string shape = binding.Kind != "texture" ? "image" :
+                                resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" : null;
+                            if (shape != null)
+                                throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                                    WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (" + shape + ")",
+                                        HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                            binding.Slot = -1;
+                            binding.UboSlot = cb0 - UserUboFirstCbuf;
+                            binding.UboOffset = w0 * 4;
+                            binding.UboSamplerSlot = cb1 - UserUboFirstCbuf;
+                            binding.UboSamplerOffset = w1 * 4;
+                            binding.UboSamplerSid = hType == TextureHandleType.SeparateSamplerId;
+                            continue;
+                        }
+                    }
                 }
                 if (resolved.CbufSlot >= UserUboFirstCbuf && resolved.CbufSlot <= UserUboLastCbuf)
                 {
                     // 句柄在游戏自己的 UBO 里（#999 第 2 片）：照 Ryujinx（TextureBindingsManager 每笔读绑定 UBO 当时的句柄字）
-                    //   与 iOS NVN_RB_TEXU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
+                    //   与 iOS NVN_RB_TEXU / TBUFU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
                     //   = HandleIndex × 4），不给 slot（slot 只指 c2 句柄表 / 组合槽）。回放在绑定时读当时的 UBO 字解出贴图号 / 采样器号。
                     //   编译期事实是这个 (stage, handle, cbufSlot) 的精确事实（NeedTexture 不借组合槽事实，缺就 MISSING_FACT）。
-                    //   只接单个、非分离的采样贴图；分离对（第 4 片）、句柄数组（第 5 片）、贴图缓冲、图像仍如实报未接。
-                    string shape = binding.Kind != "texture" ? "image" : binding.Source == "buffer-texture" ? "buffer texture" :
+                    //   接单个、非分离的采样贴图与纹素缓冲（NVN_RB_TBUFU）；分离对（第 4 片）、句柄数组（第 5 片）、图像仍如实报未接。
+                    string shape = binding.Kind != "texture" ? "image" :
                         resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" :
                         resolved.HandleIndex < 0 || (long)resolved.HandleIndex * 4 + 4 > UserUboMaxBytes ? "offset outside 64 KiB" : null;
                     if (shape != null)
@@ -836,7 +862,7 @@ namespace S2A.DirectCompiler
                 if (binding.Kind == "spill") writer.WriteNumber("bytesPerGroup", binding.SpillBytesPerGroup);
                 if (binding.Kind == "texture" && binding.UboSlot >= 0 && binding.UboSamplerSlot >= 0)
                 {
-                    // 类型 1 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，采样器取同一对的高 12 位
+                    // 类型 1/2 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，非纹素缓冲时采样器取同一对的高 12 位
                     void Handle()
                     {
                         writer.WriteNumber("slot", binding.UboSlot);
@@ -844,18 +870,21 @@ namespace S2A.DirectCompiler
                         writer.WriteStartObject("pair");
                         writer.WriteNumber("slot", binding.UboSamplerSlot);
                         writer.WriteNumber("offset", binding.UboSamplerOffset);
-                        writer.WriteBoolean("sid", false);
+                        writer.WriteBoolean("sid", binding.UboSamplerSid);
                         writer.WriteEndObject();
                     }
                     writer.WriteStartObject("uboHandle");
                     Handle();
                     writer.WriteEndObject();
-                    writer.WriteStartObject("sampler");
-                    writer.WriteString("source", "ubo");
-                    writer.WriteStartObject("handle");
-                    Handle();
-                    writer.WriteEndObject();
-                    writer.WriteEndObject();
+                    if (binding.Source != "buffer-texture")
+                    {
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        Handle();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
                 }
                 else if (binding.Kind == "texture" && binding.UboSlot >= 0)
                 {
