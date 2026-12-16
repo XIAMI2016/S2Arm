@@ -22,6 +22,17 @@ int main(int argc, char **argv) {
     }
     assert(!s2a_android_layout_compute(3, 16ull << 20, &r, 0x6000000000ull, 72ull << 30, &l));
     const uint64_t gb = 1ull << 30;
+    // 36 位老款（NPDM 地址空间类型 1）：期望按 Horizon 36 位布局手算，窗口 72 GiB 起在 2^36，只许用这一块（64 GiB）里的；与需求表无关
+    {
+        const uint64_t W = 1ull << 36; s2a_layout a;
+        assert(s2a_android_layout_need(1, 0, &r) == 32 * gb && s2a_android_layout_need(0, 0, &r) == 0);
+        assert(!s2a_android_layout_compute(1, 0, &r, W, 72 * gb, &a));
+        assert(a.as_type == 1 && a.win_base == W && a.win_size == 32 * gb && a.aslr_base == W && a.aslr_size == 32 * gb);
+        assert(a.tlsio_base == W && a.tlsio_size == (2ull << 20) && a.stack_base == W + (2ull << 20) && a.stack_base + a.stack_size == W + 0x78000000);
+        assert(a.heap_base == W + 2 * gb && a.heap_size == 6 * gb && a.alias_base == W + 8 * gb && a.alias_size == 6 * gb);
+        assert(!s2a_android_layout_compute(1, 0, &r, W + 40 * gb, 72 * gb, &a) && a.aslr_base + a.aslr_size <= 2 * W);   // 起点靠块尾：不越过块末
+        assert(s2a_android_layout_compute(0, 0, &r, W, 72 * gb, &a) == -1 && s2a_android_layout_compute(2, 0, &r, W, 72 * gb, &a) == -1);   // 32 位款仍不支持
+    }
     uint64_t start = (l.alias_base + 0x3fe00000ull + (gb | 0xfff)) & ~(gb - 1);
     int fits = start + 62 * gb <= l.alias_base + l.alias_size - 0x1000;
     printf("pack layout: alias=%uGiB heap=%lluMiB SDK62fit=%d\n", r.alias_gb, (unsigned long long)(l.heap_size >> 20), fits);

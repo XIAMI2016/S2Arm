@@ -1,4 +1,6 @@
-"""游戏库卷格式：Mac 允许 APFS / exFAT；FAT32 等仍拦。期望按规则手写；真盘格式用本机 /tmp（APFS）实读，exFAT 走打桩。"""
+"""游戏库卷格式：Mac 允许 APFS / exFAT；FAT32 等仍拦。期望按规则手写；真盘格式用本机 /tmp 实读（Mac 上是 APFS；Linux 上期望取 findmnt 读的同一挂载点格式），exFAT 走打桩。"""
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,10 +15,19 @@ import tests.test_jobs as tj   # 只借夹具，不 from-import 类名
 class VolumeFormat(unittest.TestCase):
     def test_reads_real_volume_and_walks_up(self):
         d = Path(tempfile.mkdtemp())
-        self.assertEqual(library.volume_format(d), "apfs")   # 普通文件夹（不是挂载点）也要读得出
-        self.assertEqual(library.volume_format(d / "还没建" / "游戏库"), "apfs")   # 还不存在：看最近一级已存在的上级
+        if sys.platform == "darwin":
+            want = "apfs"
+        else:   # Linux：期望由 util-linux 的 findmnt 独立读出（被测实现走 df + /proc/mounts）
+            if not shutil.which("findmnt"):
+                self.skipTest("没有 findmnt，算不出独立的期望格式")
+            want = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "-T", str(d)], capture_output=True, text=True, check=True).stdout.strip().lower()
+            self.assertTrue(want)
+        self.assertEqual(library.volume_format(d), want)   # 普通文件夹（不是挂载点）也要读得出
+        self.assertEqual(library.volume_format(d / "还没建" / "游戏库"), want)   # 还不存在：看最近一级已存在的上级
 
     def test_require_apfs(self):
+        # 测的是 Mac 规则（Linux 出包机任何格式都不拦，见 library.require_apfs）：钉成 Mac
+        self.enterContext(um.patch.object(library.sys, "platform", "darwin"))
         with um.patch.object(library, "volume_format", return_value="msdos"):
             with self.assertRaises(Failure) as e:
                 library.require_apfs("/外接盘/游戏库")
@@ -30,6 +41,7 @@ class SetupAndPreflight(unittest.TestCase):
     setUp = tj.JobsTests.setUp; tearDown = tj.JobsTests.tearDown
 
     def test_setup_rejects_fat_before_writing(self):
+        self.enterContext(um.patch.object(library.sys, "platform", "darwin"))   # Mac 规则拦 FAT（Linux 出包机不拦格式）
         lib = Path(tempfile.mkdtemp()) / "库"; self.c.library = lib
         with um.patch.object(library, "volume_format", return_value="msdos"), self.assertRaises(Failure) as e:
             library.setup(self.c)

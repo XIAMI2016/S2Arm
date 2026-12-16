@@ -1,0 +1,256 @@
+diff --git a/src/Ryujinx.HLE/HOS/Applets/Browser/BrowserApplet.cs b/src/Ryujinx.HLE/HOS/Applets/Browser/BrowserApplet.cs
+index af368fd88075ce9b9626a009e4994a360d0bd3c7..238eeb447ae0d8f245204a78efedfd956e0fb012 100644
+--- a/src/Ryujinx.HLE/HOS/Applets/Browser/BrowserApplet.cs
++++ b/src/Ryujinx.HLE/HOS/Applets/Browser/BrowserApplet.cs
+@@ -6,6 +6,7 @@ using Ryujinx.HLE.HOS.Services.Am.AppletAE;
+ using System;
+ using System.Collections.Generic;
+ using System.IO;
++using System.Text;
+ 
+ namespace Ryujinx.HLE.HOS.Applets.Browser
+ {
+@@ -19,6 +20,12 @@ namespace Ryujinx.HLE.HOS.Applets.Browser
+         private List<BrowserArgument> _arguments;
+         private ShimKind _shimKind;
+ 
++        // S2Arm：宿主正显示的离线网页（S2AHooks.OfflineWebPage）；_pageDone = 已推回值（只推一次）
++        private readonly object _pageLock = new();
++        private IS2AWebPage _page;
++        private bool _pageDone;
++        private AppletSession _interactiveSession;
++
+         public ResultCode Start(AppletSession normalSession, AppletSession interactiveSession)
+         {
+             _normalSession = normalSession;
+@@ -38,6 +45,13 @@ namespace Ryujinx.HLE.HOS.Applets.Browser
+                 Logger.Stub?.PrintStub(LogClass.ServiceAm, $"{argument.Type}: {argument.GetValue()}");
+             }
+ 
++            // S2Arm：离线网页由宿主真显示（#2833：有游戏的启动菜单就是离线网页，答 WindowClosed 它就每十几毫秒重开）：
++            //   开起来就先不回，页面结束时按退出原因 + 最后 URL 推回值、发状态变了（S2APageEnded）。宿主不显示时往下照旧
++            if (_shimKind == ShimKind.Offline && S2AHooks.OfflineWebPage != null && S2AOpenPage(interactiveSession))
++            {
++                return ResultCode.Success;
++            }
++
+             if ((_commonArguments.AppletVersion >= 0x80000 && _shimKind == ShimKind.Web) || (_commonArguments.AppletVersion >= 0x30000 && _shimKind == ShimKind.Share))
+             {
+                 List<BrowserOutput> result =
+@@ -74,6 +88,132 @@ namespace Ryujinx.HLE.HOS.Applets.Browser
+             return ResultCode.Success;
+         }
+ 
++        // ---- S2Arm 离线网页 ----
++        private static string S2AText(byte[] v)
++        {
++            int n = Array.IndexOf(v, (byte)0);
++            return Encoding.UTF8.GetString(v, 0, n < 0 ? v.Length : n);
++        }
++
++        private static uint S2AUInt(byte[] v) => v.Length >= 4 ? BitConverter.ToUInt32(v, 0) : v.Length >= 1 ? v[0] : 0u;
++
++        internal static S2AWebRequest S2ARequest(List<BrowserArgument> arguments)
++        {
++            S2AWebRequest r = new();
++            foreach (BrowserArgument a in arguments)
++            {
++                switch ((uint)a.Type)
++                {
++                    case 0x3: r.CallbackUrl = S2AText(a.Value); break;
++                    case 0x6: r.DocumentPath = S2AText(a.Value); break;
++                    case 0x7: r.DocumentKind = S2AUInt(a.Value); break;
++                    case 0x1c: r.KeyRepeatDelay = S2AUInt(a.Value); break;
++                    case 0x1d: r.KeyRepeatPulse = S2AUInt(a.Value); break;
++                    case 0x41: r.InitiallyHidden = S2AUInt(a.Value) == 1; break;   // WebSessionBootMode：0 AllForeground、1 AllForegroundInitiallyHidden
++                    case 0x42: r.Session = a.Value.Length > 0 && a.Value[0] != 0; break;   // SessionFlag（u8 bool）
++                }
++            }
++            if (r.CallbackUrl.Length == 0) r.CallbackUrl = "http://localhost/";
++            return r;
++        }
++
++        private bool S2AOpenPage(AppletSession interactiveSession)
++        {
++            S2AWebRequest request = S2ARequest(_arguments);
++            lock (_pageLock)
++            {
++                _interactiveSession = interactiveSession;
++                _page = S2AHooks.OfflineWebPage(request, S2APageMessage, S2APageEnded);
++                if (_page == null) return false;
++            }
++            Logger.Info?.Print(LogClass.ServiceAm, $"S2Arm 离线网页：宿主显示 {request.DocumentPath}（回调 {request.CallbackUrl}{(request.Session ? "，会话式" : "")}{(request.InitiallyHidden ? "，开局隐藏" : "")}）");
++            if (request.Session && interactiveSession != null)
++            {
++                interactiveSession.DataAvailable += (_, _) => S2AInteractive();
++                S2AInteractive();   // 拉起前已推进来的
++            }
++            return true;
++        }
++
++        // 游戏 → 小程序的交互数据（libnx WebSessionMessageHeader：u32 kind、u32 数据长、8 字节保留，后接数据）：
++        //   kind 0 内容消息 → 交给页面、回 AckBrowserEngine 0x1000；kind 0x100「出现」→ 显示、回 AckSystemMessage 0x1001；kind 0x1000 = 游戏应答我们发的，丢掉
++        private void S2AInteractive()
++        {
++            AppletSession session = _interactiveSession;
++            while (session != null && session.TryPop(out byte[] data))
++            {
++                IS2AWebPage page;
++                lock (_pageLock) { if (_pageDone) return; page = _page; }
++                if (data.Length < 16) continue;
++                uint kind = BitConverter.ToUInt32(data, 0), size = BitConverter.ToUInt32(data, 4);
++                if (kind == 0x0)
++                {
++                    int n = (int)Math.Min(size, (uint)(data.Length - 16)), z = Array.IndexOf(data, (byte)0, 16, n);
++                    page.Send(Encoding.UTF8.GetString(data, 16, (z < 0 ? 16 + n : z) - 16));
++                    session.Push(S2AAck(0x1000, data.Length));
++                }
++                else if (kind == 0x100)
++                {
++                    page.Show();
++                    session.Push(S2AAck(0x1001, data.Length));
++                }
++            }
++        }
++
++        // 应答 0x20 字节：kind、数据长 0xC、被应答那份数据的总长（libnx _webSessionReceiveStorageHandles 按它扣队列用量）
++        internal static byte[] S2AAck(uint kind, int ackedSize)
++        {
++            byte[] a = new byte[0x20];
++            BitConverter.GetBytes(kind).CopyTo(a, 0);
++            BitConverter.GetBytes(0xCu).CopyTo(a, 4);
++            BitConverter.GetBytes((uint)ackedSize).CopyTo(a, 16);
++            return a;
++        }
++
++        // 页面 → 游戏的内容消息：kind 0、数据 = UTF-8 + 结尾 0（libnx webSessionTryReceiveContentMessage 按长度取、末字节置 0）
++        internal static byte[] S2AContent(string message)
++        {
++            byte[] text = Encoding.UTF8.GetBytes(message ?? "");
++            byte[] m = new byte[16 + text.Length + 1];
++            BitConverter.GetBytes((uint)(text.Length + 1)).CopyTo(m, 4);
++            text.CopyTo(m, 16);
++            return m;
++        }
++
++        private void S2APageMessage(string message)
++        {
++            lock (_pageLock)
++            {
++                if (_pageDone || _interactiveSession == null) return;
++                _interactiveSession.Push(S2AContent(message));
++            }
++        }
++
++        private void S2APageEnded(WebExitReason reason, string lastUrl)
++        {
++            WebCommonReturnValue result = new() { ExitReason = reason };
++            byte[] url = Encoding.UTF8.GetBytes(lastUrl ?? "");
++            int n = Math.Min(url.Length, 0xFFF);
++            url.AsSpan(0, n).CopyTo(result.LastUrl.AsSpan());
++            result.LastUrlSize = (ulong)n;
++            lock (_pageLock)
++            {
++                if (_pageDone) return;
++                _pageDone = true;
++                _normalSession.Push(BuildResponseOld(result));
++            }
++            Logger.Info?.Print(LogClass.ServiceAm, $"S2Arm 离线网页：结束（退出原因 {(uint)reason}{(n > 0 ? "，最后 URL " + lastUrl : "")}）");
++            AppletStateChanged?.Invoke(this, null);
++        }
++
++        public bool S2ARequestExit()
++        {
++            IS2AWebPage page;
++            lock (_pageLock) { if (_page == null || _pageDone) return false; page = _page; }
++            page.RequestExit();
++            return true;
++        }
++
+         private static byte[] BuildResponseOld(WebCommonReturnValue result)
+         {
+             using RecyclableMemoryStream stream = MemoryStreamManager.Shared.GetStream();
+diff --git a/src/Ryujinx.HLE/HOS/Applets/Browser/S2AWebPage.cs b/src/Ryujinx.HLE/HOS/Applets/Browser/S2AWebPage.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0557354e527301618c72ea1965395117e5d9245d
+--- /dev/null
++++ b/src/Ryujinx.HLE/HOS/Applets/Browser/S2AWebPage.cs
+@@ -0,0 +1,26 @@
++using System;
++
++namespace Ryujinx.HLE.HOS.Applets.Browser
++{
++    // S2Arm 离线网页小程序（LibAppletOff 0x17，Shim Offline）的宿主接口：BrowserApplet 解析参数后经 S2AHooks.OfflineWebPage 请宿主显示游戏自带的页面
++    //   （services/S2A.Services/WebPage.cs → 原生 runtime/src/web_page.c → 平台网页视图）。宿主返回 null = 这次不显示（页面不在 / 平台没有网页视图 / 无人值守局），
++    //   小程序照旧答 WindowClosed（11-04 起有游戏的条款页靠它退出循环）。
++    public sealed class S2AWebRequest
++    {
++        public string DocumentPath = "";      // TLV 0x6：HtmlDocument 内容里 html-document/ 下的相对路径，可带 ?query / #fragment
++        public string CallbackUrl = "";       // TLV 0x3：页面跳到以它开头的 URL = 结束（退出原因 3，最后 URL = 那个 URL）；缺省 http://localhost/
++        public uint DocumentKind = 1;         // TLV 0x7：1 = 游戏自带的 HtmlDocument；2 = 法律信息、3 = 系统数据页（宿主没有这些内容）
++        public bool Session;                  // TLV 0x42：会话式（游戏与页面经交互通道互发内容消息，nn::web::OfflineWebSession）
++        public bool InitiallyHidden;          // TLV 0x41 = 1：先在后台加载，游戏发「出现」系统消息（kind 0x100）后才显示
++        public uint KeyRepeatDelay;           // TLV 0x1c：方向键按住后开始连发的帧数（0 = 宿主缺省）
++        public uint KeyRepeatPulse;           // TLV 0x1d：连发间隔帧数（0 = 宿主缺省）
++    }
++
++    // 宿主那头的一个页面。三个方法任何线程可调，宿主自己排到界面线程
++    public interface IS2AWebPage
++    {
++        void Show();                   // 显示开局隐藏的页面（游戏发了「出现」）
++        void Send(string message);     // 游戏发给页面的内容消息（页面 window.nx.addEventListener("message") 收）
++        void RequestExit();            // 游戏要求结束（ILibraryAppletAccessor.RequestExit）：宿主收起页面并以退出原因 2 回调 ended
++    }
++}
+diff --git a/src/Ryujinx.HLE/HOS/Applets/IApplet.cs b/src/Ryujinx.HLE/HOS/Applets/IApplet.cs
+index 4500b2f63e829c7c0e7f740d7e8c2d18a671132e..57f397af554cd560c11f28a099ea1b401a72883e 100644
+--- a/src/Ryujinx.HLE/HOS/Applets/IApplet.cs
++++ b/src/Ryujinx.HLE/HOS/Applets/IApplet.cs
+@@ -15,6 +15,9 @@ namespace Ryujinx.HLE.HOS.Applets
+ 
+         ResultCode GetResult() => ResultCode.Success;
+ 
++        // S2Arm：游戏要求结束（ILibraryAppletAccessor.RequestExit / 会话关掉）。true = 小程序自己收尾（之后推回值、发状态变了）；false = 照上游只发状态变了
++        bool S2ARequestExit() => false;
++
+         bool DrawTo(RenderingSurfaceInfo surfaceInfo, IVirtualMemoryManager destination, ulong position) => false;
+ 
+         static T ReadStruct<T>(ReadOnlySpan<byte> data) where T : unmanaged => MemoryMarshal.Cast<byte, T>(data)[0];
+diff --git a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/LibraryAppletCreator/ILibraryAppletAccessor.cs b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/LibraryAppletCreator/ILibraryAppletAccessor.cs
+index 641e541a66054d8961594720d4b785a9477a873c..8803598acf78593d038e6f71a7e61e880602d79e 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/LibraryAppletCreator/ILibraryAppletAccessor.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/LibraryAppletCreator/ILibraryAppletAccessor.cs
+@@ -117,6 +117,9 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
+         // RequestExit()
+         public ResultCode RequestExit(ServiceCtx context)
+         {
++            // S2Arm：显示中的离线网页按退出原因 2 收起、推回值后自己发状态变了
++            if (_applet.S2ARequestExit()) return ResultCode.Success;
++
+             // TODO: Since we don't support software Applet for now, we can just signals the changed state of the applet.
+             _stateChangedEvent.ReadableEvent.Signal();
+ 
+@@ -302,6 +305,7 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
+         protected override void Dispose(bool isDisposing)
+         {
+             S2AOpenEnd();   // S2Arm：游戏没等结束就关了会话
++            _applet.S2ARequestExit();   // S2Arm：还开着的离线网页一并收起
+ 
+             if (isDisposing)
+             {
+diff --git a/src/Ryujinx.HLE/S2AHooks.cs b/src/Ryujinx.HLE/S2AHooks.cs
+index 3f9137e607804231e61c35ee80dfd0e632c853da..9f5e082bd3162c67cfff94f64ac5cbc089f114ed 100644
+--- a/src/Ryujinx.HLE/S2AHooks.cs
++++ b/src/Ryujinx.HLE/S2AHooks.cs
+@@ -71,6 +71,11 @@ namespace Ryujinx.HLE
+         //   照旧按 MultiplayerMode（LdnRyu）建中继客户端。没有平台发现（Mac）或发现起不来时为 false，走双协议自动
+         public static bool LdnPlatformDiscovery;
+ 
++        // 离线网页小程序（BrowserApplet，Shim Offline）：宿主显示游戏自带页面（services WebPage 设）。参数：请求、页面发给游戏的内容消息、页面结束（退出原因、最后 URL，任何线程，
++        //   恰好一次）。返回 null = 宿主这次不显示，小程序照旧答 WindowClosed。Null（单测 / 没有宿主）= 照旧
++        public static System.Func<Ryujinx.HLE.HOS.Applets.Browser.S2AWebRequest, System.Action<string>, System.Action<Ryujinx.HLE.HOS.Applets.Browser.WebExitReason, string>,
++            Ryujinx.HLE.HOS.Applets.Browser.IS2AWebPage> OfflineWebPage;
++
+         // Platform JPEG encoding; null preserves the existing Skia implementation on default hosts.
+         public static Ryujinx.HLE.UI.ScreenshotJpegEncoder EncodeScreenshotJpeg;
+ 

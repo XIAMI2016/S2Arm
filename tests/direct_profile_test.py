@@ -946,7 +946,7 @@ class Profiles(unittest.TestCase):
         (pack / "orch").symlink_to(REPO / "pack/orch")   # roots.sh 写现行指针（pack/orch/current.py）
         (sandbox / "graphics/nvn/tools").mkdir(parents=True); shutil.copyfile(REPO / "graphics/nvn/tools/gfx_api.py", sandbox / "graphics/nvn/tools/gfx_api.py")   # 出包分流判法
         # romfs_list.py：判法扫 RomFS 经它（仓库里唯一的 RomFS 遍历）
-        for _f in ("nso_syms.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, sandbox / "graphics/nvn/tools" / _f)   # 判法读 NSO 导入表要它们
+        for _f in ("nso_syms.py", "nso_image.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, sandbox / "graphics/nvn/tools" / _f)   # 判法读 NSO 导入表要它们
         called = self.base / "later-stages"
         for name in ("rewrite", "sysdata", "uilayout", "aoc", "caps"):   # caps：能力清单轻阶段（10-29 出包线）
             (pack / ("stage_" + name + ".sh")).write_text("#!/bin/sh\nexit 0\n")
@@ -1014,7 +1014,7 @@ class Profiles(unittest.TestCase):
         for _f in ("progress.py", "pool_workers.py", "nostall.py", "addr_need.py", "nso_plain.py"): shutil.copy2(REPO / "tools" / _f, sandbox / "tools" / _f)   # 进度协议、无进展看门狗、程序号（没有 unpack.tsv 时读 main.npdm）
         (nx / "tools").mkdir(exist_ok=True); shutil.copyfile(REPO / "graphics/nvn/tools/gfx_api.py", nx / "tools/gfx_api.py")   # 出包分流判法
         # romfs_list.py：判法 / extract.py 列 RomFS 经它（仓库里唯一的 RomFS 遍历）
-        for _f in ("nso_syms.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, nx / "tools" / _f)   # 判法读 NSO 导入表要它们
+        for _f in ("nso_syms.py", "nso_image.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, nx / "tools" / _f)   # 判法读 NSO 导入表要它们
         (tools / "shader_split.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             "for x in sys.argv[4:7]: Path(x).write_text('# synthetic\\n')\n")

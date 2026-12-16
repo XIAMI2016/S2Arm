@@ -14,6 +14,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'graphics/tools/direct/tests'))
 import dshfn
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 
 def main():
@@ -25,8 +27,8 @@ def main():
                '-nodeReuse:false', '-p:BuildInParallel=false', '-p:UseSharedCompilation=false',
                '-p:ShaderDir=' + str(shader_dir), '-p:BaseIntermediateOutputPath=' + str(Path(tmp) / 'obj') + '/',
                '-o', str(out), '-v:q']
-        subprocess.run(cmd, env=env, check=True, timeout=120)
-        return subprocess.run([dshfn.dotnet(), str(out / 'dsh_cmp.dll')], env=env, timeout=60).returncode
+        subprocess.run(cmd, check=True, **dotnet_timeout.kw(cmd, 120, env))
+        return dshfn.run_ir(out / 'dsh_cmp.dll', env)
 
 
 if __name__ == '__main__':

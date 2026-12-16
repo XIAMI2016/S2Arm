@@ -39,7 +39,7 @@ mkdir -p "$T/rec" "$C/sh" "$C/rec" || die "缓存目录建不了：$C"
 RECC=$C/rec; free_gb=$(df -Pk "$RECC" 2> /dev/null | awk 'NR == 2 { print int($4 / 1048576) }')
 [ "${free_gb:-0}" -ge "${WIDEN_REC_MIN_FREE_GB:-30}" ] || { echo "⚪ 录像缓存所在盘只剩 ${free_gb:-?} GB（< ${WIDEN_REC_MIN_FREE_GB:-30}）：本次解到临时目录、退出即删"; RECC=; }
 # rec_get <名> <压缩包>：让 $T/rec/<名>.rec 就位。有 RECC：按压缩包内容常驻（同内容直接用，别的树刚解完的也算——mv 原子到位；
-#   同一录像的旧版本删），本次临时目录里放软链；没有 RECC：解到本次临时目录。解压失败返回 1
+#   同一录像的旧版本删），本次临时目录里放硬链接（跨卷复制）；没有 RECC：解到本次临时目录。解压失败返回 1
 rec_get() {
   local k=$1 z=$2 zh base cf old
   [ -e "$T/rec/$k.rec" ] && return 0
@@ -49,7 +49,11 @@ rec_get() {
       zstd -q -d -f "$z" -o "$cf.tmp.$$" && mv "$cf.tmp.$$" "$cf" || { rm -f "$cf.tmp.$$"; return 1; }
       for old in "$RECC/$base".????????????????.rec; do [ "$old" = "$cf" ] || rm -f "$old"; done
     fi
-    ln -s "$cf" "$T/rec/$k.rec"
+    # 复用也刷新时间（12-11）：维护方清理按「2 小时没改过」删 rec/ 下的缓存，复用不刷新时一份早解好、一直在用的录像会在本局建好软链后被删，
+    #   回放一开就 FileNotFoundException（一台 Mac 门禁机 d3 那次）；刷新后「2 小时没改过」= 2 小时没人用
+    touch "$cf" 2> /dev/null
+    # 放硬链接不放软链（12-11）：缓存条目被清理删了，本局手里这份照样在（同一份数据多一个名字），用完随 $T 回收；跨卷硬链不了就复制
+    ln "$cf" "$T/rec/$k.rec" 2> /dev/null || cp "$cf" "$T/rec/$k.rec" || return 1
   else
     zstd -q -d -f "$z" -o "$T/rec/$k.rec.tmp.$$" && mv "$T/rec/$k.rec.tmp.$$" "$T/rec/$k.rec" || { rm -f "$T/rec/$k.rec.tmp.$$"; return 1; }
   fi
@@ -74,7 +78,7 @@ EOF
 if [ $# -ge 1 ]; then PLAY=$1
 else
   PLAY=$T/play
-  make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" -j8 > "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libnxgal 编译失败"; }
+  make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" -j"${S2A_CPU_GATE:-8}" > "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libnxgal 编译失败"; }
   make -C graphics/dsx OUT="$T/dsx" "$T/dsx/libdsx.dylib" >> "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libdsx 编译失败"; }   # 回放器参照端循环上限 DllImport("dsx")
   env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$PLAY/" tests/visual/galplay > "$T/build.log" 2>&1 || { grep -E ' error ' "$T/build.log" | sort -u | head -5; die "galplay 编译失败"; }
   cp "$T/gal/libnxgal.dylib" "$T/dsx/libdsx.dylib" "$PLAY/"

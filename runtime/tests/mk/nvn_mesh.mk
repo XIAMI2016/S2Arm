@@ -15,10 +15,10 @@ $(NVN_MESH_LIB)/3333333333333333_b.metallib: graphics/nvn/tests/t_nvn_mesh.metal
 	@mkdir -p $(dir $@)
 	xcrun -sdk macosx metal -DKIND=3 $< -o $@
 	cp $@ $(NVN_MESH_LIB)/4444444444444444_b.metallib
-$(BUILD)/tests/t_nvn_mesh: graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_geometry.inc graphics/nvn/gfx/nvn/nvn_rec.h graphics/nvn/gfx/nvn/nvn2_cmd.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+$(BUILD)/tests/t_nvn_mesh: graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_geometry.inc graphics/nvn/gfx/nvn/nvn_rec.h graphics/nvn/gfx/nvn/nvn2_cmd.h $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include -Igraphics/dsx \
-	  -o $@ graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
+	  -o $@ graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
 	  -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics \
 	  -framework ImageIO -framework UniformTypeIdentifiers -lc++

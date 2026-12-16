@@ -285,7 +285,11 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     _ma_reap; echo "上限 $(_ma_gb "$(_ma_total10)") GB、$(_ma_ncores) 核；占用 $(_ma_gb "$(_ma_used10)") GB、$(_ma_usedc) 核；在用：$(_ma_list use)；排队：$(_ma_list q)"
     echo '--- 实测峰值表 ---'; cat "$MA_TAB" 2> /dev/null; exit 0
   fi
-  trap '[ -n "$MA_CHILD" ] && kill -TERM "$MA_CHILD" 2> /dev/null' TERM INT
+  # 命令在跑：TERM / INT 转发给它，等它真退出再收尾（见上面 wait 循环）。还在排队（没有子命令）：直接退出 143 / 130，EXIT 陷阱删排队票。
+  #   12-14：旧写法排队时也只「转发给子命令」，没有子命令就什么都不做 → 信号被吞、照旧排队；一个被掐单测留下的 mem_admit（父进程已是 1）
+  #   排了 2 小时、每 2 秒进锁判一次账，TERM 停不掉只能 KILL（KILL 不跑 EXIT，票留到下次 _ma_reap）
+  trap 'if [ -n "$MA_CHILD" ]; then kill -TERM "$MA_CHILD" 2> /dev/null; else exit 143; fi' TERM
+  trap 'if [ -n "$MA_CHILD" ]; then kill -TERM "$MA_CHILD" 2> /dev/null; else exit 130; fi' INT
   trap 'rm -f "$MA_USE" "$MA_TK" 2> /dev/null; _ma_wait_clear; _ma_tree_unlock' EXIT
   mem_admit "$@"; exit $?
 fi

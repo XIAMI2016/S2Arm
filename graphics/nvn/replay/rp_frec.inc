@@ -67,7 +67,7 @@ int nvn_frec_on(void) { if (g_frec_on < 0) g_frec_on = nvn_plat_flag("nvk_frec",
 void nvn_frec_submit(const uint64_t *h, int n) { (void)h; (void)n; }   // 提交在回放核入口记（rp_frec_note_submit 带队列对象），前端这一路不用
 
 static int frec_w(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n ? 0 : -1; }
-static int frec_sec(FILE *f, uint32_t tag, const void *p, uint64_t n) { return frec_w(f, &tag, 4) | frec_w(f, &n, 8) | (n ? frec_w(f, p, (size_t)n) : 0); }
+static int frec_sec(FILE *f, uint32_t tag, const void *p, uint64_t n) { return frec_w(f, &tag, 4) | frec_w(f, &n, 8) | (n ? (p ? frec_w(f, p, (size_t)n) : -1) : 0); }   // 有长度却没内容 = 这一段写坏（不把空指针交给 fwrite）
 
 // 帧开头的状态：K 那次出图时（持提交锁，帧内提交还没开始）存进内存流
 static void frec_fail(const char *what) { char m[200]; snprintf(m, sizeof m, "帧录：%s 失败（errno %d %s）", what, errno, strerror(errno)); nvn_plat_log(NVN_PLAT_LOG_RED, "frec", m); }
@@ -806,8 +806,7 @@ static int play_sources(uint32_t *ok) {
 static uint64_t play_hash(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
 
 static uint64_t play_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
-int nvn_frec_play_maybe(void) {
-    if (!nvn_plat_flag("nvk_frec_play", 0)) return 0;
+static int frec_play(void) {
     const char *root = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
     if (!root || !*root) return play_red("没有缓存目录");
     char p[1200], name[256] = "";
@@ -952,4 +951,12 @@ int nvn_frec_play_maybe(void) {
     fclose(sf);
     snprintf(m, sizeof m, "帧回放：%d 遍出图摘要%s", N, same ? "逐遍相同" : "【不同】（同一帧放几遍结果不一样：有跨遍状态没恢复或不确定性）"); play_log(m);
     return 1;
+}
+
+int nvn_frec_play_maybe(void) {
+    if (!nvn_plat_flag("nvk_frec_play", 0)) return 0;
+    rp_perf_replay(1);
+    const int rc = frec_play();
+    rp_perf_replay(0);
+    return rc;
 }

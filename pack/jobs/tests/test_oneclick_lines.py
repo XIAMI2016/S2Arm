@@ -135,6 +135,30 @@ class MacAndroidTests(unittest.TestCase):
         self.assertIn('t "' + ms.MAC_FINAL_MARKS["ipa"] + "（", src)
 
 
+class ShadersPartialTests(unittest.TestCase):
+    """一路着色器抽取作废时完成页要说（12-13：Windows 一款 115 支只剩 3 支，出包一路绿）"""
+    LOG = ("  [抽取] 🟡 S2Arm 抽取没跑成（缺 112 支：PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。: "
+           "'C:\\\\Users\\\\某人\\\\x\\\\s2x\\\\src\\\\p13688.pk'；C:/x/s2x.log），只用直连抽取的结果\n")
+    WHY = "缺 112 支：PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。"
+
+    def test_log_to_completion_page(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from pack.orch import oneclick_win as ow
+        self.assertEqual(ow.SHADERS_PARTIAL, ms.SHADERS_PARTIAL)
+        with tempfile.TemporaryDirectory() as t:
+            run = mock.Mock(out=Path(t)); lib = Path(t) / "direct"; lib.mkdir(); log = Path(t) / "direct_lib.log"
+            log.write_text("[抽取] 🟢 8 路\n", encoding="utf-8")
+            self.assertEqual(ow.built_lib(run, lib), lib); run.say.assert_not_called()   # 抽取正常：不说
+            log.write_text(self.LOG, encoding="utf-8")
+            self.assertEqual(ow.built_lib(run, lib), lib)   # 照常交库，不拦出包
+            said = run.say.call_args.args[0]
+        for kind in ("ipa", "android"):   # iPhone 包、安卓包共用
+            c = mock.Mock(); lines = ms.OneclickLines(c, Path("/none"), kind)
+            lines(said); lines(said); lines("[10:00:09] 组工作根：9.0 秒".replace("组工作根", "别的"))
+            c.diagnostic.assert_called_once_with("有一部分着色器没能提前编好，原因：" + self.WHY, code="direct_partial", severity="warning")
+
+
 class MacIosUnchangedTests(unittest.TestCase):
     def test_ios_sequence(self):
         r = Recorder(self, "ipa_dual")

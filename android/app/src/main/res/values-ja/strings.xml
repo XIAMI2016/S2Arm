@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">3 秒以内に %1$s:30456 へ接続できなかったか、接続が拒否されました。中継側のゲームを起動して前面に表示したまま、VPN／ネットワークとファイアウォールを確認してください。保存して後で試すこともできます。</string>
     <string name="ldn_saved">保存しました。App を完全に終了してから開き直すと反映されます。</string>
     <string name="ldn_help">全員が同じ中継を使う必要があります。中継側の App は前面に表示したままにしてください。到達可能なパブリック、LAN、または別途設定した VPN の IPv4 を使います（VPN は内蔵していません）。固定の TCP ポート 30456 に到達できる必要があります。ホストすると全ネットワークインターフェイスで待ち受け、到達可能な相手にポート 30456 を開くため、信頼できるネットワークでのみ使ってください。手動モードでは中継の自動検出や選出は行いません。変更後は App を完全に終了して開き直してください。実行中のゲームに戻った場合は以前の設定のままです。</string>
-    <string name="fps_overlay_show">FPS とメモリを表示（FPS はフレーム提出の成功回数）</string>
+    <string name="fps_overlay_show">FPS・メモリ・温度を表示（FPS はフレーム提出の成功回数）</string>
     <string name="quality_high">高画質</string>
     <string name="quality_saver">省電力</string>
     <string name="quality_note">高画質を選ぶと、エッジ適応型の空間アップスケーリングなどが有効になり、画面がより鮮明になります。</string>
-    <string name="fps_overlay_description">ゲームのフレーム提出に成功した回数（毎秒更新、画面のリフレッシュレートではありません）と、この App のメモリ使用量（5 秒ごとに更新）</string>
+    <string name="fps_overlay_description">ゲームのフレーム提出に成功した回数（毎秒更新、画面のリフレッシュレートではありません）、この App のメモリ使用量（5 秒ごとに更新）、バッテリー温度とシステムの発熱レベル（毎秒更新）</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">バッテリー %1$s · 発熱 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>軽度</item>
+        <item>中程度</item>
+        <item>高</item>
+        <item>重大</item>
+        <item>緊急</item>
+        <item>シャットダウン</item>
+    </string-array>
+    <string name="fps_overlay_position">表示位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上中央</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
     <string name="export_diagnostics">診断をエクスポート…</string>
     <string name="export_diagnostics_running">診断をエクスポート中…</string>
     <string name="export_diagnostics_done">診断の準備ができました：%1$s</string>
@@ -195,10 +213,12 @@
     <string name="library_delete">ゲームを削除</string>
     <string name="library_delete_cancel">キャンセル</string>
     <string name="library_delete_title">「%1$s」を削除しますか？</string>
-    <string name="library_delete_message">このゲームのパッケージを削除し、約 %1$s を空けます。\n\nセーブデータは残ります。あとで同じゲームを読み込み直せば、続きから遊べます。\n\nこの操作は取り消せません。</string>
+    <string name="library_delete_message">このゲームのパッケージと、その Mod・チートを削除し、約 %1$s を空けます。\n\nセーブデータは残ります（約 %2$s）。あとで同じゲームを読み込み直せば、続きから遊べます。「セーブデータも削除」にチェックするとセーブデータも削除します。\n\nこの操作は取り消せません。</string>
     <string name="library_delete_busy_playing">このゲームは実行中です。ゲームを終了してから削除してください。</string>
     <string name="library_delete_busy_import">ゲームを読み込み中です。読み込みが終わってから削除してください。</string>
     <string name="library_deleted">「%1$s」を削除し、%2$s を空けました。セーブデータは残っています。</string>
+    <string name="library_deleted_with_saves">「%1$s」とそのセーブデータを削除し、%2$s を空けました。</string>
+    <string name="library_delete_saves">セーブデータも削除</string>
     <string name="library_delete_failed">「%1$s」を削除できませんでした。S2Arm を開き直してもう一度試してください。それでもだめなら設定から問題を報告してください。</string>
     <string name="library_your_games">あなたのゲーム</string>
     <string name="library_position">%1$d / %2$d</string>
@@ -240,9 +260,18 @@
     <string name="mods_note_empty">「%1$s」の romfs が空のため読み込みませんでした</string>
     <string name="mods_note">Mod は次回起動から反映され、フォルダ名の順に重ねられます（後のものが優先）。チェックを外すとオフになります。Mod の変更はゲームを終了してから行ってください。</string>
     <string name="touch_appearance_opacity">ボタンの不透明度</string>
+    <string name="touch_menu_page_auto">タッチページ：自動（現在 %1$s）</string>
+    <string name="touch_menu_page_locked">タッチページ：%1$s（タップで次へ）</string>
     <string name="touch_appearance_smaller">小さく</string>
     <string name="touch_appearance_larger">大きく</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s ボタン</string>
+    <string name="touch_key_size">サイズ</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">このボタンを非表示</string>
+    <string name="touch_key_reset">このボタンをリセット</string>
+    <string name="touch_key_hint">ドラッグで移動。ボタンをタップするとサイズ/不透明度を調整できます（このゲームのみ）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">コミュニティパッチ</string>
     <string name="cpatch_notice">全画面と高フレームレートは負荷と消費電力を増やし、より良い体験と引き換えになります。低スペック端末では必要に応じて調整してください。</string>
     <string name="cpatch_footer">変更は次回ゲーム起動時に反映されます。</string>
@@ -285,11 +314,33 @@
     <string name="game_language_restart">次回このゲームを開いたときに有効になります。</string>
     <string name="game_language_fallback">このゲームには%1$sがありません。%2$sで起動します。</string>
     <string name="game_language_got_it">了解</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">インターフェース言語</string>
+    <string name="ui_language_item">インターフェース言語：%1$s</string>
+    <string name="ui_language_system">システムと同じ</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">S2Arm を閉じて再度開くと、新しい言語が使用されます。</string>
+    <string name="ui_language_save_failed">インターフェース言語を保存できませんでした。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">サウンド</string>
     <string name="game_volume_item">サウンド：%1$s</string>
     <string name="game_volume_mute">ミュート</string>
     <string name="game_volume_save_failed">このゲームのサウンド設定を保存できませんでした。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">振動の強さ</string>
+    <string name="rumble_strength_item">振動の強さ：%1$s</string>
+    <string name="rumble_level_0">最弱</string>
+    <string name="rumble_level_1">弱</string>
+    <string name="rumble_level_2">標準</string>
+    <string name="rumble_level_3">強</string>
+    <string name="rumble_level_4">最強</string>
+    <string name="rumble_level_5">最大振動</string>
+    <string name="rumble_strength_save_failed">このゲームの振動の強さを保存できませんでした。</string>
     <string name="cheats_title">チート</string>
     <string name="cheats_import">txt をインポート</string>
     <string name="cheats_footer">項目を一つずつ有効化します。約1秒で反映され、再起動は不要です。チートはセーブデータに影響する可能性があるため、事前にバックアップしてください。</string>
@@ -387,6 +438,7 @@
     <string name="odpack_pick_folder">ゲームフォルダーを選ぶ</string>
     <string name="odpack_change_folder">フォルダーを変更</string>
     <string name="odpack_pick_keys_note">このフォルダーに prod.keys がありません。prod.keys ファイルを選んでください。</string>
+    <string name="odpack_wrong_keys_note">選んだファイルは prod.keys ではありません。prod.keys ファイルを選び直してください。</string>
     <string name="odpack_scanning">ゲームフォルダーを読み込み中…</string>
     <string name="odpack_no_games">%1$s に .nsp / .xci / .nsz / .xcz ファイルがありません</string>
     <string name="odpack_space">元ファイルは合計 %1$s です。パッケージ作成中はさらに約 %2$s の空き容量が必要です（現在の空き：%3$s）。足りなくなると途中でエラーになり停止します。</string>
@@ -407,4 +459,33 @@
     <string name="odpack_channel">パック作成</string>
     <string name="game_session_channel">ゲームセッション</string>
     <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">全画面</string>
+    <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
+    <string name="settings_fps_title">フレームレート</string>
+    <string name="settings_fps_patch_note">コミュニティパッチ · 最大 %1$d fps</string>
+    <string name="settings_patch_note">コミュニティパッチ</string>
+    <string name="game_back_confirm">もう一度戻るを押すとゲームを終了します</string>
+    <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
+    <string name="gpu_driver_import">サードパーティの GPU ドライバーを読み込む…</string>
+    <string name="gpu_driver_zip">.zip パッケージから</string>
+    <string name="gpu_driver_folder">フォルダーから</string>
+    <string name="gpu_driver_clear">システムのドライバーに戻す</string>
+    <string name="gpu_driver_none">現在のドライバー：システム</string>
+    <string name="gpu_driver_current">現在のドライバー：%1$s（次にゲームを起動したときに反映）</string>
+    <string name="gpu_driver_ok">ドライバー %1$s を読み込みました。次にゲームを起動したときに反映されます</string>
+    <string name="gpu_driver_cleared">システムのドライバーに戻しました。次にゲームを起動したときに反映されます</string>
+    <string name="gpu_driver_not_archive">このファイルは .zip パッケージではありません</string>
+    <string name="gpu_driver_too_big">ドライバーパッケージが大きすぎます（最大 256 ファイル・512 MB）</string>
+    <string name="gpu_driver_bad">ドライバーパッケージではないようです（libraryName を含む meta.json とライブラリファイルが必要です）</string>
+    <string name="gpu_driver_no_external">選択を記録する外部ストレージのフォルダーがありません</string>
+    <string name="gpu_driver_io">読み込みに失敗しました。もう一度お試しください</string>
+    <string name="gpu_driver_io_detail">読み込みに失敗しました：%1$s</string>
+    <string name="gpu_readiness_open">GPU の準備状況を確認…</string>
+    <string name="gpu_readiness_title">GPU の準備状況</string>
+    <string name="gpu_readiness_copy">コピー</string>
+    <string name="gpu_readiness_copied">レポートをコピーしました</string>
+    <string name="gpu_readiness_system">システムのドライバー</string>
+    <string name="gpu_readiness_empty">デバイスプロファイルがまだありません。一度ゲームを起動してから、もう一度開いてください。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s は問題が知られているビルドです（一部の Adreno 端末で縞模様の画面やメニューの崩れ）。そのまま読み込みました。表示がおかしい場合は別のドライバーを選んでください。</string>
 </resources>

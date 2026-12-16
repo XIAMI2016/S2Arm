@@ -11,6 +11,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--android-window', required=True, type=Path)
@@ -64,7 +68,7 @@ paths = [args.android_window, args.ledger, fixture, Path(__file__)]
 results = []
 for command, log in [([str(args.dotnet), 'build', str(out / 'Proof.csproj'), '--configfile', str(out / 'NuGet.Config'), '-v:q'], 'build.log'),
                      ([str(args.dotnet), str(out / 'bin/Debug/net10.0/Proof.dll')], 'tests.log')]:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    result = subprocess.run(command, capture_output=True, text=True, **dotnet_timeout.kw(command, 60))
     (out / log).write_text(result.stdout + result.stderr)
     results.append({'command': command, 'exit': result.returncode, 'log': log})
     (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')

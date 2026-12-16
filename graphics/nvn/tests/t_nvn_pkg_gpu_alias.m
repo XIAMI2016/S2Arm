@@ -10,7 +10,7 @@
 //   ③ A 与 B 均 Finalize 后跑 alias_orphan_pass + settle → GPU 写过的共享贴图仍在共享表且无驻留/释放异常
 //   ⑤（维护者补）活着的随包贴图 A2 GPU 写过、进了共享表；闲置后另一张贴图 D 写过重叠存储、按 D 的键接管：A2 的表项退掉，
 //      但 A2 自己的贴图仍在驻留集（它的序号照样画它），A2 再解析仍是它。改前接管一律 defer_obj_release，出驻留集后 A2 再画就读未驻留内存
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

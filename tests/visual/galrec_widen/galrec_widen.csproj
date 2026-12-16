@@ -1,3 +1,4 @@
+<!-- 门禁手动：要私有游戏数据：GAL 录像（宽屏识别 / 判定离线分析，tests/visual/widen_gate.tsv 列语料） -->
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- 录像上验宽屏识别（不起局、不用 GPU）。构建请带 artifacts 目录，免得往 compat/tree 里写 obj。 -->
   <PropertyGroup>

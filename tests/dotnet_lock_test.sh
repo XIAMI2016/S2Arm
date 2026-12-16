@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 门禁覆盖：tools/dotnet_lock.c graphics/gate.sh runtime/gate.sh
 # 同一棵树 C# 编译串行（tools/dotnet_lock.c，门禁开头现编；11-10 / 11-11）：假 dotnet 也是编出来的程序（记子命令、开始 / 结束时刻、两个环境变量，睡 NAP 秒），约 15 秒
 #   期望按规则手写：① 两份 build 同时起 → 运行区间不重叠；② 别人持锁时 dotnet x.dll 不等锁（持锁者没结束它就跑完）；③ 持锁的 build 被 kill -9 → 下一份照常跑完；
@@ -52,14 +54,16 @@ pkill -f "$T/fake" 2> /dev/null
 ck "⑦ 真 dotnet 留下常驻子进程（睡 60 秒）后，下一份 build 照常跑完（rc=${r7}；锁被子进程继承会等到 20 秒闹钟、rc=142）" '[ $r7 = 0 ]'
 RC=3 NAP=0 "$D" build; r8=$?
 ck "⑧ 包装退出码 = 真 dotnet 退出码（${r8}，应 3）" '[ $r8 = 3 ]'
-# ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
+# ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4（有 S2A_CPU_GATE 时补它，见 ⑨f）；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
 printf '#!/bin/bash\necho "$*" >> "$ARGF"\n' > $T/argv.sh; chmod +x $T/argv.sh; export ARGF=$T/argf
-m9() { : > $T/argf; env S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }
+m9() { : > $T/argf; env -u S2A_CPU_GATE S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省
 ck "⑨a build 无 -m → 补 -m:4（$(m9 "$D" build p.csproj -c Release)）" '[ "$(m9 "$D" build p.csproj -c Release)" = "build -m:4 p.csproj -c Release" ]'
 ck "⑨b 显式 -m:2 不动" '[ "$(m9 "$D" build -m:2 p.csproj)" = "build -m:2 p.csproj" ]'
 ck "⑨c 显式 -maxcpucount:8 / /m 不动" '[ "$(m9 "$D" publish p.csproj -maxcpucount:8)" = "publish p.csproj -maxcpucount:8" ] && [ "$(m9 "$D" msbuild /m p.proj)" = "msbuild /m p.proj" ]'
 ck "⑨d S2A_DOTNET_M=0 不补、=6 补 -m:6" '[ "$(m9 env S2A_DOTNET_M=0 "$D" build p)" = "build p" ] && [ "$(m9 env S2A_DOTNET_M=6 "$D" test p)" = "test -m:6 p" ]'
 ck "⑨e restore / x.dll 不补；-- 之后的 -m 不算" '[ "$(m9 "$D" restore p)" = "restore p" ] && [ "$(m9 "$D" x.dll -m)" = "x.dll -m" ] && [ "$(m9 "$D" test p -- -m)" = "test -m:4 p -- -m" ]'
+# ⑨f 步内分核（12-14）：没给 S2A_DOTNET_M 时按 S2A_CPU_GATE 补（=2 → -m:2）；两个都给时 S2A_DOTNET_M 优先（6 胜 2）
+ck "⑨f S2A_CPU_GATE=2 → 补 -m:2（$(m9 env S2A_CPU_GATE=2 "$D" build p)）；S2A_DOTNET_M=6 优先" '[ "$(m9 env S2A_CPU_GATE=2 "$D" build p)" = "build -m:2 p" ] && [ "$(m9 env S2A_CPU_GATE=2 S2A_DOTNET_M=6 "$D" build p)" = "build -m:6 p" ]'
 # ⑩ 组内并行编 C# 的钩子单独跑时自己接锁（11-23：开发者单独跑 runtime/gate.sh，nxaot 与别的组同编 compat/tree 互踩、NU5026；门禁 tools/gate.sh 有锁）
 for hk in graphics/gate.sh runtime/gate.sh; do
   ck "⑩ $hk 单独跑时接上 C# 编译锁（没有 S2A_DOTNET_LOCK 就自己编包装、导出 DOTNET / S2A_DOTNET_LOCK）" \
@@ -75,6 +79,9 @@ ck "⑪ 等锁约 8 秒 + 编 0 秒、时限 5 秒 → 不算超时（rc=${r11}�
 ck "⑫ 拿到锁后编 6 秒、时限 1 秒 → 退出 124、假 dotnet 已被停（rc=${r12}，残留 [${p12}]）" '[ $r12 = 124 ] && [ -z "$p12" ] && grep -q "编译超过 1 秒" $T/e12 && ! grep -q "结束" $T/log'
 : > $T/log; NAP=6 S2A_DOTNET_LOCK= S2A_DOTNET_TIMEOUT_S=1 "$D" build 2> /dev/null; r13=$?
 ck "⑬ 不拿锁（S2A_DOTNET_LOCK 空）时限照样生效（rc=${r13}）" '[ $r13 = 124 ]'
-w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +("?\$\{?DOTNET\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) ' -- '*.sh' 2> /dev/null)
+# 12-09 放宽：f3a778f83 的正则只认「timeout N dotnet|$DOTNET <编译>」连写，漏了数组展开写法（ns2_nup / ns2_dump 的 RIB 数组）、
+#   $DN build / publish、外层 timeout 包 tools/cs_cache.sh（未命中缓存时同样等锁）——并发预检时 ns2_nup_test.sh:17 被误杀报红。
+#   services/romfs_index.sh、services/nxaot.sh 是出包路径（玩家机上没有锁包装，换成 env 写法就没时限了），单独处理，这里先放过
+w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +(("?\$\{?(DOTNET|DN)\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) |"\$\{[A-Za-z_]+\[@\]\}"|bash +"?\$\{?[A-Za-z_]+\}?"?/tools/cs_cache\.sh)' -- '*.sh' ':!services/romfs_index.sh' ':!services/nxaot.sh' 2> /dev/null)
 ck "⑭ 仓里不再用外层 timeout 包 dotnet 编译（改用 env S2A_DOTNET_TIMEOUT_S=<秒>）$( [ -n "$w14" ] && echo "：$(head -3 <<< "$w14" | tr '\n' ' ')")" '[ -z "$w14" ]'
 [ $bad = 0 ] && echo "C# 构建锁单测全过" || { echo "C# 构建锁单测有不通"; cat $T/log; exit 1; }

@@ -96,5 +96,81 @@ check(p.returncode == 0, f'不整次失败：退出码 0（实得 {p.returncode}
 check(sum('【黄】' in l and '000084a91b9e57a2' in l for l in p.stdout.splitlines()) == 1, '记一行【黄】点名这支键')
 st = json.load(open(os.path.join(out, 'merge.json')))
 check((st['direct'], st['s2arm'], st['交集'], st['s2arm独有'], st['并集']) == (2, 3, 1, 2, 4), f'其余计数与正常合并相同（实得 {st}）')
-print(f'{"失败" if fails else "通过"}：{23 - len(fails)} / 23 项')
+print('· 大包不整份读进内存（12-09 苹果真机段 7：近 500 MB 的 ps 包整份 read() 再逐条复制，MemoryError）')
+def peak_mb(tool, big, nopread=False):   # 子进程里跑工具，tracemalloc 记 Python 分配峰值（MB）；nopread：先删掉 os.pread（同 Windows 的 Python 没有它）
+    t = tempfile.mkdtemp(prefix='t_merge_big_'); atexit.register(shutil.rmtree, t, True)
+    nxp = os.path.join(t, 'nxpkg'); s2 = os.path.join(t, 's2'); os.makedirs(nxp); os.makedirs(os.path.join(s2, 'src'))
+    cA, lA = code_of(1), ctl_of(0x880, 0x11, 0x200); kA = hashlib.sha256(z(lA) + cA).hexdigest()[:16]
+    with open(os.path.join(nxp, 'ps_big.bin'), 'wb') as f:   # 表里引用第 0 条；第 1 条是 big MB 的填充（不含分隔符），整份读才会碰到它
+        f.write(rec(cA, lA)); f.write(rec(code_of(9), ctl_of(0x880, 0x99, 0x200))); blk = bytes([0x5a]) * (1 << 20)
+        for _ in range(big): f.write(blk)
+    mp = os.path.join(t, 'map.tsv'); open(mp, 'w').write(f'package\tindex\tstage\tdm_ctl_sha16\tsource\nps_big.bin\t0\tpixel\t{kA}\tx#a\n')
+    sw = srcpack.Writer(s2); sw.put(kA, cA, lA); sw.flush(); open(os.path.join(s2, 'index.tsv'), 'w').write(f'# 键\t阶段\t首个来源\t变体号\n{kA}\tps\tsrc/{kA}\t0\n')
+    code = (('import os\nif hasattr(os, "pread"): del os.pread\n' if nopread else '') +
+            'import runpy, sys, tracemalloc; tracemalloc.start(); sys.argv = sys.argv[1:]\n'
+            'try: runpy.run_path(sys.argv[0], run_name="__main__")\n'
+            'except SystemExit as e: rc = e.code\n'
+            'print("PEAK", tracemalloc.get_traced_memory()[1] >> 20); sys.exit(rc)')
+    p = subprocess.run([sys.executable, '-c', code, tool, s2, nxp, mp, os.path.join(t, 'out')], capture_output=True, text=True)
+    pk = [int(l.split()[1]) for l in p.stdout.splitlines() if l.startswith('PEAK ')]
+    return p.returncode, (pk[0] if pk else -1), p.stdout.strip()[-200:] + p.stderr.strip()[-200:]
+BIG = 256
+rc, pk, tail = peak_mb(TOOL, BIG)
+check(rc == 0 and 0 <= pk < 32, f'{BIG} MB 的包：退出 0、Python 分配峰值 < 32 MB（实得 退出 {rc}、峰值 {pk} MB；{tail[-100:]}）')
+neg = os.path.join(os.path.dirname(os.path.abspath(TOOL)), f'.t_merge_neg_{os.getpid()}.py')   # 与被测工具同目录：按原位置找 srcpack / ns2_shaders / nvn_key
+atexit.register(lambda: os.path.exists(neg) and os.remove(neg))
+print('【负对照开始】', flush=True)
+src_txt = open(TOOL, encoding='utf-8').read(); o = "        self.path, at = path, []\n"
+check(src_txt.count(o) == 1, '负对照改写点命中 1 处')
+open(neg, 'w', encoding='utf-8').write(src_txt.replace(o, o + "        self.whole = open(path, 'rb').read()   # 负对照：整份读\n"))
+rc, pk, tail = peak_mb(neg, BIG)
+check(pk >= BIG, f'负对照（整份读）：峰值 ≥ {BIG} MB，说明这条判据测得出整份读（实得 退出 {rc}、峰值 {pk} MB；{tail[-160:]}）')
+print('【负对照结束】', flush=True)
+print('· 没有 os.pread 的 Python（Windows）照样读得出记录（12-10 Windows 出 iOS 包合并抽取 AttributeError: os.pread 整单失败）')
+rc, pk, tail = peak_mb(TOOL, 1, nopread=True)
+check(rc == 0, f'删掉 os.pread 后合并抽取退出 0（实得 退出 {rc}；{tail[-160:]}）')
+neg2 = os.path.join(os.path.dirname(os.path.abspath(TOOL)), f'.t_merge_neg2_{os.getpid()}.py')
+atexit.register(lambda: os.path.exists(neg2) and os.remove(neg2))
+print('【负对照开始】', flush=True)
+o2 = "f.seek(self.at[i]); d = f.read(n)"
+check(src_txt.count(o2) == 1, '负对照改写点命中 1 处（os.pread 版）')
+open(neg2, 'w', encoding='utf-8').write(src_txt.replace(o2, "d = os.pread(f.fileno(), n, self.at[i])"))
+rc, pk, tail = peak_mb(neg2, 1, nopread=True)
+check(rc != 0 and 'pread' in tail, f'负对照（os.pread 版）在没有 os.pread 的 Python 上失败、报 pread（实得 退出 {rc}；{tail[-120:]}）')
+print('【负对照结束】', flush=True)
+# 没有块克隆的盘（Windows NTFS、Linux ext4）：抽取的包进工作目录建硬链接、不实拷（12-11 Windows 出 iOS 包一款多占约 12 GB）。
+#   本机按非 Apple 平台走一遍：merge_extract.clone 与 direct_lib.link_tree 出来的文件和源同一 inode（期望按「硬链接 = 同 inode、链接数 +1」手写）；
+#   之后在目标目录新增文件不影响源目录
+import importlib.util, types
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+lt = tempfile.mkdtemp(prefix='t_merge_link_'); atexit.register(shutil.rmtree, lt, True)
+src = os.path.join(lt, 'src'); os.makedirs(os.path.join(src, 'sub')); open(os.path.join(src, 'vs.bin'), 'wb').write(b'x' * 4096); open(os.path.join(src, 'sub', 'ps.bin'), 'wb').write(b'y' * 100)
+me = load('merge_extract_under_test', TOOL)
+real = sys.platform
+try:
+    me.sys.platform = 'linux'
+    me.clone(os.path.join(src, 'vs.bin'), os.path.join(lt, 'vs_clone.bin'))
+finally:
+    me.sys.platform = real
+a, b = os.stat(os.path.join(src, 'vs.bin')), os.stat(os.path.join(lt, 'vs_clone.bin'))
+check(a.st_ino == b.st_ino and a.st_nlink == 2, f'merge_extract.clone 在非 Apple 平台建硬链接（同 inode、链接数 2；实得 inode 同 {a.st_ino == b.st_ino}、链接数 {a.st_nlink}）')
+dl = load('direct_lib_under_test', os.path.join(HERE, '..', 'direct_lib.py'))
+fake = types.SimpleNamespace(**{k: getattr(sys, k) for k in dir(sys) if not k.startswith('__')}); fake.platform = 'linux'
+dl.sys = fake; dl.CLONE = None
+dst = os.path.join(lt, 'dst'); dl.link_tree(src, dst)
+pairs = [(os.path.join(src, 'vs.bin'), os.path.join(dst, 'vs.bin')), (os.path.join(src, 'sub', 'ps.bin'), os.path.join(dst, 'sub', 'ps.bin'))]
+check(all(os.stat(x).st_ino == os.stat(y).st_ino for x, y in pairs), 'direct_lib.link_tree 在非 Apple 平台逐文件硬链接（含子目录，2 个文件都同 inode）')
+open(os.path.join(dst, 'vs_s2a.bin'), 'wb').write(b'new')
+check(sorted(os.listdir(src)) == ['sub', 'vs.bin'], f'目标目录新增文件不进源目录（源目录实得 {sorted(os.listdir(src))}）')
+# 随包 direct_lib.json 的 extract_lost：两路降级表处数合计，同键不同内容不算漏；没有表 / 空表 = 0（作业层按它判这份库抽全没有）。期望手算
+for what, s2t, spt, want in (('两张表都没有', None, None, 0), ('两张空表', '', '', 0), ('S2Arm 整步作废、扫到 112 支', 'extract\ts2x_failed\t112\t\tx\n', '', 112),
+                             ('读不了 2 + 丢块 3，另有同键 9', 'extract\ts2x:文件读不了\t2\t\tx\n', 'extract\tsplit:block_skipped\t3\t\tx\nextract\tsplit:same_key\t9\t\tx\n', 5)):
+    w = tempfile.mkdtemp(dir=lt)
+    for sub, t in (('s2x', s2t), ('split', spt)):
+        os.makedirs(os.path.join(w, sub))
+        if t is not None: open(os.path.join(w, sub, 'degrade.tsv'), 'w', encoding='utf-8').write(t)
+    check(dl.extract_lost(w) == want, f'extract_lost：{what} → {want}（实得 {dl.extract_lost(w)}）')
+n_checks = sum(1 for l in open(__file__, encoding='utf-8') if l.lstrip().startswith('check('))
+print(f'{"失败" if fails else "通过"}：{n_checks - len(fails)} / {n_checks} 项')
 sys.exit(1 if fails else 0)

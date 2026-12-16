@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 要跑通用模式的调用点都显式写 S2A_GFX=generic（10-25 起直连起手：不写就走直连）：bash tests/gfx_generic_callers_test.sh
 # 规则：GAL 录像（S2A_GALREC）只有通用渲染器出——仓库里凡设 S2A_GALREC 起局的 .sh，脚本里必须有 S2A_GFX=generic
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); bad=0

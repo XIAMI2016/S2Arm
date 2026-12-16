@@ -4,6 +4,7 @@
 //   iPad 缺省 = s2a_kbd_default（Y = F、ZL = Z、右摇杆 IJKL）；M、N 是两套手写的自定义键位。
 //   ①–⑧ 只用临时 suite 当「本款」「App 级」两层；⑨ 接 ios/settings.m 的真分层（新游戏读到所有游戏的默认、两层取对）
 //   ⑩「使用鼠标 / 触控板」开关（#2072）：单独一个键 S2AMouseOff（不进 schema 1 JSON），和键位同一套两层规则（存、恢复默认、设为默认、撤销、标记）
+//   ⑪「把键盘原样交给游戏」（#3168）：单独一个键 S2AKeyboardRaw，只在本款那一层，不进两层规则
 #import <Foundation/Foundation.h>
 #import "../../ios/keyboard_store.h"
 #import "../../ios/settings.h"
@@ -14,7 +15,7 @@
 
 static int failures, checks;
 static void check(BOOL ok, const char *what) { checks++; if (!ok) { failures++; fprintf(stderr, "✗ %s\n", what); } }
-static NSString *const K = @"S2AKeyboardMap", *const OFF = @"S2AMouseOff";
+static NSString *const K = @"S2AKeyboardMap", *const OFF = @"S2AMouseOff", *const RAW = @"S2AKeyboardRaw";
 static NSString *json(const s2a_input_config *c) {
     char b[4096]; int n = s2a_kbd_config_json(c, b, sizeof b);
     return n > 0 ? [[NSString alloc] initWithBytes:b length:(NSUInteger)n encoding:NSUTF8StringEncoding] : @"";
@@ -149,9 +150,37 @@ int main(void) {
         s2a_kbd_store_save(shell2, nil, &ipad, 0);
         check([shell2 objectForKey:OFF] == nil && s2a_kbd_store_set_default(shell2, nil, &ipad, 1) == nil && [shell2 objectForKey:OFF] == nil, "⑩ 单款壳：打开回来就删；设为默认什么都不写");
 
+        // ⑪「把键盘原样交给游戏」（#3168，维护方定：每款单独存、缺省关）：单独一个键 S2AKeyboardRaw，只在本款那一层，
+        //   不进所有游戏的默认（设为默认 / 撤销 / 恢复默认都不动它），也不进 schema 1 JSON
+        NSUserDefaults *app3 = suite(names), *r1 = suite(names), *r2 = suite(names);
+        check(!s2a_kbd_store_raw(r1) && !s2a_kbd_store_raw(r2), "⑪ 初始：关（键盘只走改键配置）");
+        s2a_kbd_store_set_raw(r1, 1);
+        check([[r1 objectForKey:RAW] isEqual:@YES] && s2a_kbd_store_raw(r1), "⑪ 这款打开：本款记下");
+        check(!s2a_kbd_store_raw(r2) && [app3 objectForKey:RAW] == nil, "⑪ 只这一款：别的游戏和 App 级都没有");
+        s2a_kbd_store_set_default(r1, app3, &M, 0);
+        check(s2a_kbd_store_raw(r1) && [app3 objectForKey:RAW] == nil && !s2a_kbd_store_raw(r2), "⑪ 设为所有游戏的默认：不带它、也不清这一款的");
+        s2a_kbd_store_restore(r1);
+        check(s2a_kbd_store_raw(r1), "⑪ 恢复默认（键位）：不动它");
+        check(s2a_kbd_store_source(r2, nil) == S2AKbdSourceStandard, "⑪ 不算进键位的「自定义 / 默认」标记");
+        s2a_kbd_store_set_raw(r1, 0);
+        check([r1 objectForKey:RAW] == nil && !s2a_kbd_store_raw(r1), "⑪ 关回去：删掉记录，回到初始");
+        {   // 接 settings.m 的真分层：分层对象写的落在本款那一层（S2AKeyboardRaw 在按款键表里），新游戏读不到
+            NSUserDefaults *std3 = NSUserDefaults.standardUserDefaults;
+            id keptRaw = [std3 objectForKey:RAW];
+            NSString *gidC = @"0100000000KBD003";
+            setenv("S2A_LAUNCH_GAME_ID", gidC.UTF8String, 1);
+            NSUserDefaults *rg = nil, *ra = nil; s2a_ios_settings_layers(&rg, &ra);
+            [s2a_ios_settings_defaults() setBool:YES forKey:RAW];
+            check(s2a_kbd_store_raw(rg) && [std3 objectForKey:RAW] == keptRaw, "⑪ 分层对象写的落在本款那一层");
+            check(![s2a_ios_settings_defaults_for(@"0100000000KBD004") boolForKey:RAW], "⑪ 守卫：新游戏读不到别款打开的");
+            [rg removePersistentDomainForName:[@"S2AGame." stringByAppendingString:gidC]];
+            unsetenv("S2A_LAUNCH_GAME_ID");
+            if (keptRaw) [std3 setObject:keptRaw forKey:RAW]; else [std3 removeObjectForKey:RAW];
+        }
+
         for (NSString *n in names) [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:n];
     }
     if (failures) { fprintf(stderr, "✗ t_keyboard_store：%d/%d 项不通\n", failures, checks); return 1; }
-    printf("✓ t_keyboard_store：%d 项（两层存取、新游戏用所有游戏的默认、撤销原样写回、单款壳、鼠标开关）\n", checks);
+    printf("✓ t_keyboard_store：%d 项（两层存取、新游戏用所有游戏的默认、撤销原样写回、单款壳、鼠标开关、键盘原样交给游戏）\n", checks);
     return 0;
 }

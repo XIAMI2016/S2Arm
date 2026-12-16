@@ -9,7 +9,7 @@
 //   ⑥ 每组清单每个没好的项：带 action → 有 install.action.<动作> 按钮、文案是体验表 install_landing.actions 给的键；带 url → 有「打开官方下载页」按钮；
 //      两样都不带 → 必须是体验表登记为只能人做（null）的项，否则红（真实清单上没按钮的情形）；
 //   ⑦ W2 impactor_login 的按钮是「打开 Impactor」，全页没有旧的「去设置」（install.go_settings）；⑧ GET /state 带 presented、清单项带 action；
-//   ⑨ InstallItem.Actions（解析白名单）= 体验表 install_landing.items.windows 用到的动作；
+//   ⑨ InstallItem.Actions（解析白名单）= 体验表 install_landing.items 里 windows 与 linux 两组用到的动作（同一个程序）；
 //   ⑩ GET /state 的 session 带整单进度 overall（作业事件里最新的 overall，没有为 null；同 Mac state()）。
 // 负对照（修前）：后端证书项不带 action → ② 404 / 409、⑥ devcert 没按钮。调用方核退出码 0 和末行「✓」。
 using System.Reflection;
@@ -144,10 +144,11 @@ static class InstallActionProbe
             var install = (Dictionary<string, object?>)state["installReadiness"]!;
             Eq((string?)((List<Dictionary<string, object?>>)install["items"]!)[0]["action"], "openExport", "items[0].action");
         });
-        Case("⑨ 解析白名单 = 体验表 Windows 落点用到的动作", w1, _ =>
+        Case("⑨ 解析白名单 = 体验表 Windows / Linux 落点用到的动作", w1, _ =>
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(root.FullName, "launchers", "shared", "experience.v1.json")));
-            var used = doc.RootElement.GetProperty("install_landing").GetProperty("items").GetProperty("windows").EnumerateObject()
+            var items = doc.RootElement.GetProperty("install_landing").GetProperty("items");
+            var used = items.GetProperty("windows").EnumerateObject().Concat(items.GetProperty("linux").EnumerateObject())
                 .Where(p => p.Value.ValueKind == JsonValueKind.String).SelectMany(p => p.Value.GetString()!.Split('|')).Where(x => x != "@url").ToHashSet();
             if (!used.SetEquals(InstallItem.Actions))
                 throw new InvalidOperationException($"体验表 {string.Join("/", used.Order())} ≠ 白名单 {string.Join("/", InstallItem.Actions.Order())}");

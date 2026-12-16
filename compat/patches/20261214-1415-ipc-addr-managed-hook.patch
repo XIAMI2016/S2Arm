@@ -1,0 +1,26 @@
+diff --git a/src/Ryujinx.HLE/S2AHooks.cs b/src/Ryujinx.HLE/S2AHooks.cs
+index 81030f4dda76d70d29057e76f5e314c06d7e55ac..75a7ce3d19a7016971ee6643562783a4626dcf62 100644
+--- a/src/Ryujinx.HLE/S2AHooks.cs
++++ b/src/Ryujinx.HLE/S2AHooks.cs
+@@ -43,7 +43,7 @@ namespace Ryujinx.HLE
+         // IPC buffer descriptors carry 39-bit addresses. On macOS the game's address window tops out at 2^39 and an alias region that does not
+         // fit is extended above it, so bit 39 of a buffer there is lost when the game packs the descriptor; this restores it (native
+         // svc_mem.c s2a_ipc_addr39: only when the 39-bit address is not a game address and adding bit 39 gives a mapped one). Null = as decoded.
+-        public static delegate* unmanaged<ulong, ulong> IpcAddr39;
++        public static delegate*<ulong, ulong> IpcAddr39;
+         public static ulong FixIpcAddr(ulong a) => IpcAddr39 == null ? a : IpcAddr39(a);
+         // ldr:ro LoadNro / UnloadNro (nn::ro). The NRO's code was rewritten at pack time like the exefs modules and is embedded in the app
+         // (iOS cannot execute code loaded at run time); the native layer maps that image by the NRO file's SHA-256 (runtime/src/loader.c s2a_nro_map).
+diff --git a/src/Ryujinx.Horizon/S2AHorizonHooks.cs b/src/Ryujinx.Horizon/S2AHorizonHooks.cs
+index f83de287135ba205b4aba234cfc8cdd2639529a9..31a9bacb0ed1219c007a016ecc3321cd7c79f487 100644
+--- a/src/Ryujinx.Horizon/S2AHorizonHooks.cs
++++ b/src/Ryujinx.Horizon/S2AHorizonHooks.cs
+@@ -10,7 +10,7 @@ namespace Ryujinx.Horizon
+     {
+         // IPC buffer descriptor addresses are 39-bit: restore bit 39 for a buffer in the part of the alias region above 2^39 (macOS;
+         // same native function as Ryujinx.HLE S2AHooks.IpcAddr39). Null = as decoded.
+-        public static delegate* unmanaged<ulong, ulong> IpcAddr39;
++        public static delegate*<ulong, ulong> IpcAddr39;
+         public static ulong FixIpcAddr(ulong a) => IpcAddr39 == null ? a : IpcAddr39(a);
+ 
+         // Android 的显式进程收局 owner；未设置时音频服务仍由上游 Shutdown 释放。

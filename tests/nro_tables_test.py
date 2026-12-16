@@ -44,7 +44,7 @@ def make_root(d, with_nro=True):
 
 def place(r, d):
     dest = Path(d) / "out"
-    with mock.patch.object(ship_ext.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):   # 镜像包（embed.py）不在本测范围
+    with mock.patch.object(ship_ext, "run_py", return_value=(0, "")):   # 镜像包（embed.py，ship_ext 进程内经 run_py 跑）不在本测范围
         ship_ext.place_game(r, dest, Path(d) / "img" / "S2AImages.dylib", [])
     return dest
 

@@ -4,7 +4,7 @@
 //   判据（期望手写）：池尾之后 64 KB 间隔里的 GPU 地址（池的 GPU 段之间留 64 KB 间隔，hle_nvn.c gva_alloc）各报一次时间戳 / 样本数，
 //   同一提交里再往池内合法地址报一次时间戳：提交在 10 s 内完成、没有 GPU 错误、进程不崩；池内那次照常写到（计数字段与时间字段都不再是 0xa5 填充）。
 //   负对照：去掉 nvn_mtl.m post() 里那段判断，本单测在完成回调里 SIGSEGV（进程退出码非 0）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 extern void *h_nvnBootstrapLoader(const char *name);
 static unsigned checks, failures;

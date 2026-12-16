@@ -1,3 +1,4 @@
+<!-- 门禁手动：要真 GPU 与私有游戏数据：真实 Metal 后端 + 一帧真实游戏捕获 RGBA（用法见同目录 README.md） -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>

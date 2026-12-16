@@ -349,6 +349,11 @@ static void reset_mouse_input(void) {
     sample_input();
 }
 static BOOL camera_mouse(void) { return [config[@"mouseOptions"][@"mode"] isEqualToString:@"camera"]; }
+// 第一次锁鼠标时提示一次（#3069：2D 游戏点一下画面光标就没了，玩家不知道按 Esc、也不知道能按款关掉）：每款只提示一次，
+//   记在本机偏好 S2AMouseHinted.<程序号>；缺省模式不动（转动视角）。文案在 ios/l10n/*/S2ArmHost.strings mouse.capture.hint.*，
+//   设置项的字样照启动器（launchers/shared/experience.v1.json input.title / input.mouseOptions / input.mouse.mode / input.mouse.mode.off）。
+//   横幅被别的提示占着就 5 秒后再试（同 s2a_mic_notice）
+static void mouse_capture_hint(void);
 // Called on the AppKit thread. A click captures; Esc/focus loss/termination releases.
 static void set_mouse_capture(BOOL capture) {
     if ((capture && mouse_captured) || (!capture && !mouse_captured && !mouse_release_pending)) return;
@@ -368,6 +373,7 @@ static void set_mouse_capture(BOOL capture) {
     if (capture) set_mouse_visible(NO); else if (mouse_captured) set_mouse_visible(YES);
     mouse_captured = capture; mouse_release_pending = NO; reset_mouse_input();
     fprintf(stderr, "[s2a] Mac 鼠标视角：%s\n", capture ? "已锁定（Esc 释放）" : "已释放");
+    if (capture) mouse_capture_hint();
 }
 // ---- 鼠标左键点画面 = 触屏（11-04 维护者定，对齐 Ryujinx Ryujinx.Input/HLE/TouchScreenManager：按下 Start、拖动跟点、抬起 End，坐标落在游戏画面里）----
 //   脑锻炼（010062200D392000）标题页「开始」只认点按，Mac 原先鼠标只当视角 / 按键，开不了局。
@@ -2283,6 +2289,25 @@ void s2a_mic_notice(int reason) {
         b.onAnswer = nil; [b showTitle:zh ? @S2A_DPROMPT_MIC_TITLE : @S2A_DPROMPT_MIC_TITLE_EN body:body accept:nil decline:nil seconds:12]; show = nil; };
     dispatch_async(dispatch_get_main_queue(), show);
 }
+static void mouse_capture_hint(void) {
+    NSString *key = [NSString stringWithFormat:@"S2AMouseHinted.%016llX", (unsigned long long)s2a_program_id()];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if ([d boolForKey:key]) return;
+    __block void (^show)(void);
+    show = ^{
+        S2APromptBanner *b = g_delegate.banner; if (!b) { show = nil; return; }
+        if (!b.hidden) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), show); return; }
+        if (![d boolForKey:key]) {
+            [d setBool:YES forKey:key];
+            fprintf(stderr, "[s2a] Mac 鼠标视角：本款第一次锁定，已提示 Esc 释放与在手柄设置里关掉\n");
+            b.onAnswer = nil;
+            [b showTitle:s2a_mac_cheat_text(@"mouse.capture.hint.title", @"Mouse captured")
+                    body:s2a_mac_cheat_text(@"mouse.capture.hint.body", @"Moving the mouse turns the camera; press Esc to release it. To stop capturing: Controller settings → Mouse → Moving the mouse, choose “Does nothing” (this game only).")
+                  accept:nil decline:nil seconds:12];
+        }
+        show = nil; };
+    dispatch_async(dispatch_get_main_queue(), show);
+}
 @implementation S2AMacDelegate
 - (void)connectNS2:(id)sender {
     self.ns2ReconnectPending = YES;
@@ -2472,7 +2497,9 @@ static void snap_mac_restart(int result, const char *detail, void *ctx) {
 - (void)windowDidBecomeKey:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); if (mouse_release_pending) set_mouse_capture(NO); focused = YES; input_mute_refresh(); s2a_pad_set_active(1); reset_input(); }
 // 失去 key：本机键鼠照旧停喂、复位；报给游戏的焦点看 key window 落到哪（AppKit 发这条通知时 NSApp.keyWindow 已是新窗口，sheet 也一样）
 - (void)windowDidResignKey:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
-- (void)applicationDidResignActive:(NSNotification *)note { (void)note; display_focus_publish(NO); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
+// 失活：报给游戏的焦点同另外三处按 game_window_focused 判（AppKit 发这条通知时 NSApp.isActive 已是 NO，结果仍是「没焦点」）；原先无条件发布 NO，
+//   上屏类测试的焦点模拟（读数换成模拟值）挡不住系统真实失活——门禁机桌面有人切 App 时模拟恢复后焦点被打回 0（12-15 present_residency 先红后绿）
+- (void)applicationDidResignActive:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
 - (void)applicationDidBecomeActive:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); focused = self.window.isKeyWindow; input_mute_refresh(); s2a_pad_set_active(pads_live()); }
 @end
 
@@ -2681,7 +2708,10 @@ void s2a_front_run(void (*guest_main)(void)) {
         { const char *fs = getenv("S2A_FULLSCREEN"); const char *from = "S2A_FULLSCREEN";
           if (!fs) { fs = getenv("S2A_FULLSCREEN_DEFAULT"); from = "启动器设置"; }
           if (fs && !strcmp(fs, "1")) { fprintf(stderr, "[s2a] 启动即全屏（来源 %s）\n", from); dispatch_async(dispatch_get_main_queue(), ^{ if (!window_fullscreen(window)) window_fullscreen_toggle(window); }); } }
-        [app activateIgnoringOtherApps:YES]; focused = YES; input_mute_refresh();
+        // S2A_FRONT_NO_ACTIVATE=1（只给上屏类测试用）：不抢前台。门禁机桌面有人在用时，每格测试起窗口都激活本 App 会抢走正在用的人的输入焦点；
+        //   测试进程里用模拟的前台 / key 状态投递同一批通知走同一条处理路径（graphics/nvn/tests/test_window_top.h test_focus_sim_install）
+        { const char *na = getenv("S2A_FRONT_NO_ACTIVATE"); if (!(na && !strcmp(na, "1"))) [app activateIgnoringOtherApps:YES]; }
+        focused = YES; input_mute_refresh();
         s2a_pad_set_active(1);
         if (focus_pause_off()) GCController.shouldMonitorBackgroundEvents = YES;   // 失焦后系统才继续投递手柄事件（pads_live）
         install_pad_handlers();

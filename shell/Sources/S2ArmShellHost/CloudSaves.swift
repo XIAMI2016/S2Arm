@@ -120,9 +120,10 @@ enum CloudSaves {
             },
             // sync：自动同步没人看提示、不经玩家确认——版本 / DLC 组合、账号归属对不上时服务层照旧拒绝，不悄悄换掉进度（玩家手动恢复不带，只提示）
             inspect: { url in try files(call(context, ["operation": "inspect", "path": url.path, "sync": true])) },
-            restore: { url in
-                let preview = try call(context, ["operation": "inspect", "path": url.path, "sync": true])
-                _ = try call(context, ["operation": "restore", "path": url.path, "sync": true,
+            // chosen：玩家在冲突页亲手选了这份（#3126）→ 不带 sync，按手动恢复处理；恢复前副本两种都留
+            restore: { url, chosen in
+                let preview = try call(context, ["operation": "inspect", "path": url.path, "sync": !chosen])
+                _ = try call(context, ["operation": "restore", "path": url.path, "sync": !chosen,
                                        "archiveSha256": preview["archiveSha256"] ?? "", "targetFingerprint": preview["targetFingerprint"] ?? ""])
                 // 收掉已提交的事务记录，不然下次起局会先进存档管理页。此时存档已经换了：失败要照实说（基线不前进，下次同步内容相同只记基线）
                 do { _ = try call(context, ["operation": "recover"]) }

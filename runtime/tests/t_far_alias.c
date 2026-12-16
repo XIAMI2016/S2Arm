@@ -45,10 +45,12 @@ void s2a_mem_test_map_perm(int index, uint32_t perm);
 void s2a_mem_test_tlr(uint64_t base, uint64_t next);
 void s2a_mem_test_reset_probes(void);
 uint64_t s2a_mem_test_probes(void);
-void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); void s2a_mem_test_alias_report(uint64_t v); uint64_t s2a_mem_test_phys(void); int svc_mem(int num, uint64_t *regs, uint64_t orig);
+void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); uint64_t s2a_mem_test_phys(void); int svc_mem(int num, uint64_t *regs, uint64_t orig);
 // svc_mem.c 的其余外部依赖（本单测不走到）
 void s2a_backtrace(uint64_t fp) { (void)fp; } int s2a_det_shmem_map(uint64_t ga, const void *h, uint64_t n, uint64_t sp, int pr) { (void)ga; (void)h; (void)n; (void)sp; (void)pr; return 0; } uint64_t s2a_det_tick(uint64_t t) { return t; } uint64_t s2a_entropy64(void) { return 0; }
 void s2a_host_shutdown(const char *w) { (void)w; }
+uint32_t s2a_process_handle_new(void) { return 0; }   // 本单测不覆盖 GetInfo 进程句柄的创建
+int s2a_process_handle_is(uint32_t h) { return h == S2A_H_CUR_PROCESS; }
 void s2a_low_holes(uint64_t *t, uint64_t *l) { *t = *l = 0; } uint64_t s2a_process_id(void) { return 0x51; } static uint8_t *g_shm; static uint64_t g_shm_n; void *s2a_shmem_lookup(uint32_t h, uint64_t *s) { if (h != 0x77 || !g_shm) return NULL; *s = g_shm_n; return g_shm; }   // 换页事务单测配
 void s2a_svc_frame(uint64_t pc) { (void)pc; } static int g_red_n; void s2a_svc_red(int n, const uint64_t *r, uint64_t o, const char *w) { (void)n; (void)r; (void)o; (void)w; g_red_n++; }   // 族 25 单测数报红次数
 // 族 28：s2a_thread_cpu_ns 替身——当前线程伪句柄 0xFFFF8000 累计 625 µs（= 12000 个 19.2 MHz 计数），其余句柄无效
@@ -140,6 +142,40 @@ int main(void) {
     printf("代价：远端读 %d 次 %.0f ns / 次；窗口内同样的读 %.1f ns / 次（校验和 %llu）\n", N, (t1 - t0) / N, (t2 - t1) / N, (unsigned long long)(sum & 0xFF));
     CHECK(!g_refused && nf == (uint64_t)N, "代价段每次远端读都缺页代执行（%llu / %d）", (unsigned long long)nf, N);
     CHECK(SVH(0x2D, FAR, 0x10000) == 0, "解除窗口外 0x2D 回 0");
+    // ⑥ 起局布局端到端（12-12，D-SS2T 等 7 单）：经 s2a_mem_mod_base → layout_prepare（真 NPDM + addr_need.tsv + 窗口替身），读 GetInfo 2 / 3。
+    //   报给游戏的别名区必须 = 内部别名区：上限证明不了的款（alias_gb <= 0）空洞放不下标准布局时也不收（原先收到窗口末，开局第一次申请就可能 0x1803）。
+    //   期望全部手算（应用池 0xCD500000 → 缺省堆 3284 MiB；模块跨度桩 0；窗口 0x3c0000000 +48 GiB，同 iPhone 17 现场；标准布局要 63 GiB + 5430 MiB > 48 GiB）：
+    //   (i-a) 没有静态结论：乙，栈 2048 + 堆 3284+256 + 余量 96 = 5684 MiB → TLS/IO 起 W + 6 GiB，别名基址 0x5401fc000、长 63 GiB + 32 KiB − 2 MiB = 0xfbfe08000
+    //         （改前报 (W + 48 GiB − 基址) 按 GiB 取整 = 41 GiB = 0xa40000000）
+    //   (i-b) 静态大区 5 GB、上限不定（−5）：别名优先乙，栈 128 + 堆 192 + 余量 96 = 416 MiB → TLS/IO 起 W + 416 MiB，基址 0x3da1fc000、长 64 GiB（改前报 47 GiB）
+    //   (ii)  静态大区 2 GB、有上限（+2），应用池设 2 GiB：要的 = 2 + 1 + 18 × 2 GiB + 8 KiB = 39 GiB + 8 KiB ≤ 窗口末 − 基址 = 0xbe5e04000 → 别名区收到窗口末，报 0xbe5e04000（改前同值）
+    //   (iv)  空洞放得下标准布局（W = 64 GiB、窗口 70 GiB）：甲，基址 W + 2 MiB − 16 KiB = 0x10001fc000、长 0xfbfe08000（改前同值）
+    {   void s2a_mem_session_reset(void); uint64_t s2a_mem_mod_base(const char *npdm);
+        char dir[] = "/tmp/t_far_alias_lay_XXXXXX"; CHECK(mkdtemp(dir) != NULL, "⑥ 建临时目录");
+        char np[128], an[128], hn[128]; snprintf(np, sizeof np, "%s/main.npdm", dir); snprintf(an, sizeof an, "%s/addr_need.tsv", dir); snprintf(hn, sizeof hn, "%s/heap_need", dir);
+        setenv("S2A_HEAP_NEED", hn, 1);   // 没有这个文件 = 本款没记过要的堆
+        { uint8_t m[0xC0] = {0}; memcpy(m, "META", 4); m[0x0C] = 3 << 1; uint32_t sr = 80u << 20, aci = 0x80; memcpy(m + 0x14, &sr, 4); memcpy(m + 0x70, &aci, 4);
+          memcpy(m + 0x80, "ACI0", 4); uint64_t pid = 0x0100AAAA00000000ull; memcpy(m + 0x90, &pid, 8);
+          FILE *f = fopen(np, "wb"); fwrite(m, 1, sizeof m, f); fclose(f); }
+        uint64_t pool0 = s2a_app_pool();
+        struct { const char *name, *tsv; uint64_t pool, wb, ws, want_base, want_size; } cs[] = {
+            { "(i-a) 没有静态结论、空洞放不下", NULL,                                          0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x5401fc000ull, 0xfbfe08000ull },
+            { "(i-b) 上限不定 −5、空洞放不下",   "程序号\t0100aaaa00000000\n别名区GB\t5\n别名区上限\t不定\n", 0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 64ull << 30 },
+            { "(ii) 有上限 +2、放得下证明要的",  "程序号\t0100aaaa00000000\n别名区GB\t2\n",            0x80000000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 0xbe5e04000ull },
+            { "(iv) 空洞放得下标准布局",          NULL,                                          0xCD500000ull, 0x1000000000ull, 70ull << 30, 0x10001fc000ull, 0xfbfe08000ull },
+        };
+        for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+            unlink(an); if (cs[i].tsv) { FILE *f = fopen(an, "w"); fputs(cs[i].tsv, f); fclose(f); }
+            s2a_mem_session_reset(); s2a_app_pool_set(cs[i].pool); g_tw_b = cs[i].wb; g_tw_s = cs[i].ws;
+            s2a_mem_mod_base(np);
+            uint64_t a2, a3, rc2, rc3;
+            memset(r, 0, sizeof r); r[1] = 2; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0); rc2 = r[0]; a2 = r[1];
+            memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0); rc3 = r[0]; a3 = r[1];
+            CHECK(rc2 == 0 && rc3 == 0 && a2 == cs[i].want_base && a3 == cs[i].want_size, "⑥ %s：别名区基址 / 报给游戏的大小 = %#llx / %#llx（期望 %#llx / %#llx）",
+                  cs[i].name, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)cs[i].want_base, (unsigned long long)cs[i].want_size);
+        }
+        s2a_app_pool_set(pool0); unsetenv("S2A_HEAP_NEED"); unlink(an); unlink(np); rmdir(dir);
+    }
     printf("%s t_far_alias：%d 项，不符 %d 项\n", bad ? "✗" : "✓", checks, bad);
     return bad ? 1 : 0;
 }

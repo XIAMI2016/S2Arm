@@ -3,7 +3,7 @@
 //   ② DM_NVN_ZSKIP_FACTS=0 盖掉档里的：一个也不载
 //   ③ DM_NVN_ZSKIP_FACTS=<另一份>：只载环境变量那份
 //   每段在 fork 出的子进程里跑（载入一次就缓存）。反证：改前的 nvn_mtl.m 没有载入（事实表恒空），① 的查表全 FAIL
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 static unsigned failures, checks;

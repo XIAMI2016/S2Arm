@@ -3,12 +3,23 @@
 #include "../src/native.h"
 #include "s2a_loadprog.h"
 #include <sys/wait.h>
+#include <string.h>
+#include <sys/stat.h>
+#include "../../graphics/nvn/gfx/nvn/par_ident.h"   // PAR_SCHEMA、DMSH_CHAIN：warm_done 身份前缀
 #include <unistd.h>
 
 #define S 1000000000ull
 uint64_t now_ns(void) { return 0; }
 static int fails, cases;   // cases：跑了几例（报射程按它，不写死）
 #define WANT(cond) do { if (!(cond)) { printf("    不符：%s（行 %d）\n", #cond, __LINE__); _exit(1); } } while (0)
+// warm_done 读写（子进程里，S2A_DOCS 已指临时目录）
+static void wd_path(char *p, size_t n) { char d[600]; snprintf(d, sizeof d, "%s/wire", getenv("S2A_DOCS")); mkdir(d, 0755); snprintf(p, n, "%s/warm_done", d); }
+static void wd_write(const char *text) { char p[700]; wd_path(p, sizeof p); FILE *f = fopen(p, "w"); if (f) { fputs(text, f); fclose(f); } }
+static int wd_prefix_ok(const char *pack) {
+    char p[700], w[400] = "", want[200]; wd_path(p, sizeof p); snprintf(want, sizeof want, "%s\ts%d/%s/", pack, PAR_SCHEMA, DMSH_CHAIN);
+    FILE *f = fopen(p, "r"); if (!f) return 0; int ok = fgets(w, sizeof w, f) != NULL; fclose(f);
+    return ok && !strncmp(w, want, strlen(want));
+}
 #define CASE(name, body) do { cases++; char d[] = "/tmp/t_loadprog.XXXXXX"; if (!mkdtemp(d)) return 1; setenv("S2A_DOCS", d, 1); \
     pid_t p = fork(); if (!p) { body; _exit(0); } int st; waitpid(p, &st, 0); \
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { fails++; printf("✗ %s\n", name); } else printf("  ✓ %s\n", name); } while (0)
@@ -134,6 +145,12 @@ int main(void) {
         s2a_load_begin(0, 1); s2a_load_warm_tick(0, 0, 10); s2a_load_user_skip(); WANT(s2a_load_warm_tick(S, 3, 10) == 1); s2a_load_first_frame(2 * S);
         WANT(s2a_load_first_run("bbbb"));
         WANT(s2a_load_warm_tick(30 * S, 10, 10) == 0); WANT(V(30 * S).stage == S2A_LOAD_DONE); WANT(!s2a_load_first_run("bbbb")); });
+    CASE("warm_done 记「出包指纹<TAB>归档身份」：身份前缀 = 格式号 PAR_SCHEMA + 翻译链 DMSH_CHAIN；身份变了（归档换代）= 首次", {
+        s2a_load_first_run("aaaa"); s2a_load_begin(0, 1); s2a_load_warm_tick(0, 0, 10); WANT(s2a_load_warm_tick(S, 10, 10) == 0); s2a_load_first_frame(2 * S);
+        WANT(wd_prefix_ok("aaaa")); WANT(!s2a_load_first_run("aaaa"));
+        wd_write("aaaa\ts1/" DMSH_CHAIN "/x(y)\n"); WANT(s2a_load_first_run("aaaa")); });
+    CASE("旧格式 warm_done（只有出包指纹、同一个包）= 首次", {
+        wd_write("aaaa\n"); WANT(s2a_load_first_run("aaaa")); });
     CASE("反证：没有出包指纹（\"-\"）永远算首次、也不记", {
         WANT(s2a_load_first_run("-")); s2a_load_begin(0, 1); s2a_load_warm_tick(0, 0, 10); s2a_load_warm_tick(S, 10, 10); s2a_load_first_frame(2 * S);
         WANT(s2a_load_first_run("-")); });

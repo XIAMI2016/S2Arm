@@ -12,6 +12,7 @@ Java_org_s2arm_android_TouchInputBridge_touchEnable(JNIEnv *, jclass, jboolean e
 #endif
 }
 
+extern "C" void s2a_idle_note_activity(void) __attribute__((weak));
 extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_TouchInputBridge_touchFrame(JNIEnv *env, jclass, jintArray packed,
                                             jint count, jint flags, jlong timestamp_ns,
@@ -21,6 +22,7 @@ Java_org_s2arm_android_TouchInputBridge_touchFrame(JNIEnv *env, jclass, jintArra
         (flags != 0 && flags != S2A_TOUCH_CANCEL) || (flags && count))
         return S2A_HOST_E_ARGUMENT;
 #ifdef S2A_ANDROID_EXPERIMENTAL_TOUCH
+    if (s2a_idle_note_activity) s2a_idle_note_activity();   // 闲时省电（idle_pace.c）：触屏算输入
     jint values[S2A_TOUCH_MAX_POINTS * 5]{};
     if (count) env->GetIntArrayRegion(packed, 0, count * 5, values);
     if (env->ExceptionCheck()) return S2A_HOST_E_ARGUMENT;

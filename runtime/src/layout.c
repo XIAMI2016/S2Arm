@@ -90,25 +90,37 @@ uint64_t s2a_layout_need(uint32_t as_type, uint64_t sys_resource_size, uint64_t 
 
 // 多款容器选定游戏后按学到的跨度收窗口前的试算判据（svc_mem.c layout_prepare，D-PR33）：收窄后布局算得出（rc 0），且堆区起点到窗口末端
 //   装得下这款要的堆，才收（堆区本身可以伸出窗口，只是承诺；游戏真要堆时按窗口末端判，同 svc_mem.c「本机地址空间装不下」那条）
-int s2a_layout_cap_fits(int rc, uint64_t heap_base, uint64_t win_end, uint64_t heap_want) { return rc == 0 && win_end > heap_base && win_end - heap_base >= heap_want; }
-// 报给游戏的别名区大小（GetInfo AliasSize，#1441）。内部布局不动（别名区仍按标准尺寸、伸出窗口那段照旧走远端兜底），只是告诉游戏小一点：
-//   SDK 给新地址区挑「最高那段空隙的底部」，报多大游戏就往多高爬（上面「别名优先」那段的火炬之光3 读码），报到窗口末，内存就落在窗口里、不再缺页代执行。
-//   只在这几种情况都成立时收：① 没有出包静态结论，或结论是「上限不定」（alias_gb <= 0；> 0 的上面已按证明收进窗口）。上限不定（< 0）11-21 前也不收（宁慢不崩），
-//     结果这类款照报 64 GiB、玩久了爬进远端：一款 40 局里 31 局越出窗口、14 局远端缺页每秒 10 万次以上，它的别名区真映射只有 2.5 GB。现在照收，
-//     收小后申请地址区失败由 SDK 地址区返回门当场记下本款（svc_mem.c s2a_alias_alloc_failed，同 ④ 的记录）、下一局恢复原值；
-//   ② 宿主占到的空洞放不下标准布局（hole < need；放得下的机型与游戏报给游戏的值一个字节不变）；③ 别名区确实伸出窗口；
-//   ④ 本款没记过「收小后游戏照旧映射到收掉的那段」（full_flag，svc_mem.c 发现就记、下次起局恢复原值）；⑤ 见函数里。
-//   收到窗口末、按 GiB 取整；不足 8 GiB 不收（39 位款的别名区标准是 64 GiB，收到太小风险大于收益，照旧走远端）
-int s2a_alias_big_tops_window(uint64_t alias_base, int alias_gb, uint64_t win_end);
-uint64_t s2a_alias_report_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_end, uint64_t hole, uint64_t need, int alias_gb, int full_flag) {
-    if (alias_gb > 0 || full_flag || !need || hole >= need || alias_base + alias_size <= win_end || win_end <= alias_base) return alias_size;
-    uint64_t r = (win_end - alias_base) & ~(GB - 1);
-    // ⑤ 上限不定、但出包静态认出了开局要的大块（alias_gb < 0，|alias_gb| GB）：收小后的别名区放不下这块就不收（11-21 一款大游戏真机：
-    //   静态 63 GB、收到 58 GB，开局 AllocateAddressRegion 回 0x1803、第 0 帧 Break；记下本款下一局恢复只救得了第二局）
-    if (alias_gb < 0 && s2a_alias_big_tops_window(alias_base, alias_gb, alias_base + r)) return alias_size;
-    return r >= 8 * GB && r < alias_size ? r : alias_size;
+// 进程内换局留下的签名代码页（vawin.c s2a_window_session_reset：iOS 27 盖不掉、最大权限 r-x，留给同款重启复用）不能再给别的用途——
+//   压在上面的 TLS/IO / 栈 / 堆页一设读写就 EACCES（12-11 D-3M7C：多程序合集序号 0 的模块段在窗口起点，切到序号 2 后 TLS/IO 区放在窗口起点，
+//   新线程的 TLR 页 mprotect errno=13 abort）。规则一条：留下的代码段只许落在新布局的模块区 [mod_lo, mod_hi) 里（同款重启布局不变、正好复用）；
+//   落在布局 [lo, hi) 其余地方就算冲突。sp[i] = {起, 止}
+int s2a_layout_code_clash(uint64_t lo, uint64_t hi, uint64_t mod_lo, uint64_t mod_hi, const uint64_t (*sp)[2], int n) {
+    for (int i = 0; i < n; i++) {
+        uint64_t a = sp[i][0], e = sp[i][1];
+        if (e <= lo || a >= hi) continue;
+        if (a >= mod_lo && e <= mod_hi) continue;
+        return 1;
+    }
+    return 0;
 }
-
+// 冲突时换个地方排：窗口 [wb, wb + ws) 里避开留下的代码段，取最大的一块（起点按 GiB 对齐，布局要求）→ *W / *S；没有回 0
+int s2a_layout_code_gap(uint64_t wb, uint64_t ws, const uint64_t (*sp)[2], int n, uint64_t *W, uint64_t *S) {
+    uint64_t s[32][2]; int m = 0;
+    for (int i = 0; i < n && m < 32; i++) if (sp[i][1] > sp[i][0]) { s[m][0] = sp[i][0]; s[m][1] = sp[i][1]; m++; }
+    for (int i = 1; i < m; i++) for (int j = i; j > 0 && s[j][0] < s[j - 1][0]; j--) { uint64_t t0 = s[j][0], t1 = s[j][1]; s[j][0] = s[j - 1][0]; s[j][1] = s[j - 1][1]; s[j - 1][0] = t0; s[j - 1][1] = t1; }
+    uint64_t end = wb + ws, cur = wb, best = 0; *W = *S = 0;
+    for (int i = 0; i <= m; i++) {
+        uint64_t g0 = AGB(cur), g1 = i < m ? (s[i][0] < end ? s[i][0] : end) : end;
+        if (g1 > g0 && g1 - g0 > best) { best = g1 - g0; *W = g0; *S = best; }
+        if (i < m && s[i][1] > cur) cur = s[i][1];
+    }
+    return best > 0;
+}
+int s2a_layout_cap_fits(int rc, uint64_t heap_base, uint64_t win_end, uint64_t heap_want) { return rc == 0 && win_end > heap_base && win_end - heap_base >= heap_want; }
+// 报给游戏的别名区大小（GetInfo AliasSize）= 内部别名区，不另收（12-12）：原先（#1441）空洞放不下标准布局时只把报的值收到窗口末、内部不动，
+//   上限证明不了的款（alias_gb <= 0）开局第一次 AllocateAddressRegion 就可能回 0x1803（游戏要的比收小后的多），游戏拿 0 当地址崩在宿主
+//   （D-SS2T 等 7 单，0.6.0–0.7.3）；补救是「记下本款、下一局恢复原值」，第一局照崩。现在只有 alias_gb > 0 且窗口放得下证明要的才收，
+//   收的是内部别名区本身（s2a_layout_compute 别名优先那支），其余照报标准尺寸、伸出窗口那段走远端兜底：第一次申请必成功，代价是慢
 // 地址空间不够这款的判据（11-20 维护者定，宁漏勿误）：出包静态认出的开局大区（alias_gb GB = 大区 + SDK 元数据向上取整，大区本身是整 GiB，
 //   故大区长 = (|alias_gb| − 1) GiB）由 SDK 放在元数据之后、按 GiB 对齐的起点（起点 = (别名基址 + 0x3FE00000 + 1 GiB − 1) & −1 GiB）；
 //   大区末端顶到或超过窗口末 → 游戏其余地址区（SDK 放在「最高空隙的底部」= 大区之上，一款大游戏实测这里用 864 MB）必落窗口外 → 1。

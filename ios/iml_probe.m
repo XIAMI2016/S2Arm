@@ -29,6 +29,7 @@ static int proc_ent_has(const char *key) {
     return r;
 }
 
+int s2a_iml_third_party(void);   // ios/iml_text.m：第三方 / 通配描述文件重签 → .thirdParty 措辞
 #define IML_KEY "com.apple.developer.kernel.increased-memory-limit"
 #define GIB (double)(1ull << 30)
 
@@ -59,7 +60,8 @@ void s2a_shell_iml_notice_seen(void) { __atomic_store_n(&g_iml_told, 1, __ATOMIC
 char *s2a_shell_iml_notice(void) {
     @autoreleasepool {
         if (!s2a_iml_lost() || __atomic_load_n(&g_iml_told, __ATOMIC_SEQ_CST)) return NULL;
-        NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"title": S2AL(@"iml.lost.title"), @"body": S2AL(@"iml.lost.short")} options:0 error:nil];
+        NSData *d = [NSJSONSerialization dataWithJSONObject:(s2a_iml_third_party() ? @{@"title": S2AL(@"iml.lost.title.thirdParty"), @"body": S2AL(@"iml.lost.short.thirdParty")}
+                                                                                   : @{@"title": S2AL(@"iml.lost.title"), @"body": S2AL(@"iml.lost.short")}) options:0 error:nil];
         if (!d) return NULL;
         char *p = malloc(d.length + 1); if (!p) return NULL;
         memcpy(p, d.bytes, d.length); p[d.length] = 0; return p;
@@ -111,7 +113,8 @@ void s2a_iml_probe_check(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 if (diag_will_ask() || !s2a_iml_claim()) return;
                 void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double seconds);
-                s2a_dprompt_notice(S2AL(@"iml.lost.title"), S2AL(@"iml.lost.body"), 0, 15);
+                if (s2a_iml_third_party()) s2a_dprompt_notice(S2AL(@"iml.lost.title.thirdParty"), S2AL(@"iml.lost.body.thirdParty"), 0, 15);
+                else s2a_dprompt_notice(S2AL(@"iml.lost.title"), S2AL(@"iml.lost.body"), 0, 15);
             });
     }
 }

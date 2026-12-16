@@ -7,35 +7,44 @@
 // 管线按「通道各槽格式 + 深度模板格式 + 采样数 + 混合 + 写掩码」缓存，满了建段自有管线（同 backend_vulkan_clear.inc：缓存满不能把合法绘制变成整段失败）。
 // 由 backend_vulkan.c include（要用它的 g、make_pipeline_pass、set_sticky、alloc_sets、cmd_ref、布局跟踪）。
 #include "backend_vulkan_draw_tex_spv.h"
+#include "backend_vulkan_color_resolve_spv.h"
 
 enum { DTX_MAX = 32 };
-struct dtx_key { uint32_t cfmt[8], dsfmt, samples, blend_en, cmask; uint32_t blend[4]; };   // blend：src_rgb dst_rgb src_a dst_a | eq 打包，见 dtx_key_fill
+struct dtx_key { uint32_t cfmt[8], dsfmt, samples, blend_en, cmask, msaa_resolve; uint32_t blend[4]; };   // blend：src_rgb dst_rgb src_a dst_a | eq 打包，见 dtx_key_fill
 struct dtx_pipe_temp { struct dtx_key k; VkPipeline pipe; VkRenderPass pass; struct dtx_pipe_temp *next; };
 static struct {
-    VkShaderModule vs, fs;
+    VkShaderModule vs, fs, msaa_vs, msaa_fs;
     VkDescriptorSetLayout dsl;
-    VkPipelineLayout layout;
+    VkPipelineLayout layout, msaa_layout;
     nvn_gpu_samp blit_sampler[2];  // 由会话的采样器表回收
     struct { struct dtx_key k; VkPipeline pipe; VkRenderPass pass; } p[DTX_MAX];
     uint32_t n;
 } g_dtx;
 static pthread_mutex_t g_dtx_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void dtx_cmd_free(struct nvn_gpu_cmd_s *c) {
+static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
     while (c->dtx_pipes) {
         struct dtx_pipe_temp *p = c->dtx_pipes; c->dtx_pipes = p->next;
-        vkDestroyPipeline(g.d, p->pipe, NULL);
-        vkDestroyRenderPass(g.d, p->pass, NULL);
+        if (raw_retire) {
+            dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
+            if (p->pass) dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+        } else {
+            vkDestroyPipeline(g.d, p->pipe, NULL);
+            if (p->pass) vkDestroyRenderPass(g.d, p->pass, NULL);
+        }
         free(p);
     }
 }
 
 static void dtx_close(void) {   // 会话关闭：设备还在
     pthread_mutex_lock(&g_dtx_mu);
-    for (uint32_t i = 0; i < g_dtx.n; i++) { vkDestroyPipeline(g.d, g_dtx.p[i].pipe, NULL); vkDestroyRenderPass(g.d, g_dtx.p[i].pass, NULL); }
+    for (uint32_t i = 0; i < g_dtx.n; i++) { vkDestroyPipeline(g.d, g_dtx.p[i].pipe, NULL); if (g_dtx.p[i].pass) vkDestroyRenderPass(g.d, g_dtx.p[i].pass, NULL); }
     if (g_dtx.vs) vkDestroyShaderModule(g.d, g_dtx.vs, NULL);
     if (g_dtx.fs) vkDestroyShaderModule(g.d, g_dtx.fs, NULL);
+    if (g_dtx.msaa_vs) vkDestroyShaderModule(g.d, g_dtx.msaa_vs, NULL);
+    if (g_dtx.msaa_fs) vkDestroyShaderModule(g.d, g_dtx.msaa_fs, NULL);
     if (g_dtx.layout) vkDestroyPipelineLayout(g.d, g_dtx.layout, NULL);
+    if (g_dtx.msaa_layout) vkDestroyPipelineLayout(g.d, g_dtx.msaa_layout, NULL);
     if (g_dtx.dsl) vkDestroyDescriptorSetLayout(g.d, g_dtx.dsl, NULL);
     memset(&g_dtx, 0, sizeof g_dtx);
     pthread_mutex_unlock(&g_dtx_mu);
@@ -48,10 +57,16 @@ static VkShaderModule dtx_module(const uint32_t *words, size_t bytes) {
     return vkCreateShaderModule(g.d, &ci, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
-// 着色器、描述符组布局（组合采样贴图一项）、管线布局（顶点 16 字节 push：uv）。调用方持 g_dtx_mu。
-static int dtx_common(void) {
-    if (!g_dtx.vs && !(g_dtx.vs = dtx_module(k_dtx_vs, sizeof k_dtx_vs))) return 0;
-    if (!g_dtx.fs && !(g_dtx.fs = dtx_module(k_dtx_fs, sizeof k_dtx_fs))) return 0;
+// 两条辅助绘制共用一个组合图像采样器描述符组布局。普通绘制由顶点接 UV，解析由片元接源/目标范围。
+// 调用方持 g_dtx_mu。
+static int dtx_common(int msaa) {
+    if (msaa) {
+        if (!g_dtx.msaa_vs && !(g_dtx.msaa_vs = dtx_module(k_color_resolve_vs, sizeof k_color_resolve_vs))) return 0;
+        if (!g_dtx.msaa_fs && !(g_dtx.msaa_fs = dtx_module(k_color_resolve_fs, sizeof k_color_resolve_fs))) return 0;
+    } else {
+        if (!g_dtx.vs && !(g_dtx.vs = dtx_module(k_dtx_vs, sizeof k_dtx_vs))) return 0;
+        if (!g_dtx.fs && !(g_dtx.fs = dtx_module(k_dtx_fs, sizeof k_dtx_fs))) return 0;
+    }
     if (!g_dtx.dsl) {
         VkDescriptorSetLayoutBinding b; memset(&b, 0, sizeof b);
         b.binding = 0; b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b.descriptorCount = 1; b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -59,31 +74,40 @@ static int dtx_common(void) {
         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; ci.bindingCount = 1; ci.pBindings = &b;
         if (vkCreateDescriptorSetLayout(g.d, &ci, NULL, &g_dtx.dsl) != VK_SUCCESS) { g_dtx.dsl = VK_NULL_HANDLE; return 0; }
     }
-    if (!g_dtx.layout) {
-        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
+    VkPipelineLayout *layout = msaa ? &g_dtx.msaa_layout : &g_dtx.layout;
+    if (!*layout) {
+        VkPushConstantRange pr = {msaa ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+                                  0, msaa ? 32u : 16u};
         VkPipelineLayoutCreateInfo li; memset(&li, 0, sizeof li);
         li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; li.setLayoutCount = 1; li.pSetLayouts = &g_dtx.dsl;
         li.pushConstantRangeCount = 1; li.pPushConstantRanges = &pr;
-        if (vkCreatePipelineLayout(g.d, &li, NULL, &g_dtx.layout) != VK_SUCCESS) { g_dtx.layout = VK_NULL_HANDLE; return 0; }
+        if (vkCreatePipelineLayout(g.d, &li, NULL, layout) != VK_SUCCESS) { *layout = VK_NULL_HANDLE; return 0; }
     }
     return 1;
 }
 
 // 取（或建）一条 DrawTexture 管线。调用方持 g_dtx_mu。失败返回空（why 写原因）。
-static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k, const nvn_gpu_draw_tex_desc *d, const char **why) {
+static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k, const blend_st *blend, const char **why) {
     for (uint32_t i = 0; i < g_dtx.n; i++) if (!memcmp(&g_dtx.p[i].k, k, sizeof *k)) return g_dtx.p[i].pipe;
     for (struct dtx_pipe_temp *p = c->dtx_pipes; p; p = p->next) if (!memcmp(&p->k, k, sizeof *k)) return p->pipe;
-    if (!dtx_common()) { *why = "着色器 / 布局建不出"; return VK_NULL_HANDLE; }
+    if (!dtx_common(k->msaa_resolve)) { *why = "着色器 / 布局建不出"; return VK_NULL_HANDLE; }
     nvn_gpu_pipe_desc pd; memset(&pd, 0, sizeof pd);
     memcpy(pd.cfmt, k->cfmt, sizeof pd.cfmt); pd.dfmt = k->dsfmt; pd.samples = k->samples;
-    VkRenderPass pass = make_pipeline_pass(&pd);
-    if (!pass) { *why = "兼容渲染通道建不出"; return VK_NULL_HANDLE; }
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) { *why = "动态渲染格式信息建不出"; return VK_NULL_HANDLE; }
+    } else {
+        pass = make_pipeline_pass(&pd);
+        if (!pass) { *why = "兼容渲染通道建不出"; return VK_NULL_HANDLE; }
+    }
     VkPipelineShaderStageCreateInfo st[2]; memset(st, 0, sizeof st);
-    st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = g_dtx.vs; st[0].pName = "main";
-    st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = g_dtx.fs; st[1].pName = "main";
+    st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = k->msaa_resolve ? g_dtx.msaa_vs : g_dtx.vs; st[0].pName = "main";
+    st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = k->msaa_resolve ? g_dtx.msaa_fs : g_dtx.fs; st[1].pName = "main";
     VkPipelineVertexInputStateCreateInfo vi; memset(&vi, 0, sizeof vi); vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     VkPipelineInputAssemblyStateCreateInfo ia; memset(&ia, 0, sizeof ia); ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    ia.topology = k->msaa_resolve ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     VkPipelineViewportStateCreateInfo vp; memset(&vp, 0, sizeof vp); vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO; vp.viewportCount = 1; vp.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs; memset(&rs, 0, sizeof rs); rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
@@ -96,12 +120,14 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
     cb[0].colorWriteMask = ((k->cmask & 1) ? VK_COLOR_COMPONENT_R_BIT : 0) | ((k->cmask & 2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
                            ((k->cmask & 4) ? VK_COLOR_COMPONENT_B_BIT : 0) | ((k->cmask & 8) ? VK_COLOR_COMPONENT_A_BIT : 0);
     if (k->blend_en) {
-        const blend_st *b = &d->blend;
+        const blend_st *b = blend;
         VkBlendFactor sf = vk_blend_factor(b->src_rgb), df = vk_blend_factor(b->dst_rgb), sa = vk_blend_factor(b->src_a), da = vk_blend_factor(b->dst_a);
         VkBlendOp er = vk_blend_op(b->eq_rgb), ea = vk_blend_op(b->eq_a);
         if (sf == VK_BLEND_FACTOR_MAX_ENUM || df == VK_BLEND_FACTOR_MAX_ENUM || sa == VK_BLEND_FACTOR_MAX_ENUM ||
             da == VK_BLEND_FACTOR_MAX_ENUM || er == VK_BLEND_OP_MAX_ENUM || ea == VK_BLEND_OP_MAX_ENUM) {
-            vkDestroyRenderPass(g.d, pass, NULL); *why = "混合因子 / 运算未实现"; return VK_NULL_HANDLE;
+            if (pass) { vkDestroyRenderPass(g.d, pass, NULL); }
+            *why = "混合因子 / 运算未实现";
+            return VK_NULL_HANDLE;
         }
         cb[0].blendEnable = VK_TRUE;
         cb[0].srcColorBlendFactor = sf; cb[0].dstColorBlendFactor = df; cb[0].colorBlendOp = er;
@@ -116,15 +142,25 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
     gp.stageCount = 2; gp.pStages = st;
     gp.pVertexInputState = &vi; gp.pInputAssemblyState = &ia; gp.pViewportState = &vp; gp.pRasterizationState = &rs;
     gp.pMultisampleState = &ms; gp.pDepthStencilState = &ds; gp.pColorBlendState = &cbs; gp.pDynamicState = &dyns;
-    gp.layout = g_dtx.layout; gp.renderPass = pass;
+    gp.layout = k->msaa_resolve ? g_dtx.msaa_layout : g_dtx.layout; gp.renderPass = pass;
+    if (g.dynrender) gp.pNext = &dyn_ri;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) { vkDestroyRenderPass(g.d, pass, NULL); *why = "vkCreateGraphicsPipelines 失败"; return VK_NULL_HANDLE; }
+    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
+        if (pass) vkDestroyRenderPass(g.d, pass, NULL);
+        *why = "vkCreateGraphicsPipelines 失败";
+        return VK_NULL_HANDLE;
+    }
     plc_created();
     if (g_dtx.n < DTX_MAX) {
         g_dtx.p[g_dtx.n].k = *k; g_dtx.p[g_dtx.n].pipe = pipe; g_dtx.p[g_dtx.n].pass = pass; g_dtx.n++;
     } else {
         struct dtx_pipe_temp *p = malloc(sizeof *p);
-        if (!p) { vkDestroyPipeline(g.d, pipe, NULL); vkDestroyRenderPass(g.d, pass, NULL); *why = "临时管线记录分配失败"; return VK_NULL_HANDLE; }
+        if (!p) {
+            vkDestroyPipeline(g.d, pipe, NULL);
+            if (pass) vkDestroyRenderPass(g.d, pass, NULL);
+            *why = "临时管线记录分配失败";
+            return VK_NULL_HANDLE;
+        }
         *p = (struct dtx_pipe_temp){*k, pipe, pass, c->dtx_pipes}; c->dtx_pipes = p;
     }
     return pipe;
@@ -175,7 +211,7 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     }
     const char *why = "";
     pthread_mutex_lock(&g_dtx_mu);
-    VkPipeline pipe = dtx_pipe_get(c, &k, d, &why);
+    VkPipeline pipe = dtx_pipe_get(c, &k, &d->blend, &why);
     VkPipelineLayout layout = g_dtx.layout; VkDescriptorSetLayout dsl = g_dtx.dsl;
     pthread_mutex_unlock(&g_dtx_mu);
     if (!pipe) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "draw_tex：建不出内置管线（%s；颜色 0 格式 0x%x 采样 %u）", why, c->pass_cfmt[0], c->pass_samples); return; }
@@ -188,6 +224,7 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = set; w.dstBinding = 0; w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.d, 1, &w, 0, NULL);
+    if (!open_att_view_read_check(c, v)) return;   // 源是先前重叠通道写的附件：通道已开时 pass_materialize 不冲清，这里补
     pass_materialize(c);
     es_reset(c);   // 换了内置管线、视口裁剪与混合常量、描述符组：下一笔绘制全部重发（同 clear_rect，#708）
     xfb_pause(c);   // 捕获进行中不能换管线（下一笔游戏绘制前续上）
@@ -200,7 +237,22 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     vkCmdSetBlendConstants(c->cb, d->blend_color);
     vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, d->uv);
     vkCmdDraw(c->cb, 4, 1, 0, 0);
-    c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
+    cmd_desc_invalidate(c, 3);   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
+}
+
+static nvn_gpu_rc dtx_blit_sampler(int linear, nvn_gpu_samp *out, nvn_gpu_err *err) {
+    const samp_par params = {
+        .minf = linear ? NVN_MIN_FILTER_LINEAR : NVN_MIN_FILTER_NEAREST,
+        .magf = linear ? NVN_MAG_FILTER_LINEAR : NVN_MAG_FILTER_NEAREST,
+        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE,
+        .aniso = 1,
+    };
+    pthread_mutex_lock(&g_dtx_mu);
+    nvn_gpu_rc status = rc(NVN_GPU_OK);
+    if (!g_dtx.blit_sampler[linear]) status = nvn_gpu_samp_create(&params, &g_dtx.blit_sampler[linear], err);
+    *out = g_dtx.blit_sampler[linear];
+    pthread_mutex_unlock(&g_dtx_mu);
+    return status;
 }
 
 // VkImage blit 不应用视图的通道补偿。经采样读取打包源的 NVN 分量，仍按目标的原生格式写入。
@@ -218,17 +270,8 @@ static void packed16_blit_draw(struct nvn_gpu_cmd_s *c, nvn_gpu_view sv, nvn_gpu
     }
 
     nvn_gpu_err err = {0};
-    const samp_par params = {
-        .minf = linear ? NVN_MIN_FILTER_LINEAR : NVN_MIN_FILTER_NEAREST,
-        .magf = linear ? NVN_MAG_FILTER_LINEAR : NVN_MAG_FILTER_NEAREST,
-        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE,
-        .aniso = 1,
-    };
-    pthread_mutex_lock(&g_dtx_mu);
-    nvn_gpu_rc status = rc(NVN_GPU_OK);
-    if (!g_dtx.blit_sampler[linear]) status = nvn_gpu_samp_create(&params, &g_dtx.blit_sampler[linear], &err);
-    nvn_gpu_samp sampler = g_dtx.blit_sampler[linear];
-    pthread_mutex_unlock(&g_dtx_mu);
+    nvn_gpu_samp sampler = NULL;
+    nvn_gpu_rc status = dtx_blit_sampler(linear, &sampler, &err);
     if (!rc_is(status, NVN_GPU_OK)) {
         set_sticky(c, status.code, "blit：16 位打包退回源采样器：%s", err.why);
         return;

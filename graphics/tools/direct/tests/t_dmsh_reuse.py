@@ -139,12 +139,12 @@ rl = subprocess.run([*CMD, 'build', '--pkg', PKG, '--profile', P, '--game', TID,
                      '--lock', os.path.join(t, 'no_such.lock')], capture_output=True, text=True)
 check(rl.returncode != 0 and '[RED] --lock' in rl.stdout + rl.stderr, f'①′ --lock 指向不存在的文件：退出 {rl.returncode}（期望非 0）、报 [RED] --lock')
 rows = [l.rstrip('\n').split('\t') for l in open(progress)] if os.path.exists(progress) else []
-for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None), ('直连库·采样模拟变体改写', 3), ('直连库·采样模拟变体', 3)):   # 采样模拟变体在编批库满了之后逐键编：要有自己的计数，界面才不停在 100%；改写与编完各一个计数，总数都 = 键数 3（界面显示「已完成 / 总数」，不许虚报）
+for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None)):   # 12-10 起采样模拟并进 main0（FsSe），不再有「采样模拟变体」两段计数
     v = [(int(x[2]), int(x[3])) for x in rows if len(x) == 4 and x[1] == stg]
     check(bool(v) and v[0][0] == 0 and v[-1][0] == v[-1][1] and all(a <= b for (a, _), (b, _) in zip(v, v[1:])) and (total is None or v[-1][1] == total),
           f'① 进度 {stg} 从 0 到完成：{v}')
-check(re.search(r'every key tried 3\): built 0 \(0 of them in 0 batches, 0 built key by key after their batch failed; of se_want\.tsv\'s 2 keys 0\), nothing to emulate 3, failed 0', o) is not None and not [n for n in ls(mac) + ls(ios) if '_se.' in n],
-      '① _se 每个键都试：试 3 个、se_want.tsv 请求 2 个出了 0 个，三支计算核都没有采样 → nothing to emulate 3、不出 _se')
+check(re.search(r"sampler emulation \(in main0 behind function constant S2A_SE, S2A\.Dsh FsSe; no separate _se libraries\): 0 keys carry it; of se_want\.tsv's 2 keys 0", o) is not None and not [n for n in ls(mac) + ls(ios) if '_se.' in n],
+      '① 采样模拟并进 main0：三支计算核都没有采样 → 0 键带开关、se_want.tsv 请求 2 个里 0 个，不出 _se')
 before = snap(mac, ios); e0 = entries('cas_a')
 # ② 原地再出
 rc, o, _, _, _, _ = build('a', 'cas_a')
@@ -233,38 +233,40 @@ for tb in ('c1_full.tsv', 'cb_extent.tsv'):
     p = os.path.join(P, tb); head = open(p).readline().rstrip('\n') if os.path.exists(p) else None
     check(head is not None and head.startswith(f'# chain b-{chain} inputs '), f'⑪ {tb} 在、首行 {head!r}（期望以「# chain b-{chain} inputs 」开头）')
 
-# ⑬ 编 Metal 的几段（编批库 / _se / _vp）按此刻空闲内存重算编译路数（Build.cs LiveLanes）：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
+# ⑬ 编 Metal 的几段（编批库 / _vp / 拉取库）按此刻空闲内存重算编译路数（Build.cs LiveLanes；12-10 前用 _se 段核，_se 并进 main0 后改核编批库，每例用自己的缓存仓、批要现编）。
+#    metal 峰值 / p90 按平台不同（Build.MetalPeakMb），这里用环境钉成 1065 / 420，只验公式与收窄 / 封顶：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
 #    空闲 1000 MB 算出来 1 + max(0, 500 − 1065) ÷ 420 = 1 路 → 收窄到 1 路（D-CMAE：可以比 -j 窄）；本单 3 核 → 封顶 3 路
 for avail, jobs, want in (('6000', '8', 5), ('1000', '8', 1), ('6000', '3', 3)):
     lp = os.path.join(t, f'lanes{avail}_{jobs}.progress.tsv')
-    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', 'cas_lanes', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs})
+    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', f'cas_lanes{avail}_{jobs}', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs, 'S2A_DIRECT_METAL_PEAK_MB': '1065', 'S2A_DIRECT_METAL_P90_MB': '420'})
     acts = [json.loads(l.split('\t', 1)[1]) for l in open(lp, encoding='utf-8') if l.startswith('#dsh_activity\t')] if os.path.exists(lp) else []
-    se = [(x['target'], x['pool']) for x in acts if x['stage'] == '直连库·采样模拟变体' and x['state'] == 'active']
-    check(se == [(want, want * 2)], f'⑬ 空闲 {avail} MB、本单 {jobs} 核：采样模拟变体的活动记录报放宽后的路数 目标 / 任务池 {se}（期望 [({want}, {want * 2})]）')
-    m = re.search(r'采样模拟变体：(\d+) 路编', o)
-    check(rc == 0 and m is not None and int(m.group(1)) == want, f'⑬ 空闲 {avail} MB、本单 {jobs} 核：采样模拟变体 {m.group(1) if m else "没打"} 路（期望 {want}），退出 {rc}')
-    u = re.search(r'编批库：(\d+) 路编', o)   # 只有第一次冷编有批要编；后两次批全拿缓存，这段不读内存、不打行
-    check((u is not None and int(u.group(1)) == want) if (avail, jobs) == ('6000', '8') else u is None,
-          f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库 {u.group(1) + " 路" if u else "没打（批全拿缓存）"}（期望 {str(want) + " 路" if (avail, jobs) == ("6000", "8") else "没打"}）')
+    ub = [(x['target'], x['pool']) for x in acts if x['stage'] == '直连库·编批库（MB）' and x['state'] == 'active']
+    check(ub == [(want, want * 2)], f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库的活动记录报放宽后的路数 目标 / 任务池 {ub}（期望 [({want}, {want * 2})]）')
+    u = re.search(r'编批库：(\d+) 路编', o)
+    check(rc == 0 and u is not None and int(u.group(1)) == want, f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库 {u.group(1) if u else "没打"} 路（期望 {want}），退出 {rc}')
 
 # ⑭ 两张表逐支进缓存仓（11-22「更新这款」后台遍 903 秒）：同一份输入、同一个缓存仓连出两次，第一次全算、第二次全从缓存仓取（算了 0 支），
 #    两次的两张表（第二行起）逐字节相同；换一个空缓存仓又全算（反证：不是从别处带过来的）
 def c1row(o):
     m = re.search(r'两张表后台遍：(\d+) 支（缓存仓里有 (\d+) 支，算了 (\d+) 支）', o); return tuple(map(int, m.groups())) if m else None
 def tables(): return {tb: body(P, tb) for tb in ('c1_full.tsv', 'cb_extent.tsv')}
-rc1, o1, _, _, _, _ = build('c1a', 'cas_c1'); t1 = tables(); r1 = c1row(o1)
+pg1 = os.path.join(t, 'c1a_progress.tsv'); rc1, o1, _, _, _, _ = build('c1a', 'cas_c1', progress=pg1); t1 = tables(); r1 = c1row(o1)
 pg2 = os.path.join(t, 'c1b_progress.tsv'); rc2, o2, _, _, _, _ = build('c1b', 'cas_c1', progress=pg2); t2 = tables(); r2 = c1row(o2)
 rc3, o3, _, _, _, _ = build('c1c', 'cas_c1_fresh'); r3 = c1row(o3)
 n_ = r1[0] if r1 else -1
 check(rc1 == rc2 == rc3 == 0 and n_ > 0 and r1 == (n_, 0, n_) and r2 == (n_, n_, 0) and r3 == (n_, 0, n_) and t1 == t2,
       f'⑭ 两张表进缓存仓：第一次 {r1}、同仓第二次 {r2}、空仓 {r3}（期望 (N, 0, N) / (N, N, 0) / (N, 0, N)），两次表相同 {t1 == t2}')
 #    热仓那次查缓存仓也计进「直连库·两张表」（11-22 0400486024DEC000 热仓查仓 225 秒进度不动）：首行 0/N、末行 N/N。反证：修前子进程只拿到 0 支，这一段一行不写
-def c1tick(f):
+def c1tick(f, stage='直连库·两张表'):
     try: rows = [l.rstrip('\n').split('\t')[1:] for l in open(f, encoding='utf-8') if not l.startswith('#')]
     except OSError: return None
-    rows = [(int(d), int(n)) for st, d, n in rows if st == '直连库·两张表']; return (rows[0], rows[-1]) if rows else None
+    rows = [(int(d), int(n)) for st, d, n in rows if st == stage]; return (rows[0], rows[-1]) if rows else None
 k2 = c1tick(pg2)
 check(k2 == ((0, n_), (n_, n_)), f'⑭ 热仓查缓存仓计进度：「直连库·两张表」首末行 {k2}（期望 ((0, {n_}), ({n_}, {n_}))）')
+#    收尾遍（C1CbFinal）也逐支计：后台遍的结果能沿用的、要重算的都算数，冷仓热仓都是首行 0/N、末行 N/N。反证：修前这一步一行不写（None）
+for nm, f in (('冷仓', pg1), ('热仓', pg2)):
+    e2 = c1tick(f, '直连库·两张表收尾')
+    check(e2 == ((0, n_), (n_, n_)), f'⑭ {nm}收尾遍计进度：「直连库·两张表收尾」首末行 {e2}（期望 ((0, {n_}), ({n_}, {n_}))）')
 # ⑮ 两张表缓存键里的算法指纹只看 C1Cb.cs 源码（嵌入资源 sha256 前 16 位）：期望值在这里直接按文件算，不经被测实现。
 #    11-22 热仓实测：原先取 IL 字节，Build.cs 加几行指纹就变、41984 支命中 0
 import hashlib
@@ -272,6 +274,58 @@ src = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dsh', 'bat
 want_fp = hashlib.sha256(open(src, 'rb').read()).hexdigest()[:16]
 p_ = subprocess.run(CMD + ['--c1cb-fp'], capture_output=True, text=True); got_fp = p_.stdout.strip()
 check(p_.returncode == 0 and got_fp == want_fp, f'⑮ 两张表算法指纹 = C1Cb.cs 源码 sha256：期望 {want_fp} → 真结果 {got_fp or p_.stderr.strip()[:200]}')
+
+# ⑯ 缓存仓的库换成「指向产物」（12-11 Windows 出 iOS 包峰值 c；Build.cs Metal.Packed / ReadRef）：期望按设计手写——
+#   发布 iOS 后仓里 mtl 条目只剩 ref（不再有 lib 字节）；同链号再出按键全命中（iOS 编 0），产物分片逐字节同首出；
+#   上次产物分片截到 16 字节（打包写到一半失败）→ 引用对不上 sha256 / 越界 → 当没命中照常重编，产物照旧逐字节对；
+#   负对照：关掉 sha256 核对、把上次分片原地写坏 → 直接拿到坏字节（命中、编 0、产物与首出不同）
+import struct as _st, zlib as _zl
+def e_parts(path):
+    d = _zl.decompress(open(path, 'rb').read()[4:]); i = 8; out = {}
+    for _ in range(_st.unpack_from('<i', d, 4)[0]):
+        nl = _st.unpack_from('<i', d, i)[0]; i += 4; nm = d[i:i + nl].decode(); i += nl; bl = _st.unpack_from('<i', d, i)[0]; i += 4; out[nm] = d[i:i + bl]; i += bl
+    return out
+def mtl_kinds(cas):   # 只数 iOS 的库条目（条目键在 DSE1 串末尾、校验之前：mtl/ios/<摘要>）；Mac 库不换引用
+    ks = []
+    for p in glob.glob(os.path.join(t, cas, 'dshb', '*', '*.e')):
+        if b'mtl/ios/' in _zl.decompress(open(p, 'rb').read()[4:])[-32 - 80:-32]: ks.append(set(e_parts(p)))
+    return sum(1 for k in ks if 'ref' in k), sum(1 for k in ks if 'lib' in k)
+def paks(d): return {n: open(os.path.join(d, n), 'rb').read() for n in ls(d) if n.startswith('lib.') and n.endswith('.pak')}
+rc, o, _, r1, _, _ = build('r1', 'cas_r', '--publish', 'ios')
+nref, nlib = mtl_kinds('cas_r'); first = paks(r1)
+check(rc == 0 and nref > 0 and nlib == 0 and re.search(r'^library refs: [1-9]\d* store entries', o, re.M) and first,
+      f'⑯ 发布 iOS 后仓里 iOS 库条目全换成引用：ref {nref} 条、仍带 lib 字节 {nlib} 条（期望 0），分片 {sorted(first)}')
+# 引用写在「ref/」+原键、原键那条删掉（旧版按原键读：读到引用条目没有 lib 会整单失败，12-11 同机 0.7.4 实测）。期望按设计手写：
+#   每条引用条目的键都以 ref/mtl/ios/ 开头；按旧版的寻址（仓根/摘要前两位/sha256(原键).e）去找原键，文件一条都不在
+import hashlib as _hl
+def e_key(path):   # DSE1 串：项数、逐项 名长 名 字节长 字节，之后到末尾 32 字节校验前是键（Store.cs Put）
+    d = _zl.decompress(open(path, 'rb').read()[4:]); i = 8
+    for _ in range(_st.unpack_from('<i', d, 4)[0]):
+        i += 4 + _st.unpack_from('<i', d, i)[0]; i += 4 + _st.unpack_from('<i', d, i)[0]
+    return d[i:-32].decode()
+refk = [e_key(p) for p in glob.glob(os.path.join(t, 'cas_r', 'dshb', '*', '*.e')) if 'ref' in e_parts(p)]
+def old_path(k): h = _hl.sha256(k.encode()).hexdigest(); return os.path.join(t, 'cas_r', 'dshb', h[:2], h + '.e')
+left = [k for k in refk if os.path.exists(old_path(k.removeprefix('ref/')))]
+check(refk and all(k.startswith('ref/mtl/ios/') for k in refk) and not left,
+      f'⑯ 引用条目 {len(refk)} 条全在 ref/mtl/ios/ 键下（不在的 {[k for k in refk if not k.startswith("ref/mtl/ios/")][:3]}）；旧版按原键能找到的 {len(left)} 条（期望 0）')
+rc, o, _, r2, _, _ = build('r2', 'cas_r', '--publish', 'ios')
+m2 = metal(o, 'ios')
+check(rc == 0 and m2 and m2[0] > 0 and m2[1] == 0 and paks(r2) == first, f'⑯ 同链号再出按键全命中上次产物：iOS (复用, 新编) = {m2}（期望新编 0），分片与首出逐字节相同 {paks(r2) == first}')
+# ⑯ 命中种类一行（只数 iOS 库，Mac 库不换引用）：首出后仓里 iOS 库全换成引用（上面 nlib == 0），再出只能经 ref/ 键命中——期望 原键库字节 0、ref/ 键 > 0、原键旧引用 0
+hl = re.search(r'^library store hits \(iOS\): (\d+) lib at original key, (\d+) via ref/ key, (\d+) old-format ref at original key', o, re.M)
+check(hl and int(hl[1]) == 0 and int(hl[2]) > 0 and int(hl[3]) == 0, f'⑯ 再出命中种类：{hl and hl.groups()}（期望 原键库 0、ref/ > 0、旧引用 0）')
+half = {n: 16 for n in paks(r2)}   # 截到 16 字节：引用的那段（偏移 0、几 KB）一定只剩开头
+for n, z in half.items(): os.truncate(os.path.join(r2, n), z)   # 上次（r2）分片只写了开头：打包写到一半失败的样子
+check(half and all(os.path.getsize(os.path.join(r2, n)) == z for n, z in half.items()), f'⑯ 夹具：上次分片已截到 16 字节 {half}')
+rc, o, _, r3, _, _ = build('r3', 'cas_r', '--publish', 'ios')
+m3 = metal(o, 'ios')
+check(rc == 0 and m3 and m3[1] > 0 and paks(r3) == first, f'⑯ 上次分片半截：引用判不命中、照常重编 iOS (复用, 新编) = {m3}（期望新编 > 0），产物与首出逐字节相同 {paks(r3) == first}')
+print('【负对照开始】', flush=True)
+for n, b in paks(r3).items(): open(os.path.join(r3, n), 'wb').write(bytes(x ^ 0x5a for x in b))   # 上次（r3）分片原地写坏、长度不变
+rc, o, _, r4, _, _ = build('r4', 'cas_r', '--publish', 'ios', env_add={'S2A_LIBREF_NOCHECK': '1'})
+m4 = metal(o, 'ios')
+check(m4 and m4[1] == 0 and paks(r4) != first, f'⑯ 负对照（不核 sha256）：写坏的上次分片被当命中（新编 {m4 and m4[1]}），产物与首出不同 {paks(r4) != first}——核对确有必要')
+print('【负对照结束】', flush=True)
 
 shutil.rmtree(t, ignore_errors=True)
 print(f't_dmsh_reuse：{"全符" if not fails else f"{len(fails)} 例不符"}')

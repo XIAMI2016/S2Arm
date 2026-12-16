@@ -26,7 +26,35 @@ import tempfile
 import time
 
 from .bash import find_bash
-from .roots import REPO, Roots, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
+from .roots import REPO, Roots, SWEEP_WAIT, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
+
+
+# 按身份缓存的工具目录（<运行根>/s2arm/bin/<前缀><身份>）只留在用的：每次取用给当前身份的目录记一次「最近用过」（改 mtime），
+#   并删掉同前缀下其他身份（含编到一半崩掉留下的 .tmp. 目录）中超过 TOOL_CACHE_GRACE_S 没用过的。
+#   原先从不淘汰：玩家每升级一次多一份（romfs_index 约 0.44 GB），一台出包机堆到 30 份。
+#   留宽限期不立即删：同一台机器上不同源码树（门禁 / 出包机多个工作树）可能同时在用别的身份，它们每次取用都会刷新 mtime。
+#   删不掉的（Windows 上正被别的进程加载）跳过，下次再删。
+TOOL_CACHE_GRACE_S = 24 * 3600
+
+
+def evict_tool_cache(dest, prefix, now=None):
+    now = time.time() if now is None else now
+    try:
+        os.utime(dest)
+    except OSError:
+        pass
+    removed = []
+    for old in sorted(dest.parent.glob(prefix + '*')):
+        if old.name == dest.name:
+            continue
+        try:
+            if is_link(old) or now - old.stat().st_mtime < TOOL_CACHE_GRACE_S:
+                continue
+            remove_owned(old, SWEEP_WAIT)
+            removed.append(old.name)
+        except OSError:
+            continue
+    return removed
 
 ENTRY = {'rewrite': 'pack/stage_rewrite.sh', 'romfsidx': 'pack/stages/romfsidx.sh',
          'direct_profile': 'pack/stage_direct_profile.sh'}
@@ -344,13 +372,6 @@ def community_selection(env, pid, bid):
     return dirs, selection, on
 
 
-def step_only_table(path):
-    """帧率表只有 build / speed 行（至少一行 speed）：游戏按实测帧时推进的款（键页槽由 runtime/src/fps.c 每次出图写），不放开帧率、不改指令"""
-    rows = [line.split('#', 1)[0].split() for line in path.read_text(encoding='utf-8', errors='replace').splitlines()]
-    rows = [r for r in rows if r]
-    return any(r[0] == 'speed' for r in rows) and all(r[0] in ('build', 'speed') for r in rows)
-
-
 def rewrite_plan(game, current, deps):
     env = deps.env
     main, npdm = current / 'exefs/main', current / 'exefs/main.npdm'
@@ -379,7 +400,7 @@ def rewrite_plan(game, current, deps):
         print(line, file=sys.stderr)
     # 我方帧率表（c 行改指令）只在内部对照口径 S2A_CAPS_OWN=1 进包，同 stage_rewrite.sh FT（11-18，#1607：60 帧关着游戏也被解锁）
     #   只有 build / speed 行的表（实时步长表）不提高帧率、不改指令，只让宿主每次出图把实测帧时写进槽：缺省口径也进包，同 stage_rewrite.sh
-    fps = fps if fps and (env.get('S2A_CAPS_OWN') == '1' or step_only_table(fps)) else None
+    fps = fps if fps and (env.get('S2A_CAPS_OWN') == '1' or fn_match.step_only(fps)) else None
     # fix：游戏缺陷修补表（改写器 fix_rows）：仓库源表或展开结果，改写器直接读，不进产物根
     dirs, selection, on = community_selection(env, pid, bid)
     if env.get('S2A_COMMUNITY_SELECT'):
@@ -565,6 +586,7 @@ class Stages:
         dest = self._run_root() / 's2arm/bin' / ('romfs_index_' + build_identity(project / 'romfs_index.csproj'))
         if (dest / 'romfs_index.dll').is_file() and not is_link(dest):
             text(log, f'复用 {dest}\n')
+            evict_tool_cache(dest, 'romfs_index_')
             return dest / 'romfs_index.dll'
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=dest.name + '.tmp.', dir=dest.parent) as temporary:
@@ -584,6 +606,7 @@ class Stages:
             except OSError as error:   # 别的作业同时编好了同一身份：用它的
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES) or is_link(dest) or not (dest / 'romfs_index.dll').is_file():
                     raise
+        evict_tool_cache(dest, 'romfs_index_')
         return dest / 'romfs_index.dll'
 
     def _direct_profile(self, tx, deps, plan):
@@ -1289,6 +1312,7 @@ class Stages:
             except OSError:
                 pass
         if (dest / name).is_file() and not is_link(dest):
+            evict_tool_cache(dest, 'nx_unpack_')
             return dest / name
         dotnet = os.environ.get('DOTNET') or shutil.which('dotnet')
         if not dotnet or not (source / 'obj/project.assets.json').is_file():
@@ -1306,6 +1330,7 @@ class Stages:
             except OSError as error:
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or is_link(dest) or not (dest / name).is_file():
                     raise
+        evict_tool_cache(dest, 'nx_unpack_')
         return dest / name
 
     @staticmethod

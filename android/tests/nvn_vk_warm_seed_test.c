@@ -69,6 +69,7 @@ uint64_t nvn_gpu_pipe_warm_hits(void) { return 0; }
 uint64_t nvn_gpu_pipe_warm_created(void) { return 0; }
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) { (void)p; return 0; }
 void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) { (void)p; (void)tag; }
+int nvn_vattr_must_cpu_decode(uint32_t f) { return f >= 0x51u && f <= 0x68u; }
 // 假程序表：P1 / P2 是已发布的图形程序（顶点 + 片元）
 static struct rp_prog g_progs[2];
 static int g_borrow_n;
@@ -165,10 +166,10 @@ static void mkdesc(uint8_t d[NVK_PW_DESC_BYTES], int tag) {
     w64(d + 62, 1u | (uint64_t)0x10 << 3 | (uint64_t)0x11 << 10);   // blend[0]：target 1、src_rgb 0x10、dst_rgb 0x11
     w32(d + 130, 0xFu);                               // chmask
     w32(d + 144, 0x2Au | 12u << 8 | 1u << 27);        // attr[0]：fmt 0x2A、offset 12、stream 1
-    w32(d + 208, 24); w32(d + 212, 0);                // stream[0]：stride 24
-    w32(d + 344, 2u | 1u << 2);                       // poly：cull 2、front 1
-    d[350] = 1;                                       // origin_ll
-    d[351] = (uint8_t)(tag & 1);                      // depth_clamp
+    w32(d + 272, 24); w32(d + 276, 0);                // stream[0]：stride 24（属性槽 32 个之后）
+    w32(d + 408, 2u | 1u << 2);                       // poly：cull 2、front 1
+    d[414] = 1;                                       // origin_ll
+    d[415] = (uint8_t)(tag & 1);                      // depth_clamp
 }
 static void write_pipe_as(const char *path, const int *ids, int n, int corrupt, const char *closure, const char *profile) {
     size_t len = 32 + (size_t)n * (32 + NVK_PW_DESC_BYTES + 4);

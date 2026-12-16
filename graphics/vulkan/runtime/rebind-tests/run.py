@@ -13,6 +13,8 @@ import sys
 import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 REFERENCES = (
     'Ryujinx.Common', 'Ryujinx.Graphics.GAL', 'Ryujinx.Graphics.Shader', 'Spv.Generator',
@@ -127,8 +129,8 @@ def execute(command, name, output, environment, timeout, record):
     record['commands'].append(step)
     with stdout.open('w') as out_stream, stderr.open('w') as err_stream:
         try:
-            result = subprocess.run(step['command'], cwd=output, env=environment,
-                                    stdout=out_stream, stderr=err_stream, timeout=timeout)
+            result = subprocess.run(step['command'], cwd=output, stdout=out_stream, stderr=err_stream,
+                                    **dotnet_timeout.kw(step['command'], timeout, environment))
             step['returncode'] = result.returncode
         except subprocess.TimeoutExpired:
             step.update(returncode=None, timed_out=True)

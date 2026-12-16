@@ -9,5 +9,7 @@ DN=${DOTNET:-$HOME/.dotnet/dotnet}; [ -x "$DN" ] || DN=$(command -v dotnet || tr
 [ -n "$DN" ] || { echo "services_lifecycle：没有 .NET SDK，没跑（环境未就绪）" >&2; exit 75; }
 P=$H/services/MemDiag.Lifecycle.Tests/MemDiag.Lifecycle.Tests.csproj
 o=$(MSBUILDDISABLENODEREUSE=1 timeout 300 "$DN" run -c Release --project "$P" --artifacts-path "$T/a" 2>&1 < /dev/null); r=$?
+# 12-15 门禁洞：退出 0 还要见到程序自己的「PASS N/N」（N > 0），Main 前退出 0 原先判通
+[ $r = 0 ] && ! grep -Eq '^PASS ([1-9][0-9]*)/\1：' <<< "$o" && { o="$o 【红】退出 0 但没有收尾行「PASS N/N：…」——用例没跑到或提前退出"; r=1; }
 if [ $r = 0 ]; then echo "通 ${P#$H/}：$(tail -1 <<< "$o" | cut -c1-120)"; echo "services_lifecycle 单测全过（1 个工程）"; exit 0; fi
 echo "不通 ${P#$H/}（rc=${r}）：$(tail -3 <<< "$o" | tr '\n' ' ' | cut -c1-300)"; echo "services_lifecycle 单测有不通"; exit 1

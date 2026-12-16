@@ -1,0 +1,13 @@
+<!-- tests/dsh_pkgread_test.sh 用：直接编读包源码 PkgRead.cs（PkgDir 可指到负对照副本）。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable>
+    <StartupObject>T</StartupObject><InvariantGlobalization>true</InvariantGlobalization>
+    <ImplicitUsings>disable</ImplicitUsings><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <PkgDir Condition="'$(PkgDir)' == ''">$(MSBuildThisFileDirectory)../../graphics/tools/direct/dsh/batch</PkgDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(PkgDir)/PkgRead.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>

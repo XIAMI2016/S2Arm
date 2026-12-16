@@ -213,6 +213,28 @@ static class S2Tests
             ProgramBinaryProfile.Create(Caps(), vk12, Closure).ProfileKey, "SPIR-V 1.5 target changes profile identity");
         Reject(() => ProgramBinaryProfile.SerializeProfile(Caps(spirv15: true), 0x00401000), "PROFILE",
             "Vulkan 1.1 cannot claim SPIR-V 1.5 output");
+
+        // S2A 计算工作组上限（顶点转计算拆分）：非 0 才追加段，0 时字节不变；往返保真、改 profile key、越界拒读。
+        object boxedInv = Caps();
+        typeof(Capabilities).GetField(nameof(Capabilities.S2AMaximumComputeWorkGroupInvocations)).SetValue(boxedInv, 512);
+        Capabilities invCaps = (Capabilities)boxedInv;
+        byte[] invProfile = ProgramBinaryProfile.SerializeProfile(invCaps, vk12);
+        Check(invProfile.Length == payload.Length + 1 + 2 + 4 && invProfile.AsSpan(0, payload.Length).SequenceEqual(payload),
+            "workgroup invocation limit appends flags 0, texel count 0 and the limit to the unflagged profile");
+        Check(ProgramBinaryProfile.TryReadProfile(invProfile, out Capabilities invDecoded, out _, out _) &&
+            invDecoded.S2AMaximumComputeWorkGroupInvocations == 512 &&
+            ProgramBinaryProfile.SerializeProfile(invDecoded, vk12).AsSpan().SequenceEqual(invProfile),
+            "workgroup invocation limit round-trips");
+        Check(ProgramBinaryProfile.Create(invCaps, vk12, Closure).ProfileKey !=
+            ProgramBinaryProfile.Create(Caps(), vk12, Closure).ProfileKey,
+            "workgroup invocation limit changes the profile key");
+        byte[] invTooBig = invProfile.ToArray();
+        BitConverter.GetBytes(1024).CopyTo(invTooBig, invTooBig.Length - 4);
+        Check(!ProgramBinaryProfile.TryReadProfile(invTooBig, out _, out _, out _),
+            "workgroup invocation limit of 1024 is not canonical");
+        byte[] emptyTexelTail = payload.Concat(new byte[] { 0, 0, 0 }).ToArray();
+        Check(!ProgramBinaryProfile.TryReadProfile(emptyTexelTail, out _, out _, out _),
+            "an empty texel list without a following limit is not canonical");
         byte[] forgedVersion = (byte[])spirv15.Clone();
         using var profileReader = new BinaryReader(new MemoryStream(forgedVersion));
         _ = profileReader.ReadString();

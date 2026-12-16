@@ -125,6 +125,7 @@ VkResult __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sub
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_host_query_reset")) return g_flag_off ? 0 : dflt;
+    if (!strcmp(name, "nvk_seg_prewarm")) return 0; // 专测段 1 冷建池 + 段 2/3 回收复用的 host_query_reset 契约
     if (!strcmp(name, "nvk_diag")) return 1 << 2; // GPUTIME property bit.
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     return dflt;

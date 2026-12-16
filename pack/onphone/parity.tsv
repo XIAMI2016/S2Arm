@@ -1,0 +1,175 @@
+# 手机出包与电脑出包的对账判定表（tests/onphone_parity_test.py 照它核）：电脑引擎有、手机包没有的，每一类都要在这里有判定；没判定过的新文件 / 新阶段 → 单测红。
+# 列：类（步骤 = pack/stage_*.sh 与一键出包里的整步；文件 = 电脑引擎清单 launchers/macos/bundle_engine.py snapshot_files() 减手机清单 pack/onphone/subset_manifest.tsv）	范围（* 通配，含 /）	判定（手机用不上 / 有替代 / 漏）	理由
+# 出包会读的目录（pack、tools、translator、graphics/tools、graphics/widen、graphics/nvn/{tools,games}、graphics/cpatch、runtime/{fix,fps,rewriter}）里数据文件逐个写，不许整目录通配；新加的表手机要读就进清单，不读才在这里写理由
+# 「漏」= 已知没做、会影响手机出的包；补上以后改判定
+步骤	stage_rewrite	有替代	driver.py rewrite；社区补丁不进包（仓库没有缺省开的行，玩家在电脑上选的那几份手机没有这一步）
+步骤	stage_uilayout	有替代	driver.py uilayout（同一个生成器，进程内跑）
+步骤	stage_sysdata	有替代	出壳时做好模板随 App（sysdata_template.sh），driver.py seed 克隆
+步骤	stage_aoc	有替代	nx_unpack --aoc-index 解包时一并写好，driver.py seed 带进产物根
+步骤	stage_caps	有替代	driver.py caps
+步骤	stage_romfsidx	有替代	镜像 romfs.std 直接交给服务层，覆盖层与索引起局现建（RomFsIndex.OpenStd）
+步骤	stage_nacp	有替代	nx_unpack 解出 ctl/control.nacp，driver.py seed 带进产物根
+步骤	stage_direct_profile	有替代	driver.py direct_profile / selected_profile
+步骤	stage_extract	有替代	driver.py shader_extract（s2a_nx_extract_main）
+步骤	stage_direct	有替代	driver.py shader_build（shader_build.py 跑同一份 direct_lib.py）
+步骤	stage_direct_seed	有替代	出包时取本机记录与云端种子（S2A_PSO_SOURCES），基础管线在后台编（.bg/plan.tsv）
+步骤	stage_direct_cpso	漏	计算管线归档没出，也不在后台清单里：第一次用到时现编
+步骤	stage_keyfiles	手机用不上	电脑上判「这段要不要重跑」的键；手机每单从头出
+步骤	stage_keys	手机用不上	同上
+步骤	multi_program	漏	多程序合集（unpack.tsv 的 programs > 1）：只出序号 0 那支，菜单里选另一支进不去；出包日志打黄说明
+文件	compat/*	手机用不上	宿主与翻译器的编译源码，已编进 App
+文件	services/*	手机用不上	服务层编译源码与测试，已编进 App
+文件	ios/*	手机用不上	App 自己的源码与资源，已编进 App
+文件	shell/*	手机用不上	App 界面源码，已编进 App
+文件	macos/*	手机用不上	Mac 宿主源码
+文件	launchers/*	手机用不上	电脑启动器；逐款缺省值表 game_defaults 已编进 App（runtime/include/s2a_game_defaults.h）
+文件	platform/*	手机用不上	编译配置
+文件	docs/*	手机用不上	文档站
+文件	tests/*	手机用不上	测试
+文件	.gitignore	手机用不上	仓库杂项
+文件	LICENSE	手机用不上	仓库杂项
+文件	README.md	手机用不上	仓库杂项
+文件	Makefile	手机用不上	编译入口
+文件	runtime/src/*	手机用不上	运行时编译源码
+文件	runtime/include/*	手机用不上	运行时编译源码
+文件	runtime/ns2pro/*	手机用不上	手柄编译源码
+文件	runtime/third_party/*	手机用不上	编译源码
+文件	runtime/build.mk	手机用不上	编译入口
+文件	runtime/gate.sh	手机用不上	门禁
+文件	runtime/run_mac.sh	手机用不上	Mac 起局
+文件	graphics/build.mk	手机用不上	编译入口
+文件	graphics/gate.sh	手机用不上	门禁
+文件	graphics/dsx/*	有替代	libdsx 预编件随 App（prebuilt/dsx）
+文件	graphics/loop/*	手机用不上	编译源码
+文件	graphics/track/*	手机用不上	编译源码
+文件	graphics/vulkan/*	手机用不上	安卓与桌面后端
+文件	graphics/third_party/*	手机用不上	编译源码
+文件	graphics/metal/*	手机用不上	Metal 后端编译源码与开发工具
+文件	graphics/nvn/advblend/*	手机用不上	编译源码
+文件	graphics/nvn/gfx/*	手机用不上	图形层编译源码
+文件	graphics/nvn/host/*	手机用不上	图形层编译源码
+文件	graphics/nvn/replay/*	手机用不上	回放层编译源码
+文件	graphics/nvn/ios/*	手机用不上	编译工具
+文件	graphics/nvn/third_party/*	手机用不上	编译源码与许可
+文件	graphics/nvn/pgo/*	手机用不上	编译用的剖面
+文件	graphics/nvn/tests/*	手机用不上	测试
+文件	graphics/nvn/LICENSE	手机用不上	仓库杂项与编译入口
+文件	graphics/nvn/Makefile	手机用不上	仓库杂项与编译入口
+文件	graphics/nvn/SOURCE.sha256	手机用不上	仓库杂项与编译入口
+文件	graphics/nvn/README*	手机用不上	仓库杂项与编译入口
+文件	pack/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	pack/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	pack/*.md	手机用不上	文档
+文件	tools/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	tools/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	tools/*.md	手机用不上	文档
+文件	translator/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	translator/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	translator/*.md	手机用不上	文档
+文件	graphics/tools/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	graphics/tools/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	graphics/tools/*.md	手机用不上	文档
+文件	graphics/widen/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	graphics/widen/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	graphics/widen/*.md	手机用不上	文档
+文件	graphics/nvn/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	graphics/nvn/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	graphics/nvn/*.md	手机用不上	文档
+文件	graphics/cpatch/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	graphics/cpatch/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	graphics/cpatch/*.md	手机用不上	文档
+文件	runtime/rewriter/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
+文件	runtime/rewriter/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
+文件	runtime/rewriter/*.md	手机用不上	文档
+文件	pack/*.cs	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.csproj	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.config	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.props	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.rs	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.toml	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.lock	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.c	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.swift	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.plist	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.pbxproj	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.entitlements	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	pack/*.patch	有替代	nx_unpack / 抽取 / 签名 / 推送的编译源码与签名件，已编成原生库随 App
+文件	tools/*.swift	手机用不上	开发工具源码
+文件	tools/*.yml	手机用不上	开发工具源码
+文件	tools/*.m	手机用不上	开发工具源码
+文件	tools/*.mk	手机用不上	开发工具源码
+文件	tools/*.c	手机用不上	开发工具源码
+文件	translator/*.cs	有替代	翻译器源码，出库入口已编进原生库
+文件	translator/*.csproj	有替代	翻译器源码，出库入口已编进原生库
+文件	translator/*.cpp	有替代	翻译器源码，出库入口已编进原生库
+文件	translator/*.h	有替代	翻译器源码，出库入口已编进原生库
+文件	translator/*.frag	有替代	翻译器源码，出库入口已编进原生库
+文件	translator/*.vert	有替代	翻译器源码，出库入口已编进原生库
+文件	graphics/tools/*.cs	有替代	出库与抽取的 C# / C 源码，已编进原生库
+文件	graphics/tools/*.csproj	有替代	出库与抽取的 C# / C 源码，已编进原生库
+文件	graphics/tools/*.c	有替代	出库与抽取的 C# / C 源码，已编进原生库
+文件	graphics/tools/*.m	有替代	出库与抽取的 C# / C 源码，已编进原生库
+文件	graphics/tools/*.targets	有替代	出库与抽取的 C# / C 源码，已编进原生库
+文件	graphics/widen/*.cs	有替代	满屏编译源码；yaz0enc.c 编进改写器库（runtime/rewriter/capi.c）
+文件	graphics/widen/*.csproj	有替代	满屏编译源码；yaz0enc.c 编进改写器库（runtime/rewriter/capi.c）
+文件	graphics/widen/*.c	有替代	满屏编译源码；yaz0enc.c 编进改写器库（runtime/rewriter/capi.c）
+文件	graphics/widen/*.h	有替代	满屏编译源码；yaz0enc.c 编进改写器库（runtime/rewriter/capi.c）
+文件	graphics/nvn/*.c	手机用不上	图形层编译源码
+文件	graphics/nvn/*.h	手机用不上	图形层编译源码
+文件	graphics/nvn/*.m	手机用不上	图形层编译源码
+文件	graphics/nvn/*.inc	手机用不上	图形层编译源码
+文件	runtime/rewriter/*.c	有替代	改写器源码，已编成原生库
+文件	runtime/rewriter/*.h	有替代	改写器源码，已编成原生库
+文件	graphics/nvn/tools/SOURCE.profile.json	手机用不上	来源记录
+文件	graphics/nvn/tools/avail_baseline.txt	手机用不上	门禁基线
+文件	graphics/nvn/tools/mtl4_baseline.txt	手机用不上	门禁基线
+文件	graphics/tools/direct/profiles/*	手机用不上	安卓显卡能力档
+文件	graphics/tools/direct/vklib/.gitignore	手机用不上	仓库杂项
+文件	graphics/widen/tables/*/来源.txt	手机用不上	给人看的出处；表本身在清单里
+文件	pack/display_names.tsv	手机用不上	只有兼容报告工具读
+文件	pack/downstream/schemes.json	手机用不上	电脑启动器的分发方案
+文件	pack/fonts/requirements.txt	有替代	字体在出壳时做进系统数据模板
+文件	pack/gpu_models.tsv	手机用不上	电脑按机型挑管线目标；手机就是目标机
+文件	pack/pso_default_pairs.tsv	手机用不上	同上
+文件	pack/pso_targets.tsv	手机用不上	同上
+文件	pack/jobs/impactor_guide.json	手机用不上	电脑装机引导
+文件	pack/onphone/subset_manifest.tsv	手机用不上	清单本身
+文件	pack/onphone/subset_measured.tsv	手机用不上	清单的输入
+文件	pack/onphone/parity.tsv	手机用不上	本表
+文件	pack/patch_quality.tsv	手机用不上	电脑补丁页的质量标注
+文件	pack/stage_inputs/*.tsv	手机用不上	电脑阶段键的输入表；手机每单从头出
+文件	pack/sysdata_need.tsv	有替代	按款挑真系统数据；手机带整份模板
+文件	pack/targets/*/target.json	手机用不上	电脑编排的目标描述
+文件	runtime/rewriter/LICENSES/*	手机用不上	许可原文
+文件	runtime/fix/README.md	手机用不上	文档
+文件	tools/.gitignore	手机用不上	仓库杂项
+文件	tools/bin/*	手机用不上	电脑命令替身
+文件	tools/ccshim/*	手机用不上	电脑命令替身
+文件	tools/darling-metal/*	手机用不上	Linux 出包的命令替身
+文件	tools/diag_contract/*	手机用不上	诊断用例与约定
+文件	tools/fps_truth/*	手机用不上	真值表的取证日志
+文件	tools/perfetto/*	手机用不上	安卓跟踪配置
+文件	tools/machine.local.example	手机用不上	开发机配置样例
+文件	tools/*requirements.*	手机用不上	电脑 Python 依赖清单
+文件	tools/*baseline.json	手机用不上	门禁基线
+文件	tools/toolchain.env	手机用不上	电脑工具链版本
+文件	tools/diag_default.env	手机用不上	开发机跑局环境
+文件	translator/dmsh_xlate_bin/*	有替代	翻译器预编件；手机的在原生库里
+文件	translator/spvc_cli/msl_upstream_helpers.txt	有替代	编 spvc 用，预编件随 App（prebuilt/spvc）
+文件	translator/xlate_affected.tsv	手机用不上	电脑更新时判哪些款要重出
+文件	tools/ab_noise.tsv	手机用不上	对照局判读
+文件	tools/contrib_layer2.tsv	手机用不上	贡献检查
+文件	tools/contrib_tools.tsv	手机用不上	贡献检查
+文件	tools/ext_pso_sources.tsv	手机用不上	开发用管线清单来源
+文件	tools/fps_truth.tsv	手机用不上	跑局判读的帧率真值
+文件	tools/layer_exempt.tsv	手机用不上	分层门禁
+文件	tools/layer_map.tsv	手机用不上	分层门禁
+文件	tools/mem_peak.tsv	手机用不上	电脑按款内存准入
+文件	tools/negctl_unmarked.tsv	手机用不上	门禁
+文件	tools/port_old_paths.tsv	手机用不上	移植工具
+文件	tools/post_fast.tsv	手机用不上	门禁
+文件	tools/post_merge.tsv	手机用不上	门禁
+文件	tools/shared_paths.tsv	手机用不上	门禁
+文件	tools/stall_rules.tsv	手机用不上	跑局判读
+文件	tools/public_repo_scan_rules.json	手机用不上	公开仓扫描
+文件	tools/style-tools.json	手机用不上	门禁

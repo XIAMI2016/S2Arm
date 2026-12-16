@@ -1,0 +1,11 @@
+// 01001B300B9BE000 主程序构建号 2607A74F5DF7754CC0357B5DF7E49693（2.7.7.92380）：单人小地图从右下角（被右手触屏键盖住）挪到右上角空处。
+// 来源 PR #2625（moongrant）原写在 android/native/module.c 起局改内存，按社区补丁格式改写、不进代码；位移 0x100 后行首即模块内偏移。
+// 0x3ECE44：原 ldp w8, w9, [x0, #0x88]（29512408，取锚点 x / y）→ bl 0xC72BA0
+// 0xC72BA0（代码段尾全零空隙）：ldr s0, [x0, #0x88]; ldr s2, dx; ldr s1, y; fadd s0, s0, s2; fmov w8, s0; fmov w9, s1; ret; .float dx = 0.0, y = 12.0（720p 虚拟坐标）
+@nsobid-2607A74F5DF7754CC0357B5DF7E49693
+@flag offset_shift 0x100
+
+// Minimap top-right (clear of touch buttons)
+@enabled
+003ECE44 57172294
+00C72BA0 008840BDC200001CC100001C0028221E0800261E2900261EC0035FD60000000000004041

@@ -4,7 +4,7 @@
 //   SIGSEGV。渲染器自己的整张哈希一向跳过（nvn_mtl.m pk->sparse），量测这处漏了。
 // 造法：虚拟池一页都不映射（地址段全空），在上面建一张 256×128 RGBA8 随包贴图，tex_mtl 先传一次（按页表读，未映射读成 0），再调 wd_flat_want。
 // 期望（手写）：① 不崩（旧实现在 full_hash 里读未映射地址，进程收信号退出 = 红）；② 这张不进磁盘缓存（内容哈希 0，g_wd_flat_hits 不变）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +17,47 @@ static unsigned checks, fails;
 static void *load(const char *name) { void *entry = h_nvnBootstrapLoader(name); REQUIRE(entry != NULL); return entry; }
 #define API(name) ((NVNT_##name)load(#name))
 enum { W = 256, H = 128, VSIZE = 4 << 20 };
+
+// A writable image binding invalidates a pending classification. Use an
+// untouched texture in the same GPU batch as a completion and flatness check.
+static void written_before_completion(void) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+    uint32_t px[32 * 32] = {0};
+    uint64_t ids[] = {UINT64_C(0x10001), UINT64_C(0x20001)}, stale = 0xabc123;
+    pthread_mutex_lock(&g_wd_mu);
+    for (int i = 0; i < 2; i++) {
+        id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; REQUIRE(t && g_wd_flat_n < 16);
+        [t replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:px bytesPerRow:128];
+        pthread_mutex_lock(&g_wd_flat_mu);
+        wd_flat_set(ids[i], WD_FLAT_PEND);
+        pthread_mutex_unlock(&g_wd_flat_mu);
+        g_wd_flat_q[g_wd_flat_n++] = (wd_flat_job){ids[i], i ? 0 : stale, (__bridge id<MTLTexture>)CFBridgingRetain(t)};
+        REQUIRE(wd_flat_flags(ids[i]) == 0);
+    }
+    wd_flat_written(ids[0]);
+    REQUIRE(wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    wd_flat_flush();
+    pthread_mutex_unlock(&g_wd_mu);
+    for (int i = 0; i < 5000 && !wd_flat_flags(ids[1]); i++) usleep(1000);
+    REQUIRE(wd_flat_flags(ids[1]) & S2A_WIDEN_TEX_FLAT_CONTENT);
+    REQUIRE(wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    pthread_mutex_lock(&g_wd_flat_mu);
+    REQUIRE(!nvn_hm_get(&g_wd_flat_hash, &stale));
+    pthread_mutex_unlock(&g_wd_flat_mu);
+    // Both slots collide with this full-width serial, which must not be truncated to the cached key.
+    uint64_t large = (UINT64_C(1) << 60) | ids[0];
+    REQUIRE(wd_flat_flags(large) == 0 && wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    pthread_mutex_lock(&g_wd_flat_mu);
+    wd_flat_set(large, WD_FLAT_DONE | S2A_WIDEN_TEX_FLAT_KNOWN | S2A_WIDEN_TEX_EDGE_SMOOTH);
+    pthread_mutex_unlock(&g_wd_flat_mu);
+    REQUIRE(wd_flat_flags(large) & S2A_WIDEN_TEX_EDGE_SMOOTH);
+    REQUIRE(wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    REQUIRE(wd_flat_flags(ids[1]) & S2A_WIDEN_TEX_FLAT_CONTENT);
+    wd_flat_written(ids[1]);
+    REQUIRE(wd_flat_flags(ids[1]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("S2A_WIDEN_FLAT_CACHE", "/dev/null", 1);   // 不读本机磁盘缓存
@@ -42,6 +83,7 @@ int main(void) {
         else printf("✓ ② 不按内容哈希查磁盘缓存\n");
         uint64_t ser = tt->serial; pthread_mutex_lock(&g_wd_flat_mu); uintptr_t st = (uintptr_t)nvn_hm_get(&g_wd_flat, &ser); pthread_mutex_unlock(&g_wd_flat_mu);
         checks++; if (!st) { fails++; printf("✗ ③ 量测表里没有这张（应记成待量或有细节）\n"); } else printf("✓ ③ 照常进量测表（状态 %#lx）\n", (unsigned long)st);
+        written_before_completion();
     }
     if (fails) { printf("t_nvn_wdflat_sparse：%u 项里 %u 项不过\n", checks, fails); return 1; }
     printf("✓ t_nvn_wdflat_sparse：3 项断言 + %u 项前提（虚拟池贴图量测不读未映射内存）\n", checks - 3); return 0;

@@ -15,9 +15,13 @@ k = (屏幕宽 ÷ 1080) ÷ (画布宽 ÷ 画布高)；新宽 = 画布宽 × k；
 
 用法：ui_lyt.py <romfs 目录> <输出覆盖层目录> <屏幕宽 W（1080 高对应）> [子目录，逗号分隔，缺省 Layout,UI,Pack 里存在的]
 递归处理 romfs/<子目录> 下的包，按魔数认 zstd / Yaz0（.szs / .sblarc）/ 裸 SARC，含套娃包；只写有改动的包（Yaz0 写回只用字面量，合法、略大）；最后打印改了哪些控件与分类计数。"""
-import concurrent.futures as cf, os, shutil, struct, subprocess, sys, tempfile
+import concurrent.futures as cf, contextlib, os, shutil, struct, subprocess, sys, tempfile
 # 仓库里唯一的 RomFS 遍历（graphics/nvn/tools/romfs_list.py：walk 同 os.walk，listdir 同 os.listdir）
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'nvn', 'tools')); import romfs_list
+
+# 手机出包（pack/onphone/driver.py uilayout）起不了子进程：S2A_UILYT_LIB = 导出 s2a_yaz0_encode / yaz0_decompress 的库，
+#   给了就全程在本进程做——zstd 走 Python 自带的 compression.zstd，Yaz0 走这个库，逐包顺序跑。改了哪些控件与电脑相同；重压的 zstd 帧字节可以不同、解出来相同
+INPROC = os.environ.get('S2A_UILYT_LIB') or ''
 
 PANES = {b'pan1', b'pic1', b'txt1', b'wnd1', b'bnd1', b'prt1', b'ali1', b'scr1'}
 TILING = (1, 2)   # 贴图槽寻址低 2 位：0 clamp、1 repeat、2 mirror
@@ -161,6 +165,12 @@ _ENC = None
 def yaz0_pack(raw, hdr):
     """真压缩（同目录 yaz0enc.c，按源码哈希编一次缓存在 <S2A_RUN_ROOT>/s2arm/cache/widen/；启动器预编的在就用它）；编不了就退回只写字面量。"""
     global _ENC
+    if INPROC:
+        import ctypes
+        f = ctypes.CDLL(INPROC).s2a_yaz0_encode; f.restype = ctypes.c_size_t; f.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_void_p]
+        out = ctypes.create_string_buffer(len(raw) + len(raw) // 8 + 32); n = f(bytes(raw), len(raw), bytes(hdr[:16]), out)
+        if not n: raise MemoryError('Yaz0 重压内存不够')
+        return out.raw[:n]
     if _ENC is None:
         import tempfile
         c = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'yaz0enc.c')
@@ -214,6 +224,9 @@ def zs_dict_id(head):
 
 def _unzstd(p, dz):
     """zstd -dcq 解出 p：盘上有这个文件就按路径交（同原先），RomFS 不落散文件、只在镜像里时从镜像读出经标准输入交"""
+    if INPROC:
+        from compression import zstd
+        return zstd.decompress(romfs_list.read_file(p), zstd_dict=zstd.ZstdDict(open(dz[1], 'rb').read()) if dz else None)
     if os.path.isfile(p): return subprocess.run(['zstd', '-dcq', *dz, p], capture_output=True, check=True).stdout
     return subprocess.run(['zstd', '-dcq', *dz], input=romfs_list.read_file(p), capture_output=True, check=True).stdout
 
@@ -230,7 +243,12 @@ def load(p):
 
 def save(q, raw, kind, hdr):
     os.makedirs(os.path.dirname(q), exist_ok=True)
-    if kind == 'zstd': subprocess.run(['zstd', '-q', '-3', '-f', '--no-check', *(['-D', _DICTS[hdr]] if hdr else []), '--stream-size=%d' % len(raw), '-o', q], input=bytes(raw), check=True)   # 帧头写解压后长度、不带校验（同原包）；原包带字典的用同一字典重压（帧头照写字典号）
+    if kind == 'zstd' and INPROC:
+        from compression import zstd
+        z = zstd.compress(bytes(raw), options={zstd.CompressionParameter.compression_level: 3, zstd.CompressionParameter.checksum_flag: 0, zstd.CompressionParameter.content_size_flag: 1},
+                          zstd_dict=zstd.ZstdDict(open(_DICTS[hdr], 'rb').read()) if hdr else None)
+        open(q, 'wb').write(z)
+    elif kind == 'zstd': subprocess.run(['zstd', '-q', '-3', '-f', '--no-check', *(['-D', _DICTS[hdr]] if hdr else []), '--stream-size=%d' % len(raw), '-o', q], input=bytes(raw), check=True)   # 帧头写解压后长度、不带校验（同原包）；原包带字典的用同一字典重压（帧头照写字典号）
     elif kind == 'yaz0': open(q, 'wb').write(yaz0_pack(bytes(raw), hdr))
     else: open(q, 'wb').write(raw)
 
@@ -266,8 +284,9 @@ def main():
     #   11-03 Switch 2 出包线：火纹 4,593 个包单线程 Spare-host 174 秒。J = 本阶段分到的路数（缺省本机核数）；字典表经 initializer 交给子进程（spawn 不继承全局）
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools')); from pool_workers import process_pool_size, env_jobs
     jobs = process_pool_size(env_jobs('J'))   # Windows 进程池至多 61 路（#1332）
-    with cf.ProcessPoolExecutor(jobs, initializer=_set_dicts, initargs=(dict(_DICTS),)) as ex:
-        for got, nf, c, lines, err in ex.map(_one, [(p, rel, dst, W) for p, rel in todo], chunksize=16):
+    with (contextlib.nullcontext() if INPROC else cf.ProcessPoolExecutor(jobs, initializer=_set_dicts, initargs=(dict(_DICTS),))) as ex:
+        args = [(p, rel, dst, W) for p, rel in todo]
+        for got, nf, c, lines, err in (map(_one, args) if INPROC else ex.map(_one, args, chunksize=16)):
             files += got; flyt[0] += nf; changed += c; errs += err; log += lines
     print('\n'.join(log))
     cnt = lambda head, has='': sum(l.startswith(head) and has in l for l in log)

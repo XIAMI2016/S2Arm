@@ -13,14 +13,14 @@ C=${S2A_XCKEY_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/xckey}; mkdir
 # 渲染器源码在这几个目录之外引的头：出图 gal_present.m 引 HDR 策略头（直连层与 gal 同一份），取 HEAD 源码要一起带上、也进键的输入
 HDRP=graphics/nvn/gfx/nvn/nvn_hdr_policy.h
 if [ -n "${S2A_XCKEY_TREE:-}" ]; then S=$(cd "$S2A_XCKEY_TREE" && pwd); M=
-else M=$({ git -C "$R" rev-parse HEAD:graphics/metal HEAD:graphics/dsx HEAD:graphics/third_party "HEAD:$LUT/SmaaAreaTexture.bin" "HEAD:$LUT/SmaaSearchTexture.bin" HEAD:$HDRP; clang --version | head -1; xcrun --sdk macosx --show-sdk-version 2> /dev/null; cat "$H/xc_key.sh" "$H/xc_unroot.py"; } | shasum -a 256 | cut -c1-32)
+else M=$({ git -C "$R" rev-parse HEAD:graphics/metal HEAD:graphics/dsx HEAD:graphics/third_party HEAD:tools/pathfix.mk "HEAD:$LUT/SmaaAreaTexture.bin" "HEAD:$LUT/SmaaSearchTexture.bin" HEAD:$HDRP; clang --version | head -1; xcrun --sdk macosx --show-sdk-version 2> /dev/null; cat "$H/xc_key.sh" "$H/xc_unroot.py"; } | shasum -a 256 | cut -c1-32)
   [ -s "$C/$M" ] && { cat "$C/$M"; exit 0; }; S=
   # 同一组只编一份：各款刷新会同时算键（合入后九款并行出包），后到的等先到的出结果（持有者死了接管）
   source "$H/../../../tools/plock.sh"   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
   until plock_take "$C/$M.flock" 0; do [ $? = 2 ] && { echo "【红】xc_key：取不到锁（$C/$M.flock）" >&2; exit 1; }; [ -s "$C/$M" ] && { cat "$C/$M"; exit 0; }; sleep 1; done
   [ -s "$C/$M" ] && { cat "$C/$M"; exit 0; }; fi   # 排到锁时别人刚算完
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-if [ -z "$S" ]; then mkdir -p "$T/src" && git -C "$R" archive HEAD graphics/metal graphics/dsx graphics/third_party tools/toolchain.env "$LUT/SmaaAreaTexture.bin" "$LUT/SmaaSearchTexture.bin" "$HDRP" | tar -x -C "$T/src" || { echo "【红】xc_key：取 HEAD 源码失败" >&2; exit 1; }; S=$T/src; fi
+if [ -z "$S" ]; then mkdir -p "$T/src" && git -C "$R" archive HEAD graphics/metal graphics/dsx graphics/third_party tools/toolchain.env tools/pathfix.mk "$LUT/SmaaAreaTexture.bin" "$LUT/SmaaSearchTexture.bin" "$HDRP" | tar -x -C "$T/src" || { echo "【红】xc_key：取 HEAD 源码失败" >&2; exit 1; }; S=$T/src; fi
 MD=$S/graphics/metal; DD=$S/graphics/dsx; SP=$S/graphics/third_party/spirv_cross; O=$T/o; mkdir -p "$O/gal" "$O/spvc" "$O/gen"
 mkv() { make -s --no-print-directory -C "${2:-$MD}" -f Makefile -f <(printf 'xk_print:\n\t@echo $(%s)\n' "$1") OUT="$O" xk_print; }
 OF=$(mkv OBJCFLAGS) && SD=$(mkv SPVC_DEF "$DD") && DF=$(mkv DSX_CFLAGS "$DD") && MV=$(mkv MACOSX_DEPLOYMENT_TARGET) && MS=$(mkv MACSYS) && [ -n "$MV" ] || { echo "【红】xc_key：读不出 Makefile 的编译参数" >&2; exit 1; }

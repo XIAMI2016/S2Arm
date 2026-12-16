@@ -110,6 +110,9 @@ int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { return 0; }
 void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_dq")) return dq;
+    // 本夹具按同步提交设计（锁步注入栅栏 / 提交失败、断言 commit 同步回 E_DEVICE）；异步提交的设备丢失诊断与失败终态
+    // 由 standalone/dq-async-submit.sh 的 fault-lost 档覆盖。
+    if (!strcmp(name, "nvk_dq_async_submit")) return 0;
     if (!strcmp(name, "nvk_compute_warm")) return mode == CONCURRENT_SUBMIT;
     return fallback;
 }

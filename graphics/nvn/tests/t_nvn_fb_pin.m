@@ -53,7 +53,7 @@ int main(void) {
             nvn_be_reg_samp(SID, &sp);
             memset(&R.rt, 0, sizeof R.rt); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &chain; R.rt.has_cview[0] = 1;
             R.rt.cview[0] = (view_t){.set_levels = 1, .base_level = (uint8_t)c[i].level, .nlevels = 1};
-            fb_prepare(pr);
+            fb_prepare(pr, draw_prep(pr));
             id<MTLTexture> use = g_fb_n ? g_fb_use[0] : nil;
             CHECK(g_fb_n == c[i].want_n && (!c[i].want_n || (use.parentTexture == original && (int)use.parentRelativeLevel == c[i].want_level && (int)use.mipmapLevelCount == c[i].want_levels)),
                   "%s（换了 %d 个视图，第 %lu 级起 %lu 级）", c[i].label, g_fb_n, (unsigned long)use.parentRelativeLevel, (unsigned long)use.mipmapLevelCount);
@@ -64,7 +64,7 @@ int main(void) {
             samp_par sp = {.minf = 5, .magf = 1, .ws = 2, .wt = 2, .wr = 2, .lod_min = 1, .lod_max = 1, .aniso = 1}; nvn_be_reg_samp(SID, &sp);
             memset(&R.rt, 0, sizeof R.rt); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &chain; R.rt.has_cview[0] = 1;
             R.rt.cview[0] = (view_t){.set_levels = 1, .base_level = 0, .nlevels = 1};
-            fb_prepare(pr);
+            fb_prepare(pr, draw_prep(pr));
             id<MTLTexture> use = g_fb_n ? g_fb_use[0] : nil;
             CHECK(g_fb_n == 1 && use.parentTexture == original && (int)use.parentRelativeLevel == 1 && (int)use.mipmapLevelCount == 1,
                   "⑦ 贴图在 128 号槽、画第 0 级、钉第 1 级：只含第 1 级（换了 %d 个视图）", g_fb_n);

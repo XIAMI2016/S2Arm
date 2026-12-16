@@ -52,7 +52,7 @@ public sealed partial class EnvironmentWindow
         box.Children.Add(PhoneUpdateJobCard());
         if (updateState is "failed" && updateCode is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen")
         {
-            var impactor = Action("action.open_impactor", OpenBundledImpactor, File.Exists(BundledImpactor));
+            var impactor = Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable);
             AutomationId(impactor, "phoneupdate.open_impactor");
             box.Children.Add(impactor);
         }
@@ -135,10 +135,10 @@ public sealed partial class EnvironmentWindow
         // 「打开 Impactor」是动作不是选项：做成 Apple ID 那段下面的文字链接（11-14 体验梳理，开发甲定）；用开发者证书签时不需要它，不显示
         if (!(devCert is { } dc && Flag(dc, "active")))
         {
-            var impactor = new Button { Content = new TextBlock { Text = T("action.open_impactor"), TextDecorations = TextDecorations.Underline, Foreground = Accent, FontSize = 13 },
+            var impactor = new Button { Content = new TextBlock { Text = T(AppleLoginActionKey), TextDecorations = TextDecorations.Underline, Foreground = Accent, FontSize = 13 },
                 Background = Brushes.Transparent, Padding = new Thickness(0, 2), HorizontalAlignment = HorizontalAlignment.Right,
-                IsEnabled = File.Exists(BundledImpactor) };
-            impactor.Click += (_, _) => OpenBundledImpactor();
+                IsEnabled = AppleLoginAvailable };
+            impactor.Click += (_, _) => OpenAppleLoginOrImpactor();
             AutomationId(impactor, "env.installMode.open_impactor");
             identity.Children.Add(impactor);
         }

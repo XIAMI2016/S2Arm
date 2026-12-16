@@ -30,6 +30,13 @@ python3 -I -S -B pack/jobs/target_main.py --request <0600-请求文件>
 （`library.check_pack_space`）不足也不拦，只记一条 `disk_full` 警告诊断，任务记录
 `space.override=true`；真写满由出包中途的磁盘写满识别报错。其他操作或非布尔值拒绝。
 
+## 缺 Metal 工具（12-15）
+
+出 iPhone / iPad 包要的 Metal 工具（Windows：Metal Developer Tools；Linux：Darling + Apple Metal Toolchain）
+没就绪时，出包开工前（解包之前）就停，错误码 `metal_unavailable`，原因写缺什么、去哪装
+（`pack/orch/oneclick_win.py metal_gate`，作业层经 `--metal-check` 先问）。没有「不带着色器库也出」：
+启动器在点出包时就提示安装，装好回来接着出。
+
 ## 同一次出包后面还有平台（11-11）
 
 `operation` 为 `ipa` 时可选 `followUp: true`：同一款这次还要接着出别的平台。出包收尾照常交付、

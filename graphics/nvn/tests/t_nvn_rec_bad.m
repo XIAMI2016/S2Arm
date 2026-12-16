@@ -9,7 +9,7 @@
 //   ⑤ nvn_be_exec 顶层第一条就是 {op 2, size 0} → 返回；
 //   ⑦ 延后推常量 OP_PUSH_CONST_PTR（11-04，接在 OP_DLSS 之后）：游标照常交出不置坏；回放（state_op）按记录里的指针在回放时读数据——录完再改源数据，
 //      回放读到的是改后的值（真机：队列处理时才读，nvn2_cmd.h p_push_const_ptr），落在 计算 / 槽 1 / 偏移 0x40 起 8 字节。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

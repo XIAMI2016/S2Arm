@@ -17,12 +17,13 @@ namespace S2A.Services
         public static void UseLanguage(string value) => English = value.Contains("en");
         public static string T(string chinese, string english) => English ? english : chinese;
         public static string Error(string code, string message) => code;
-        public static string Execute(string value)
+        public static string Execute(string value, bool hostRunning = false)
         {
             Calls++;
             if (!System.Threading.Monitor.IsEntered(HostGate))
                 throw new Exception("gate not held");
-            return value;
+            // 8296f303b 起「游戏在跑」由导出传进 Execute 判（只放只读操作），替身按收到的标志回 save_running，核导出把标志传对了
+            return hostRunning ? "save_running" : value;
         }
     }
 }
@@ -67,7 +68,7 @@ internal static unsafe class Program
         if (!Run(new byte[] { 255, 0 }).Contains("save_internal"))
             throw new Exception("invalid UTF-8 not rejected");
         checks++;
-        Equal(SaveTransfer.Calls.ToString(), "1");
+        Equal(SaveTransfer.Calls.ToString(), "3");   // 正常 1 次 + 游戏在跑 2 次（8296f303b 起在跑也进 Execute、由它只放只读操作）；空 / 过长 / 非法 UTF-8 不进
         Console.WriteLine($"PASS {checks} shared export ABI boundary checks; synthetic Host/SaveTransfer only, no actual Host.Boot or files");
     }
 }

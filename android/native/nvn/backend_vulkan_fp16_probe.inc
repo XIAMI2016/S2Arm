@@ -48,12 +48,12 @@ static int half_store_overflow_probe(void) {
     vkGetImageMemoryRequirements(g.d, image, &mr);
     VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
         .memoryTypeIndex = s2a_vk_memory_type(d, mr.memoryTypeBits, 0, NULL)};
-    if (ma.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.d, &ma, NULL, &image_mem) != VK_SUCCESS ||
+    if (ma.memoryTypeIndex == UINT32_MAX || ma_alloc(g.d, &ma, &image_mem, NVK_MA_OTHER) != VK_SUCCESS ||
         vkBindImageMemory(g.d, image, image_mem, 0) != VK_SUCCESS) goto out;
     vkGetBufferMemoryRequirements(g.d, buf, &mr);
     ma.allocationSize = mr.size;
     ma.memoryTypeIndex = s2a_vk_memory_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
-    if (ma.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.d, &ma, NULL, &buf_mem) != VK_SUCCESS ||
+    if (ma.memoryTypeIndex == UINT32_MAX || ma_alloc(g.d, &ma, &buf_mem, NVK_MA_OTHER) != VK_SUCCESS ||
         vkBindBufferMemory(g.d, buf, buf_mem, 0) != VK_SUCCESS || vkMapMemory(g.d, buf_mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) goto out;
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_3D, .format = format, .subresourceRange = range};
@@ -69,7 +69,7 @@ static int half_store_overflow_probe(void) {
     const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
     VkDescriptorPoolCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &cp, NULL, &pipe) != VK_SUCCESS || vkCreateDescriptorPool(g.d, &di, NULL, &dpool) != VK_SUCCESS) goto out;
+    if (plc_create_aux_compute(&cp, &pipe) != VK_SUCCESS || vkCreateDescriptorPool(g.d, &di, NULL, &dpool) != VK_SUCCESS) goto out;
     VkDescriptorSetAllocateInfo da = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl};
     if (vkAllocateDescriptorSets(g.d, &da, &set) != VK_SUCCESS) goto out;
     const VkDescriptorImageInfo ci = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};

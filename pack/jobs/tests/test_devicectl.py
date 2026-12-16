@@ -27,6 +27,23 @@ class DevicectlTests(JobCase):
         self.assertEqual((rc, data, err), (127, {}, diag.NO_COREDEVICE))
         self.assertFalse((self.root / "xcrun-called").exists())
 
+    def test_devicectl_logs_start_and_end_with_elapsed(self):
+        # 12-09 调用级打点：每次调用开始 / 结束各一行进 stderr（带时刻、子命令前三个参数、用时、退出码），不进结果、不改返回值。
+        #   假 devicectl 睡 1.2 秒退 5：结束行用时 ≥ 1.2、退出 5；返回值照旧 (5, {...}, …)
+        import contextlib, io, re, diag
+        fw = self.root / "CoreDevice"; (fw / "Resources/bin").mkdir(parents=True)
+        tool = fw / "Resources/bin/devicectl"
+        tool.write_text('#!/bin/sh\nfor a; do o=$a; done\necho \'{"ok":1}\' > "$o"\nsleep 1.2\nexit 5\n'); tool.chmod(0o755)
+        buf = io.StringIO()
+        with patch.object(diag, "COREDEVICE", fw), contextlib.redirect_stderr(buf):
+            rc, data, _ = diag.devicectl(self.c, "device", "install", "app", "--device", "X", "/a.app", timeout=30)
+        self.assertEqual((rc, data), (5, {"ok": 1}))
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertRegex(lines[0], r"^\[devicectl\] \d\d:\d\d:\d\d 开始 device install app（超时 30 秒）$")
+        m = re.fullmatch(r"\[devicectl\] \d\d:\d\d:\d\d 结束 device install app：([0-9.]+) 秒，退出 5", lines[1])
+        self.assertIsNotNone(m, lines[1]); self.assertGreaterEqual(float(m.group(1)), 1.2)
+
     def test_devicectl_does_not_trigger_component_install_on_version_mismatch(self):
         # 模拟用户机「所选 Xcode 期望的 CoreDevice 版本 ≠ 已装的」（10-26 Spare-host：Xcode 27.1 要 651.13.5、装的是 642.16）：
         #   Xcode 的 usr/bin/devicectl 包装脚本这时先跑 xcodebuild -runFirstLaunch（装组件、弹管理员密码框，启动器里卡满 60 秒）。
@@ -40,16 +57,16 @@ class DevicectlTests(JobCase):
         xcode = self.root / "Xcode-27.1.app/Contents/Developer"; (xcode / "usr/bin").mkdir(parents=True)
         (xcode / "usr/bin/xcodebuild").write_text(f'#!/bin/sh\necho "$@" >> "{self.root}/xcodebuild-called"\n'); (xcode / "usr/bin/xcodebuild").chmod(0o755)
         (xcode / "usr/bin/devicectl").write_text(   # 同 Xcode 27.1 的包装脚本：版本不符 → xcodebuild -runFirstLaunch → exec 框架里的 devicectl
-            '#!/bin/zsh\nEXPECTED_VERSION="651.13.5"\n'
-            f'CURRENT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "{fw}/Resources/Info.plist" 2>&1)"\n'
-            'if [[ "${EXPECTED_VERSION}" != "${CURRENT_VERSION}" ]]; then "${DEVELOPER_DIR}/usr/bin/xcodebuild" -runFirstLaunch; fi\n'
+            # 判法照原脚本，写成 /bin/sh + sed 读版本号：原样的 zsh + /usr/libexec/PlistBuddy 只有 macOS 有（Linux 门禁连夹具自证都起不来）
+            '#!/bin/sh\nEXPECTED_VERSION="651.13.5"\n'
+            f'CURRENT_VERSION="$(sed -n "s:.*<key>CFBundleVersion</key><string>\\(.*\\)</string>.*:\\1:p" "{fw}/Resources/Info.plist")"\n'
+            'if [ "${EXPECTED_VERSION}" != "${CURRENT_VERSION}" ]; then "${DEVELOPER_DIR}/usr/bin/xcodebuild" -runFirstLaunch; fi\n'
             f'exec "{fw}/Resources/bin/devicectl" "$@"\n')
         (xcode / "usr/bin/devicectl").chmod(0o755)
         bindir = self.root / "fakebin"; bindir.mkdir()
         (bindir / "xcrun").write_text('#!/bin/sh\nt=$1; shift; exec "$DEVELOPER_DIR/usr/bin/$t" "$@"\n'); (bindir / "xcrun").chmod(0o755)
-        # ZDOTDIR 指夹具目录：包装脚本是 zsh，会先读 $ZDOTDIR/.zshenv（缺省 ~/.zshenv）——跑测人的 ~/.zshenv 里 export DEVELOPER_DIR 会把假 Xcode
-        #   换成真 Xcode（11-28 实测：夹具自证红，还真调了一次 xcodebuild -runFirstLaunch）；门禁沙箱 HOME 是空目录才一直绿
-        env = dict(self.c.env(), PATH=f"{bindir}:/usr/bin:/bin", DEVELOPER_DIR=str(xcode), ZDOTDIR=str(self.root))
+        # 包装脚本用 /bin/sh，不读跑测人的 ~/.zshenv（11-28 zsh 版夹具被其中 export 的 DEVELOPER_DIR 换成真 Xcode，自证红、还真调了一次 xcodebuild -runFirstLaunch）
+        env = dict(self.c.env(), PATH=f"{bindir}:/usr/bin:/bin", DEVELOPER_DIR=str(xcode))
         # 夹具自证：经 xcrun 走 Xcode 包装脚本（旧代码的路）确实会调 -runFirstLaunch
         subprocess.run(["xcrun", "devicectl", "list", "devices", "--json-output", str(self.root / "probe.json")], env=env, capture_output=True, timeout=20)
         self.assertEqual((self.root / "xcodebuild-called").read_text().split(), ["-runFirstLaunch"])

@@ -53,6 +53,7 @@ STUBS_C = r'''
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { (void)fn; }
 void dm_guest_write_prep_register(void (*fn)(void *, unsigned long)) { (void)fn; }
 void dm_log(const char *fmt, ...) { (void)fmt; }
+void *module_of(const void *p) { (void)p; return 0; }   /* 回写读时等问「pc 是不是游戏代码」 */
 '''
 
 fails = []

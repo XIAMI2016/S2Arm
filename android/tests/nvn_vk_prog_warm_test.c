@@ -163,6 +163,68 @@ static int same_file(const char *file, const uint8_t *expected, size_t size) {
     return same;
 }
 
+static void check_note_proof(const char *file) {
+    unlink(file);
+    dir_reset();
+    g_warm_max = 2;
+    struct nvk_prog_rec a = mkrec(87, 3), b = mkrec(88, 3), c = mkrec(89, 3), got;
+    struct nvk_prog_note_proof proof = {0}, old;
+    struct nvk_prog_warm_stats stats;
+    b.uses = UINT32_MAX - 1;
+    a.uses = UINT32_MAX;
+    a.lp_ok = b.lp_ok = 2;
+    b.alias = 1;
+    nvk_prog_warm_note(&b);
+    CHECK(!nvk_prog_warm_prove(&proof, &b, a.identity), "missing representative forbids proof");
+    nvk_prog_warm_note(&a);
+    nvk_prog_warm_save();
+    dir_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2, "proof fixture reloads both known identities");
+    CHECK(nvk_prog_warm_prove(&proof, &b, a.identity), "stable warm payload proves before its first note");
+    CHECK(nvk_prog_warm_touch_proven(&proof, &b, a.identity), "proven use touches representative and variant");
+    CHECK(nvk_prog_warm_touch_proven(&proof, &b, a.identity), "repeated proven use has the same effect");
+    stats_now(&stats);
+    CHECK(stats.recorded == 4 && nvk_prog_warm_save_periodic() == 0, "touches account for heat only");
+    nvk_prog_warm_save();
+    uint8_t *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(read_file(file, &saved, &saved_len) == 0 && saved_len >= 92 + sizeof b.identity &&
+          !memcmp(saved + 92, b.identity, sizeof b.identity),
+          "variant touch follows representative in persisted recency order");
+    free(saved);
+    CHECK(load_now() == 2, "saved proven uses reload");
+    CHECK(!nvk_prog_warm_touch_proven(&proof, &b, a.identity), "manifest merge invalidates an old proof");
+    CHECK(nvk_prog_warm_take(&got) && rec_is(&got, 87) && got.uses == UINT32_MAX, "representative use saturates");
+    CHECK(nvk_prog_warm_take_alias(&got) && rec_is(&got, 88) && got.uses == UINT32_MAX, "variant use saturates");
+    CHECK(nvk_prog_warm_prove(&proof, &b, a.identity), "can prove freshly loaded variant");
+    old = proof;
+    struct nvk_prog_rec changed = b;
+    changed.lp_ok = 0;
+    nvk_prog_warm_note(&changed);
+    CHECK(!nvk_prog_warm_touch_proven(&old, &b, a.identity), "LP metadata change invalidates proof");
+    changed.lp_ok = b.lp_ok;
+    nvk_prog_warm_note(&changed);
+    CHECK(!nvk_prog_warm_touch_proven(&old, &b, a.identity), "metadata ABA invalidates proof");
+    CHECK(nvk_prog_warm_prove(&proof, &b, a.identity), "restored metadata gets a fresh proof");
+    nvk_prog_warm_note(&c);   // 淘汰变体，下一次 note 重用同一个槽
+    nvk_prog_warm_note(&b);
+    CHECK(!nvk_prog_warm_touch_proven(&proof, &b, a.identity), "slot reuse with identical identity invalidates proof");
+    CHECK(nvk_prog_warm_prove(&proof, &b, a.identity), "record can prove after eviction and return");
+    uint8_t c1[NVK_PROG_REC_C1_MIN];
+    memset(c1, 0xa7, sizeof c1);
+    changed.c1[1] = c1;
+    changed.c1_ok = 1;
+    CHECK(!nvk_prog_warm_prove(&old, &changed, a.identity), "missing C1 must fall back to source capture");
+    changed.c1_ok = 3;
+    nvk_prog_warm_note(&changed);
+    CHECK(!nvk_prog_warm_touch_proven(&proof, &b, a.identity), "new resident C1 invalidates proof");
+    CHECK(nvk_prog_warm_prove(&proof, &changed, a.identity), "new resident C1 can be proved");
+    dir_reset();
+    CHECK(!nvk_prog_warm_touch_proven(&proof, &changed, a.identity), "reset clears the proof");
+    free((void *)a.input); free((void *)b.input); free((void *)c.input);
+}
+
 static void check_periodic_save(const char *file) {
     dir_reset();
     g_warm_max = 2;
@@ -193,6 +255,8 @@ static void check_periodic_save(const char *file) {
     g_warm_max = 2;
     CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3,
           "full program save persists the new heat order and use count");
+    CHECK(got.texture_array_length == 4096 && got.sampler_array_length == 4096,
+          "预热带还原编译请求里的两个池长");
 
     uint8_t c1[NVK_PROG_REC_C1_MIN];
     memset(c1, 0xb7, sizeof c1);
@@ -903,6 +967,7 @@ int main(void) {
         g_compute_warm = -1;
         unlink(file);
     }
+    check_note_proof(file);
     check_periodic_save(file);
     printf("nvn_vk_prog_warm: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

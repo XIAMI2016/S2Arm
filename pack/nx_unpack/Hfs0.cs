@@ -42,7 +42,7 @@ static partial class P {
 
     // → 安全分区里每个文件：名字、在镜像里的绝对偏移、大小、前段哈希对不对
     static List<HfsEntry> SecureEntries(string src) {
-        using var fh = File.OpenRead(src);
+        using var fh = SourceSlice.OpenStream(src);
         long root = BitConverter.ToInt64(ReadAt(fh, 0x130, 8), 0);
         var sec = ParseHfs0(fh, root, false).Find(e => e.Name == "secure") ?? throw new InvalidDataException("根 HFS0 里没有 secure 分区");
         return ParseHfs0(fh, sec.Offset, true);
@@ -62,7 +62,11 @@ sealed class SourceSlice : IStorage {
     [ThreadStatic] static Dictionary<string, SafeFileHandle> perThread;   // Windows：本线程的句柄（路径 → 句柄），进程退出时由系统收
     readonly SafeFileHandle handle; readonly string path; readonly long start, size;
     SourceSlice(string path, long start, long size) { this.path = path; handle = Open(path); this.start = start; this.size = size; }
-    static SafeFileHandle OpenSync(string p) => File.OpenHandle(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+    // 读原件一律这样开：别的程序带着写 / 删除权限开着它（下载、网盘、做种软件）也照读。只许别人同时读时 Windows 直接拒绝打开，
+    //   而 Windows 上每个读线程各开一次，出包中途被别的程序打开也会断（诊断#f5eae9 / D-NHMT）。内容真被改动由哈希校验认
+    internal const FileShare Share = FileShare.ReadWrite | FileShare.Delete;
+    internal static FileStream OpenStream(string p, int buffer = 4096) => new(p, FileMode.Open, FileAccess.Read, Share, buffer);
+    static SafeFileHandle OpenSync(string p) => File.OpenHandle(p, FileMode.Open, FileAccess.Read, Share, FileOptions.None);
     internal static SafeFileHandle Open(string path) =>
         Handles.GetOrAdd(System.IO.Path.GetFullPath(path), p => new Lazy<SafeFileHandle>(() => OpenSync(p))).Value;
     SafeFileHandle Mine()

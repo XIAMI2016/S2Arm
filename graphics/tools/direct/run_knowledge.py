@@ -10,7 +10,7 @@
   pairs.tsv     P 行「P<TAB>顶点键<TAB>片元键」，去重、排序 → direct_lib.py 交 run_pairs.py 并进配对表（vs_pad 补顶点输出）        进直连库阶段键
   fout_want.tsv 片元输出类型变体请求，fout_want.py 同一推导、同一格式（R 行 + rt_fout.tsv 行）→ 直接作配置档副本的 fout_want.tsv   进直连库阶段键
   se_want.tsv   采样模拟变体要的键，se_want.py wants 同一推导，去重、排序，不按并集滤（出库时 se_want.py --keys 再按并集滤）     进直连库阶段键
-  seen.tsv      S / R / C 行：只核格式（同 pso_seed.py：S 三列、C 两列、R 长度 = 2 × pso_skey 字节数的小写十六进制），不按库键滤；
+  seen.tsv      S / R / C / F 行（F = 开局标记）：只核格式（同 pso_seed.py：S 三列、C 两列、R 长度 = 2 × pso_skey 字节数的小写十六进制），不按库键滤；
                 按来源先后、各自行序去重（= 首用序，种子表要这个序）→ pso_seed.py 唯一来源                                         进种子阶段键
   vk_spv/       Vulkan 款设备首遇现编时存下的游戏 SPIR-V（各来源目录下的 vk_spv/<键>.spv；来源是文件时取它所在目录下的 vk_spv/）：
                 按魔数认 SPIR-V、按内容重算键（sha256 前 16 位 = hle_vk / vk_shaders.py 的键）去重，文件名不对的照内容改名；
@@ -94,6 +94,7 @@ def main(out, tid, srcs):
             if c[0] == 'S': good = len(c) >= 3   # = pso_seed.py 的格式规则（库键过滤留给 pso_seed.py）
             elif c[0] == 'C': good = len(c) >= 2
             elif c[0] == 'R': good = len(c) >= 2 and len(c[1]) == 2 * skey and set(c[1]) <= HEX
+            elif c[0] == 'F': good = len(c) >= 3 and len(c[1]) == 2 * skey and set(c[1]) <= HEX and c[2].isdigit()   # 开局标记（键同 R 行、第 3 列第一次用到的帧号；同 R 行格式；pso_seed.py 只留有同键 R 行的）
             else: good = False
             if good and l not in seen: seen.add(l); rows.append(l)
     write(os.path.join(out, 'pairs.tsv'), '# 跑局配对：P<TAB>顶点键<TAB>片元键（graphics/tools/direct/run_knowledge.py，去重排序）\n'
@@ -104,7 +105,7 @@ def main(out, tid, srcs):
     nf = sum(1 for l in open(os.path.join(out, 'fout_want.tsv'), encoding='utf-8') if not l.startswith('#'))
     write(os.path.join(out, 'se_want.tsv'), '# 采样模拟变体：跑局见过 fc & 2 的键（graphics/tools/direct/run_knowledge.py，去重排序，未按并集滤）\n'
           + ''.join(k + '\n' for k in sorted(se)))
-    write(os.path.join(out, 'seen.tsv'), '# 跑局见过的管线：S / R / C 行，首用序去重（graphics/tools/direct/run_knowledge.py）\n'
+    write(os.path.join(out, 'seen.tsv'), '# 跑局见过的管线：S / R / C / F 行（F = 开局标记），首用序去重（graphics/tools/direct/run_knowledge.py）\n'
           + ''.join(r + '\n' for r in rows))
     nv = vk_spv(srcs, os.path.join(out, 'vk_spv'))
     print(f'跑局知识快照：来源 {len(files)} 份；配对 {len(pairs)}、输出类型变体 {nf}、采样模拟 {len(se)}、管线种子行 {len(rows)}、Vulkan 现编 SPIR-V {nv}'

@@ -199,7 +199,15 @@ void nvk_prog_warm_stat_build(int rc) { (void)rc; }
 void nvk_prog_warm_stat_draw_hit(void) {}
 void nvk_prog_warm_stat_draw_miss(void) {}
 void nvk_prog_warm_note(const struct nvk_prog_rec *rec) { (void)rec; }
+struct nvk_prog_canon_input *nvk_prog_warm_take_input(const uint8_t identity[32], struct nvk_prog_rec *rec) { (void)identity; (void)rec; return NULL; }
+int nvk_prog_warm_prove(struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
+int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len) { (void)identity; (void)out; (void)cap; (void)out_len; return 0; }   // 预热登记取规范输入（12-12）：本夹具没有清单
 
 // ---- 夹具 ----
 static void ident_fill(uint8_t id[32], unsigned seed) {

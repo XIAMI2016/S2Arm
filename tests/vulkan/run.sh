@@ -37,7 +37,7 @@ mem=${S2A_VULKAN_MEM:-4g}
 case "$mem" in *[!0-9kmgKMG]*|"") nr "S2A_VULKAN_MEM=${mem} 不是 docker 内存写法（如 4g）" ;; esac
 "${S2A_VULKAN_ENGINE[@]}" run --platform linux/amd64 --rm --pull=never --network=none --memory "$mem" --memory-swap "$mem" \
   --env "S2A_TEST_SOURCE_HEAD=$head" --env "S2A_VULKAN_IMAGE_ID=$image" --env S2A_VULKAN_CACHE=/cache \
-  --env "S2A_VK_BACKEND_SRC=${S2A_VK_BACKEND_SRC:-}" \
+  --env "S2A_VK_BACKEND_SRC=${S2A_VK_BACKEND_SRC:-}" --env "S2A_VK_PART=${S2A_VK_PART:-}" \
   --label "org.s2arm.owner=${S2A_OWNER:-}" --label "org.s2arm.pid=$$" --label "org.s2arm.src=$repo" --label "org.s2arm.head=$head" \
   --user "$(id -u):$(id -g)" --mount "type=bind,source=$repo,target=/src" --mount "type=bind,source=$cache,target=/cache" \
   --workdir /src "$image" "$@"

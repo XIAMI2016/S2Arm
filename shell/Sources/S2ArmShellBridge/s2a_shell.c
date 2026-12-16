@@ -40,6 +40,8 @@ __attribute__((weak)) int s2a_shell_game_needs_host_update(const char *game_id) 
 __attribute__((weak)) int s2a_shell_game_direct_stale(const char *game_id) { (void)game_id; return 0; }
 __attribute__((weak)) int s2a_shell_scan_game_source(const char *dir, const char *source_id, const char *skip) { (void)dir; (void)source_id; (void)skip; return -1; }
 __attribute__((weak)) int s2a_shell_forget_game_source(const char *source_id) { (void)source_id; return 0; }
+__attribute__((weak)) int s2a_shell_onphone_pack_ok(void) { return 0; }
+__attribute__((weak)) void s2a_shell_onphone_pack(void) {}
 __attribute__((weak)) int s2a_shell_game_sign_state(const char *game_id) { (void)game_id; return 0; }
 __attribute__((weak)) int s2a_shell_install_game(const char *game_id) { (void)game_id; return 0; }
 __attribute__((weak)) int s2a_shell_install_progress(const char *game_id, int *done, int *total) { (void)game_id; (void)done; (void)total; return 0; }

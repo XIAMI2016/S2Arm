@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 5) uniform CsUbo {
+    uvec4 val;
+} u_cs;
+layout(set = 0, binding = 11) buffer CsSsbo {
+    uint out_val[4];
+} s_cs;
+void main() {
+    s_cs.out_val[0] = u_cs.val.x ^ 0x5A5A5A5Au;
+    s_cs.out_val[1] = u_cs.val.y;
+}

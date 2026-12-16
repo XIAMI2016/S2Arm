@@ -54,12 +54,15 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     struct nvk_prog_rec a=rec(1,1,10), persisted=rec(2,1,20), b=rec(3,1,30), out={0};
     struct nvk_prog_warm_stats stats;
+    struct nvk_prog_note_proof proof = {0};
     directory=argv[1];
     nvk_prog_warm_note(&persisted);
     nvk_prog_warm_save();
     nvk_prog_warm_note(&a);
     check(nvk_prog_warm_load()==1, "session A reloads trusted persisted entry");
     check(nvk_prog_warm_contains(a.identity) && nvk_prog_warm_pending()==1, "session A note and plan exist");
+    check(nvk_prog_warm_prove(&proof, &a, a.identity), "session A note proof");
+    check(nvk_prog_warm_touch_proven(&proof, &a, a.identity), "session A proven note");
     check(nvn_be_shutdown_session()==0,"real replay shutdown returns success");
     nvk_prog_warm_stats(&stats);
     check(!stats.recorded && !stats.loaded && !stats.rejected && !stats.pending,"real reset clears stats and plan");
@@ -69,6 +72,8 @@ int main(int argc, char **argv) {
     check(nvk_prog_warm_load()==0,"new cache directory has no manifest");
     check(nvk_prog_warm_contains(b.identity),"session B missing load preserves current note");
     check(!nvk_prog_warm_contains(a.identity) && nvk_prog_warm_take(&out)==0,"session B has no previous-session record or plan");
+    nvk_prog_warm_note(&a);
+    check(!nvk_prog_warm_touch_proven(&proof, &a, a.identity), "session A proof cannot touch a repopulated identity in B");
     check(nvn_be_shutdown_session()==0 && !nvk_prog_warm_contains(b.identity),"second real shutdown clears session B");
     for (unsigned i=0;i<7;i++) check(siblings[i]==2,"each unrelated reset hook called twice");
     check(red==0,"no shutdown error diagnostic");

@@ -28,6 +28,19 @@ HELPERS = {
 }
 
 
+# 配置里直接调的游戏自带导入函数（系统库导出，主程序本来就有调用跳板）：名字 → C++ 改编名。跳到主程序自己的那个跳板，不自己实现
+IMPORTS = {
+    'setUserInactivityDetectionTimeExtended': '_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb',   # 0100F2C0115B6000 过场结束时的尾调用
+}
+
+
+def _addons(doc):
+    """Addons：要一起放进 atmosphere 的文件。exefs/main.npdm 只是在主机上给插件放开权限（对过 0100F2C0115B6000 1.4.3：多的是文件系统权限位和系统调用表），
+    S2Arm 不靠它，跳过；别的文件少了补丁就不完整，整份不收"""
+    need = [str(a) for a in doc.get('Addons') or [] if not str(a).lower().endswith('/exefs/main.npdm')]
+    if need: raise Unsupported('配置要另带文件 ' + '、'.join(need)[:80])
+
+
 def _opnd(x, syms):
     if isinstance(x, list): return '[' + ', '.join(_opnd(v, syms) for v in x) + ']'
     if isinstance(x, bool): raise Unsupported('布尔操作数')
@@ -181,9 +194,11 @@ def _values(e):
     return b''.join(struct.pack('<' + VT[vt], float(v) if VT[vt] in 'fd' else int(v)) for v in vals)
 
 
-def convert(doc, code_room, var_room):
-    """doc：解析好的 YAML；code_room：(起, 止) 主程序偏移，放声明代码（代码段末页尾巴）；var_room：(起, 止) 放变量（映像结尾可写空余）。
+def convert(doc, code_room, var_room, import_stub=None):
+    """doc：解析好的 YAML；code_room：(起, 止) 主程序偏移，放声明代码（代码段末页尾巴）；var_room：(起, 止) 放变量（映像结尾可写空余）；
+    import_stub：C++ 改编名 → 主程序里这个导入函数的跳板偏移（没有 → None），IMPORTS 里的名字用它。
     → (writes {偏移: 字节}, runtime {all_fps, variables})，认不出抛 Unsupported"""
+    _addons(doc)
     decl = list(doc.get('DECLARATIONS') or [])
     # FPSLocker 自带的帮助函数里我们自己实现的（11-15 #934：旷野之息 1.8.2 / 1.9.0 的动态步长配置调 _convertTickToTimeSpan()，原先整份不收，
     #   开关开着游戏却按原生 30 帧跑）：配置里引用了、又没自己声明同名代码块时，补一个合成代码块，与声明的代码块一起排进代码段末页尾巴
@@ -194,6 +209,12 @@ def convert(doc, code_room, var_room):
     for n, body in HELPERS.items():
         if n in used and n not in declared: decl.append(dict(type='code', name=n, instructions=body))
     syms, writes, var_init = {}, {}, {}
+    jumps = {str(i[-1])[:-2].lstrip('_') for d in decl + list(doc.get('MASTER_WRITE') or []) for i in d.get('instructions', [])
+             if isinstance(i, list) and len(i) > 1 and str(i[0]).lower() in ('b', 'bl') and str(i[-1]).endswith('()')}
+    for n in sorted(jumps & IMPORTS.keys() - declared):
+        at = import_stub(IMPORTS[n]) if import_stub else None
+        if at is None: raise Unsupported(f'主程序没有导入 {n}')
+        syms[n] = at
     vp, cp = (var_room[0] + 7) & ~7, (code_room[0] + 3) & ~3
     for d in decl:   # 先排地址（代码块之间可互相 bl）
         t, name = d.get('type'), d.get('name')

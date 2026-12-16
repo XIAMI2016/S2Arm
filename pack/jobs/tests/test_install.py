@@ -493,18 +493,24 @@ class FlowTests(unittest.TestCase):
         r, it = self._ready([self._dev()])
         self.assertIn("（数据线）", it["connected"]["title"]); self.assertEqual(it["connected"]["detail"], "")   # 插着线：不提醒
 
+    @um.patch("sys.platform", "darwin")   # 测 Mac 出包机这支（读设备失败说原因）；Linux / Windows 只报连着的手机，另一支
     def test_probe_reports_why_device_list_unreadable(self):
         """出包页设备探测：读不到设备列表（超时）→ connected 空 + connectedError 带原因，界面据此说「读不到」而不是「把 iPhone 插上」；读得到 → connectedError 空"""
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 设备特征库查询都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         import target
         with um.patch.object(target, "device_list", return_value=([], "读取设备列表超时：解锁手机，重新插一次数据线再试。", "timeout", "")), \
              um.patch.object(target, "models", return_value=[]), um.patch.object(target, "os_choices", return_value=[]), um.patch.dict(self.c.r, {}, clear=False):
             self.c.r.pop("quick", None)
             r = target.probe(self.c)
         self.assertEqual((r["connected"], r["connectedError"]), ([], "读取设备列表超时：解锁手机，重新插一次数据线再试。"))
+        # 每次读不到记一行进 logs/device-probe.log（诊断包整目录收）：退出码、原因都在（#2715 下次玩家传诊断直接看）
+        lines = (self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1); self.assertIn("\t读不到\trc=timeout\t", lines[0]); self.assertIn("读取设备列表超时", lines[0])
         with um.patch.object(target, "device_list", return_value=([self._dev()], "", 0, "")), um.patch.object(target, "gpu_arch", return_value="g"), \
              um.patch.object(target, "models", return_value=[]), um.patch.object(target, "os_choices", return_value=[]):
             r = target.probe(self.c)
         self.assertEqual(([d["id"] for d in r["connected"]], r["connectedError"]), (["测试设备2"], ""))
+        self.assertEqual(len((self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()), 1)   # 读到了不记
 
     def test_readiness_steps_in_order(self):
         gid = "0100535012974000"; self.c.r.update(gameId=gid)   # 没出 iPhone 包
@@ -778,6 +784,7 @@ class FlowTests(unittest.TestCase):
 
     def test_phone_requires_a_chosen_device(self):
         """真装机（phone）不带设备号（11-13 改）：只连着一台就装它；多台才拒（device_required，要玩家选）。期望手写"""
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 设备特征库查询都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         import diag, target
         self.c.r.pop("device", None)
         for devs, ok in (([self._p(name="唯一一台", tunnel="connected")], True), ([self._p(), self._p(name="乙", ident="D2")], False)):
@@ -881,7 +888,7 @@ class KeptNroTests(unittest.TestCase):
         (src / "readme.txt").write_text("x")
         msgs = self._msgs()
         self.assertEqual(build.keep_runtime_nros(self.c, self.G, src), 1)
-        kept = self.c.library / f"games/{self.G}/nro_kept"
+        kept = self.c.library / f"games/{self.G.upper()}/nro_kept"   # 游戏文件夹名是大写程序号（layout.game_dir）；APFS 不分大小写才碰巧读得到小写路径
         self.assertEqual(sorted(p.name for p in kept.iterdir()), [f"{sg}.nro"])
         self.assertEqual((kept / f"{sg}.nro").read_bytes(), good)
         self.assertEqual(len(msgs), 1)
@@ -906,7 +913,7 @@ class KeptNroTests(unittest.TestCase):
         with um.patch.object(diag, "devicectl", devicectl):
             n1 = install.pull_kept_nros(self.c, "C891", "s2arm.z", self.G)
             n2 = install.pull_kept_nros(self.c, "C891", "s2arm.z", self.G)
-        kept = self.c.library / f"games/{self.G}/nro_kept"
+        kept = self.c.library / f"games/{self.G.upper()}/nro_kept"   # 游戏文件夹名是大写程序号（layout.game_dir）；APFS 不分大小写才碰巧读得到小写路径
         self.assertEqual((n1, n2, sorted(p.name for p in kept.iterdir())), (1, 0, [f"{sg}.nro"]))
         self.assertEqual(len(msgs), 1)
         self.assertEqual(calls.count("from"), 3)   # 第一次拉两个 .nro（名不符的拉回后核内容丢掉）；第二次好的已在、只再拉名不符那个：共 3 次
@@ -921,7 +928,7 @@ class KeptNroTests(unittest.TestCase):
         def touched(work): raise AssertionError("Windows 不该连手机收 NRO")
         ph.client = touched
         self.assertEqual(ph.pull_kept([self.G]), 0)
-        self.assertFalse((self.c.library / f"games/{self.G}/nro_kept").exists())
+        self.assertFalse((self.c.library / f"games/{self.G.upper()}/nro_kept").exists())
 
     def test_pull_skips_only_when_the_phone_is_in_use(self):
         # 只按真冲突互斥（候选验收：升级首启迁移几分钟，前端「有任何作业就整轮跳过」，拉回拖到第 360 秒）。期望手写：
@@ -950,7 +957,7 @@ class PullSeenTests(unittest.TestCase):
         return r, got
 
     def test_append_overwrite_and_fork(self):
-        seen = self.c.library / "games/0100c2500fc20000/seen"
+        seen = self.c.library / "games/0100C2500FC20000/seen"   # 游戏文件夹名是大写程序号（layout.game_dir）；区分大小写的盘上小写路径不存在
         r, got = self._pull(None)
         self.assertEqual((r, got["src"], seen.exists()), (False, "Documents/wire/0100C2500FC20000/pso_user.tsv", False))   # 机上没有不算错
         self.assertTrue(self._pull("S\ta\n")[0]); self.assertEqual((seen / "00000000-0000000000000002.tsv").read_text(), "S\ta\n")
@@ -1510,6 +1517,42 @@ class AssembleTests(unittest.TestCase):
         _, cmd = self._games_arg(runs)
         self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
 
+    def test_assemble_asks_library_for_late_banner(self):
+        """#2913 同款缺口（iPhone）：导入后马上出包，横图还在后台抓。组装前向游戏库要这款的横图（library.banner_for_export：
+        缺了先等 / 补抓），桩里这时才把横图写进文件夹（= 后台那一轮刚抓完）。期望（手写）：只问这款 A 一次；组装命令带 --banner A=那份"""
+        import layout, library
+        self._library((self.A, "甲"), (self.B, "乙"))
+        ios_fixture(self.c, self.A); ios_fixture(self.c, self.B)
+        banner = layout.path(self.c, self.A, "banner.jpg", create=False)
+        asked = []
+        def late(c_, gid):
+            asked.append(gid); banner.write_bytes(b"BANNER"); return banner
+        runs = []
+        with um.patch.object(library, "banner_for_export", late):
+            self._assemble(self.A, others=(self.B,), runs=runs)
+        _, cmd = self._games_arg(runs)
+        self.assertEqual(asked, [self.A])
+        self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
+
+    def test_tv_assemble_asks_library_for_late_banner(self):
+        """同上，Apple TV 容器（tvos.assemble）：组装前向游戏库要这款的横图，桩里这时才写进文件夹。
+        期望（手写）：只问这款 A 一次；组装命令带 --banner A=那份（组装命令截下后停住，不跑真组装）"""
+        import layout, library, tvos, ipa as packer
+        self._library((self.A, "甲")); ios_fixture(self.c, self.A)
+        banner = layout.path(self.c, self.A, "banner.jpg", create=False)
+        asked, seen = [], []
+        def late(c_, gid):
+            asked.append(gid); banner.write_bytes(b"BANNER"); return banner
+        def run(cmd, *a, **k):
+            seen.append([str(x) for x in cmd]); raise Failure("截下组装命令", code="test_stop")
+        with um.patch.object(library, "banner_for_export", late), um.patch.object(tvos, "usable_kit", return_value=self.root / "kit"), \
+             um.patch.object(packer, "container_custom", return_value={}), um.patch.object(self.c, "run", run):
+            with self.assertRaises(Failure) as e:
+                tvos.assemble(self.c, self.A, (), self.root / "shell", "SID1")
+        self.assertEqual((e.exception.code, asked), ("test_stop", [self.A]))
+        cmd = seen[0]
+        self.assertEqual([cmd[i + 1] for i, x in enumerate(cmd) if x == "--banner"], [f"{self.A}={banner}"])
+
     def test_assemble_carries_phone_games_of_same_shell(self):
         """这台手机已有的款（同壳出的）现组时一起带上，容器件取各自的 image/ios/kit"""
         self._library((self.A, "甲"), (self.B, "乙"))
@@ -2049,6 +2092,32 @@ class ShipExtContainerDropTests(unittest.TestCase):
         out = self._drop(A)
         self.assertEqual(json.loads((out / "s2a_catalogue.json").read_text())["games"], [])
         self.assertFalse((out / "Games" / A).exists()); self.assertFalse((out / f"Frameworks/S2AImages-{A}.dylib").exists())
+
+
+class SignInstallBgTaskIds(unittest.TestCase):
+    """sign_and_install 改包名时后台任务标识前缀跟着换（真机 host.log：「继续处理任务注册不了：BGTaskSchedulerPermittedIdentifiers 里没有 io.s2arm.games.<团队号>….onphonepack.*」）。
+    期望手写；ditto 真解 IPA，写完 Info.plist 后第一步 check_shell_sdk 处截停读 plist"""
+    def test_bgtask_prefix_follows_bundle_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); ipa = d / "in.ipa"
+            with zipfile.ZipFile(ipa, "w") as z:
+                z.writestr("Payload/S2Arm.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "dev.s2arm.shell", "CFBundleExecutable": "S2Arm",
+                    "BGTaskSchedulerPermittedIdentifiers": ["dev.s2arm.shell.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"]}))
+                z.writestr("Payload/S2Arm.app/S2Arm", b"bin")
+            for n in ("private", "logs"): (d / n).mkdir()
+            c = types.SimpleNamespace(engine=d / "engine", private=d / "private", logs=d / "logs", task="t")
+            seen = {}
+            class Stop(Exception): pass
+            def sdk(c, app, dev):
+                seen["info"] = plistlib.loads((Path(app) / "Info.plist").read_bytes()); raise Stop
+            with um.patch.dict(os.environ, {"S2A_CONTAINER_NAME": ""}), um.patch.object(install, "check_shell_sdk", sdk):
+                with self.assertRaises(Stop):
+                    install.sign_and_install(c, ipa, {"id": "ABCDE12345"}, {"id": "dev"}, "udid", "io.s2arm.games.abcde12345.c0ffee", [])
+            got = seen["info"]
+            self.assertEqual(got["CFBundleIdentifier"], "io.s2arm.games.abcde12345.c0ffee")
+            self.assertEqual(got["BGTaskSchedulerPermittedIdentifiers"],
+                             ["io.s2arm.games.abcde12345.c0ffee.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"])
+            self.assertEqual(got["CFBundleExecutable"], "S2Arm")
 
 
 if __name__ == "__main__":

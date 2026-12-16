@@ -6,6 +6,7 @@
 set -euo pipefail
 android_dir=$(cd "$(dirname "$0")/.." && pwd -P)
 repo_dir=$(cd "$android_dir/.." && pwd -P)
+. "$repo_dir/tests/lib/verdict.sh"   # 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（0 用例 / Main 前退出原先判绿）
 test_python=${S2A_PY:-python3}
 dotnet_bin=${DOTNET:-$(command -v dotnet || true)}
 [ -n "$dotnet_bin" ] || { echo "🔴 拆线程主机套件：找不到 dotnet（需要 .NET 10 SDK；可设 DOTNET=<路径>）"; exit 1; }
@@ -59,7 +60,8 @@ for proj in android/core-runtime/direct-abi-tests/DirectAbi.Tests.csproj graphic
     "$dotnet_bin" build "$repo_dir/$proj" -c Release -p:OutputPath="$art/bin/$name/" -v:q > "$tmp/$name.build.log" 2>&1 || { echo "🔴 ${name}：编译失败"; grep -E ' error ' "$tmp/$name.build.log" | sort -u | head -20; exit 1; }
     dll=$(find "$art/bin/$name" -name "*.Tests.dll" | head -1)
     [ -n "$dll" ] || { echo "🔴 ${name}：找不到构建产物"; exit 1; }
-    "$dotnet_bin" "$dll"
+    case $name in DirectAbi.Tests) want='^direct-abi-cs: ok \([1-9][0-9]* checks\)$';; *) want='^direct-compiler: ok \([1-9][0-9]* checks\)$';; esac
+    need_verdict "$want" "$dotnet_bin" "$dll"
 done
 
 if [ "$(uname -s)" = Linux ]; then

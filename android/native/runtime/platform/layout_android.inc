@@ -4,6 +4,7 @@
 // 布局预算 = 实际保留的整个窗口 72 GiB（普通档原先沿用 64 GiB、窗口 68 GiB；栈区按真值 2 GiB 后上限不定档也放不下）。
 typedef struct { unsigned alias_gb, version, unbounded; uint64_t heap_size; } s2a_layout_requirements;
 #include "../../../../runtime/include/s2a_window.h"
+#include "../../../../runtime/src/as_type.h"
 #define S2A_WINDOW_BUDGET S2A_WIN_SIZE
 #define S2A_UNBOUNDED_WINDOW_BUDGET S2A_WIN_SIZE
 // 固定部分 = TLS/保护页 2 MiB + 栈区 2 GiB + 共享映射余量 96 MiB。
@@ -117,7 +118,17 @@ int s2a_android_layout_split(s2a_layout_requirements *req, uint64_t module_span,
     return 0;
 }
 
+// 36 位款（NPDM 地址空间类型 1，老 SDK）：用共用的 36 位布局（runtime/src/layout.c as36），需求表的别名区 / 堆不适用（那是 39 位 VAMM 的事）。
+//   窗口 72 GiB 比 36 位的一块（按 2^36 对齐的 64 GiB，as_type.h s2a_as_type_end）大，只拿窗口起点所在那一块里的部分。
+//   模块在 APK 映射里、不占代码区，跨度按 0 算
+static int as36_layout(uint64_t sys_resource_size, uint64_t W, uint64_t S, s2a_layout *o) {
+    const uint64_t block = s2a_as_type_top(1), room = block - (W & (block - 1));
+    uint64_t mod_base, shadow_base;
+    return s2a_layout_compute(1, sys_resource_size, 0, 0, W, S < room ? S : room, o, &mod_base, &shadow_base);
+}
+
 uint64_t s2a_android_layout_need(uint32_t as_type, uint64_t sys_resource_size, const s2a_layout_requirements *req) {
+    if (as_type == 1) return s2a_layout_need(1, sys_resource_size, 0);
     if (as_type != 3) return 0;
     if (!sys_resource_size) return 32 * GB;
 #if defined(S2A_VAMM_BALANCED) && S2A_VAMM_BALANCED
@@ -136,6 +147,7 @@ uint64_t s2a_android_layout_need(uint32_t as_type, uint64_t sys_resource_size, c
 
 int s2a_android_layout_compute(uint32_t as_type, uint64_t sys_resource_size, const s2a_layout_requirements *req, uint64_t W, uint64_t S, s2a_layout *o) {
     memset(o, 0, sizeof *o);
+    if (as_type == 1) return as36_layout(sys_resource_size, W, S, o);
     if (as_type != 3) return -1;
     uint64_t need = s2a_android_layout_need(as_type, sys_resource_size, req);
     if (!need) return -3;

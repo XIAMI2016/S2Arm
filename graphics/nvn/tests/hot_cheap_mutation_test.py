@@ -11,6 +11,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/hot-cheap-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -37,18 +39,22 @@ objs = {}
 
 def obj(x):
     o = OUT / ('obj_%s.o' % Path(x).stem)
-    subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
     return str(o)
 
 
-def run(name, target, code, env=None):
+def build(name, target, code):
     d = OUT / name
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     src = d / Path(target).name; src.write_text(code, encoding='utf-8')
     o = d / (Path(target).stem + '.o')
-    subprocess.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
-    subprocess.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    return exe
+
+
+def run(exe, env=None):   # 档位只是运行时环境变量：同一变体编链一次，各档各遍都跑这一份
     return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180, env={**os.environ, **(env or {})})
 
 
@@ -59,15 +65,17 @@ def main():
     for x in srcs:
         objs[x] = obj(x)
     src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (RES, RES2)}
+    pexe = build('positive', RES, src[RES])
     for t in TIERS:
-        pos = run('positive', RES, src[RES], t)
+        pos = run(pexe, t)
         if pos.returncode:
             red_exit('正对照没过 %s' % t, pos)
     print('正对照：四档全绿', flush=True)
     print('【负对照开始】', flush=True)
     for i, (name, tgt, old, new) in enumerate(mutations):
         assert src[tgt].count(old) == 1, (name, '变异锚点')
-        runs = [[run('m%d_%d' % (i, n), tgt, src[tgt].replace(old, new), t) for _ in range(3)] for n, t in enumerate(TIERS)]
+        mexe = build('m%d' % i, tgt, src[tgt].replace(old, new))
+        runs = [[run(mexe, t) for _ in range(3)] for t in TIERS]
         reds = [[x.returncode for x in row] for row in runs]   # 各跑 3 次：红得不稳不算拦住
         if any(reds[0]):
             red_exit(name + '：关那档也红了', next(x for x in runs[0] if x.returncode))

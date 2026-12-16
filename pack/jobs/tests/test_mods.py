@@ -131,6 +131,27 @@ class ModsTests(unittest.TestCase):
         mods.set_enabled(self.c, self.game, {name: False})
         self.assertIn({"name": name, "enabled": False, "files": 1, "bytes": 3, "code": 0}, mods.listing(self.c, self.game))
 
+    def test_dlc_resources_keep_their_full_target(self):
+        # 这款的 DLC（#3093：DLC 语音 mod）：DLC 号 = 应用号低 12 位清零 + 0x1000 + 序号 → 存成 romfs.<DLC 号>（服务层 Aoc.cs 挂载时按它叠）；
+        #   隔两档的号（+0x2000 + 1）不是这款的 DLC，照旧当别的游戏不收；DLC 不带程序，带的代码补丁不收
+        dlc = "%016X" % ((int(GID, 16) & ~0xFFF) + 0x1000 + 1)
+        far = "%016X" % ((int(GID, 16) & ~0xFFF) + 0x2000 + 1)
+        package = self.zip({f"atmosphere/contents/{GID}/romfs/a.bin": b"main",
+                            f"atmosphere/contents/{dlc.lower()}/romfs/voice/a.bin": b"dlc",
+                            f"atmosphere/contents/{dlc}/exefs/x.ips": b"PATCHEOF",
+                            f"atmosphere/contents/{far}/romfs/a.bin": b"far"}, "Voice.zip")
+        result = mods.import_paths(self.c, self.game, [str(package)])
+        home = self.t / "lib" / GID / "mods"
+        name = f"Voice-{dlc}"
+        self.assertEqual(set(result["imported"]), {"Voice", name})
+        self.assertEqual((home / "Voice/romfs/a.bin").read_bytes(), b"main")
+        self.assertEqual((home / name / f"romfs.{dlc}/voice/a.bin").read_bytes(), b"dlc")
+        self.assertFalse((home / name / "romfs").exists())
+        self.assertFalse((home / name / "exefs").exists())
+        self.assertTrue(any(far in note for note in result["notes"]))
+        self.assertTrue(any(dlc in note and "代码补丁" in note for note in result["notes"]))
+        self.assertTrue(mods.is_aoc_of(dlc, GID) and not mods.is_aoc_of(far, GID) and not mods.is_aoc_of(GID, GID))
+
     def test_standalone_program_n_accepts_same_collection_mods(self):
         # 单独导出的程序 1（游戏号末位 1，#1567）：同合集主程序（末位 0）的资源 Mod 照收、存成 romfs.<主程序号>；别的应用照旧不收（期望手写）
         game = {"id": GID[:-1] + "1"}

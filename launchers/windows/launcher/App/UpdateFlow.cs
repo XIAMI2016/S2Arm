@@ -346,7 +346,10 @@ public sealed partial class EnvironmentWindow
     {
         if (!OperatingSystem.IsWindows())
         {
-            Fail("update_failed", "Linux 版还不能在应用里自动更新：请到发布页下载新版。");   // 应用内更新只接了 Windows 的安装包（NetSparkle）
+            // 应用内更新只接了 Windows 的安装包（NetSparkle）：Linux 直接打开新版的发布页，下载 AppImage 换掉旧文件就行（游戏库、密钥、设置在数据目录里，不随程序走）
+            installWhenReady = false;
+            var version = availableUpdate is { } next && next.TryGetProperty("version", out var v) ? v.GetString() ?? "" : "";
+            await OpenOfficialAsync(version.Length > 0 ? ReleasePage(version) : DownloadPage);
             return;
         }
         if (updateProgress.Length > 0) return;

@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECTS = ('compat/tree/src/Ryujinx.Graphics.Vulkan/Ryujinx.Graphics.Vulkan.csproj',
@@ -50,7 +52,7 @@ def deps(name, dn=None):
            '-p:CopyLocalLockFileAssemblies=true']   # 库工程缺省不把包里的 DLL 拷进输出（Silk.NET.* / Gommon / RecyclableMemoryStream 各回归都要）
     env = dict(os.environ, MSBUILDDISABLENODEREUSE='1', DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1')
     try:
-        r = subprocess.run(cmd, cwd=REPO / 'compat/tree', env=env, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+        r = subprocess.run(cmd, cwd=REPO / 'compat/tree', capture_output=True, text=True, stdin=subprocess.DEVNULL, **dotnet_timeout.kw(cmd, 900, env))
     except subprocess.TimeoutExpired:
         print(f'依赖现编超时（900 秒）：{" ".join(cmd)}', flush=True)
         sys.exit(1)

@@ -127,6 +127,7 @@ struct PhoneOutcome: Equatable {
     var exportReused = 0
     /// 只新写点的那款时，这次没写 .img 的别的款（游戏名）：完成页点名、说怎么办
     var exportUnwritten: [String] = []
+    var exportNotes: [String] = []   // 导出成品的玩家提示（没带上随包管线等）
     /// 完成页「推到手机」（11-13）：推进手机上自签 S2Arm 的 .img 文件名（空 = 还没推）；推不成时作业给的一句「缺什么、怎么做」
     /// 这次补进 S 级优化的各款：打上 / 没打上（作业层结果 sgrade，pack/jobs/install.py；升级 / 装机 / 导出完成页列，11-14）
     var sgrade: [SGradeGameResult] = []
@@ -718,6 +719,10 @@ public final class S2ArmLauncherModel: ObservableObject {
                     //   （出包 / 开始 / 搬移都不可点），顶上横幅说清找不到哪个文件夹；文件夹回来后自动重读恢复
                     self.libraryOffline = true
                     if let known = self.provider.library.lastKnownGames(), !known.isEmpty { self.games = known }
+                    else {   // 拿不到上次的快照（库号为空 / 快照缺失或不符，11-30 0.6.12 候选复跑）：眼前这份列表照样逐款标「未连接」，不让它冒充可用
+                        let path = self.provider.client.environment.library
+                        self.games = self.games.map { g in var g = g; g.location.state = "offline"; if g.location.path.isEmpty { g.location.path = path }; g.location.folder = ""; return g }
+                    }
                     if self.selectedID == nil || !self.games.contains(where: { $0.id == self.selectedID }) { self.selectedID = self.games.first?.id }
                     self.showingSnapshot = !self.games.isEmpty
                     self.watchLibraryComesBack()
@@ -1049,7 +1054,8 @@ public final class S2ArmLauncherModel: ObservableObject {
                 mode: String? = nil, androidSerial: String? = nil) -> ExportBlocker? {
         if let blocker = exportBlocker(game, platforms: chosen), blocker.stopsStart { return blocker }
         // 这款有下游深度方案、玩家还没选过、这次要出 iPhone：先问一次（选完 chooseDownstream 接着导出）。选过就照选的走，作业层按记下的选择分流
-        if game.downstream != nil, game.downstream?.choice == nil, (chosen ?? exportTargets).contains(.ios) {
+        if game.downstream != nil, game.downstream?.choice == nil,
+           let d = game.downstream, (chosen ?? exportTargets).contains(where: { d.targets.contains($0.rawValue) }) {
             downstreamPending = (chosen, deviceTarget, spaceOverride, location)
             downstreamPromptFor = game.id
             return nil
@@ -1232,19 +1238,50 @@ public final class S2ArmLauncherModel: ObservableObject {
         return model
     }
 
+    /// 连续读不到设备列表几次才当「设备状态不明」（#2715）：5 秒一轮，3 次 ≈ 15 秒。devicectl 偶尔一轮读不到（超时 / 组件忙），
+    ///   原先一次就清空列表 → 没选中设备 → 证书状态说「没连手机，没法核对」，玩家只能开爱思之类的工具一直挂着连接
+    nonisolated static let deviceProbeGrace = 3
+    private var deviceProbeFailures = 0
+    /// 一轮设备探测之后的列表与原因：读到了（error 为 nil）就用这次的、计数清零；读不到时上次有设备、连续失败还没到 grace 次，
+    ///   留上次的列表、不报原因（拔线是「读到了、设备不在 / 离线」，不走这里，所以不会把拔掉的手机留住，11-11 那条照旧成立）；
+    ///   到 grace 次才清空并报原因。→ (列表, 原因, 是否该报一次失败)
+    nonisolated static func devicesAfterProbe(previous: [[String: Any]], fresh: [[String: Any]], error: String?, failures: inout Int)
+        -> (devices: [[String: Any]], error: String?, report: Bool) {
+        guard let error, !error.isEmpty else { failures = 0; return (fresh, nil, false) }
+        failures += 1
+        if !previous.isEmpty && failures < deviceProbeGrace { return (previous, nil, false) }
+        return ([], error, true)
+    }
+
+    /// 连续读不到、清空设备列表时在设备探测日志（logs/device-probe.log，作业层每次读不到记一行，诊断包整目录收）补一行汇总
+    private func noteProbeCleared(_ why: String) {
+        let url = S2ArmPaths.logsRoot(privateRoot: provider.client.environment.privateRoot).appendingPathComponent("device-probe.log")
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime, .withColonSeparatorInTime, .withSpaceBetweenDateAndTime])
+        let line = "\(stamp)\t清空\t连续 \(deviceProbeFailures) 次读不到，启动器清空设备列表\t\(why.split(whereSeparator: \.isNewline).joined(separator: " "))\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) { defer { try? h.close() }; _ = try? h.seekToEnd(); try? h.write(contentsOf: data) }
+        else { try? data.write(to: url) }
+    }
+
     func refreshTargets() async {
-        // 读失败 = 设备状态不明，不留上一次的列表（原先保留旧值：拔了手机还显示已插入，11-11 玩家反馈）；原因照实显示在设备行（deviceProbeError），
-        //   并按剃刀 M13 只报一次（5 秒轮询不重复弹）
+        // 读失败 = 这一轮设备状态不明：连续 deviceProbeGrace 次以内留上一次读到的列表（devicesAfterProbe）；到次数才清空、在设备行显示原因
+        //   （deviceProbeError），并按剃刀 M13 只报一次（5 秒轮询不重复弹）
         let probe: [String: Any]
-        do { probe = try await provider.targetDevices(); readOK("s2arm.fail.targets") }
+        do { probe = try await provider.targetDevices() }
         catch {
             // 探测被取消不是读不到：设备行一消失（装完换到完成页）SwiftUI 就取消这次轮询，原先当成失败清空设备、弹「读不到连接的设备 /
             //   任务已取消」（玩家截图：顶栏刚写「已推到 iPhone」就弹这框）。列表照旧，不弹
             if Task.isCancelled || (error as? JobFailure)?.state == .cancelled { return }
-            connectedDevices = []; deviceProbeError = error.localizedDescription; reportFailure("s2arm.fail.targets", error, passive: true); return
+            let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: [], error: error.localizedDescription, failures: &deviceProbeFailures)
+            connectedDevices = r.devices; deviceProbeError = r.error
+            if r.report { noteProbeCleared(error.localizedDescription); reportFailure("s2arm.fail.targets", error, passive: true) }
+            return
         }
-        connectedDevices = probe["connected"] as? [[String: Any]] ?? []
-        deviceProbeError = (probe["connectedError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        readOK("s2arm.fail.targets")
+        let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: probe["connected"] as? [[String: Any]] ?? [],
+                                       error: probe["connectedError"] as? String, failures: &deviceProbeFailures)
+        connectedDevices = r.devices; deviceProbeError = r.error
+        if r.report, let why = r.error { noteProbeCleared(why) }
         targetModels = probe["models"] as? [[String: Any]] ?? []
         targetOS = probe["osChoices"] as? [Int] ?? []
         await askDevCertIfNew()
@@ -1434,7 +1471,7 @@ public final class S2ArmLauncherModel: ObservableObject {
                         if !app.exported { self?.installedTo = Self.deviceLabel(kind: r.deviceKind, name: r.deviceName) }
                     } else if let r, !r.exportFolder.isEmpty {   // 导出模式：没装手机，打开放好的文件夹
                         self?.phoneOutcome = PhoneOutcome(skipped: r.skipped, exportFolder: r.exportFolder, exportGames: r.exportGames, exportBytes: r.exportBytes,
-                                                         exportFresh: r.exportFresh, exportReused: r.exportReused, exportUnwritten: r.exportUnwritten)
+                                                         exportFresh: r.exportFresh, exportReused: r.exportReused, exportUnwritten: r.exportUnwritten, exportNotes: r.exportNotes)
                         NSWorkspace.shared.open(URL(fileURLWithPath: r.exportFolder))
                     } else if let r {
                         self?.installedTo = Self.deviceLabel(kind: r.deviceKind, name: r.deviceName)

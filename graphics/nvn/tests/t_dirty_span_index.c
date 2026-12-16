@@ -23,6 +23,11 @@ static void *test_span_calloc(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+// nvn_dirty.c 的缺页路径问「这个 pc 是不是游戏代码」：宿主单测没有原生层，这里一律当宿主代码（这些用例不走回写读时等）。
+// 本文件把 nvn_dirty.c 整份包含进来，桩的类型必须与 native.h 的 module_t 一致。
+#include "../../../runtime/src/native.h"
+module_t *module_of(const void *p) { (void)p; return 0; }
+
 
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc)) { (void)fn; }
 void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len)) { (void)fn; }

@@ -217,11 +217,16 @@ def scan(index_dirs, exefs, log=None):
             elif kind == 'fpsl' or path.lower().endswith('.yaml'):   # FPSLocker 配置（pack/fpslocker.py）：只认主程序，文件名是主程序构建号
                 bid = os.path.splitext(os.path.basename(path))[0]
                 if 'main' not in mods or not (re.fullmatch(r'[0-9A-Fa-f]{16,64}', bid) and bid_match(mods['main'], bid)): continue
-                import fpslocker, miniyaml
+                import fn_match, fpslocker, miniyaml
                 text_end, ro, ln, key = module_layout(os.path.join(exefs, 'main'))
                 M = ((ln + 15) & ~15) + MIRROR_FPSL
+                def stub(name):   # 配置调了游戏自带的导入函数才读映像
+                    _, segs = nso_image(os.path.join(exefs, 'main')); im = bytearray(ln)
+                    for mo, d in segs: im[mo:mo + len(d)] = d
+                    try: return fn_match.Image(bytes(im), text_end).import_stub(name)
+                    except fn_match.MatchError: return None
                 try:
-                    w, rt = fpslocker.convert(miniyaml.load(open(full, encoding='utf-8', errors='replace').read()), (text_end, ro), (M, key - FIX_LOCK_TAIL))
+                    w, rt = fpslocker.convert(miniyaml.load(open(full, encoding='utf-8', errors='replace').read()), (text_end, ro), (M, key - FIX_LOCK_TAIL), stub)
                 except (fpslocker.Unsupported, ValueError) as e:
                     skipped['FPSLocker：' + str(e)[:40]] = skipped.get('FPSLocker：' + str(e)[:40], 0) + 1
                     # 进补丁打入记录（11-15 #934：原先只打一行「跳过」，完成页、S 级页都看不出这款的帧率补丁没打进去、开关显示成开着）
@@ -1855,9 +1860,6 @@ def plan(root, default_on, index_dirs):
                 share = cheat and prev and prev[3] and (not prev[1] and o in data or prev[1] and o in words and prev[2] == bytes(words[o]))
                 fsame = prev and prev[1] and o in words and prev[2] == bytes(words[o])
                 if prev and prev[0] != uid and not share and not (fsame and fill(im, o)) and not (sib(prev[0]) and (o not in words or not fill(im, o) or fsame)): why = f'与 {prev[0]} 改同一处 {mod}+{o:#x}'; break
-        if not why:   # 数据补丁运行时由装载器写：代码段末页（向上取整到 16 KB 之前）与代码同页、只读可执行，写不了（同 runtime/src/widen.c aspf 的可写范围）
-            low = sorted(o for o in data if o < (text_end + 0x3FFF) & ~0x3FFF)
-            if low: why = f'数据写入 {mod}+{low[0]:#x} 落在代码段末页上（只读可执行，运行时写不了）'
         if not why:
             hit = sorted(w0 for w0, nb in words.items() if w0 in taken_at(mod, not uid.startswith(('widescreen:', 'wsauto:'))) and int.from_bytes(im[w0:w0 + 4], 'little') >> 16)
             if hit: why = f'改到我方改写点 {mod}+{hit[0]:#x}（宽屏点 / x18 等，两套改动叠在同一条指令上）'
@@ -1878,6 +1880,11 @@ def plan(root, default_on, index_dirs):
             cave, cw = caves(im, code_end, words, data)
             if cw or (cave and cheat): why = cw or '金手指的代码洞写在 ro 之后（暂不搬）'
             if why: print(f'【红】社区补丁 {uid}（{mod}，{u["name"][:40]}）不收：{why}', file=sys.stderr)
+        code_page_end = (text_end + 0x3FFF) & ~0x3FFF
+        if not why:
+            # 代码洞已搬走的指令无需写回代码段末页。仍留在原地址的常量由装载器写，必须在可写页上。
+            blocked = min((o for o in data if o < code_page_end and (o & ~3) not in cave), default=None)
+            if blocked is not None: why = f'数据写入 {mod}+{blocked:#x} 落在代码段末页上（只读可执行，运行时写不了）'
         if why: log.append(f'不收\t{uid}\t{mod}\t{u["name"][:40]}\t{why}'); continue
         if cheat:   # 位等全部收完再按「共用这条改动的条目集合」分（见下）
             for o in words: claim[(mod, o)] = (uid, True, bytes(words[o]), True)
@@ -1906,7 +1913,7 @@ def plan(root, default_on, index_dirs):
             if i is None: rows.append(f'{r}\t# {uid}')
             elif uid not in rows[i].rsplit('# ', 1)[-1].split(','): rows[i] += f',{uid}'
         runs, cur = [], None
-        for o in sorted(data):
+        for o in sorted(o for o in data if o >= code_page_end):   # 末页只剩已搬走的洞内指令，装载器无需再写
             if cur and o == cur[0] + len(cur[1]): cur[1].append(data[o]); continue
             cur = [o, bytearray([data[o]])]; runs.append(cur)
         dw = ' '.join([f'{o:x}:{im[o:o + len(b)].hex()}:{bytes(b).hex()}' for o, b in runs] + [f'{o:x}:{im[o:o + n].hex()}:@{k}{n}' for o, n, k in adata] + [f'{o}::@{k}{n}' for o, n, k in ad.get('adata', []) if str(o).startswith('k')])

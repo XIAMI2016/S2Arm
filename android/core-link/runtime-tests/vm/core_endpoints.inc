@@ -12,6 +12,8 @@ void s2a_host_shutdown(const char *w) { (void)w; }
 void s2a_low_holes(uint64_t *t, uint64_t *l) { *t = *l = 0; } uint64_t s2a_process_id(void) { return 0x51; } void *s2a_shmem_lookup(uint32_t h, uint64_t *s) { if (h != 71) return NULL; *s = logical_size; return source; }
 void s2a_svc_frame(uint64_t pc) { (void)pc; } void s2a_svc_red(int n, const uint64_t *r, uint64_t o, const char *w) { (void)n; (void)r; (void)o; (void)w; }
 int s2a_thread_alive_count(void) { return 0; } void s2a_thread_set_npdm(int c, int p) { (void)c; (void)p; } uint32_t s2a_native_handle_new(uint32_t s, void *o) { assert(s == 2); code_object = o; return 73; } void *s2a_native_handle_obj(uint32_t h, uint32_t s) { return h == 73 && s == 2 ? code_object : NULL; } void s2a_handle_kind_count(uint32_t k, int *c, int *p) { (void)k; *c = *p = 0; } static uint64_t tmem_addr; static uint64_t tmem_size; static int tmem_closed;
+// 当前客体进程真句柄（#2924 GetInfo(65001)，生产在 runtime/src/thread.c：新建 = 发一个进程种类的句柄；认 = 进程伪句柄或进程种类的真句柄）：夹具发固定号 74
+uint32_t s2a_process_handle_new(void) { return 74; } int s2a_process_handle_is(uint32_t h) { return h == S2A_H_CUR_PROCESS || h == 74; }
 int s2a_tmem_get(uint32_t h, uint64_t *a, uint64_t *n, uint32_t *p) { if (h != 72 || tmem_closed) return 0; *a=tmem_addr?tmem_addr:(uint64_t)source; *n=tmem_size?tmem_size:logical_size; *p=3; return 1; } void s2a_thread_set_caps(uint64_t c, uint64_t p) { (void)c; (void)p; } uint64_t s2a_thread_cpu_ns(uint32_t h, int *ok) { (void)h; *ok = 0; return 0; } int s2a_thread_cur_core(void) { return 0; }
 #ifndef S2A_VM_REAL_OS_ENDPOINTS
 uint64_t guest_tick(void) { return 0; }

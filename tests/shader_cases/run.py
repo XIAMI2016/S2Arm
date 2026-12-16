@@ -13,6 +13,9 @@ import subprocess
 import tempfile
 import time
 from coverage import IADD_PO_CASE, IADD_PO_PATCH, collect_coverage
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
@@ -297,7 +300,7 @@ def binary(case):
     return b
 
 def command(args,*,timeout=55,**kw):
-    return subprocess.run([str(x) for x in args],check=True,timeout=timeout,**kw)
+    return subprocess.run([str(x) for x in args],check=True,**dotnet_timeout.kw(args,timeout,kw.pop('env',None)),**kw)
 
 def tool(name):
     p=shutil.which(name)

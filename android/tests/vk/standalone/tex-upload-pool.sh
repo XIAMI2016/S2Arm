@@ -26,7 +26,7 @@ build_bin() {
         -I "$inc_dir" "${inc[@]}" \
         "$repo/android/tests/vk/t_tex_upload_pool.c" "$repo/graphics/nvn/replay/nvn_unimpl.c" \
         "$backend_c" "${common_src[@]}" \
-        -Wl,--wrap=vkCreateBuffer -Wl,--gc-sections -lvulkan -lpthread -lm -o "$bin"
+        -Wl,--wrap=vkCreateBuffer -Wl,--wrap=vkDestroyBuffer -Wl,--gc-sections -lvulkan -lpthread -lm -o "$bin"
 }
 
 build_bin "$repo/android/native/nvn" "$repo/android/native/nvn/backend_vulkan.c" "$out/test"
@@ -35,12 +35,15 @@ export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+. "$repo/android/tests/vk/profile_env.sh"
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.validate_sync = true
 khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
+validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-'
 
 failed=0
 run_cfg() {
@@ -50,8 +53,8 @@ run_cfg() {
     timeout 120 "$bin" "$flag" 2>&1 | tee "$log"
     local rc=${PIPESTATUS[0]}
     set -e
-    if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log" ||
-       ! grep -q "tex-upload-pool flag=${flag} .* cases=4 failures=0" "$log"; then
+    if [ "$rc" -ne 0 ] || grep -qE "$validation_diagnostic" "$log" ||
+       ! grep -q "tex-upload-pool flag=${flag} .* cases=7 failures=0" "$log"; then
         echo "【红】tex-upload-pool ${tag}: rc=${rc} or validation failure" >&2
         failed=1
     fi
@@ -60,13 +63,34 @@ run_cfg() {
 run_cfg "$out/test" default "default"
 run_cfg "$out/test" 0 "f0"
 run_cfg "$out/test" 1 "f1"
+run_cfg "$out/test" pretouch "pretouch"
+
+if ! timeout 60 "$out/test" default tiers > "$out/tiers.log" 2>&1 ||
+   grep -qE "$validation_diagnostic" "$out/tiers.log" ||
+   ! grep -Fxq 'heap tiers cases=3 failures=0' "$out/tiers.log"; then
+    cat "$out/tiers.log"
+    failed=1
+else
+    grep '^heap tier' "$out/tiers.log"
+fi
 
 if ! timeout 60 "$out/test" default pressure > "$out/pressure.log" 2>&1 ||
-   grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/pressure.log"; then
+   grep -qE "$validation_diagnostic" "$out/pressure.log"; then
     cat "$out/pressure.log"
     failed=1
 else
     grep '^bucket pressure' "$out/pressure.log"
+fi
+
+ac_log="$out/abort-close.log"
+if ! timeout 120 "$out/test" default abort-close > "$ac_log" 2>&1 ||
+   grep -qE "$validation_diagnostic|ERROR: (Address|Leak|Thread)Sanitizer|runtime error:" "$ac_log" ||
+   ! grep -Fxq 'staging-abort-close old_destroys=1 new_destroys=1 failures=0' "$ac_log"; then
+    cat "$ac_log"
+    failed=1
+else
+    grep '^staging-abort-close ' "$ac_log"
+    echo "PASS staging abort-close barrier"
 fi
 
 # 变异负对照：跳过 tex_batch_overlaps 重叠区检测，使 Case 2 跨两次 vkCmdCopyBufferToImage 的同 mip 重叠写
@@ -99,7 +123,7 @@ else
 fi
 echo "【负对照结束】"
 
-# 变异负对照 2：撤掉 512 KiB 桶分配 OOM 后回退精确请求大小的路径，确认 pressure 用例拦截（不回流主输出）。
+# 变异负对照 2：撤掉 16 MiB 块分配 OOM 后回退精确请求大小的路径，确认 pressure 用例拦截（不回流主输出）。
 echo "【负对照开始】tex-upload-pool：撤掉桶分配 OOM 回退精确大小（预期 pressure 断言拦截，不回流主输出）"
 mut_oom="$out/mut-oom"
 mkdir -p "$mut_oom"
@@ -117,7 +141,7 @@ set +e
 (timeout 60 "$mut_oom/test" default pressure > "$mut_oom/run.log" 2>&1) 2>/dev/null
 oom_rc=$?
 set -e
-oom_vvl=$(grep -cE 'Validation Error|VUID-|SYNC-HAZARD-' "$mut_oom/run.log" || true)
+oom_vvl=$(grep -cE "$validation_diagnostic" "$mut_oom/run.log" || true)
 oom_fail=$(grep -c 'FAIL rounded bucket refused; requested size must still fit' "$mut_oom/run.log" || true)
 if [ "$oom_rc" -eq 0 ] || [ "$oom_fail" -eq 0 ] || [ "$oom_vvl" -ne 0 ]; then
     echo "【红】tex-upload-pool 桶回退变异负对照未按预期拦截（rc=${oom_rc}, fail=${oom_fail}, vvl=${oom_vvl}）" >&2
@@ -125,6 +149,147 @@ if [ "$oom_rc" -eq 0 ] || [ "$oom_fail" -eq 0 ] || [ "$oom_vvl" -ne 0 ]; then
     failed=1
 else
     echo "tex-upload-pool 桶回退变异负对照 PASS：pressure 断言已拦截（rc=${oom_rc}, 断言命中=${oom_fail}）"
+fi
+echo "【负对照结束】"
+
+# 变异负对照 3：撤掉统一 16MiB 块（回到精确桶），c7 的 32 笔 300KiB 碎片断言必须红。
+echo "【负对照开始】tex-upload-pool：撤掉统一 16MiB 块（c1 碎片断言应红）"
+mut16="$out/mut-16"
+mkdir -p "$mut16"
+cp "$repo/android/native/nvn/backend_vulkan_tex_pool.inc" "$mut16/backend_vulkan_tex_pool.inc"
+cp "$repo/android/native/nvn/backend_vulkan.c" "$mut16/backend_vulkan.c"
+python3 - "$mut16/backend_vulkan_tex_pool.inc" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p, 'r', encoding='utf-8').read()
+old = 'return TEX_STG_MAX;   // >256KB 的统一 16MB 块：块内由 arena bump，消除精确桶碎裂'
+new = 'return cap;'
+assert old in src, 'tex-upload-pool 16MiB mutation anchor missing'
+open(p, 'w', encoding='utf-8').write(src.replace(old, new, 1))
+PY
+build_bin "$mut16" "$mut16/backend_vulkan.c" "$mut16/test"
+set +e
+(timeout 60 "$mut16/test" 1 > "$mut16/run.log" 2>&1) 2>/dev/null
+m16_rc=$?
+set -e
+m16_fail=$(grep -c 'c7 300KiB x32 stg_miss=' "$mut16/run.log" || true)
+if [ "$m16_rc" -ne 1 ] || [ "$m16_fail" -eq 0 ] || grep -qE "$validation_diagnostic" "$mut16/run.log"; then
+    echo "【红】16MiB 块负对照未拦截（rc=${m16_rc}, fail=${m16_fail}）" >&2
+    failed=1
+else
+    echo "tex-upload-pool 16MiB 块负对照 PASS：碎片断言已拦截（rc=${m16_rc}, 断言命中=${m16_fail}）"
+fi
+echo "【负对照结束】"
+
+# 变异负对照 4：撤掉 5s idle trim，c6 的 48->32MiB 断言必须红。
+echo "【负对照开始】tex-upload-pool：撤掉 5s idle trim（c6 断言应红）"
+muttrim="$out/mut-trim"
+mkdir -p "$muttrim"
+cp "$repo/android/native/nvn/backend_vulkan_tex_pool.inc" "$muttrim/backend_vulkan_tex_pool.inc"
+cp "$repo/android/native/nvn/backend_vulkan.c" "$muttrim/backend_vulkan.c"
+python3 - "$muttrim/backend_vulkan_tex_pool.inc" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p, 'r', encoding='utf-8').read()
+old = '    if (g_seg_closed || g_tex_stg_bytes <= g_tex_stg_idle || !g_tex_stg_last_ns) return;'
+new = '    return;'
+assert old in src, 'tex-upload-pool trim mutation anchor missing'
+open(p, 'w', encoding='utf-8').write(src.replace(old, new, 1))
+PY
+build_bin "$muttrim" "$muttrim/backend_vulkan.c" "$muttrim/test"
+set +e
+(timeout 60 "$muttrim/test" 1 > "$muttrim/run.log" 2>&1) 2>/dev/null
+mt_rc=$?
+set -e
+mt_fail=$(grep -c 'c6 trim before=' "$muttrim/run.log" || true)
+if [ "$mt_rc" -ne 1 ] || [ "$mt_fail" -eq 0 ] || grep -qE "$validation_diagnostic" "$muttrim/run.log"; then
+    echo "【红】idle trim 负对照未拦截（rc=${mt_rc}, fail=${mt_fail}）" >&2
+    failed=1
+else
+    echo "tex-upload-pool idle trim 负对照 PASS：断言已拦截（rc=${mt_rc}, 断言命中=${mt_fail}）"
+fi
+echo "【负对照结束】"
+
+
+# 变异负对照 5：撤掉「首次取块前不裁剪」守卫，预触块会被 5s 空闲裁光，pretouch 断言必须红。
+echo "【负对照开始】tex-upload-pool：撤掉预触保留守卫（首次上传前裁剪，prewarm 断言应红）"
+mutpre="$out/mut-pre"
+mkdir -p "$mutpre"
+cp "$repo/android/native/nvn/backend_vulkan_tex_pool.inc" "$mutpre/backend_vulkan_tex_pool.inc"
+cp "$repo/android/native/nvn/backend_vulkan.c" "$mutpre/backend_vulkan.c"
+python3 - "$mutpre/backend_vulkan_tex_pool.inc" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p, 'r', encoding='utf-8').read()
+old = '    if (!g_tex_stg_used) return;   // 预触是给首次贴图爆传的：第一次取块之前不裁，否则 5s 空闲就把预触块放掉了'
+new = '    // mutated: guard removed'
+assert old in src, 'tex-upload-pool pretouch mutation anchor missing'
+open(p, 'w', encoding='utf-8').write(src.replace(old, new, 1))
+PY
+build_bin "$mutpre" "$mutpre/backend_vulkan.c" "$mutpre/test"
+set +e
+(timeout 60 "$mutpre/test" pretouch > "$mutpre/run.log" 2>&1) 2>/dev/null
+mp_rc=$?
+set -e
+mp_fail=$(grep -c 'prewarm kept before first upload' "$mutpre/run.log" || true)
+if [ "$mp_rc" -ne 1 ] || [ "$mp_fail" -eq 0 ] || grep -qE "$validation_diagnostic" "$mutpre/run.log"; then
+    echo "【红】预触保留负对照未拦截（rc=${mp_rc}, fail=${mp_fail}）" >&2
+    failed=1
+else
+    echo "tex-upload-pool 预触保留负对照 PASS：断言已拦截（rc=${mp_rc}, 断言命中=${mp_fail}）"
+fi
+echo "【负对照结束】"
+
+# 仅改变生产缺省值，三档用例必须发现没有预触。
+mut_default="$out/mut-default"
+mkdir -p "$mut_default"
+cp "$repo/android/native/nvn/backend_vulkan.c" "$mut_default/backend_vulkan.c"
+src="$repo/android/native/nvn/backend_vulkan_tex_pool.inc"
+[ "$(grep -Fc 'nvn_plat_flag("nvk_stg_pretouch", 1)' "$src")" -eq 1 ]
+sed 's/nvn_plat_flag("nvk_stg_pretouch", 1)/nvn_plat_flag("nvk_stg_pretouch", 0)/' \
+    "$src" > "$mut_default/backend_vulkan_tex_pool.inc"
+build_bin "$mut_default" "$mut_default/backend_vulkan.c" "$mut_default/test"
+default_rc=0
+timeout 60 "$mut_default/test" default tiers > "$mut_default/run.log" 2>&1 || default_rc=$?
+echo "【负对照开始】tex-upload-pool：关闭缺省预触（三档断言应红）"
+if [ "$default_rc" -ne 1 ] || ! grep -Fxq 'heap tiers cases=3 failures=3' "$mut_default/run.log" ||
+   grep -qE "$validation_diagnostic" "$mut_default/run.log"; then
+    cat "$mut_default/run.log"
+    echo "【红】缺省预触负对照未拦截（rc=${default_rc}）" >&2
+    failed=1
+else
+    grep '^FAIL heap tier' "$mut_default/run.log"
+    echo "tex-upload-pool 缺省预触负对照 PASS：3 个档位断言均已拦截"
+fi
+echo "【负对照结束】"
+
+# 变异负对照：移除 nvn_gpu_close() 对 g.abort_active == 0 的等待，确认 abort-close 确定性屏障用例立即转红（短 close 不再超时或触发双销毁/校验错）。
+echo "【负对照开始】tex-upload-pool：移除 abort_active 等待（abort-close 断言应红）"
+mut_ac="$out/mut-abort-close"
+mkdir -p "$mut_ac"
+cp "$repo/android/native/nvn/backend_vulkan_tex_pool.inc" "$mut_ac/backend_vulkan_tex_pool.inc"
+python3 - "$repo/android/native/nvn/backend_vulkan.c" "$mut_ac/backend_vulkan.c" <<'PY'
+import sys
+src = open(sys.argv[1], 'r', encoding='utf-8').read()
+old = 'g.commit_active == 0 && g.abort_active == 0 &&'
+new = 'g.commit_active == 0 && 1 &&'
+assert old in src, 'abort_active mutation anchor missing'
+open(sys.argv[2], 'w', encoding='utf-8').write(src.replace(old, new, 1))
+PY
+build_bin "$mut_ac" "$mut_ac/backend_vulkan.c" "$mut_ac/test"
+set +e
+(timeout 60 "$mut_ac/test" default abort-close > "$mut_ac/run.log" 2>&1) 2>/dev/null
+ac_mut_rc=$?
+set -e
+ac_mut_fail=$(grep -m1 '^FAIL ' "$mut_ac/run.log" || true)
+if [ "$ac_mut_rc" -ne 86 ] ||
+   ! printf '%s\n' "$ac_mut_fail" | grep -qFx 'FAIL short close during concurrent abort eviction must timeout and preserve objects (rc=0 d0=1 d1=1)' ||
+   grep -qE "$validation_diagnostic" "$mut_ac/run.log"; then
+    echo "【红】abort_active 负对照未按预期拦截（rc=${ac_mut_rc}, fail=${ac_mut_fail}）" >&2
+    cat "$mut_ac/run.log" >&2
+    failed=1
+else
+    echo "tex-upload-pool abort_active 负对照 PASS：rc=${ac_mut_rc}, ${ac_mut_fail}"
 fi
 echo "【负对照结束】"
 

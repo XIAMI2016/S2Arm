@@ -59,6 +59,12 @@ namespace Ryujinx.Graphics.Shader
         int QueryHostMaximumFragmentInputComponents() => 0;
 
         /// <summary>
+        /// S2A：宿主一个计算工作组最多几个线程（Vulkan maxComputeWorkGroupInvocations），只在不够顶点转计算的 32×32 时报；
+        /// 缺省 0 = 够用，按上游 32×32 翻（Ryujinx 自己的派发按 32 定死工作组数，只有按 SPIR-V LocalSize 派发的宿主才能报）。
+        /// </summary>
+        int QueryHostMaximumComputeWorkGroupInvocations() => 0;
+
+        /// <summary>
         /// Reads data from the constant buffer 1.
         /// </summary>
         /// <param name="offset">Offset in bytes to read from</param>

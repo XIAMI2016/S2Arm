@@ -6,7 +6,7 @@
 //      （负对照：不清占用号时 present_now 等 g_pq_done 追到 900，2 s 内不返回）；命令分配器的占用号同样清零
 //   ② 旧局 900 号栅栏的 GPU 写入记录（大范围写入表、在途内联常量更新表）倒回后不算在途
 //      （负对照：不清 g_gw_wide / g_ifw_head 时仍在途，ubo_wait_submitted 会在提交线程上等 900 号栅栏）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
 
 static int bad, checks;
@@ -53,8 +53,8 @@ int main(void) {
         // ① 出图票号倒回后不等旧局的占用号
         pthread_t tt; int ok = present_ticket(900, 2000000000ull, &tt); if (ok) pthread_join(tt, NULL);
         VERIFY(ok && atomic_load(&g_tk_ret) == 1 && wait_idle(2000000000ull), "旧局 900 号票交掉并完成（返回 %d）", atomic_load(&g_tk_ret));
-        pthread_mutex_lock(&g_pq_mu); uint64_t f0 = g_present_alloc_fence[0], d0 = g_pq_done; pthread_mutex_unlock(&g_pq_mu);
-        VERIFY(f0 == 900 && d0 == 900, "槽 0 的占用号 %llu、已完成 %llu（= 900 / 900）", (unsigned long long)f0, (unsigned long long)d0);
+        pthread_mutex_lock(&g_pq_mu); int b0 = g_present_alloc_busy[0]; uint64_t d0 = g_pq_done; pthread_mutex_unlock(&g_pq_mu);
+        VERIFY(!b0 && d0 == 900, "槽 0（900 %% 3）GPU 做完后不再占用（%d）、已完成 %llu（= 900）", b0, (unsigned long long)d0);
         g_alloc_fence[0] = 900;
         // ② 旧局 900 号栅栏的 GPU 写入记录
         uint64_t wlo = 0x10000000ull, whi = wlo + ((uint64_t)(GW_PAGES + 1) << 12), ilo = 0x20000040ull; uint8_t ib[8] = {1, 2, 3, 4, 5, 6, 7, 8};

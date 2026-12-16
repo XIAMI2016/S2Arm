@@ -369,8 +369,11 @@ S2A_VERTICAL_BAR_OFF
     [self request:@{ @"operation": @"status" } completion:^(NSDictionary *result) {
         self.hasSave = [result[@"hasSave"] boolValue];
         self.backupPath = [result[@"previousBackup"] isKindOfClass:NSString.class] ? result[@"previousBackup"] : nil;
-        self.status.text = self.hasSave ? S2AL(@"save.status.hasSave") : S2AL(@"save.status.noSave");
-        [self request:@{ @"operation": @"previous" } completion:^(NSDictionary *prev) { self.hasPrevious = [prev[@"hasPrevious"] boolValue]; [self offerDroppedBackup]; }];
+        [self request:@{ @"operation": @"previous" } completion:^(NSDictionary *prev) {
+            self.hasPrevious = [prev[@"hasPrevious"] boolValue];
+            self.status.text = self.hasSave ? S2AL(@"save.status.hasSave") : S2AL(@"save.status.noSave");   // 放在最后一项查询之后：每项查询开始时都会改成「正在处理」
+            [self offerDroppedBackup];
+        }];
     }];
 }
 // 回到上一份存档：已提交版本与上一份互换（服务层 restorePrevious，可逆），换完告诉玩家可以随时换回来

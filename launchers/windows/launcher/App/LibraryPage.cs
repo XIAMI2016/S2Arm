@@ -225,8 +225,8 @@ public sealed partial class EnvironmentWindow
         OpenBuild();
     }
 
-    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：只有两件事——更新（做过 iPhone 版才有，ExportFlow.cs）+「导出…」
-    /// （0.6.4 改版，维护者 11-21：原先的「推到 iPhone」「导出自签包」「更新这款 = 推」并进导出确认页；出包页只从右键菜单「出包」进，给其它平台用）。</summary>
+    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：只有两件事——更新（做过 iPhone 版才有，ExportFlow.cs）+「导出…」。
+    /// 出到哪个平台在「导出…」点开那页的最上面选（PlatformTiles，12-14；原先安卓等平台的出包页只藏在右键菜单里，玩家找不到）。</summary>
     private StackPanel HeroActions(LibraryGame hero)
     {
         var heroActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
@@ -273,7 +273,7 @@ public sealed partial class EnvironmentWindow
             left.Children.Add(Muted(T("progress.running") + " · " + (packGame?.Name ?? ""), 13));
             left.Children.Add(new ProgressBar { Minimum = 0, Maximum = 1, Value = fraction, Height = 4, Foreground = Accent });
             capsuleBar.Children.Add(left);
-            var back = Primary(T("export.pill.running"), () => { sessionHidden = false; Navigate("progress"); });
+            var back = Primary(T("export.pill.running").Replace("{0}", packGame?.Name ?? ""), () => { sessionHidden = false; Navigate("progress"); });
             back.Padding = new Thickness(14, 8); back.CornerRadius = new CornerRadius(16);
             Grid.SetColumn(back, 1); capsuleBar.Children.Add(back);
             body.Children.Add(new Border { Background = Brush.Parse("#1D1D20"), CornerRadius = new CornerRadius(12),
@@ -384,20 +384,16 @@ public sealed partial class EnvironmentWindow
                 : Action("library.hero.export", () => OpenExportOrBuild(game), !PhoneBlockedFor(game) && game.LocationState != "offline" && !SGradeUpgrading(game));   // 出包 / 手机作业在跑也能去（排队）；升 S 级优化中不可点
             if (SGradeUpgrading(game)) select.Content = SGradeUpgradingTitle(game);
             select.VerticalAlignment = VerticalAlignment.Center;
+            var actionCol = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            actionCol.Children.Add(select);
             // secondary: show past result if one exists and game is not currently running
             if (finishedPacks.TryGetValue(game.Id, out _) && !(packRunning && packGame?.Id == game.Id))
             {
-                var actionCol = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-                actionCol.Children.Add(select);
                 var results = Action("library.hero.results", () =>
                 { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; Navigate("progress"); }, !BusyFor(game));
                 actionCol.Children.Add(results);
-                Grid.SetColumn(actionCol, 2); line.Children.Add(actionCol);
             }
-            else
-            {
-                Grid.SetColumn(select, 2); line.Children.Add(select);
-            }
+            Grid.SetColumn(actionCol, 2); line.Children.Add(actionCol);
             var card = Card(line, 12);
             card.ContextMenu = CardMenu(game);
             // 点卡片（按钮以外）= 选中这款，顶部大卡换成它（更新按钮在那里；0.6.4 前列表卡只能点按钮进出包页）；找不到游戏文件时弹「重新指定文件夹 / 从游戏库移除」
@@ -498,7 +494,9 @@ public sealed partial class EnvironmentWindow
             BlockHint(item, block);
             menu.Items.Add(item);
         }
-        Add(T("nav.build"), "export", () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuild(); }, true, where);
+        var built = game.IphoneReady || game.AndroidReady || finishedPacks.ContainsKey(game.Id);
+        Add(built ? T("update.repackButton") + "…" : T("nav.build"), "export",
+            () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuildPage(showLastResult: false); }, true, where);
         Add(T("cheats.page.menu"), "cheats", () => OpenCheats(game), true, busy);
         Add(T("mods.page.menu"), "mods", () => OpenMods(game), true, busy);   // 资源替换 mod：看 / 导入 / 删除（ModsPage.cs，同 Mac 启动设置里的「资源 Mod」）   // 金手指：看 / 导入（CheatsPage.cs，同 Mac 启动设置里的金手指）
         menu.Items.Add(new Separator());

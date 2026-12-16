@@ -94,6 +94,7 @@ enum {
     RO_M3_WAIT, RO_M3_UPD, RO_M3_MB, RO_M3_BUF, RO_M3_TEX, RO_M3_SMP, RO_CB_BLIT, RO_CE_BEGIN_D, RO_COMMIT_M3,
     RO_R_DRAW_IND_B, RO_R_DRAW_IDX_B, RO_R_DRAW_IDX_IND_B, RO_C_DISPATCH_IND_B,
     RO_FX,   // NVN2 EvaluateDlss: a MetalFX temporal scaler encoded into the command buffer itself, its textures and parameters set right before (nvn_dlss.inc dlss_fx_run)
+    RO_QWAIT,   // XQ2: a[0] shared event, a[1] value, a[2] queue (0 = g_q4, 1 = g_q4b)
     RO_R_MESH, RO_R_MESH_IND, RO_R_MESH_IND_B,   // NVN2 task / mesh draws (nvn_mtl.m enc_r_mesh / enc_r_mesh_indirect): direct; indirect by GPU address (Metal 4) / buffer + offset (Metal 3)
 };
 typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj slots hold retained objects (0 for nil), released once the call is made
@@ -146,12 +147,14 @@ static void rec_exec(const rec_t *r) {
         id<MTL4CommandBuffer> buffers[] = {r->op == RO_COMMIT ? g_rx_cb : rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         if (gpu_go()) {   // GPU 安全停（nvn_mtl.m mtl_gpu_halt）后不交
             pthread_mutex_lock(&g_res_mu);
-            if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
+            id q = r->op == RO_COMMIT && a[1] && g_q4b ? g_q4b : g_q4;   // XQ2
+            if (o) [q commit:buffers count:1 options:o]; else [q commit:buffers count:1];
             pthread_mutex_unlock(&g_res_mu);
         }
         if (r->op == RO_COMMIT) g_rx_cb = nil;
         break; }
-    case RO_SIGNAL: if (!mtl_gpu_halted()) [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; break;
+    case RO_SIGNAL: if (!mtl_gpu_halted()) [(a[2] && g_q4b ? g_q4b : g_q4) signalEvent:rec_id(a[0]) value:a[1]]; break;
+    case RO_QWAIT: if (!mtl_gpu_halted()) [(a[2] && g_q4b ? g_q4b : g_q4) waitForEvent:rec_id(a[0]) value:a[1]]; break;
     case RO_FX: dlss_fx_run(g_rx_cb, a); break;
     case RO_RE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; break;
     case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; break;
@@ -467,11 +470,12 @@ static id rec_table(id t) { if (!rec_on() || !t || g_m3) return t; DmRecTable *s
 static void rec_commit(id cb, MTL4CommitOptions *o) {
     geo_run_flush();
     ubq_flush();
-    if ([cb isKindOfClass:[DmRecCB class]]) { rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(o); r->a[2] = ubc_head(); return; }
+    if ([cb isKindOfClass:[DmRecCB class]]) { rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(o); r->a[1] = (uint64_t)g_xq_tgt; r->a[2] = ubc_head(); return; }
     ubc_wait(ubc_head());
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!gpu_go()) return;   // GPU 安全停后不交
-    if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
+    id q = g_xq_tgt && g_q4b ? g_q4b : g_q4;   // XQ2
+    if (o) [q commit:buffers count:1 options:o]; else [q commit:buffers count:1];
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
 static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
@@ -482,4 +486,7 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
     if (!gpu_go()) return;   // GPU 安全停后不交
     if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
 }
-static void rec_signal(id ev, uint64_t v) { geo_run_flush(); if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; } else if (!mtl_gpu_halted()) [g_q4 signalEvent:ev value:v]; }
+static void rec_signal(id ev, uint64_t v) { geo_run_flush(); if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; r->a[2] = 0; } else if (!mtl_gpu_halted()) [g_q4 signalEvent:ev value:v]; }
+// XQ2: a signal / a queue-level wait on queue qi (0 = g_q4, 1 = g_q4b), in record order with the commits
+static void rec_signal_q(id ev, uint64_t v, int qi) { geo_run_flush(); if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; r->a[2] = (uint64_t)qi; } else if (!mtl_gpu_halted()) [(qi && g_q4b ? g_q4b : g_q4) signalEvent:ev value:v]; }
+static void rec_qwait(id ev, uint64_t v, int qi) { geo_run_flush(); if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_QWAIT, 1); r->a[0] = rec_obj(ev); r->a[1] = v; r->a[2] = (uint64_t)qi; } else if (!mtl_gpu_halted()) [(qi && g_q4b ? g_q4b : g_q4) waitForEvent:ev value:v]; }

@@ -24,6 +24,8 @@ S2A_DEVELOPER_DIR=/Applications/Xcode-27.1.app/Contents/Developer \
 
 `tap` 按无障碍标识或标签找控件（系统弹框按钮用标题，如「立刻重启」）；整段找不到时退一步找标签以它开头的第一个（带副标题的菜单项，写标题即可，如「手柄按键：Xbox 布局」）；`slider` 把滑条拖到 0~1 的归一位置（渲染分辨率 0.5 / 0.75 / 1 / 1.5 / 2 五档，1 = 最右 = 2 倍）。
 
+`drag` 是 `[起点 x, y, 终点 x, y, 终点按住秒数]`：按住起点拖到终点，停在终点按住这么久再松手，用来推虚拟摇杆走一段（`press` 只能原地按住，推不动摇杆）。
+
 `alertTap` 只在系统弹框（alerts）里按按钮标题点，找不到就失败；代点系统弹框（无线数据框等，bundle 填 `com.apple.springboard`）一律用它：`tap` 会在整个界面里找同名控件，SpringBoard 上没有弹框时按「无线局域网」点中过状态栏的 Wi-Fi 图标（11-28 真机）。
 
 设置页控件的无障碍标识：`settings.<键>`（如 S2ADockedMode / S2AResolutionScale）、`settings.done`、触屏布局行 `vpad.layout.*`（ios/app_settings.m、vpad_settings.m）。

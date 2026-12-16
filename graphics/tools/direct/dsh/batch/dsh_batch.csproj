@@ -25,6 +25,11 @@
     <ProjectReference Include="../S2A.Dsh.csproj" />
     <ProjectReference Include="../pull/S2A.Dsh.Pull.csproj" />
   </ItemGroup>
+  <!-- 手机出包：直连出库编排（本工程的 Build / Metal / Unity）编进 pack/onphone/nx_unpack_lib 的 NativeAOT 库，
+       C 入口 pack/onphone/nx_unpack_lib/DshApi.cs 调 Build.Entry（手机模式下 Metal 编译走宿主回调）。只放内部类型给它，不改任何可见性 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="s2a_nx_unpack" />
+  </ItemGroup>
   <!-- 两张表的算法指纹（Build.C1CbFp）取这份源码的 sha256：缓存仓里两张表的条目只随 C1Cb.cs 变，别处改动（含发版换新工具）照旧命中 -->
   <ItemGroup>
     <EmbeddedResource Include="C1Cb.cs" LogicalName="c1cb.source" />

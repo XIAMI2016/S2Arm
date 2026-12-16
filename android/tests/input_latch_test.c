@@ -27,6 +27,28 @@ int main(void) {
     CHECK(s2a_vpad_read(s) == (A | B));
     CHECK(s2a_vpad_read(s) == B);
     s2a_android_input_reset();
+    // 本地多手柄：只有一只时不报位图（走单手柄原路径）；第二只接上后各读各的，拔掉清空、位图仍报
+    const int32_t left[4] = {-20000, 0, 0, 0}, right[4] = {30000, 0, 0, 5};
+    CHECK(s2a_android_input_player_mask() == -1 && s2a_android_input_pad_count() == 1);
+    s2a_android_input_set_pad(1, B, right);                       // 没接上的槽不收
+    CHECK(s2a_android_input_read_pad(1, s) == 0 && s[0] == 0);
+    s2a_android_input_connected(1u << 1);
+    s2a_android_input_set(A, left); s2a_android_input_set_pad(1, B, right); s2a_android_input_set_pad(1, 0, right);
+    CHECK(s2a_android_input_player_mask() == 3 && s2a_android_input_pad_count() == 2);
+    CHECK(s2a_vpad_read(s) == A && s[0] == -20000);                 // 一号不混进二号的键和摇杆
+    CHECK(s2a_android_input_read_pad(1, s) == B && s[0] == 30000);  // 二号短按也锁存一次
+    CHECK(s2a_android_input_read_pad(1, s) == 0);
+    s2a_android_input_set_cap(1);                                   // 单人游戏：二号并回一号，不再算玩家
+    s2a_android_input_set_pad(1, B, right);
+    CHECK(s2a_android_input_player_mask() == 1 && s2a_android_input_pad_count() == 1);
+    CHECK(s2a_vpad_read(s) == (A | B) && s[0] == 30000 && s[3] == 5);
+    s2a_android_input_set_cap(0);
+    s2a_android_input_connected(1u << 3);                           // 二号拔掉、四号接上：中间空槽
+    CHECK(s2a_android_input_player_mask() == 9 && s2a_android_input_pad_count() == 4);
+    CHECK(s2a_android_input_read_pad(1, s) == 0 && s[0] == 0);
+    s2a_android_input_connected(0);
+    CHECK(s2a_android_input_player_mask() == 1 && s2a_android_input_pad_count() == 1);
+    CHECK(s2a_android_input_read_pad(0, s) == 0 && s2a_android_input_read_pad(8, s) == 0);
     puts("android input latch ok");
     return 0;
 }

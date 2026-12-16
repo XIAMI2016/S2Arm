@@ -53,6 +53,9 @@ static void case_caps_table(void) {
     // 扩展表
     CHECK(s2a_spv_ext_req("SPV_KHR_shader_draw_parameters") == SPV_REQ_DRAW_PARAMETERS);
     CHECK(s2a_spv_ext_req("SPV_KHR_16bit_storage") == SPV_REQ_16BIT_STORAGE);
+    // 预编库的非均匀整池采样同时声明基础能力与采样数组能力，缺少设备特性时两项都须拒绝。
+    CHECK(s2a_spv_cap_req(SpvCapabilityShaderNonUniform) == SPV_REQ_DESCRIPTOR_INDEXING);
+    CHECK(s2a_spv_cap_req(SpvCapabilitySampledImageArrayNonUniformIndexing) == SPV_REQ_DESCRIPTOR_INDEXING);
     CHECK(s2a_spv_ext_req("SPV_EXT_descriptor_indexing") == SPV_REQ_DESCRIPTOR_INDEXING);
     CHECK(s2a_spv_ext_req("SPV_KHR_storage_buffer_storage_class") == SPV_REQ_SBC_CLASS);
     CHECK(s2a_spv_ext_req("SPV_KHR_device_group") == SPV_REQ_API_1_1);

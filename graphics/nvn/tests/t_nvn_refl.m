@@ -1,6 +1,6 @@
 // 反射绑定数（nvn_refl_from_json）：绑定数组按反射里的个数分配。期望值手写：71 个绑定（怪猎崛起 12 个着色器，最大 71；暗黑2 24 个超 64）解析成功、逐个对上；
 //   超过参数缓冲上限（NVN_REFL_MAXARG）才拒；改前固定 64 时 71 个报「over the limit 64」（反证：同一单测编改前的 nvn_refl.m 即不过）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

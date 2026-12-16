@@ -15,11 +15,22 @@
 #define VA(x) ((x) & 0x0000007fffffffffull)                  // 去掉返回地址高位的指针认证位（用户空间地址 ≤ 39 位）
 
 static int g_fd = -1;
+// 有 threads.txt 时现场只先写它（write，不经日志层的锁），整份写完再由 log_copy 逐行抄进 host.log；没有 threads.txt（Mac 没给 S2A_DOCS）照旧直接进日志。
+//   12-10 #2988：卡死那一刻所有线程的日志同时断（10 秒一行的心跳、声音行都没再出），卡点若在日志层，现场边写边进日志会在第一行就跟着卡住、一行也留不下；
+//   先落 threads.txt 就不受它影响，抄进日志那一步卡住也只是 host.log 缺这一段
 static void out(const char *fmt, ...) {
     char b[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     if (n < 0) return; if (n > (int)sizeof b - 2) n = (int)sizeof b - 2;
-    s2a_log_line("[现场] %s", b);
-    if (g_fd >= 0) { b[n] = '\n'; write(g_fd, b, (size_t)n + 1); }
+    if (g_fd < 0) { s2a_log_line("[现场] %s", b); return; }
+    b[n] = '\n'; write(g_fd, b, (size_t)n + 1);
+}
+// threads.txt 里本次现场那一段 [from, to) 逐行抄进 host.log（同 out 原先的「[现场] 」前缀）
+static void log_copy(const char *path, off_t from, off_t to) {
+    if (to <= from) return;
+    int fd = open(path, O_RDONLY); if (fd < 0) return;
+    char *buf = malloc((size_t)(to - from) + 1); ssize_t r = buf ? pread(fd, buf, (size_t)(to - from), from) : -1; close(fd);
+    if (r > 0) { buf[r] = 0; for (char *p = buf, *e; *p; p = e + 1) { e = strchr(p, '\n'); if (!e) { s2a_log_line("[现场] %s", p); break; } *e = 0; s2a_log_line("[现场] %s", p); } }
+    free(buf);
 }
 // 系统库符号多被抹成「<redacted>」，「符号+偏移」没法还原。每帧括号里再带「库名+库内偏移」（离库加载基址），本次现场用到的库在末尾
 //   连同加载基址与 UUID 列一张表：拿同版本系统的符号（Xcode 设备支持目录）按 UUID 对上，库内偏移就能还原成函数名（11-16 #55248c：崩点在 Metal 里、全被抹名）
@@ -124,7 +135,8 @@ int s2a_dump_threads(const char *why) {
     pthread_mutex_lock(&mu);
     char path[1100] = "";
     const char *docs = getenv("S2A_DOCS");   // Mac 没给 S2A_DOCS 就不落文件（不碰用户文稿夹）；iOS 按文档根
-    if (TARGET_OS_IPHONE || (docs && *docs)) { s2a_docs_path(path, sizeof path, "threads.txt"); g_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644); }
+    if (TARGET_OS_IPHONE || (docs && *docs)) { s2a_docs_path(path, sizeof path, "threads.txt"); g_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644); if (g_fd < 0) path[0] = 0; }
+    off_t from = g_fd >= 0 ? lseek(g_fd, 0, SEEK_END) : 0;
     thread_act_array_t th; mach_msg_type_number_t n = 0;
     if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) { out("取线程表失败"); n = 0; }
     thread_t self = mach_thread_self();
@@ -167,7 +179,7 @@ int s2a_dump_threads(const char *why) {
     mach_port_deallocate(mach_task_self(), self);
     for (int i = 0; i < g_nimg; i++) { char u[40]; image_uuid(g_img[i].base, u); out("库 %s 基址 %#llx UUID %s", g_img[i].name, (unsigned long long)g_img[i].base, u[0] ? u : "?"); }
     out("===== 现场完 =====");
-    if (g_fd >= 0) { close(g_fd); g_fd = -1; }
+    if (g_fd >= 0) { off_t to = lseek(g_fd, 0, SEEK_END); close(g_fd); g_fd = -1; log_copy(path, from, to); }
     pthread_mutex_unlock(&mu);
     return (int)n;
 }

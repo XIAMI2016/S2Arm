@@ -28,6 +28,11 @@ int s2a_jv_obj_find(struct s2a_jv obj, const char *key, struct s2a_jv *out);
 // 数组元素个数（语法错 -1）与第 index 个元素的跨度。
 int s2a_jv_arr_count(struct s2a_jv arr);
 int s2a_jv_arr_item(struct s2a_jv arr, int index, struct s2a_jv *out);
+// 顺序遍历（一次走完整个数组）：循环里按下标取 s2a_jv_arr_item 每次都从头扫，元素多时是平方（12-11 依赖表几千项，建一个程序扫几秒）。
+//   begin：不是数组返回 -1；next：取到返回 1、走完返回 0、语法错返回 -1（之后再调都返回 -1）。
+struct s2a_jv_it { const char *p, *end; };
+int s2a_jv_arr_begin(struct s2a_jv arr, struct s2a_jv_it *it);
+int s2a_jv_arr_next(struct s2a_jv_it *it, struct s2a_jv *out);
 
 #ifdef __cplusplus
 }

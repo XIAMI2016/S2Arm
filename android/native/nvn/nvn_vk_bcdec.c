@@ -9,10 +9,22 @@
 #endif
 #include "nvn_bc_spv.h"
 #include "vk_device.h"
+#include "nvn_vk_memacct.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// 显存账（nvn_vk_memacct.h）：新后端链进来时按 bc-staging 记账；只有直连核心时弱符号为空，不记。
+static VkResult bc_mem_alloc(VkDevice dev, const VkMemoryAllocateInfo *ai, VkDeviceMemory *m) {
+    VkResult r = vkAllocateMemory(dev, ai, NULL, m);
+    if (r == VK_SUCCESS && *m && nvn_vk_memacct_alloc) nvn_vk_memacct_alloc(*m, (uint64_t)ai->allocationSize, NVK_MA_BC_IN);
+    return r;
+}
+static void bc_mem_free(VkDevice dev, VkDeviceMemory m) {
+    if (m && nvn_vk_memacct_free) nvn_vk_memacct_free(m);
+    vkFreeMemory(dev, m, NULL);
+}
 
 // 管线变体：shader 索引 + 两个 specialization constant 值（无第二常量时 c1 未用）。
 struct variant { int shader; uint32_t c0, c1; };
@@ -38,7 +50,6 @@ static const struct route ROUTES[0x51] = {
     [0x4f] = {{SH_BC6, 1, 0}, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, "bc6", 16},
     [0x50] = {{SH_BC6, 0, 0}, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, "bc6", 16},
 };
-#define N_VARIANTS 11
 
 int nvn_vk_bcdec_route(uint32_t f, VkFormat *view_fmt, VkFormat *decoded_fmt, VkFormat *image_fmt,
                        const char **family, int *block_bytes) {
@@ -84,7 +95,7 @@ struct nvn_vk_bcdec {
 #endif
     VkPipelineLayout pl;
     VkShaderModule mod[4];
-    VkPipeline pipe[N_VARIANTS];
+    VkPipeline pipe[NVN_VK_BCDEC_VARIANTS];
     nvn_vk_bc_suballoc_fn sub_alloc; nvn_vk_bc_subfree_fn sub_free;   // 段内解码输入块图的显存子分配（后端设；空 = 每张图独占一次分配）
     // 提交未证明完成的保留资源（与 texcache 账本同级：等 fence 后再放）。
     struct retained { VkFence fence; VkCommandBuffer cmd; VkBuffer buf; VkDeviceMemory mem;
@@ -120,18 +131,15 @@ static void bc_build_sample(struct nvn_vk_bcdec *bc, const uint64_t stamps[5]) {
 #define BC_BUILD_STAMP(i) ((void)0)
 #endif
 
-static const uint32_t *SPV[4];
-static size_t SPV_LEN[4];
-
-static void spv_init(void) {
-    SPV[SH_S3TC] = nvn_bc_s3tc_comp; SPV_LEN[SH_S3TC] = sizeof(nvn_bc_s3tc_comp);
-    SPV[SH_RGTC] = nvn_bc_rgtc_comp; SPV_LEN[SH_RGTC] = sizeof(nvn_bc_rgtc_comp);
-    SPV[SH_BC6] = nvn_bc_bc6_comp; SPV_LEN[SH_BC6] = sizeof(nvn_bc_bc6_comp);
-    SPV[SH_BC7] = nvn_bc_bc7_comp; SPV_LEN[SH_BC7] = sizeof(nvn_bc_bc7_comp);
-}
+static const struct { const uint32_t *words; size_t bytes; } SPV[] = {
+    [SH_S3TC] = {nvn_bc_s3tc_comp, sizeof nvn_bc_s3tc_comp},
+    [SH_RGTC] = {nvn_bc_rgtc_comp, sizeof nvn_bc_rgtc_comp},
+    [SH_BC6] = {nvn_bc_bc6_comp, sizeof nvn_bc_bc6_comp},
+    [SH_BC7] = {nvn_bc_bc7_comp, sizeof nvn_bc_bc7_comp},
+};
 
 // ROUTES 的 11 个去重变体，按管线数组下标。
-static const struct variant VARIANTS[N_VARIANTS] = {
+static const struct variant VARIANTS[NVN_VK_BCDEC_VARIANTS] = {
     {SH_S3TC, 0, 1}, {SH_S3TC, 1, 1}, {SH_S3TC, 1, 2}, {SH_S3TC, 1, 3},   // BC1 RGB/RGBA, BC2, BC3（UNORM/SRGB 同管线）
     {SH_RGTC, 0, 0}, {SH_RGTC, 0, 1}, {SH_RGTC, 1, 0}, {SH_RGTC, 1, 1},
     {SH_BC6, 0, 0}, {SH_BC6, 1, 0},
@@ -139,13 +147,13 @@ static const struct variant VARIANTS[N_VARIANTS] = {
 };
 
 static int variant_index(const struct variant *v) {
-    for (int i = 0; i < N_VARIANTS; i++)
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++)
         if (VARIANTS[i].shader == v->shader && VARIANTS[i].c0 == v->c0 && VARIANTS[i].c1 == v->c1) return i;
     return -1;
 }
 
-int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
-    spv_init();
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                              struct nvn_vk_bcdec **out, char *why, size_t why_size) {
     struct nvn_vk_bcdec *bc = calloc(1, sizeof *bc);
     if (!bc) { snprintf(why, why_size, "bcdec: out of memory"); return -1; }
 
@@ -177,13 +185,13 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
     static const char *SH_NAME[4] = { "s3tc", "rgtc", "bc6", "bc7" };
     for (int s = 0; s < 4; s++) {
         VkShaderModuleCreateInfo mi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-        mi.codeSize = SPV_LEN[s]; mi.pCode = SPV[s];
+        mi.codeSize = SPV[s].bytes; mi.pCode = SPV[s].words;
         if (vkCreateShaderModule(d->device, &mi, NULL, &bc->mod[s]) != VK_SUCCESS) {
             snprintf(why, why_size, "bcdec: %s shader module failed", SH_NAME[s]); goto fail;
         }
     }
     // 建管线即验证族可用性：任一变体失败 → 报族名，整局不进直连（owner 裁定）。
-    for (int i = 0; i < N_VARIANTS; i++) {
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++) {
         const struct variant *v = &VARIANTS[i];
         VkSpecializationMapEntry me[2] = {
             { 0, 0, 4 }, { 1, 4, 4 } };
@@ -193,8 +201,8 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
         ci.stage = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, bc->mod[v->shader], "main", &si };
         ci.layout = bc->pl;
-        if (vkCreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
-            static const char *FAM[N_VARIANTS] = { "s3tc","s3tc","s3tc","s3tc","rgtc","rgtc","rgtc","rgtc","bc6","bc6","bc7" };
+        if (vkCreateComputePipelines(d->device, cache, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
+            static const char *FAM[NVN_VK_BCDEC_VARIANTS] = { "s3tc","s3tc","s3tc","s3tc","rgtc","rgtc","rgtc","rgtc","bc6","bc6","bc7" };
             snprintf(why, why_size, "bcdec: %s compute pipeline failed (variant %u/%u)",
                      FAM[i], v->c0, v->c1); goto fail;
         }
@@ -204,6 +212,10 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
 fail:
     nvn_vk_bcdec_destroy(d, bc);
     return -1;
+}
+
+int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
+    return nvn_vk_bcdec_create_cached(d, VK_NULL_HANDLE, out, why, why_size);
 }
 
 int nvn_vk_bcdec_wait(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc, uint64_t timeout_ns) {
@@ -225,11 +237,11 @@ int nvn_vk_bcdec_wait(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc, uint64_t
         if (e->cmd) vkFreeCommandBuffers(d->device, d->command_pool, 1, &e->cmd);
         if (e->ds) vkFreeDescriptorSets(d->device, bc->pool, 1, &e->ds);
         if (e->buf) vkDestroyBuffer(d->device, e->buf, NULL);
-        if (e->mem) vkFreeMemory(d->device, e->mem, NULL);
+        if (e->mem) bc_mem_free(d->device, e->mem);
         if (e->out_view) vkDestroyImageView(d->device, e->out_view, NULL);
         if (e->view) vkDestroyImageView(d->device, e->view, NULL);
         if (e->img) vkDestroyImage(d->device, e->img, NULL);
-        if (e->img_mem) vkFreeMemory(d->device, e->img_mem, NULL);
+        if (e->img_mem) bc_mem_free(d->device, e->img_mem);
         free(e);
     }
     return 0;
@@ -255,7 +267,7 @@ void nvn_vk_bcdec_destroy(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc) {
         bc_rec_pool_destroy(d->device, block);
     }
     pthread_mutex_unlock(&bc_rec_pool_mu);
-    for (int i = 0; i < N_VARIANTS; i++) if (bc->pipe[i]) vkDestroyPipeline(d->device, bc->pipe[i], NULL);
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++) if (bc->pipe[i]) vkDestroyPipeline(d->device, bc->pipe[i], NULL);
     for (int i = 0; i < 4; i++) if (bc->mod[i]) vkDestroyShaderModule(d->device, bc->mod[i], NULL);
     if (bc->pl) vkDestroyPipelineLayout(d->device, bc->pl, NULL);
     if (bc->pool) vkDestroyDescriptorPool(d->device, bc->pool, NULL);
@@ -297,7 +309,7 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     mai.allocationSize = mr.size; mai.memoryTypeIndex = s2a_vk_memory_type(d, mr.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
-    if (vkAllocateMemory(d->device, &mai, NULL, &mem) != VK_SUCCESS) goto cleanup;
+    if (bc_mem_alloc(d->device, &mai, &mem) != VK_SUCCESS) goto cleanup;
     vkBindBufferMemory(d->device, buf, mem, 0);
     void *p;
     if (vkMapMemory(d->device, mem, 0, bci.size, 0, &p) != VK_SUCCESS) goto cleanup;
@@ -319,7 +331,7 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
         VkMemoryAllocateInfo imai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         imai.allocationSize = imr.size; imai.memoryTypeIndex = s2a_vk_memory_type(d, imr.memoryTypeBits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
-        if (vkAllocateMemory(d->device, &imai, NULL, &in_mem) != VK_SUCCESS) goto cleanup;
+        if (bc_mem_alloc(d->device, &imai, &in_mem) != VK_SUCCESS) goto cleanup;
         vkBindImageMemory(d->device, in, in_mem, 0);
         VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         vci.image = in; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = ici.format;
@@ -403,9 +415,9 @@ cleanup:
         if (out_view) vkDestroyImageView(d->device, out_view, NULL);
         if (in_view) vkDestroyImageView(d->device, in_view, NULL);
         if (in) vkDestroyImage(d->device, in, NULL);
-        if (in_mem) vkFreeMemory(d->device, in_mem, NULL);
+        if (in_mem) bc_mem_free(d->device, in_mem);
         if (buf) vkDestroyBuffer(d->device, buf, NULL);
-        if (mem) vkFreeMemory(d->device, mem, NULL);
+        if (mem) bc_mem_free(d->device, mem);
         snprintf(why, why_size, "%s", fail_why);
         return -1;
     }
@@ -416,9 +428,9 @@ cleanup:
     vkDestroyImageView(d->device, out_view, NULL);
     vkDestroyImageView(d->device, in_view, NULL);
     vkDestroyImage(d->device, in, NULL);
-    vkFreeMemory(d->device, in_mem, NULL);
+    bc_mem_free(d->device, in_mem);
     vkDestroyBuffer(d->device, buf, NULL);
-    vkFreeMemory(d->device, mem, NULL);
+    bc_mem_free(d->device, mem);
     return 0;
 }
 
@@ -430,7 +442,7 @@ static VkResult bc_in_bind(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, con
     if (bc->sub_alloc && bc->sub_alloc(type, mr, &rec->in_mem, &rec->in_off, &rec->in_blk) == 0) { rec->in_len = mr->size; rec->in_free = bc->sub_free; }
     else {
         VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO }; ai.allocationSize = mr->size; ai.memoryTypeIndex = type;
-        VkResult r = vkAllocateMemory(d->device, &ai, NULL, &rec->in_mem);
+        VkResult r = bc_mem_alloc(d->device, &ai, &rec->in_mem);
         if (r != VK_SUCCESS) { rec->in_mem = VK_NULL_HANDLE; return r; }
         rec->in_off = 0; rec->in_len = mr->size; rec->in_blk = NULL; rec->in_free = NULL;
     }
@@ -535,7 +547,7 @@ void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec
     if (rec->out_view) vkDestroyImageView(d->device, rec->out_view, NULL);
     if (rec->in_view) vkDestroyImageView(d->device, rec->in_view, NULL);
     if (rec->in) vkDestroyImage(d->device, rec->in, NULL);
-    if (rec->in_mem) { if (rec->in_free) rec->in_free(rec->in_mem, rec->in_off, rec->in_len, rec->in_blk); else vkFreeMemory(d->device, rec->in_mem, NULL); }
+    if (rec->in_mem) { if (rec->in_free) rec->in_free(rec->in_mem, rec->in_off, rec->in_len, rec->in_blk); else bc_mem_free(d->device, rec->in_mem); }
     bc_rec_set_return(rec);
     memset(rec, 0, sizeof *rec);
 }

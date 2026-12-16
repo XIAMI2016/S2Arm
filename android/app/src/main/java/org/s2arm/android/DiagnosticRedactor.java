@@ -74,7 +74,8 @@ final class DiagnosticRedactor {
         + "|uniqueidentifier|identifierforvendor)[" + SPACE + "]*[\"']?[" + SPACE + "]*[:=][" + SPACE + "]*[\"']?)"
         + "[^" + SPACE + ",\"';}]+");
 
-    private static final String DOMAIN = "@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?![A-Za-z0-9-])";
+    // Domain labels are 1-63 characters (RFC 1035), same as tools/redact.py (#2892): an 83-character build transaction name is not an email domain.
+    private static final String DOMAIN = "@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?![A-Za-z0-9-])";
     private static final Pattern[] IDENTITY = {
         re("(?i)((?<![" + ATEXT + "])(?:contact|email|mail|from|to|reply[_-]?to|user)[\"']?[ \\t]*[:=][ \\t]*[\"']?)["
             + ATEXT + "]+" + DOMAIN),
@@ -186,9 +187,11 @@ final class DiagnosticRedactor {
             s = URL_CREDENTIALS.matcher(in(s)).replaceAll("$1[REDACTED]@");
             s = QUERY_SECRET.matcher(in(s)).replaceAll("$1[REDACTED]");
             s = SECRET_ASSIGNMENT.matcher(in(s)).replaceAll("$1[REDACTED]");
-            s = redactIdentity(s);
+            // Paths before identity (tools/redact.py, #2892): the placeholder's len measures the original path, and
+            // nothing inside a replaced path survives for the identity rules to rewrite first.
             s = replacePaths(PRIVATE_PATH, s);
             s = replacePaths(HOME_PATH, s);
+            s = redactIdentity(s);
             s = replacePaths(ANDROID_PATH, s);
             s = CONTENT_URI.matcher(in(s)).replaceAll("$1[PRIVATE_PATH]");
             s = UUID_SHAPE.matcher(in(s)).replaceAll("[DEVICE_ID]");

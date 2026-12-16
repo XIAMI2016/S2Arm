@@ -27,6 +27,8 @@
 #endif
 //   ⑫ 顶点 / 片元两阶段绑同一段（塞尔达主场景每笔如此）：一处新写后第一个阶段续拼一份影子、按更新段续拷（返回 3）；第二个阶段命中缓存里同一份影子，
 //      也要拿到这份影子的来历（上一份 + 更新段）、按更新段续拷（返回 3，段表 [2048, 2064)），不再整段 32 KB 重拷、交核心整段比（改前返回 1）；新做影子只 1 份
+// ② ⑧ 量的是生产实现的用户态指令数（判据按生产优化档定）：被包含的 nvn_mtl.m 保留原优化档，不走单测缺省的不优化
+#define S2A_NVN_MTL_KEEP_OPT 1
 #include NVN_UBD_SOURCE
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
@@ -200,6 +202,30 @@ int main(void) { @autoreleasepool {
     CHECK(sink == 0, "② 同页不相交的查询不应命中（%d 次命中）", sink);
     CHECK(per < 400, "② 512 条下每次 ubd_hits + ubd_covers %.0f 条指令（判据 < 400；逐条扫 ≥ 1536）", per);
     printf("%s ② 512 条更新、同页不相交查询：每次 ubd_hits + ubd_covers %.0f 条指令（判据 < 400）\n", bad > bad1 ? "✗" : "✓", per);
+    // A range before the first or beyond the last update is a constant-time miss even
+    // with a full table. Alternate the two sides. Keep the byte-aligned boundaries exact.
+    t0 = instr(); sink = 0;
+    for (int r = 0; r < 64; r++) for (int i = 0; i < 128; i++) {
+        uint64_t lo = base + ((uint64_t)i << 8) + (i & 1 ? 0x90000 : -0x10000);
+        sink += ubd_hits(lo, lo + 256) + ubd_covers(lo, lo + 256);
+    }
+    double outside = (double)(instr() - t0) / (64.0 * 128.0);
+    CHECK(!sink && outside < 80, "outside both ends: %.0f instructions (expected < 80), hits %d (expected 0)", outside, sink);
+    printf("outside both ends: %.0f instructions, hits %d\n", outside, sink);
+    uint64_t last = base + 127 * 4096 + 3 * 512 + 256;
+    CHECK(!ubd_hits(base - 64, base) && ubd_hits(base - 64, base + 1) && !ubd_covers(base - 1, base + 1) &&
+          !ubd_hits(last, UINT64_MAX) && ubd_hits(last - 1, UINT64_MAX) && ubd_covers(last - 1, last) &&
+          !ubd_covers(last - 1, last + 1) && ubd_covers(UINT64_MAX, UINT64_MAX) && !ubd_hits(1, 1),
+          "half-open endpoints, empty ranges, and the all-memory query");
+    // Equal starts, a longer range already present, and an unrelated higher address.
+    // Rewriting the shorter range must replace both the sorted and chronological copies.
+    reset(); add(base + 512, base + 576); add(base, base + 128);
+    for (int k = 0; k < 17; k++) add(base, base + 32);
+    uint8_t actual[128] = {0}, expected[128] = {0};
+    ubd_read(base, sizeof actual, actual); ref_read(base, base + 128, expected);
+    CHECK(g_nubd == 3 && !memcmp(actual, expected, 128) && ubd_hits(base + 512, base + 576) &&
+          ubd_covers(base, base + 128) && !ubd_covers(base, base + 576) &&
+          g_ubd[2].off == ref[2].off, "consecutive writes must preserve order, prefix maxima and gaps");
     // ③
     unsigned bad2 = bad; reset(); alarm(5);
     for (int i = 0; i < UBD_MAX; i++) add(base + ((uint64_t)i << 12), base + ((uint64_t)i << 12) + 64);

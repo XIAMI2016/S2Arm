@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -39,7 +41,7 @@ def main():
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1')
 
     def run(name, command):
-        result = subprocess.run(command, cwd=HERE, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        result = subprocess.run(command, cwd=HERE, capture_output=True, text=True, encoding='utf-8', errors='replace', **dotnet_timeout.kw(command, 60, env))
         log = evidence / (name + '.log')
         log.write_text(result.stdout + result.stderr, encoding='utf-8')
         commands.append({'name': name, 'argv': command, 'cwd': str(HERE), 'exit_code': result.returncode, 'log': str(log), 'log_sha256': sha(log)})

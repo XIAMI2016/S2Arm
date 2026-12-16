@@ -180,5 +180,40 @@ class DevcertDelivery(unittest.TestCase):
             install.install_shell(self.c, ph, steps=False)
         self.assertEqual(seen, ["install", "deliver"])
 
+    def test_install_shell_asks_before_replacing_same_bundle_app(self):
+        """#2715：显式描述文件只有一个包名，手机上这个包名装着某款的独立 App 时点「安装 S2Arm」会顶掉它。
+        期望（手写）：没确认 → 报 app_bundle_replace_confirm、点名那一款和包名、没组壳没装；确认后（acceptBundleReplace）照装。
+        对照：独立 App 用的是别的包名 → 不问直接装；记录里有、手机上这个包名已经删了（现查不在）→ 什么也顶不掉，不问直接装"""
+        import ipa as packer
+        G = "0100000000010000"
+        cases = (("io.example.app", False, {"io.example.app"}, "ask"), ("io.example.app", True, {"io.example.app"}, "install"),
+                 ("io.example.other", False, {"io.example.other"}, "install"), ("io.example.app", False, {"com.other.thing"}, "install"))
+        for app_bid, accept, on_phone, want in cases:
+            with self.subTest(app_bid=app_bid, accept=accept, on_phone=on_phone):
+                seen = []
+                self.c.__dict__["_bids_on"] = {"UDID1": on_phone}
+                self.c.r.pop("acceptBundleReplace", None)
+                if accept:
+                    self.c.r["acceptBundleReplace"] = True
+                ph = types.SimpleNamespace(key="UDID1", bid="io.example.app", info={"device": "d"}, install=lambda ipa, g, steps=False: seen.append("install"))
+                rec = {"apps": {G: {"bundleId": app_bid}}}
+                with patch.object(install, "deliver_identity", lambda c, p: None), patch.object(packer, "assemble_shell", lambda c: seen.append("assemble") or ("x.ipa", [], "S1")), \
+                        patch.object(packer, "commit_phone_ipa", lambda *a: None), patch.object(install, "app_meta", lambda c, g: (None, "甲款")), \
+                        patch.object(install.layout, "load_device", lambda c, k: rec), patch.object(install.layout, "save_device", lambda *a: None), \
+                        patch.object(install.layout, "phone_ipa", lambda c: self.t / "S2Arm.ipa"), patch.object(install, "note", lambda *a: None), \
+                        patch.object(install, "signer_kind", lambda c, p: "devCert"):
+                    if want == "ask":
+                        with self.assertRaises(Failure) as e:
+                            install.install_shell(self.c, ph, steps=False)
+                        self.assertEqual(e.exception.code, "app_bundle_replace_confirm")
+                        self.assertIn("甲款", str(e.exception)); self.assertIn("io.example.app", str(e.exception))
+                        self.assertNotIn("通用 S2Arm", str(e.exception))
+                        self.assertEqual(seen, [])
+                    else:
+                        install.install_shell(self.c, ph, steps=False)
+                        self.assertEqual(seen, ["assemble", "install"])
+        self.c.r.pop("acceptBundleReplace", None)
+        self.c.__dict__.pop("_bids_on", None)
+
 if __name__ == "__main__":
     unittest.main()

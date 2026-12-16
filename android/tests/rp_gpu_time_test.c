@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rp_gpu_time.h"
+#include "nvn_vk_gpu_time.h"
 
 static int n, bad;
 #define CHECK(c, ...) do { n++; if (!(c)) { bad++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -43,6 +44,62 @@ static int commit(uint64_t frame, int user) {   // 返回这一段在假后端�
     return g_nq - 1;
 }
 #define MS(f) rp_gt_frame_ms(f)
+
+// 48 / 64 位绕回前后：第一段 10 tick，空 3，第二段 8，第三段重叠 5 只算 4，末段全覆盖。
+// 计数周期 2.5 ns，旧独占账每段截尾，合计 55 ns；空等单独截尾为 7 ns。
+static void device_time(uint32_t bits, int device) {
+    const uint64_t mask = s2a_ts_valid_mask(bits), frame = 100 + bits + device;
+    const uint64_t raw[][2] = {{mask-14,mask-4},{mask-1,6},{1,10},{3,9}};
+    const uint64_t dur[] = {25,20,10,0}, begin[] = {1,33,53,63}, end[] = {26,53,63,63};
+    struct nvk_gt_clock clock = {0};
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t a = raw[i][0], b = raw[i][1];
+        struct nvk_gt_sample s = nvk_gt_take(&clock, a, b, s2a_ts_wrap_diff(b, a, bits), bits, 2.5, nvk_gt_device_enabled(1, device));
+        nvn_gpu_done d = {.status = NVN_GPU_DONE_OK};
+        nvk_gt_publish(&d, s);
+        CHECK(d.gpu_dur_ns == dur[i], "独占时长 %d", i);
+        CHECK(d.time_kind == (device ? NVN_GPU_TIME_DEVICE : NVN_GPU_TIME_DURATION), "时间种类 %d", i);
+        CHECK(d.gpu_t0 == (device ? begin[i] : 0) && d.gpu_t1 == (device ? end[i] : 0), "%u 位设备边界 %d", bits, i);
+        const int k = commit(frame, 0);
+        d.signal = g_q[k].signal;
+        g_q[k].fn(g_q[k].user, &d);
+    }
+    CHECK(MS(frame) == 55.0 / 1e6, "开关两侧帧时长一致");
+    CHECK(rp_gap_idle(&g_gap, frame) == (device ? 7u : 0u), "帧空等只在 DEVICE 生效");
+    if (!device) return;
+    clock.connected = 0;
+    struct nvk_gt_sample s = nvk_gt_take(&clock, 1000, 1004, 4, bits, 2.5, 1);
+    CHECK(s.begin == 63 && s.end == 73, "断样不跨段推测空等");
+    nvn_gpu_done d = {.status = NVN_GPU_DONE_FAILED};
+    nvk_gt_publish(&d, s);
+    CHECK(d.time_kind == NVN_GPU_TIME_NONE && !d.gpu_dur_ns && !d.gpu_t1, "失败段没有时长");
+    d.status = NVN_GPU_DONE_FAULT;
+    nvk_gt_publish(&d, s);
+    CHECK(d.time_kind == NVN_GPU_TIME_DURATION && d.gpu_dur_ns == 10 && !d.gpu_t1, "故障段不传边界");
+}
+
+// 无校准时两臂只报独占时长。两段之间 3 ms，误开 DEVICE 会把 CPU 回落的 128 ms 扣成 125 ms。
+static void uncalibrated(int requested) {
+    const uint64_t frame = 190 + requested;
+    uint64_t adpf_end = 0, adpf_ns = 0;
+    int have = 0;
+    struct nvk_gt_clock clock = {0};
+    for (int i = 0; i < 2; i++) {
+        const uint64_t a = i ? 13 : 0, b = i ? 25 : 10;
+        const int64_t span = s2a_ts_wrap_diff(b, a, 48);
+        const int device = nvk_gt_device_enabled(0, requested);
+        struct nvk_gt_sample s = nvk_gt_take(&clock, a, b, span, 48, 1e6, device);
+        nvn_gpu_done d = {.status = NVN_GPU_DONE_OK};
+        nvk_gt_publish(&d, s);
+        adpf_ns += nvk_gt_exclusive(a, b, span, 48, 1e6, &adpf_end, &have);
+        CHECK(d.time_kind == NVN_GPU_TIME_DURATION && !d.gpu_t0 && !d.gpu_t1, "无校准只报时长 开关=%d", requested);
+        const int k = commit(frame, 0);
+        d.signal = g_q[k].signal;
+        g_q[k].fn(g_q[k].user, &d);
+    }
+    CHECK(MS(frame) == 22.0 && adpf_ns == 22000000, "无校准时长与 ADPF 开关=%d", requested);
+    CHECK(rp_gap_report_tick(2457600, rp_gt_gap_idle(frame), 19200000) == 2457600, "无校准回落 开关=%d", requested);
+}
 
 int main(void) {
     CHECK(MS(5) == -1, "① 没交过段的第 5 帧 %.3f，期望 -1", MS(5));
@@ -89,6 +146,18 @@ int main(void) {
     fire(g, NVN_GPU_DONE_OK, NVN_GPU_TIME_DURATION, 1500000);
     CHECK(MS(42) == 1.5, "⑦ 标签回收后第 42 帧 %.3f，期望 1.500", MS(42));
 
+    // 漏段前后两段相隔 1 ms，即使回调恢复也不能把漏记工作当作空等。环复用后恢复。
+    rp_gap_add(&g_gap, 41, 1, 1000000);
+    rp_gap_add(&g_gap, 41, 2000000, 3000000);
+    CHECK(rp_gap_idle(&g_gap, 41) == 1000000 && rp_gt_gap_idle(41) == 0, "标签溢出整帧停扣");
+    const uint64_t next = 41 + RP_GT_FRAMES;
+    rp_gt_open(next);
+    rp_gap_add(&g_gap, next, 1, 1000000);
+    rp_gap_add(&g_gap, next, 2000000, 3000000);
+    CHECK(rp_gt_gap_idle(next) == 1000000 && rp_gt_gap_idle(41) == 0, "换帧解除溢出");
+    for (int on = 0; on < 2; ++on) {
+        device_time(48, on); device_time(64, on); uncalibrated(on);
+    }
     printf("%s rp_gpu_time：%d 项，%d 项没过\n", bad ? "FAIL" : "PASS", n, bad);
     return bad != 0;
 }

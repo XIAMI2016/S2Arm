@@ -15,6 +15,8 @@ public sealed class JobEventReader(string jobId, string operation)
 {
     private long previous;
     public LibraryJobResult? Result { get; private set; }
+    /// <summary>收到过至少一条作业事件（#3081：一条都没有、stderr 也空 = 启动后被外部结束，JobSilentExit）</summary>
+    public bool AnyEvent => previous > 0;
 
     /// <summary>Validates one stdout line; returns the event (detached from the parser) or null for a blank line.</summary>
     public JsonElement? Accept(string line)
@@ -128,8 +130,15 @@ public static class PackJobClient
 
     public static async Task<LibraryJobOutput> RunAsync(Request request, Action<JsonElement>? onEvent, CancellationToken cancellationToken, string? jobId = null)
     {
+        jobId ??= "win-" + Guid.NewGuid().ToString("N");
+        try { return await RunOnceAsync(request, onEvent, cancellationToken, jobId); }
+        catch (JobSilentExit.Exception silent) { throw new LibraryProtocolException(silent.Message, silent); }
+    }
+
+    private static async Task<LibraryJobOutput> RunOnceAsync(Request request, Action<JsonElement>? onEvent, CancellationToken cancellationToken, string jobId)
+    {
         cancellationToken.ThrowIfCancellationRequested();
-        jobId ??= "win-" + Guid.NewGuid().ToString("N");   // 前端作业登记先取好的任务号（控制口 /cancel 按它核对）；不给就现取
+        // jobId：前端作业登记先取好的任务号（控制口 /cancel 按它核对）；不给就在 RunAsync 现取
         var privateRoot = Path.GetFullPath(request.PrivateRoot);
         using var file = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(Payload(request, jobId)));
         var info = EnvironmentProbe.StartInfo(request.Paths, file.FilePath);
@@ -178,14 +187,16 @@ public static class PackJobClient
         }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\n" + Tail(stderr), error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\n" + Tail(stderr), error);
         }
         finally { KillOwned(process); }
         var output = new ProbeOutput(process.ExitCode, "", Tail(stderr));
         try { return new(reader.Finish(process.ExitCode), output); }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
+            JobSilentExit.LogStderr(request.PrivateRoot, request.Operation, jobId, process.ExitCode, output.StandardError);   // 子进程 stderr 一律落盘
+            if (!reader.AnyEvent && process.ExitCode != 0 && output.StandardError.Trim().Length == 0) throw new JobSilentExit.Exception(request.Operation, process.ExitCode, error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
         }
     }
 

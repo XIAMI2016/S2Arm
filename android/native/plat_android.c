@@ -415,7 +415,15 @@ int plat_vm_alias(void *dst, const void *src, size_t size, uint32_t prot) {
 #if defined(MREMAP_FIXED)
     // Linux/Bionic: old_size == 0 duplicates the mapping.  FIXED requires a
     // shared-backed src and a reserved dst; both are part of the contract.
-    void *r = mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+    // 只在 Linux 上编的宿主单测（plat / guest_page / fps_write_integration …）缺的弱引用，登记在这一处：
+    //   弱链接[androiddraw]：s2a_backing_alias_remap
+    //   弱链接[androiddraw]：s2a_alias_note
+    //   弱链接[androiddraw]：s2a_alias_drop（runtime/src/svc_mem.c 引用）
+    //   弱链接[androiddraw]：s2a_android_mem_owner_window（同上）
+    //   弱链接[androiddraw]：s2a_android_gpu_driver_files_dir（App 的 bridge.cpp 提供）
+    extern void *s2a_backing_alias_remap(void *, const void *, size_t) __attribute__((weak));
+    void *r = s2a_backing_alias_remap ? s2a_backing_alias_remap(dst, src, size) :
+        mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
     if (r == MAP_FAILED) { e = errno; int re = plat_restore_reserved(dst, size); return re ? EIO : e; }
 #ifdef S2A_UNIT_TEST
     if (g_plat_test_protect_fail) e = EACCES; else
@@ -454,7 +462,11 @@ int plat_layout_override(const char *npdm, uint32_t as_type, uint64_t sysres,
     }
     *need = s2a_android_layout_need(as_type, sysres, &req);
     int rc = s2a_android_layout_compute(as_type, sysres, &req, window_base, window_size, out);
-    if (rc) { snprintf(detail, detail_size, "Android 地址布局失败：%d", rc); return EINVAL; }
+    if (rc) {
+        snprintf(detail, detail_size, "Android 地址布局失败：%d（NPDM 地址空间类型 %u = %s，窗口 %llu MiB，要 %llu MiB）", rc, as_type, s2a_as_type_bits(as_type),
+                 (unsigned long long)(window_size >> 20), (unsigned long long)(*need >> 20));
+        return EINVAL;
+    }
     return 0;
 }
 

@@ -45,7 +45,8 @@ class CompilerRetentionTests(unittest.TestCase):
     def _preflight_fixture(self, root):
         import os
         import time
-        c = jobcase.fake_context(root, private=root / 'private', work_root=root / 'private', library=root / 'library', emit=lambda *a, **k: None, warnings=[])
+        c = jobcase.fake_context(root, private=root / 'private', work_root=root / 'private', library=root / 'library', emit=lambda *a, **k: None, warnings=[],
+                                 catalog=lambda: {'games': []})   # 没有别的款留着解包可让
         c.diagnostic = lambda *a, **k: c.warnings.append((a, k))
         c.library.mkdir()
         paths = []
@@ -338,6 +339,53 @@ class BudgetTests(unittest.TestCase):
         os.utime(base, (self.NOW - age, self.NOW - age))
         return p
 
+    # ---- 12-11 编译缓存容量预算（维护者定：合计封顶，超了按最久没用整款淘汰；在出的和最近几款不动；盘余量底线照旧兜底）----
+    #   P = 一个条目实际占的块（按本机文件系统量，测试环境事实，不调被测实现）；期望全按 P 手算，盘余量一律给足（不走余量那条路）
+    def _titles(self, n=5):
+        gids = ['01000000000000%02X' % i for i in range(n)]
+        files = {g: [self.direct(g, key='a', age=9000 - 200 * i), self.direct(g, key='b', age=9000 - 200 * i)] for i, g in enumerate(gids)}
+        import os
+        return gids, files, os.stat(files[gids[0]][0]).st_blocks * 512 or os.stat(files[gids[0]][0]).st_size
+
+    def test_budget_evicts_least_recent_title_whole(self):
+        # 5 款 × 2 条 = 10P，预算 9P：删 1 条就够，但整款淘汰 → 最久没用那款 2 条都删，剩 8P；别的款不动
+        gids, files, P = self._titles()
+        result = self.trim(free=1 << 40, budget_bytes=9 * P)
+        self.assertFalse(any(p.exists() for p in files[gids[0]]))
+        self.assertTrue(all(p.exists() for g in gids[1:] for p in files[g]))
+        self.assertEqual((result['removedEntries'], result['physicalBytes'], result['overBudget']), (2, 8 * P, False))
+
+    def test_budget_never_evicts_current_or_recent_titles(self):
+        # 预算 1P（远超）：在出的这款（最旧的 gids[0]）与最近用过的凑满 keep_titles=3 款（gids[0]、gids[4]、gids[3]）不动；gids[1]、gids[2] 整款删
+        gids, files, P = self._titles()
+        result = self.trim(free=1 << 40, budget_bytes=P, current_gid=gids[0], keep_titles=3)
+        for g in (gids[0], gids[3], gids[4]):
+            self.assertTrue(all(p.exists() for p in files[g]), g)
+        for g in (gids[1], gids[2]):
+            self.assertFalse(any(p.exists() for p in files[g]), g)
+        self.assertEqual((result['removedEntries'], result['overBudget']), (4, True))   # 受保护的 6P 仍超 1P：报超、不再删
+
+    def test_under_budget_and_free_disk_touch_nothing(self):
+        gids, files, P = self._titles()
+        result = self.trim(free=1 << 40, budget_bytes=100 * P)
+        self.assertTrue(all(p.exists() for g in gids for p in files[g]))
+        self.assertEqual((result['removedEntries'], result['overBudget']), (0, False))
+
+    def test_end_of_build_skip_scan_respects_budget_marker(self):
+        # 出包收尾快路：上次全量扫记下的合计 + 余量（BUDGET_HEADROOM_BYTES）不超预算才不扫；接近 / 超了就照常全量扫、淘汰
+        import json
+        from cache_retention import BUDGET_HEADROOM_BYTES, TOTAL_MARKER
+        gids, files, P = self._titles()
+        marker = self.private.joinpath(*TOTAL_MARKER); marker.parent.mkdir(parents=True, exist_ok=True)
+        budget = BUDGET_HEADROOM_BYTES + 9 * P
+        marker.write_text(json.dumps(dict(retainedBytes=0)))
+        quick = self.trim(free=1 << 40, budget_bytes=budget, skip_scan_when_free=True)
+        self.assertEqual((quick['scanned'], quick['removedEntries']), (False, 0))
+        marker.write_text(json.dumps(dict(retainedBytes=10 * P)))
+        full = self.trim(free=1 << 40, budget_bytes=9 * P, skip_scan_when_free=True)
+        self.assertEqual((full['scanned'], full['removedEntries']), (True, 2))
+        self.assertEqual(json.loads(marker.read_text())['retainedBytes'], 8 * P)   # 扫完记下新的合计
+
     def test_older_direct_cas_is_eligible_only_beyond_kept_titles(self):
         a = self.direct('0100000000000000', age=9000)
         b = self.direct('0100000000000001', kind='metallib', key='b', age=8000)
@@ -462,13 +510,15 @@ class BudgetTests(unittest.TestCase):
     def test_environment_policy_is_explicit_and_old_byte_limit_is_not_a_trigger(self):
         import os
         from unittest.mock import patch
-        from cache_retention import retention_policy, KEEP_TITLES, MIN_FREE_BYTES
+        from cache_retention import retention_policy, KEEP_TITLES, MIN_FREE_BYTES, BUDGET_BYTES
+        # 旧的逻辑字节上限变量（S2A_COMPILER_CACHE_MAX_BYTES）仍不认；12-11 起有容量预算 budget_bytes（缺省 20 GiB，按实际占的块算）
         with patch.dict(os.environ, {'S2A_COMPILER_CACHE_MAX_BYTES': '0'}, clear=True):
-            self.assertEqual(retention_policy(), dict(keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES))
-        with patch.dict(os.environ, {'S2A_COMPILER_CACHE_KEEP_TITLES': '5', 'S2A_COMPILER_CACHE_MIN_FREE_BYTES': '0'}):
-            self.assertEqual(retention_policy(), dict(keep_titles=5, min_free_bytes=0))
+            self.assertEqual(retention_policy(), dict(keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES, budget_bytes=BUDGET_BYTES))
+        with patch.dict(os.environ, {'S2A_COMPILER_CACHE_KEEP_TITLES': '5', 'S2A_COMPILER_CACHE_MIN_FREE_BYTES': '0', 'S2A_COMPILER_CACHE_BUDGET_BYTES': '0'}):
+            self.assertEqual(retention_policy(), dict(keep_titles=5, min_free_bytes=0, budget_bytes=0))
         for name, values in [('S2A_COMPILER_CACHE_KEEP_TITLES', ['', '0', '-1', '1.0']),
-                             ('S2A_COMPILER_CACHE_MIN_FREE_BYTES', ['', '-1', '1GiB'])]:
+                             ('S2A_COMPILER_CACHE_MIN_FREE_BYTES', ['', '-1', '1GiB']),
+                             ('S2A_COMPILER_CACHE_BUDGET_BYTES', ['', '-1', '20GiB'])]:
             for value in values:
                 with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}), self.assertRaises(ValueError):
                     retention_policy()

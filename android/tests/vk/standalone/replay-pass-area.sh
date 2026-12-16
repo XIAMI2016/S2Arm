@@ -37,6 +37,7 @@ rp="$repo/graphics/nvn/replay/rp_pass.c"
 vk="$repo/android/native/nvn/backend_vulkan.c"
 compile "$rp" "$vk" "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.validate_sync = true

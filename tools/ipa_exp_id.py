@@ -27,7 +27,8 @@ def main():
         info = plistlib.load(open(ip, 'rb'))
         if info.get('CFBundleIdentifier') == bid: shutil.copyfile(a.src, a.dst); print(f'已是实验身份 {bid}，原样拷贝'); return
         if not a.team: red('没有签名团队（S2A_TEAM / tools/machine.local 的 S2A_TEAM_DEFAULT）')
-        info['CFBundleIdentifier'] = bid
+        sys.path.insert(0, os.path.dirname(P)); from pack import app_bundle as AB   # 改主包名的唯一入口：包名连同后台任务标识前缀（出壳按旧包名写的 <包名>.onphonepack.*）一起换
+        AB.set_bundle_id(info, bid)
         dn = info.get('CFBundleDisplayName') or info.get('CFBundleName') or a.game
         if not dn.endswith(' Exp'): info['CFBundleDisplayName'] = dn + ' Exp'
         with open(ip, 'wb') as f: plistlib.dump(info, f, fmt=plistlib.FMT_XML, sort_keys=False)

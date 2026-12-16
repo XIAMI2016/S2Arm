@@ -651,6 +651,15 @@ class LaunchArgsTests(unittest.TestCase):
             self.assertEqual(ctl.launch_args("/opt/S2Arm/AppRun", root="/d/数据 目录", custom=True), ["/opt/S2Arm/AppRun", "--control", "--data-root=/d/数据 目录"])
             self.assertEqual(ctl.launch_args("/opt/S2Arm/AppRun", root="/d", custom=False), ["/opt/S2Arm/AppRun", "--control"])
 
+    # AppImage 里 start：挂载点随命令退出消失，要另起 .AppImage 文件；在别的 AppImage 起的终端里跑解开的目录版，APPIMAGE 是别人的，不认
+    def test_linux_appimage_restarts_the_image_file(self):
+        here = os.path.dirname(os.path.abspath(ctl.__file__))
+        with mock.patch.object(ctl, "WINDOWS", False), mock.patch.object(ctl, "LINUX", True):
+            with mock.patch.dict(os.environ, {"APPIMAGE": "/家/S2Arm.AppImage", "APPDIR": here}):
+                self.assertEqual(ctl.default_app(), "/家/S2Arm.AppImage")
+            with mock.patch.dict(os.environ, {"APPIMAGE": "/x/Terminal.AppImage", "APPDIR": "/tmp/.mount_Term"}):
+                self.assertEqual(ctl.default_app(), os.path.join(here, "AppRun"))
+
     # --data-root 两种写法等价（同三个前端）；开关后面没目录就报红退出，不悄悄落回缺省目录
     def test_data_root_both_forms_and_missing_value(self):
         for argv in (["s2armctl", "--data-root", "/d/x", "state"], ["s2armctl", "--data-root=/d/x", "state"]):

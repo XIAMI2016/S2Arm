@@ -2,8 +2,8 @@
 """安卓首局预热随包种子：vk_warm_seed.py <输出目录> <程序号 | 产物根> [来源…]
 
 把安卓真机跑局落下的两份预热清单（运行时 <状态目录>/direct-cache/nvn-vk/ 下的
-programs-v6.bin 与 pipes-v2-352.bin，格式见 android/native/nvn/nvn_vk_{prog,pipe}_warm.c）
-整理成包里的种子：<输出目录>/seed/{programs-v6.bin, pipes-v2-352.bin}（每款只出一份，目录名固定为 SEED_DIR）。
+programs-v6.bin 与 pipes-v{2,3}-352.bin，格式见 android/native/nvn/nvn_vk_{prog,pipe}_warm.c）
+整理成包里的种子：<输出目录>/seed/（每款只出一份，保留对应管线格式）。
 宿主首局（本机还没有清单）按固定路径读它（nvk_prog_warm_load / nvk_pipe_warm_load「随包种子」）。
 种子不按设备 / 翻译器分：清单是游戏侧输入，每条带规范输入原文（闭包空串、profile 摘要与 directABI 置 0），宿主载入时
 按本机 profile + 本局闭包重算身份（12-02 定：不因我们自己的校验作废；游戏侧输入不许因版本 / 设备整份拒）。
@@ -33,9 +33,10 @@ PROG_MAGIC, PROG_VERSION, PROG_HDR, PROG_ENTRY = 0x31575053, 6, 92, 112   # 同 
 PROG_STAGES, PROG_C1_OK, PROG_C1_LEN, PROG_USES = 5, 76, 80, 100
 PROG_C1_MIN, PROG_C1_MAX = 0x100, 0x10000   # NVK_PROG_REC_C1_MIN / MAX
 PROG_INPUT_MAX = 16384   # S2A_INPUT_IDENTITY_MAX
-PIPE_MAGIC, PIPE_FORMAT, PIPE_DESC, PIPE_HDR = b'S2APW1\0\0', 2, 352, 32
+PIPE_MAGIC, PIPE_FORMAT, PIPE_DESC, PIPE_HDR = b'S2APW1\0\0', 3, 352, 32
 PIPE_ENTRY = 32 + PIPE_DESC + 4
 PIPE_NAME = f'pipes-v{PIPE_FORMAT}-{PIPE_DESC}.bin'
+PIPE_NAMES = (PIPE_NAME, f'pipes-v2-{PIPE_DESC}.bin')
 PROG_NAME = f'programs-v{PROG_VERSION}.bin'
 SEED_DIR = 'seed'   # 同宿主 nvn_vk_prog_warm.c NVK_PROG_WARM_SEED_DIR 的最后一段
 PROG_MAX, PIPE_MAX = 16384, 8192   # 宿主硬顶（NVK_PROG_WARM_ABS_MAX / NVK_PW_MAX_HARD）
@@ -89,7 +90,7 @@ def pipe_check(b):
     """管线清单 → 条目列表（每条 388 字节）；坏了抛 ValueError"""
     if len(b) < PIPE_HDR or b[:8] != PIPE_MAGIC: raise ValueError('magic 不符')
     fmt, desc, ent, cnt = struct.unpack_from('<IIII', b, 8)
-    if fmt != PIPE_FORMAT: raise ValueError('格式版本不符')
+    if fmt not in (2, PIPE_FORMAT): raise ValueError('格式版本不符')
     if desc != PIPE_DESC: raise ValueError('描述版本不符')
     if ent != PIPE_ENTRY: raise ValueError('条目大小不符')
     if cnt > PIPE_MAX: raise ValueError('条数超过硬顶')
@@ -98,9 +99,9 @@ def pipe_check(b):
     return [b[PIPE_HDR + i * PIPE_ENTRY:PIPE_HDR + (i + 1) * PIPE_ENTRY] for i in range(cnt)]
 
 
-def pipe_bytes(entries):
+def pipe_bytes(entries, fmt=PIPE_FORMAT):
     body = b''.join(entries)
-    return PIPE_MAGIC + struct.pack('<IIII', PIPE_FORMAT, PIPE_DESC, PIPE_ENTRY, len(entries)) + struct.pack('<Q', fnv1a64(body)) + body
+    return PIPE_MAGIC + struct.pack('<IIII', fmt, PIPE_DESC, PIPE_ENTRY, len(entries)) + struct.pack('<Q', fnv1a64(body)) + body
 
 
 def source_dirs(srcs):
@@ -134,9 +135,14 @@ def build(out, srcs, log=print):
     for d in source_dirs(srcs):
         names = sorted(os.listdir(d))
         pipe_entries = None
-        if PIPE_NAME in names:
-            try: pipe_entries = pipe_check(read(os.path.join(d, PIPE_NAME)))
-            except ValueError as e: log(f'【黄】{os.path.join(d, PIPE_NAME)} 不收：{e}')
+        pipe_name = next((name for name in PIPE_NAMES if name in names), None)
+        if pipe_name:
+            path = os.path.join(d, pipe_name)
+            try:
+                pipe_data = read(path)
+                pipe_entries = pipe_check(pipe_data)
+                pipe_format, = struct.unpack_from('<I', pipe_data, 8)
+            except ValueError as e: log(f'【黄】{path} 不收：{e}')
         for n in names:
             if n != PROG_NAME: continue
             b = read(os.path.join(d, n))
@@ -146,7 +152,7 @@ def build(out, srcs, log=print):
             if pipe_entries is not None:
                 keep = [e for e in pipe_entries if e[:32] in ids]
                 kept, dropped = len(keep), len(pipe_entries) - len(keep)
-                if keep: pb = pipe_bytes(keep)
+                if keep: pb = pipe_bytes(keep, pipe_format)
             key, rank = SEED_DIR, (-len(ids), hashlib.sha256(b).digest())
             companion = os.path.join(d, 'nowindow')
             present = os.path.isdir(companion)
@@ -160,7 +166,8 @@ def build(out, srcs, log=print):
         os.makedirs(os.path.join(out, key))
         with open(os.path.join(out, key, n), 'wb') as f: f.write(b)
         if pb:
-            with open(os.path.join(out, key, PIPE_NAME), 'wb') as f: f.write(pb)
+            fmt, = struct.unpack_from('<I', pb, 8)
+            with open(os.path.join(out, key, f'pipes-v{fmt}-{PIPE_DESC}.bin'), 'wb') as f: f.write(pb)
         if companions[key]:
             from vk_warm_nowindow import stage_companion
             stage_companion(companions[key], os.path.join(out, key, 'nowindow'), n, b, pb)

@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.mk Makefile
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 门禁覆盖：runtime/build.mk runtime/tests/mk/nvn_replay.mk Makefile
 # make 解析期的 Python 扫描钉住（12-06 gate2 按组补学）：每组 make 都会在解析期跑这些 $(shell python3 …)，扫一遍源码（实测 202 个文件人人「读」），
 #   它们不是组测试结果的依赖，所以带 S2A_GATE_STEP=0、gate2 实读采集不记、漏跑核对不算。依据逐条钉在下面；范围一变（新增解析期 Python 调用、

@@ -25,6 +25,7 @@ FILES = {
     'panel': JAVA / 'CheatsPanel.java',
     'cheats': JAVA / 'Cheats.java',
     'mods': JAVA / 'GameMods.java',
+    'session': JAVA / 'GameSession.java',
     'library': JAVA / 'LibraryActivity.java',
     'service': REPO / 'services/S2A.Services/Cheats.cs',
     'ios': REPO / 'ios/vpad_cheats.m',
@@ -103,7 +104,7 @@ def problems(src):
 
     # 目录：同 mods/ 那一层
     p = src['panel']
-    need('return new File(GameSession.stateDir(privateRoot, titleId), DIR);' in p and 'static final String DIR = "cheats";' in p
+    need('return new File(GameSession.stateDir(privateRoot, titleId), DIR);' in p and 'static final String DIR = GameSession.CHEATS_DIR;' in p and 'static final String CHEATS_DIR = "cheats";' in src['session']
          and 'return new File(GameSession.stateDir(privateRoot, titleId), DIR);' in src['mods'], 'cheats/ sits next to mods/ in the state directory')
 
     # 状态

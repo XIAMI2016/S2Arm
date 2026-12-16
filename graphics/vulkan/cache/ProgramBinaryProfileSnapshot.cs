@@ -113,5 +113,6 @@ public sealed class ProgramBinaryProfileSnapshot
         supportsImageStoreFormatted: c.SupportsImageStoreFormatted,
         s2aSpirv15: c.S2ASpirv15,
         s2aSpirvLayerExt: c.S2ASpirvLayerExt,
-        s2aSpirvLayerNv: c.S2ASpirvLayerNv);
+        s2aSpirvLayerNv: c.S2ASpirvLayerNv,
+        s2aMaximumComputeWorkGroupInvocations: c.S2AMaximumComputeWorkGroupInvocations);
 }

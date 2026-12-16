@@ -91,6 +91,11 @@ int s2a_phone_motion_read(s2a_pad_motion *out) {
     // 机身坐标：总加速度 = 重力 + 用户加速度（g，重力方向），角速度 rad/s；换算见 runtime/src/phone_axes.c
     double acc[3] = {dm.gravity.x + dm.userAcceleration.x, dm.gravity.y + dm.userAcceleration.y, dm.gravity.z + dm.userAcceleration.z};
     double gyr[3] = {dm.rotationRate.x, dm.rotationRate.y, dm.rotationRate.z};
+    // 跑局台测试注入（S2A_TEST_GYRO，runtime/src/phone_axes.c s2a_test_gyro_at）：角速度换成给定的匀速转动，时刻从第一次读六轴起算；加速度仍取真读数
+    { static const char *spec; static int inited; static double t0;
+      if (!inited) { inited = 1; spec = getenv("S2A_TEST_GYRO"); t0 = dm.timestamp;
+                     if (spec && *spec) LOG("【黄】手机六轴：测试注入角速度 S2A_TEST_GYRO=%s（真陀螺仪读数不用；格式不对则照旧）", spec); }
+      double w[3]; if (spec && s2a_test_gyro_at(spec, dm.timestamp - t0, w)) { gyr[0] = w[0]; gyr[1] = w[1]; gyr[2] = w[2]; } }
     float a[3], g[3];
     int b = atomic_load(&g_basis), right[2] = {(b & 3) - 1, (b >> 2 & 3) - 1}, up[2] = {(b >> 4 & 3) - 1, (b >> 6 & 3) - 1};
     s2a_phone_axes_basis(right, up, acc, gyr, a, g);
@@ -135,6 +140,7 @@ uint64_t s2a_phone_rumble_session(void) {
     if (!pref_on(@"S2APhoneHaptics") || !hp_supported()) return 0;
     return atomic_load(&g_hp_session);
 }
+int s2a_phone_rumble_supported(void) { return hp_supported(); }   // 本机有没有马达（iPad 没有），不看开关
 int s2a_phone_rumble_owns(uint64_t session) { return session && session == atomic_load(&g_hp_session); }
 
 static void hp_mb_ensure(void) {

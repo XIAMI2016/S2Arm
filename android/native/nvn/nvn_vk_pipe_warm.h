@@ -8,7 +8,7 @@
 //
 // 记录不是 desc 的整份字节：desc 里 st[5] 各带 spec[48]（本层 nspec 恒 0，每阶段 384 字节全零），
 // 整份 memcpy 一条 2.6 KB、4096 条 10 MB。这里**逐字段序列化**成紧凑小端字节（NVK_PW_DESC_BYTES，
-// 352 字节/条），记录里带字节长度；反序列化逐字段还原成 memset 过的 nvn_gpu_pipe_desc。
+// 416 字节/条），记录里带字节长度；反序列化逐字段还原成 memset 过的 nvn_gpu_pipe_desc。
 //
 // 配方判据语义：hash 只作预筛，命中要 identity + 紧凑字节**整份逐字节相等**（旧层 64 位 FNV 单键撞
 // 一次就复用不兼容管线）。记录里的 pointer 字段（st[].sh）不存，由程序身份还原；nspec != 0 的配方
@@ -37,7 +37,7 @@ struct rp_prog;   // 回放核心的程序解析结果（rp_shader.h）；note_p
 
 // 紧凑序列化后的配方长度（逐字段小端；见 .c 的 nvk_pw_desc_write / nvk_pw_desc_read）。
 // 改布局必须同时改这个值：它进文件名，也与旧文件天然不命中。
-#define NVK_PW_DESC_BYTES 352
+#define NVK_PW_DESC_BYTES 416   // v4：顶点属性槽 16 → 32（NVN2）
 
 // 一条记录：程序内容身份 + 紧凑配方 + 字节长度 + 使用次数（只用于排序/淘汰，不进配方判据）。
 // 计算配方首字节 0x80、其余为零；旧图形配方首字节仅使用低 5 位，因此现有文件无需迁移。

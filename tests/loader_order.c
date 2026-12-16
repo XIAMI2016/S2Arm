@@ -25,7 +25,6 @@ void *s2a_libc_lookup(const char *name) { (void)name; return NULL; }
 uint64_t s2a_direct_stub(const char *name) { return !strncmp(name, "gl", 2) ? STUB : 0; }   // gfxmode.c 的替身：gl* 一律给「空实现」
 void *sw_xstack_wrap(const char *name, void *fn) { (void)name; return fn; }
 int s2a_loader_store64(uint64_t *where, uint64_t v) { *where = v; return 0; }   // svc_mem.c 的装载器写入口（本测不链 svc_mem.c；页可写时生产实现也是直接写）
-int s2a_alias_import_note(const char *module, const char *name) { (void)module; (void)name; return 0; }   // svc_mem.c 的替身：别名区收小与否本测不涉及
 int s2a_gfx_mode(void) { return 0; }
 int plat_tsd_init(void) { return 0; }
 uint64_t plat_tsd_base(void) { return 0; }

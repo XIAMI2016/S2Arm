@@ -133,6 +133,10 @@ static const char *CS_JSON =
     "{\"msl_name\":\"cp_t_tcb_8Smplr\",\"kind\":\"samp_tex\",\"reg\":4,\"arg_id\":6},"
     "{\"msl_name\":\"support_buffer\",\"kind\":\"support\",\"arg_id\":7},"
     "{\"msl_name\":\"gal_ubo_len\",\"kind\":\"ubolen\",\"arg_id\":8}]}";
+// 计算推常量：drvcb bank 24 = NVN2 推常量槽 0（c[24]）→ uniform slot 24（合同 24..31，layout_ent 映 NVN_RB_PUSH）
+static const char *CS_PUSH_JSON =
+    "{\"key\":\"e0e1e2e3e4e5e6e7_b\",\"stage\":\"cs\",\"dm_ctl\":\"e0e1e2e3e4e5e6e7\",\"bindings\":["
+    "{\"msl_name\":\"cp_c24\",\"kind\":\"drvcb\",\"bank\":24,\"arg_id\":0}]}";
 static const char *CS_GMEM_JSON =
     "{\"key\":\"d0d1d2d3d4d5d6d7_b\",\"stage\":\"cs\",\"dm_ctl\":\"d0d1d2d3d4d5d6d7\",\"bindings\":["
     "{\"msl_name\":\"cp_s0\",\"kind\":\"gmem_map\",\"index\":0,\"rw\":true,\"arg_id\":0}]}";
@@ -429,6 +433,115 @@ static void shard_lifetime(void) {
     s2a_libpack_close(lp);
 }
 
+// 合成片元程序。两条链分别用 UMin 限制索引，再把独立采样器与深度无关的 2D 图像组合。
+// 故意让旧数组长同时做 UMin 左操作数，原地覆盖常量会改掉与数组长度无关的使用点。
+static const uint32_t pool_fs[] = {
+    0x7230203, 0x10300, 0x70000, 0x26, 0x0,
+    0x20011u, 1,
+    0x6000bu, 1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0,
+    0x3000eu, 0, 1,
+    0x5000fu, 4, 2, 0x6e69616du, 0,
+    0x30010u, 2, 7,
+    0x70005u, 3, 0x745f7066u, 0x635f6432u, 0x345f3062u, 0x30303030u, 0x303030u,
+    0x70005u, 4, 0x735f7066u, 0x3062635fu, 0x3030345fu, 0x30303030u, 48,
+    0x40047u, 3, 34, 0,
+    0x40047u, 3, 33, 16,
+    0x40047u, 4, 34, 0,
+    0x40047u, 4, 33, 22,
+    0x20013u, 5,
+    0x30021u, 6, 5,
+    0x40015u, 7, 32, 0,
+    0x40015u, 8, 32, 1,
+    0x30016u, 9, 32,
+    0x40017u, 10, 9, 2,
+    0x40017u, 11, 9, 4,
+    0x4002bu, 9, 12, 0,
+    0x5002cu, 10, 13, 12, 12,
+    0x4002bu, 7, 14, 0x100000u,
+    0x4002bu, 7, 15, 0xfffffu,
+    0x4002bu, 7, 16, 4096,
+    0x4002bu, 7, 17, 4095,
+    0x90019u, 18, 9, 1, 0, 0, 0, 1, 0,
+    0x3001bu, 19, 18,
+    0x2001au, 20,
+    0x4001cu, 21, 18, 14,
+    0x4001cu, 22, 20, 16,
+    0x40020u, 23, 0, 18,
+    0x40020u, 24, 0, 20,
+    0x40020u, 25, 0, 21,
+    0x40020u, 26, 0, 22,
+    0x4003bu, 25, 3, 0,
+    0x4003bu, 26, 4, 0,
+    0x50036u, 5, 2, 0, 6,
+    0x200f8u, 27,
+    0x7000cu, 7, 28, 1, 38, 14, 15,
+    0x4007cu, 8, 29, 28,
+    0x50041u, 23, 30, 3, 29,
+    0x4003du, 18, 31, 30,
+    0x7000cu, 7, 32, 1, 38, 16, 17,
+    0x4007cu, 8, 33, 32,
+    0x50041u, 24, 34, 4, 33,
+    0x4003du, 20, 35, 34,
+    0x50056u, 19, 36, 31, 35,
+    0x50057u, 11, 37, 36, 13,
+    0x100fdu,
+    0x10038u,
+};
+
+static void test_pool_arrays(void) {
+    const char *json =
+        "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+        "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    int pool_used = 0;
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used };
+    for (int mode = 0; mode < 8; mode++) {
+        uint32_t fs[sizeof pool_fs / 4]; memcpy(fs, pool_fs, sizeof fs);
+        gfx.texture_array_length = mode == 1 ? 0 : mode == 2 ? 65535 : 37;
+        gfx.sampler_array_length = mode == 6 ? 4097 : 9;
+        gfx.profile_bytes = mode == 3 ? 0 : strlen(profile);
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            if (mode == 7 && (fs[i] & 65535) == SpvOpConstant && fs[i+3] == 1048575) fs[i+3]--;
+            if (mode == 4 && (fs[i] & 65535) == SpvOpExtInst) fs[i+4] = 41; // UMax 不能当 UMin
+            if (mode == 5 && (fs[i] & 65535) == SpvOpDecorate && fs[i+2] == SpvDecorationBinding && fs[i+3] == 22)
+                fs[i+3] = 28;
+        }
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (mode) {
+            CHECK(rc == S2A_LIBPACK_REJECT && !j, "池长、能力、上下限或绑定无法证明时拒绝整池版");
+        } else {
+            if (rc) printf("pool array: %s\n", why);
+            CHECK(rc == S2A_LIBPACK_HIT && j && pool_used, "图形库直接采用成对的整池数组");
+            struct fd_program out = {0};
+            if (j) {
+                CHECK(!nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why), "整池数组进入共用解析器");
+                int tex = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    tex += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(tex == 1 && samp == 1, "整池数组按实际池长建两种描述符");
+                const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
+                uint32_t val[64] = {0}; int arrays = 0, clamps = 0, marks = 0;
+                for (size_t i = 5; i < out.stage[1].spirv_bytes/4; i += p[i] >> 16) {
+                    unsigned op = p[i] & 65535;
+                    if (op == SpvOpConstant && p[i+2] < 64) val[p[i+2]] = p[i+3];
+                    if (op == SpvOpTypeArray && p[i+3] < 64) arrays += val[p[i+3]] == (arrays ? 9u : 37u);
+                    if (op == SpvOpExtInst && p[i+5] < 64 && p[i+6] < 64)
+                        clamps += val[p[i+5]] == (clamps ? 4096u : 1048576u) && val[p[i+6]] == (clamps ? 8u : 36u);
+                    if (op == SpvOpDecorate && p[i+2] == SpvDecorationNonUniform) marks++;
+                }
+                CHECK(arrays == 2 && clamps == 2 && marks == 5, "数组长、UMin 独立特化，指针、加载和组合值都标记 NonUniform");
+                nvn_vk_program_free(&out);
+            }
+        }
+        free(j);
+    }
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -466,6 +579,10 @@ int main(void) {
 
     struct s2a_libpack *lp = NULL;
     CHECK(s2a_libpack_open(&lp, g_dir) == 1 && lp, "open fixture pack → 1");
+    {   // 夹具手数：5 条记录、1 个分片、其中 2 条是 SPIR-V（第三键只有反射，不算一支）
+        uint32_t nr = 0, ns = 0, np = 0; s2a_libpack_counts(lp, &nr, &ns, &np);
+        CHECK(nr == 5 && ns == 1 && np == 2, "counts: 5 records, 1 shard, 2 shaders");
+    }
 
     // ---- s2a_libpack_open_root：引擎开库与 App 扫库共用的判据（资源根 → 本版 / 旧版 / 没有 / 坏）----
     {
@@ -570,6 +687,23 @@ int main(void) {
         int rc = s2a_libpack_program_v1(lp, keys, 0x3 /* vs|fs */, NULL, 1, "sha256-aaa", "closure-x", &j, &jl, w, sizeof w);
         CHECK(rc == 0 && j && jl == strlen((const char *)j), "vs+fs program → HIT, NUL-terminated v1 bytes");
         CHECK(s2a_libpack_hits() == h0 + 1, "hit counter +1");
+        {   // 顶点段写存储（这份 _b.spv 带可写 sbuf reg7）× 本机档案 supportsVertexStoreAndAtomics：
+            //   假 → 拒收、来由 vertex_stores_unsupported、计数 +1（12-08 MateBook 库件交给驱动必建不成、绘制被跳过）；真 → 照常命中
+            static const char P_OFF[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":false}}";
+            static const char P_ON[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":true}}";
+            const struct s2a_libpack_gfx g_off = { .topology = "Triangles", .profile_json = P_OFF, .profile_bytes = sizeof P_OFF - 1 }, g_on = { .topology = "Triangles", .profile_json = P_ON, .profile_bytes = sizeof P_ON - 1 };
+            uint8_t *vj = NULL; size_t vjl = 0; char vw[192] = ""; const uint64_t r0 = s2a_libpack_vertex_stores_refused();
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_off, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == -1 && !vj
+                  && strstr(vw, "vertex_stores_unsupported") && s2a_libpack_vertex_stores_refused() == r0 + 1,
+                  "顶点写存储、设备不支持 → REJECT（来由 vertex_stores_unsupported、计数 +1）");
+            if (!strstr(vw, "vertex_stores_unsupported")) printf("  来由：%s\n", vw);
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_on, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == 0 && vj,
+                  "顶点写存储、设备支持 → HIT");
+            free(vj);
+            CHECK(s2a_libpack_profile_vertex_stores(P_OFF, sizeof P_OFF - 1) == 0 && s2a_libpack_profile_vertex_stores(P_ON, sizeof P_ON - 1) == 1
+                  && s2a_libpack_profile_vertex_stores("{\"supportsVertexStoreAndAtomics\":false}", 37) == 1 && s2a_libpack_profile_vertex_stores(NULL, 0) == 1,
+                  "档案判据只认 capabilities.supportsVertexStoreAndAtomics；没有 = 不按它拒");
+        }
         CHECK(has(j, "\"schema\":\"s2a-direct-program-v1\""), "v1 schema tag");
         CHECK(has(j, "\"contract\":\"s2a-direct-program-content-v1\""), "content contract tag");
         CHECK(has(j, "\"kind\":\"graphics\""), "graphics kind");
@@ -1119,16 +1253,31 @@ int main(void) {
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
             "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
             "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2}]}";
-        struct { const char *vs, *ps; const uint8_t *fspv; size_t fn; int want; const char *what; } cs[4] = {
+        static const char *VS_TBLEAD_EXTRA =      // 标准顶点夹具 + 纹素缓冲前导 gal_tbl_*（Metal 加固 spv_tbias 才有，Vulkan 版 .spv 不声明：arg 7 → 绑定 42 不在 .spv 里）
+            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
+            "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+            "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2},"
+            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4},"
+            "{\"msl_name\":\"gal_tbl_vp_t_tcb_8\",\"kind\":\"tblead\",\"for\":\"vp_t_tcb_8\",\"arg_id\":7}]}";
+        static const char *VS_TBLEAD_DECLARED =   // 绑定 24 在 .spv 里有，_b.json 只说它是 tblead（v1 不出行）：不能当没看见
+            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
+            "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+            "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2},"
+            "{\"msl_name\":\"gal_tbl_vp_t_tcb_8\",\"kind\":\"tblead\",\"for\":\"vp_t_tcb_8\",\"arg_id\":4}]}";
+        struct { const char *vs, *ps; const uint8_t *fspv; size_t fn; int want; const char *what; } cs[6] = {
             { VS_JSON, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 不列 support" },
             { VS_JSON, PS_SUP_LISTED_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 自己列了 support" },
             { VS_UBOLEN_DECLARED, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 只有 ubolen 对应" },
             { VS_MISSING, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 在 _b.json 里没有" },
+            { VS_TBLEAD_EXTRA, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 多一条 .spv 不声明的 tblead → 不出行、整份 HIT" },
+            { VS_TBLEAD_DECLARED, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 只有 tblead 对应 → REJECT" },
         };
         uint8_t keys[6][8] = {{0}};
         const uint8_t kv[8] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }, kp[8] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe };
         memcpy(keys[0], kv, 8); memcpy(keys[1], kp, 8);
-        for (int t = 0; t < 4; t++) {
+        for (int t = 0; t < 6; t++) {
             snprintf(g_dir, sizeof g_dir, "%s/sup%d", tmpl, t);
             CHECK(mkdir(g_dir, 0700) == 0, "create support pack directory");
             struct trec r[4] = {
@@ -1166,15 +1315,18 @@ int main(void) {
     {
         snprintf(g_dir, sizeof g_dir, "%s/cs", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create compute pack directory");
-        struct trec rc4[4] = {
+        struct trec rc4[6] = {
             { .key = 0xc0c1c2c3c4c5c6c7, .kind = 1,  .len = (uint32_t)strlen(CS_JSON) },
             { .key = 0xc0c1c2c3c4c5c6c7, .kind = 52, .len = sizeof CS_SPV },
             { .key = 0xd0d1d2d3d4d5d6d7, .kind = 1,  .len = (uint32_t)strlen(CS_GMEM_JSON) },
             { .key = 0xd0d1d2d3d4d5d6d7, .kind = 52, .len = sizeof CS_SPV },
+            { .key = 0xe0e1e2e3e4e5e6e7, .kind = 1,  .len = (uint32_t)strlen(CS_PUSH_JSON) },
+            { .key = 0xe0e1e2e3e4e5e6e7, .kind = 52, .len = sizeof CS_SPV },
         };
-        const uint8_t *pc[4] = { (const uint8_t *)CS_JSON, (const uint8_t *)CS_SPV, (const uint8_t *)CS_GMEM_JSON, (const uint8_t *)CS_SPV };
-        size_t nc[4] = { strlen(CS_JSON), sizeof CS_SPV, strlen(CS_GMEM_JSON), sizeof CS_SPV };
-        CHECK(mk_pack(rc4, 4, pc, nc, 1) == 0, "compute pack written");
+        const uint8_t *pc[6] = { (const uint8_t *)CS_JSON, (const uint8_t *)CS_SPV, (const uint8_t *)CS_GMEM_JSON, (const uint8_t *)CS_SPV,
+                                 (const uint8_t *)CS_PUSH_JSON, (const uint8_t *)CS_SPV };
+        size_t nc[6] = { strlen(CS_JSON), sizeof CS_SPV, strlen(CS_GMEM_JSON), sizeof CS_SPV, strlen(CS_PUSH_JSON), sizeof CS_SPV };
+        CHECK(mk_pack(rc4, 6, pc, nc, 1) == 0, "compute pack written");
         struct s2a_libpack *cl = NULL;
         CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "open compute pack");
         const uint8_t kc[8] = { 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
@@ -1230,6 +1382,36 @@ int main(void) {
               "gmem_map 存储无 guest 映射 → REJECT（不产 slot -1 死绑定）");
         CHECK(gm_why == S2A_LIBPACK_WHY_OTHER, "unmappable binding kind → reason OTHER, not reflection and not shared memory");
         CHECK(s2a_libpack_rejects() == rg0 + 1, "dead binding reject counted +1");
+        {   // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，无来源的存储绑定不出行、不整份拒（12-07 真机网络 8 键全卡在这）
+            const struct s2a_libpack_gfx refl = { .reflect_only = 1 };
+            uint8_t *rj = NULL; size_t rjl = 0; char rw2[256] = ""; int rwhy = -1;
+            rc = cl ? s2a_libpack_compute_v1(cl, kg, 1, "h", "c", 32768, &refl, &rj, &rjl, rw2, sizeof rw2, &rwhy) : -9;
+            if (rc) printf("  reflect_only gmem_map: rc=%d why=%s\n", rc, rw2);
+            CHECK(rc == 0 && rj && has(rj, "\"kind\":\"compute\"") && !has(rj, "\"kind\":\"storage\""),
+                  "reflect_only: gmem_map 无来源存储 → HIT，绑定表里不出这一行");
+            static struct nvn_vk_compute_program cp2; char pw2[192] = "";
+            const int prc2 = rj ? nvn_vk_program_parse_compute(rj, rjl, &cp2, pw2, sizeof pw2) : -9;
+            if (prc2) printf("  reflect_only parse_compute: %s\n", pw2);
+            CHECK(prc2 == 0,
+                  "reflect_only 结果能被计算合同解析（设备端 build_compute 同一解析器）");
+            if (!prc2) nvn_vk_program_free_compute(&cp2);
+            free(rj);
+        }
+        {   // 推常量槽：drvcb bank 24 → uniform slot 24（手算：arg 0 → binding 0×6+5 = 5），过计算合同、槽号原样
+            const uint8_t kp[8] = { 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7 };
+            uint8_t *pj = NULL; size_t pjl = 0; char pw3[256] = ""; int pwhy = -1;
+            rc = cl ? s2a_libpack_compute_v1(cl, kp, 1, "h", "c", 32768, NULL, &pj, &pjl, pw3, sizeof pw3, &pwhy) : -9;
+            if (rc) printf("  push drvcb 24: rc=%d why=%s\n", rc, pw3);
+            CHECK(rc == 0 && has(pj, "\"kind\":\"uniform\",\"stage\":\"cs\",\"set\":0,\"binding\":5,\"count\":1,\"slot\":24"),
+                  "drvcb bank 24（NVN2 推常量槽 0）→ uniform b5 slot 24");
+            static struct nvn_vk_compute_program cp3; char pe[192] = "";
+            const int prc3 = pj ? nvn_vk_program_parse_compute(pj, pjl, &cp3, pe, sizeof pe) : -9;
+            if (prc3) printf("  push parse_compute: %s\n", pe);
+            CHECK(prc3 == 0 && cp3.binding_count == 1 && cp3.bindings[0].slot == 24 && cp3.bindings[0].kind == 0,
+                  "推常量槽结果过计算合同：uniform 槽 24（layout_ent 映 NVN_RB_PUSH 槽 0）");
+            if (!prc3) nvn_vk_program_free_compute(&cp3);
+            free(pj);
+        }
         s2a_libpack_close(cl); cl = NULL;
         // .spv 声明 support_buffer、_b.json 不列 → 照图形口径按 .spv 补出 program 级 support 行（计算带 count 1），解析成 is_support；
         //   修前计算程序不补，后端描述符布局缺这个绑定（.spv 用到的绑定不在布局里）
@@ -1278,6 +1460,12 @@ int main(void) {
             CHECK(rc == -1 && !j && strstr(w, "fp64_type_used") && strstr(w, "Float64"), "模块用 OpTypeFloat 64 → 计算程序 REJECT（退回现编），原因 fp64_type_used");
             CHECK(f64_why == S2A_LIBPACK_WHY_REFLECT, "SPIR-V capability refusal → reason REFLECT");
             CHECK(s2a_libpack_rejects() == rj0 + 1, "能力核拒收走库拒收计数 +1");
+            // 只要绑定表（reflect_only）：模块不执行，能力核不核 → 同一份记录 HIT
+            const struct s2a_libpack_gfx refl = { .reflect_only = 1 };
+            rc = cl ? s2a_libpack_compute_v1(cl, kf, 1, "h", "c", 32768, &refl, &j, &jl, w, sizeof w, NULL) : -9;
+            if (rc) printf("  reflect_only caps: rc=%d why=%s\n", rc, w);
+            CHECK(rc == 0 && j && has(j, "\"kind\":\"compute\""), "reflect_only: Float64 module still HIT (capability check skipped)");
+            free(j); j = NULL;
             s2a_libpack_close(cl); cl = NULL;
             CHECK(mk_pack(rc4, 4, pc, nc, 1) == 0, "compute pack rewritten after float64 case");
             CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "reopen compute pack after float64 case");
@@ -1372,13 +1560,13 @@ int main(void) {
             free(j);
         }
         s2a_libpack_close(dl);
-        // 图形侧：drvcb bank 2（句柄表，图形只映射 bank 0）与 img reg≥8 同样出库即拒——用 vs 塞死绑定 + 正常 fs 的程序对验证整程序 REJECT
+        // 图形侧：drvcb bank 3（图形只映射 bank 0 / 2）与 img reg≥8 同样出库即拒——用 vs 塞死绑定 + 正常 fs 的程序对验证整程序 REJECT
         static const char *VS_DRVCB_JSON =
             "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
-            "{\"msl_name\":\"vp_cb\",\"kind\":\"drvcb\",\"bank\":2,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_cb\",\"kind\":\"drvcb\",\"bank\":3,\"arg_id\":1},"
             "{\"msl_name\":\"vp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":2},"
-            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4}]}";   // 绑定 12/24 各有覆盖——死点只剩 drvcb bank 2
+            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4}]}";   // 绑定 12/24 各有覆盖——死点只剩 drvcb bank 3
         static const char *VS_IMG9_JSON =
             "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
@@ -1414,11 +1602,13 @@ int main(void) {
     // ---- 图形 c0 驱动常量段（drvcb bank 0）：_b.json 出处（bank 0）+ .spv 证实（同一绑定号是 set 0 的 Uniform Block）才映射成 slot 0（消费端 NVN_RB_DRV0）----
     // 期望（手算）：fp_c0 arg_id 3 → 绑定 3×6+4 = 22；vp_c0 arg_id 1 → 绑定 1×6+0 = 6。
     //   正例：出 {kind uniform, stage fs, binding 22, slot 0}，解析后 slot 0、非 support。
-    //   负控：bank 2 / bank 3（图形只映射 bank 0）→ REJECT「no consumable guest source」；arg_id 4（绑定 28，.spv 没有）、
+    //   bank 2（驱动句柄表 c2 当常量缓冲读）同口径：出 slot 2（消费端 NVN_RB_DRV2）。
+    //   负控：bank 3（图形只映射 bank 0 / 2）→ REJECT「no consumable guest source」；arg_id 4（绑定 28，.spv 没有）、
     //   StorageBuffer 存储类、BufferBlock（非 Block）、描述符集 1、同一绑定号两个变量 → REJECT「not a set 0 Uniform Block」；都不出半个程序。
     {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create graphics c0 pack directory");
+        test_pool_arrays();
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";
@@ -1475,7 +1665,9 @@ int main(void) {
                     memcpy(fs + words, extra, sizeof extra); words += 11; fs[3] = 27;
                 }
                 if (mode == UNHANDLED && op == SpvOpLoad) {
-                    uint32_t other[] = {4u << 16 | SpvOpNot, 10, fs[3]++, 23};
+                    // 语法表不认的操作码（保留号 0xffff）：证明整份放弃、照常拷贝。原先用 OpNot 当例子，
+                    //   12-15 纯取值运算整类进了语法表（libpack_fout.h），OpNot 取值不影响读集，不再算不认得。
+                    uint32_t other[] = {4u << 16 | 0xffffu, 10, fs[3]++, 23};
                     memcpy(fs + words, other, sizeof other); words += 4;
                 }
             }
@@ -1523,13 +1715,37 @@ int main(void) {
                 free(j); j = NULL;
             }
         }
+        // 驱动句柄表 c2（fp_c2，bank 2）：同一 .spv 绑定 22 → slot 2，解析后 slot 2（layout_ent → NVN_RB_DRV2）
+        snprintf(ps, sizeof ps, PS_C0_FMT, 2u, 2u, 3u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (rc != 0) printf("  fs drvcb bank 2: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && has(j, "\"kind\":\"uniform\",\"stage\":\"fs\",\"set\":0,\"binding\":22,\"slot\":2}"), "graphics fs c2 bank 2 → uniform binding 22 slot 2");
+        if (j) {
+            struct fd_program prog; char pw[192] = ""; memset(&prog, 0, sizeof prog);
+            int ok2 = 0;
+            if (nvn_vk_program_parse_graphics(j, jl, &prog, pw, sizeof pw) == 0)
+                for (int i = 0; i < prog.binding_count; i++)
+                    if (prog.bindings[i].binding == 22 && prog.bindings[i].kind == 0 && prog.bindings[i].slot == 2 && !prog.bindings[i].is_support) ok2 = 1;
+            CHECK(ok2, "parsed c2 binding: uniform, slot 2 (→ NVN_RB_DRV2), not support");
+            nvn_vk_program_free(&prog);
+        }
+        free(j); j = NULL;
+        // c2 也要 .spv 证实：_b.json 说 arg_id 4（绑定 28），.spv 在 28 没有声明 → 具名拒
+        snprintf(ps, sizeof ps, PS_C0_FMT, 2u, 2u, 4u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  fs drvcb bank 2 wrong binding: rc=%d why=%s\n", rc, w);
+        CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "graphics c2 at a binding the .spv does not declare → REJECT");
+        free(j); j = NULL;
         // 负控：异 bank
-        for (unsigned bank = 2; bank <= 3; bank++) {
+        {
+            unsigned bank = 3;
             snprintf(ps, sizeof ps, PS_C0_FMT, bank, bank, 3u);
             w[0] = 0;
             rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
             if (!(rc == -1 && !j && strstr(w, "no consumable guest source"))) printf("  fs drvcb bank %u: rc=%d why=%s\n", bank, rc, w);
-            CHECK(rc == -1 && !j && strstr(w, "no consumable guest source"), "graphics drvcb bank != 0 → REJECT (no consumable guest source)");
+            CHECK(rc == -1 && !j && strstr(w, "no consumable guest source"), "graphics drvcb bank 3 → REJECT (no consumable guest source)");
             free(j); j = NULL;
         }
         // 负控：错绑定号（_b.json 说 arg_id 4 = 绑定 28，.spv 在 28 没有声明）
@@ -1602,7 +1818,25 @@ int main(void) {
         rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 65536, NULL, &j, &jl, w, sizeof w, &why_code) : -9;
         CHECK(rc == 0 && j && has(j, "\"kind\":\"compute\""), "WG≤limit → HIT");
         CHECK(why_code == S2A_LIBPACK_WHY_NONE, "a hit right after a refusal on the same thread carries reason NONE, no stale code");
-        free(j);
+        free(j); j = NULL;
+        // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，共享内存闸与存储窗口变体都不核；绑定表照常合成。
+        //   手算：drvcb bank0 arg 0 → uniform 绑定 0×6+5 = 5 槽 0；support arg 1 → 1×6+5 = 11（program 级）
+        const struct s2a_libpack_gfx refl = { .reflect_only = 1 }, want_win = { .require_ssbo_window = 1 }, refl_win = { .require_ssbo_window = 1, .reflect_only = 1 };
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 32768, &refl, &j, &jl, w, sizeof w, &why_code) : -9;
+        if (rc) printf("  reflect_only shared: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && j && has(j, "\"kind\":\"uniform\",\"stage\":\"cs\",\"set\":0,\"binding\":5,\"count\":1,\"slot\":0}")
+              && has(j, "\"kind\":\"support\",\"stage\":\"program\",\"set\":0,\"binding\":11,\"count\":1}"),
+              "reflect_only: WG 45056 > limit 32768 still HIT, bindings b5 uniform slot0 + b11 support");
+        free(j); j = NULL;
+        // 存储窗口：这份 _b.json 没有 ssbo_window_abi。执行要求窗口变体 → MISS（真机 12-07 那 9 支网络的原因）；只要绑定表 → HIT
+        w[0] = 0;
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 65536, &want_win, &j, &jl, w, sizeof w, &why_code) : -9;
+        CHECK(rc == 1 && !j && strstr(w, "has no SSBO window variant"), "require_ssbo_window on a record without window ABI → MISS (no SSBO window variant)");
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 32768, &refl_win, &j, &jl, w, sizeof w, &why_code) : -9;
+        if (rc) printf("  reflect_only window: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && j && has(j, "\"binding\":5,\"count\":1,\"slot\":0}") && has(j, "\"hasUnalignedStorageBuffer\":false"),
+              "reflect_only + require_ssbo_window on the same record → HIT (window variant not required for a binding table)");
+        free(j); j = NULL;
         s2a_libpack_close(sl_);
         char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
         snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);

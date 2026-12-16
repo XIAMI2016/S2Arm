@@ -40,6 +40,7 @@ internal sealed class PhoneJobTrack
     public List<string> ExportFresh = [];
     public int ExportReused;
     public List<string> ExportUnwritten = [];   // 只新写点的那款时，这次没写 .img 的别的款（作业结果 unwritten，游戏名）
+    public List<string> ExportNotes = [];   // 导出成品的玩家提示（作业结果 notes，如没带上随包管线）
     /// <summary>这次补进 S 级优化的各款：(游戏名, {applied, failed, error})（作业结果 sgrade，pack/jobs/install.py；完成页列打上 / 没打上，11-14）</summary>
     public List<(string Name, JsonElement Res)> SGrade = [];
     /// <summary>「更新 S2Arm」装完后这台手机上的 0.5.x 老款（作业结果 legacy：资源在、程序包不在，这台电脑能更新的）与它们那台的设备记录键（legacyDevice）；
@@ -68,7 +69,7 @@ internal sealed class PhoneJobTrack
     {
         Kind = kind; TextKind = ""; Device = device; Stages.Clear(); Log.Clear(); Overall = null; Step = Steps = null;
         Started = DateTime.UtcNow; Ended = null; Suggestion = ""; PackBytes = null; PackFiles = null; Skipped = []; Version = "";
-        ExportFolder = ""; ExportGames = 0; ExportBytes = null; ExportFresh = []; ExportReused = 0; ExportUnwritten = []; SGrade = [];
+        ExportFolder = ""; ExportGames = 0; ExportBytes = null; ExportFresh = []; ExportReused = 0; ExportUnwritten = []; ExportNotes = []; SGrade = [];
         Legacy = []; LegacyElsewhere = []; LegacyDevice = ""; DetailsOpen = false;
         Standalone = StandaloneExported = ResourceLinked = ExpiresKnown = AppInstalled = false; ExpiresAt = null; IpaBytes = S2armBytes = ResourceBytes = null; NextSteps = [];
         DeviceName = AppName = GameFolder = IpaPath = ReadmePath = S2armPath = ResourcePath = SignedWithMode = SignedWithName = "";
@@ -136,6 +137,7 @@ internal sealed class PhoneJobTrack
             ExportFolder = Path.GetDirectoryName(sp.GetString() ?? "") ?? "";
             ExportGames = 1;
             if (r.TryGetProperty("s2armBytes", out var sb) && sb.ValueKind == JsonValueKind.Number) ExportBytes = sb.GetInt64();
+            if (r.TryGetProperty("notes", out var nt) && nt.ValueKind == JsonValueKind.Array) ExportNotes = nt.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToList();
         }
         else if (r.TryGetProperty("exported", out var ex2) && ex2.ValueKind == JsonValueKind.True && r.TryGetProperty("outputPath", out var op) && op.ValueKind == JsonValueKind.String)
         {   // 导出通用 S2Arm.ipa（不带游戏）
@@ -295,6 +297,14 @@ public sealed partial class EnvironmentWindow
             Stat(T("phone.stat.games"), tr.ExportGames.ToString());
             if (tr.ExportBytes is { } size) Stat(T("phone.stat.size"), FormatBytes(size));
             panel.Children.Add(stats);
+            if (tr.ExportNotes.Count > 0)   // 包出好了但少了东西：主区直说（同出包完成页 progress.notes、Mac PhoneJobPanel）
+            {
+                var notice = new StackPanel { Spacing = 6 };
+                AutomationId(notice, "phone.export.notes");
+                notice.Children.Add(new TextBlock { Text = "⚠ " + B(tr.ExportNotes[0]), FontSize = 15, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#FFC857"), TextWrapping = TextWrapping.Wrap });
+                foreach (var note in tr.ExportNotes.Skip(1)) notice.Children.Add(WrappedMuted(B(note), 14));
+                panel.Children.Add(notice);
+            }
             panel.Children.Add(WrappedMuted(T("phone.fact.export"), 14));
             if (tr.Skipped.Count > 0) panel.Children.Add(WrappedMuted(T("phone.fact.export_skipped").Replace("{0}", string.Join("、", tr.Skipped)), 14));
             var folder = tr.ExportFolder;

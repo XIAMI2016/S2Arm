@@ -46,7 +46,79 @@ namespace S2A.DirectCompiler
             if (!cs.Ampere) return ShaderCache.DecodeComputeShader(accessor, TargetApi.Vulkan, 0);
             TargetLanguage language = GraphicsConfig.EnableSpirvCompilationOnVulkan ? TargetLanguage.Spirv : TargetLanguage.Glsl;
             var flags = ShaderCache.DefaultFlags | TranslationFlags.Compute | TranslationFlags.Ampere;
+            if (language == TargetLanguage.Spirv)
+                flags |= TranslationFlags.OrderedHmma;
             return Translator.CreateContext(0, accessor, new TranslationOptions(language, TargetApi.Vulkan, flags));
+        }
+
+        // 顶点存储拆分的计算版：SPIR-V、它自己的绑定表（客体绑定在转计算保留位之后）、保留位（顶点信息常量缓冲 / 顶点输出存储缓冲 / 索引缓冲纹理）与每顶点输出字节数
+        public sealed class VertexComputePart
+        {
+            public ShaderProgram Shader;
+            public DirectAllocator Allocator;
+            public int VertexInfoBinding, VertexOutputBinding, IndexBufferTextureBinding, OutputBytesPerVertex;
+            public int VertexBufferTextureBinding;   // 属性位置 0 的缓冲纹理号（set 2）；位置 i 在 + i（ResourceReservations.GetVertexBufferTextureBinding）
+        }
+
+        // 要不要拆：宿主没有 vertexPipelineStoresAndAtomics、没有几何段、顶点段有可写存储缓冲（翻译结果的描述符带 Write）
+        private static bool NeedsVertexStoreSplit(DirectProfile profile, DirectProgram program,
+            List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated)
+        {
+            if (profile.TranslationCaps.SupportsVertexStoreAndAtomics || program.StageOf("gs") != null) return false;
+            var vs = translated.FirstOrDefault(t => t.stage.Stage == "vs");
+            return vs.shader != null && vs.shader.Info.SBuffers.Any(d => d.Flags.HasFlag(BufferUsageFlags.Write));
+        }
+
+        private static VertexComputePart TranslateVertexCompute(DirectProfile profile, DirectProgram program, string requestId, bool kindCheck)
+        {
+            var computeAllocator = new DirectAllocator(profile, vertexAsCompute: true) { RequestKey = requestId };
+            var computeAccessor = new DirectGpuAccessor(profile, program, program.StageOf("vs"), 1, computeAllocator, new List<DirectQuery>());
+            TranslatorContext context = ShaderCache.DecodeGraphicsShader(computeAccessor, TargetApi.Vulkan, GraphicsFlags("vs"), 0);
+            ShaderProgram shader = context.Translate(asCompute: true);
+            var single = new List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> { (program.StageOf("vs"), shader, computeAccessor) };
+            ResolvePoolSlots(single, computeAllocator);
+            ResolveStorageSlots(single, computeAllocator);
+            ResourceReservations r = context.GetResourceReservations();
+            return new VertexComputePart
+            {
+                Shader = shader, Allocator = computeAllocator,
+                VertexInfoBinding = r.VertexInfoConstantBufferBinding, VertexOutputBinding = r.VertexOutputStorageBufferBinding,
+                IndexBufferTextureBinding = r.IndexBufferTextureBinding, OutputBytesPerVertex = r.OutputSizeInBytesPerInvocation,
+                VertexBufferTextureBinding = r.GetVertexBufferTextureBinding(0),
+            };
+        }
+
+        // S2A：顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics，0100F2C0115B6000 两支顶点按 VertexIndex 写存储缓冲）的翻译器一半：
+        //   同一份顶点代码出两份——去写版顶点（S2ADropStorageStores：删存储写、被删写的绑定只读）与计算版（Ryujinx 顶点转计算 Translate(asCompute: true)：
+        //   VertexIndex 由 vb_info + 索引缓冲纹理算出，输出进 vertex_output，存储写保留）。回放在这笔绘制前派发计算版、再用去写版顶点画，两份合起来与原着色器等价。
+        //   前提不满足（存储原子、图像写、读回自己写的绑定…）抛 DirectCompileException UNSUPPORTED_PROGRAM，带 S2AVertexStoreSplitException 的原因。
+        //   还没接进 Compile 的产物（运行时派发与绑定是下一步）：先由单测直接调。计算版用独立的绑定分配器（计算管线自己的布局）
+        public static (ShaderProgram graphicsVertex, ShaderProgram vertexCompute) TranslateVertexStoreSplit(DirectProfile profile, DirectProgram program)
+        {
+            DirectStage vs = program.StageOf("vs") ?? throw new DirectCompileException("UNSUPPORTED_PROGRAM", "vertex store split needs a vertex stage");
+            if (program.StageOf("gs") != null)
+                throw new DirectCompileException("UNSUPPORTED_PROGRAM", "vertex store split with a geometry stage is not implemented");
+            var queries = new List<DirectQuery>();
+            using var context = new GpuContext(new ProfileOnlyRenderer(profile.TranslationCaps), new DirtyHacks(Array.Empty<ulong>()))
+            {
+                Capabilities = profile.TranslationCaps,
+            };
+            try
+            {
+                var graphicsAllocator = new DirectAllocator(profile);
+                TranslatorContext graphics = ShaderCache.DecodeGraphicsShader(new DirectGpuAccessor(profile, program, vs, 1, graphicsAllocator, queries), TargetApi.Vulkan, GraphicsFlags("vs"), 0);
+                graphics.S2ADropStorageStores = true;
+                if (program.StageOf("fs") is DirectStage fs)
+                    graphics.SetNextStage(ShaderCache.DecodeGraphicsShader(new DirectGpuAccessor(profile, program, fs, 5, graphicsAllocator, queries), TargetApi.Vulkan, GraphicsFlags("fs"), 0));
+                ShaderProgram graphicsVertex = graphics.Translate();
+                TranslatorContext compute = ShaderCache.DecodeGraphicsShader(new DirectGpuAccessor(profile, program, vs, 1, new DirectAllocator(profile, vertexAsCompute: true), queries), TargetApi.Vulkan, GraphicsFlags("vs"), 0);
+                ShaderProgram vertexCompute = compute.Translate(asCompute: true);
+                return (graphicsVertex, vertexCompute);
+            }
+            catch (S2AVertexStoreSplitException e)
+            {
+                throw new DirectCompileException("UNSUPPORTED_PROGRAM", e.Message);
+            }
         }
 
         public static byte[] Compile(byte[] requestUtf8)
@@ -114,7 +186,8 @@ namespace S2A.DirectCompiler
             var queries = new List<DirectQuery>();
             (int location, int component)? layerSelect = null;
             var allocator = new DirectAllocator(profile) { RequestKey = requestId };
-            var accessors = new List<DirectGpuAccessor>();
+            // 顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics、顶点段写存储）：计算版及其绑定 / 保留位；null = 不拆
+            VertexComputePart vertexCompute = null;
             var translated = new List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)>();
             IReadOnlyDictionary<int, int> linkMapVs = null, linkMapFs = null;
             using var context = new GpuContext(new ProfileOnlyRenderer(profile.TranslationCaps), new DirtyHacks(Array.Empty<ulong>()))
@@ -128,7 +201,6 @@ namespace S2A.DirectCompiler
                     DirectStage cs = program.StageOf("cs");
                     ValidateComputeControl(cs, program.Compute);
                     var accessor = new DirectGpuAccessor(profile, program, cs, 0, allocator, queries);
-                    accessors.Add(accessor);
                     ShaderProgram shader = DecodeCompute(cs, accessor).Translate();
                     int limit = profile.Caps.MaximumComputeSharedMemorySize;
                     if (shader.BinaryCode != null && program.Compute.SharedMemoryBytes > limit)
@@ -171,28 +243,39 @@ namespace S2A.DirectCompiler
                             throw new DirectCompileException("UNSUPPORTED_PROGRAM", "geometryShader is not enabled in the profile and the geometry stage cannot be folded: " + why);
                         layerSelect = (selLocation, selComponent);
                     }
-                    foreach (var item in ordered)
+                    // 第二遍只在顶点存储拆分时跑：整套图形阶段用新的分配器、顶点开 S2ADropStorageStores 重翻（这种程序很少，重翻的代价可接受）
+                    for (int pass = 0; pass < 2; pass++)
                     {
-                        DirectStage stage = program.StageOf(item.name);
-                        if (stage == null || (layerSelect != null && item.name == "gs")) continue;
-                        var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
-                        accessors.Add(accessor);
-                        contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
+                        if (pass == 1)
+                        {
+                            contexts.Clear(); translated.Clear(); queries.Clear();
+                            allocator = new DirectAllocator(profile) { RequestKey = requestId };
+                        }
+                        foreach (var item in ordered)
+                        {
+                            DirectStage stage = program.StageOf(item.name);
+                            if (stage == null || (layerSelect != null && item.name == "gs")) continue;
+                            var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
+                            contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
+                        }
+                        if (layerSelect is (int loc, int comp) &&
+                            !contexts.First(c => c.stage.Stage == "fs").context.S2ASetLayerSelect(loc, comp, out string selWhy))
+                            throw new DirectCompileException("UNSUPPORTED_PROGRAM", "geometryShader is not enabled in the profile and the geometry stage cannot be folded: " + selWhy);
+                        for (int i = contexts.Count - 2; i >= 0; i--)
+                        {
+                            // 直接接片元的细分求值阶段使用实际的片元输入位置。
+                            // 其余细分接口沿用 Ryujinx 的阶段链接（含逐控制点与逐补丁属性）。
+                            if (contexts[i].stage.Stage == "gs" ||
+                                (contexts[i].stage.Stage == "tes" && contexts[i + 1].stage.Stage == "fs") ||
+                                (linked && contexts[i].stage.Stage == "vs" && contexts[i + 1].stage.Stage == "fs"))
+                                contexts[i].context.S2ASetNextStageActual(contexts[i + 1].context);
+                            else contexts[i].context.SetNextStage(contexts[i + 1].context);
+                        }
+                        if (pass == 1) contexts.First(c => c.stage.Stage == "vs").context.S2ADropStorageStores = true;
+                        foreach (var item in contexts) translated.Add((item.stage, item.context.Translate(), item.accessor));
+                        if (pass == 1 || !NeedsVertexStoreSplit(profile, program, translated)) break;
+                        vertexCompute = TranslateVertexCompute(profile, program, requestId, kindCheck);
                     }
-                    if (layerSelect is (int loc, int comp) &&
-                        !contexts.First(c => c.stage.Stage == "fs").context.S2ASetLayerSelect(loc, comp, out string selWhy))
-                        throw new DirectCompileException("UNSUPPORTED_PROGRAM", "geometryShader is not enabled in the profile and the geometry stage cannot be folded: " + selWhy);
-                    for (int i = contexts.Count - 2; i >= 0; i--)
-                    {
-                        // 直接接片元的细分求值阶段使用实际的片元输入位置。
-                        // 其余细分接口沿用 Ryujinx 的阶段链接（含逐控制点与逐补丁属性）。
-                        if (contexts[i].stage.Stage == "gs" ||
-                            (contexts[i].stage.Stage == "tes" && contexts[i + 1].stage.Stage == "fs") ||
-                            (linked && contexts[i].stage.Stage == "vs" && contexts[i + 1].stage.Stage == "fs"))
-                            contexts[i].context.S2ASetNextStageActual(contexts[i + 1].context);
-                        else contexts[i].context.SetNextStage(contexts[i + 1].context);
-                    }
-                    foreach (var item in contexts) translated.Add((item.stage, item.context.Translate(), item.accessor));
                     if (linkMapDiag)
                     {
                         linkMapVs = contexts.First(c => c.stage.Stage == "vs").context.S2AVaryingLocationMap(true);
@@ -201,15 +284,28 @@ namespace S2A.DirectCompiler
                 }
             }
             catch (DirectCompileException) { throw; }
+            catch (S2AVertexStoreSplitException e)
+            {
+                throw new DirectCompileException("UNSUPPORTED_PROGRAM", e.Message);
+            }
             catch (Exception error)
             {
                 throw new DirectCompileException("TRANSLATION", error.GetType().Name + ": " + error.Message);
             }
 
-            foreach (DirectGpuAccessor accessor in accessors)
-                if (accessor.Diagnostics.Count != 0)
-                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC",
-                        accessor.Diagnostics[0] + " (stage " + accessorStage(accessor, translated) + ")");
+            // 只有本阶段确实产出唯一的只读池表、没有写日志时，Load 备注才有可执行的后续路径。
+            // 不靠日志推断地址来源。原始指针还须由安卓消费端逐条验证并降为表内偏移。
+            const string rawLoad = "Global memory operation \"Load\" traced to no storage buffer: it goes through the memory pool table.";
+            foreach (var (stage, shader, accessor) in translated)
+            {
+                if (accessor.Diagnostics.Count == 0) continue;
+                var tables = shader.Info.SBuffers.Where(b => b.SbCbSlot == 0xff).ToArray();
+                bool poolRead = tables.Length == 1 && tables[0].SbCbOffset == 0 &&
+                    (tables[0].Flags & BufferUsageFlags.Write) == 0;
+                string diagnostic = accessor.Diagnostics.FirstOrDefault(m => !poolRead || m != rawLoad);
+                if (diagnostic != null)
+                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC", diagnostic + " (stage " + stage.Stage + ")");
+            }
 
             // NVN 高级混合（颜色目标 0）：请求带事实、片元形状认得时，加目标快照、在片元收尾按公式自算（DirectAdvancedBlend）。
             //   认不出不占绑定号：程序照常出、不带快照，回放按普通混合画并具名记账。不带事实的程序一字不动
@@ -230,7 +326,7 @@ namespace S2A.DirectCompiler
             ResolveStorageSlots(translated, allocator);
 
             bool v2 = allocator.Bindings.Any(b => b.SamplerSlot >= 0 || b.ConstSampler >= 0 || b.Pool != null);   // 新字段（samp_slot / constSampler / pool）都按 v2 写：v1 宿主不认就整份拒
-            byte[] content = WriteContent(program, profile, translated, allocator, queries, v2, layerSelect);
+            byte[] content = WriteContent(program, profile, translated, allocator, queries, v2, layerSelect, vertexCompute);
             string contentHash = "sha256-" + Convert.ToHexStringLower(Sha256.HashData(content));
             return WriteEnvelope(session, generation, requestId, content, contentHash, v2, linkMapVs, linkMapFs);
         }
@@ -264,9 +360,6 @@ namespace S2A.DirectCompiler
                     $"{stage.Stage}: computeState {facts.LocalSizeX}x{facts.LocalSizeY}x{facts.LocalSizeZ} shared {facts.SharedMemoryBytes} " +
                     $"does not match control {x}x{y}x{z} shared {aligned}");
         }
-
-        private static string accessorStage(DirectGpuAccessor accessor, List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated) =>
-            translated.FirstOrDefault(t => ReferenceEquals(t.accessor, accessor)).stage?.Stage ?? "?";
 
         private static void ValidateSpirv(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor,
             DirectAllocator allocator, DirectProfile profile, bool kindCheck, bool rejectViewportArray)
@@ -495,14 +588,57 @@ namespace S2A.DirectCompiler
                     binding.ConstSampler = constUboSampler;
                     continue;
                 }
+                if (binding.Kind == "texture" && !resolved.Separate &&
+                    entry.accessor.TrySeparateUbo(resolved.HandleIndex, resolved.CbufSlot, out int sepTexWord, out int sepTexCbuf, out int sepSampWord, out int sepSampCbuf))
+                {
+                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler（非纹素缓冲时）：
+                    //   宿主解析（nvn_vk_program_result.c ubo_texture_parse，离线库同一种写法）与回放（rp_draw.c ubo_packed）读两个字相或，
+                    //   贴图号 = 低 20 位、采样器号 = 高 12 位，同 Ryujinx ReadPackedId。没有 slot / samp_slot / constSampler。数组具名报未接。
+                    if (binding.Count != 1 || resolved.ArrayLength > 1)
+                        throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                            WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (separate sampler array)",
+                                HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                    binding.Slot = -1;
+                    binding.UboSlot = sepTexCbuf - UserUboFirstCbuf;
+                    binding.UboOffset = sepTexWord * 4;
+                    binding.UboSamplerSlot = sepSampCbuf - UserUboFirstCbuf;
+                    binding.UboSamplerOffset = sepSampWord * 4;
+                    binding.UboSamplerSid = false;
+                    continue;
+                }
+                if (resolved.CbufSlot >= 0)
+                {
+                    (int w0, int w1, TextureHandleType hType) = TextureHandle.UnpackOffsets(resolved.HandleIndex);
+                    if (hType == TextureHandleType.SeparateSamplerHandle || hType == TextureHandleType.SeparateSamplerId)
+                    {
+                        (int cb0, int cb1) = TextureHandle.UnpackSlots(resolved.CbufSlot, -1);
+                        if (cb0 >= UserUboFirstCbuf && cb0 <= UserUboLastCbuf &&
+                            cb1 >= UserUboFirstCbuf && cb1 <= UserUboLastCbuf)
+                        {
+                            string shape = binding.Kind != "texture" ? "image" :
+                                resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" : null;
+                            if (shape != null)
+                                throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                                    WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (" + shape + ")",
+                                        HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                            binding.Slot = -1;
+                            binding.UboSlot = cb0 - UserUboFirstCbuf;
+                            binding.UboOffset = w0 * 4;
+                            binding.UboSamplerSlot = cb1 - UserUboFirstCbuf;
+                            binding.UboSamplerOffset = w1 * 4;
+                            binding.UboSamplerSid = hType == TextureHandleType.SeparateSamplerId;
+                            continue;
+                        }
+                    }
+                }
                 if (resolved.CbufSlot >= UserUboFirstCbuf && resolved.CbufSlot <= UserUboLastCbuf)
                 {
                     // 句柄在游戏自己的 UBO 里（#999 第 2 片）：照 Ryujinx（TextureBindingsManager 每笔读绑定 UBO 当时的句柄字）
-                    //   与 iOS NVN_RB_TEXU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
+                    //   与 iOS NVN_RB_TEXU / TBUFU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
                     //   = HandleIndex × 4），不给 slot（slot 只指 c2 句柄表 / 组合槽）。回放在绑定时读当时的 UBO 字解出贴图号 / 采样器号。
                     //   编译期事实是这个 (stage, handle, cbufSlot) 的精确事实（NeedTexture 不借组合槽事实，缺就 MISSING_FACT）。
-                    //   只接单个、非分离的采样贴图；分离对（第 4 片）、句柄数组（第 5 片）、贴图缓冲、图像仍如实报未接。
-                    string shape = binding.Kind != "texture" ? "image" : binding.Source == "buffer-texture" ? "buffer texture" :
+                    //   接单个、非分离的采样贴图与纹素缓冲（NVN_RB_TBUFU）；分离对（第 4 片）、句柄数组（第 5 片）、图像仍如实报未接。
+                    string shape = binding.Kind != "texture" ? "image" :
                         resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" :
                         resolved.HandleIndex < 0 || (long)resolved.HandleIndex * 4 + 4 > UserUboMaxBytes ? "offset outside 64 KiB" : null;
                     if (shape != null)
@@ -645,7 +781,7 @@ namespace S2A.DirectCompiler
                 // NVN2：地址在推常量槽 k = c[24 + k] 的 cbOffset 处（{8 字节地址, 4 字节大小}，同 Dsh.cs sbuf_push / iOS nvn_refl.h SBUFQ）。
                 //   不是用户 UBO：原先落进下一支成 uboSlot 21..28，安卓按 UBO 槽 < 16 具名拒。结果里写 pushSlot / pushOffset（见 WriteContent）
             }
-            else if (binding.CbSlot >= 3)
+            else if (binding.CbSlot >= 3 && binding.CbSlot != 0xff)
             {
                 binding.UboSlot = binding.CbSlot - 3;
                 binding.UboOffset = off;
@@ -706,10 +842,84 @@ namespace S2A.DirectCompiler
             writer.WriteEndArray();
         }
 
+        // 绑定表的一条一条（顶层 bindings 与 vertexCompute.bindings 共用同一种写法）
+        private static void WriteBindings(Utf8JsonWriter writer, string name, IEnumerable<DirectBinding> bindings)
+        {
+            writer.WriteStartArray(name);
+            foreach (DirectBinding binding in bindings)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("stage", binding.Stage);
+                writer.WriteString("kind", binding.Kind);
+                writer.WriteString("source", binding.Source);
+                writer.WriteNumber("set", binding.Set);
+                writer.WriteNumber("binding", binding.Binding);
+                writer.WriteNumber("count", binding.Count);
+                if (binding.Slot >= 0) writer.WriteNumber("slot", binding.Slot);
+                if (binding.SamplerSlot >= 0) writer.WriteNumber("samp_slot", binding.SamplerSlot);
+                if (binding.ConstSampler >= 0) writer.WriteNumber("constSampler", binding.ConstSampler);
+                if (binding.Pool != null) writer.WriteString("pool", binding.Pool);   // 整池数组（ResolvePoolSlots）：没有 slot，宿主按池建快照
+                if (binding.Kind == "spill") writer.WriteNumber("bytesPerGroup", binding.SpillBytesPerGroup);
+                if (binding.Kind == "texture" && binding.UboSlot >= 0 && binding.UboSamplerSlot >= 0)
+                {
+                    // 类型 1/2 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，非纹素缓冲时采样器取同一对的高 12 位
+                    void Handle()
+                    {
+                        writer.WriteNumber("slot", binding.UboSlot);
+                        writer.WriteNumber("offset", binding.UboOffset);
+                        writer.WriteStartObject("pair");
+                        writer.WriteNumber("slot", binding.UboSamplerSlot);
+                        writer.WriteNumber("offset", binding.UboSamplerOffset);
+                        writer.WriteBoolean("sid", binding.UboSamplerSid);
+                        writer.WriteEndObject();
+                    }
+                    writer.WriteStartObject("uboHandle");
+                    Handle();
+                    writer.WriteEndObject();
+                    if (binding.Source != "buffer-texture")
+                    {
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        Handle();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
+                }
+                else if (binding.Kind == "texture" && binding.UboSlot >= 0)
+                {
+                    // 句柄在游戏 UBO 里（ResolvePoolSlots）：没有 slot，只有这两个来源字段
+                    writer.WriteNumber("uboSlot", binding.UboSlot);
+                    writer.WriteNumber("uboOffset", binding.UboOffset);
+                }
+                if (binding.Kind == "storage")
+                {
+                    // Resolved and uniqueness-checked by ResolveStorageSlots above.
+                    writer.WriteBoolean("rw", binding.Writable);
+                    writer.WriteNumber("cbSlot", binding.CbSlot);
+                    writer.WriteNumber("cbOffset", binding.CbOffset);
+                    if (binding.NvnSlot >= 0) writer.WriteNumber("nvnSlot", binding.NvnSlot);
+                    else if (binding.UboPtr >= 0) writer.WriteNumber("uboPtr", binding.UboPtr);
+                    else if (binding.UboSlot >= 0)
+                    {
+                        writer.WriteNumber("uboSlot", binding.UboSlot);
+                        writer.WriteNumber("uboOffset", binding.UboOffset);
+                    }
+                    else if (binding.CbSlot >= PushFirstCbuf && binding.CbSlot < PushFirstCbuf + PushSlots)
+                    {
+                        writer.WriteNumber("pushSlot", binding.CbSlot - PushFirstCbuf);
+                        writer.WriteNumber("pushOffset", binding.CbOffset);
+                    }
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        }
+
         private static byte[] WriteContent(DirectProgram program, DirectProfile profile,
             List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated,
             DirectAllocator allocator, List<DirectQuery> queries, bool v2,
-            (int location, int component)? layerSelect = null)
+            (int location, int component)? layerSelect = null, VertexComputePart vertexCompute = null)
         {
             using var stream = new MemoryStream();
             using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = false }))
@@ -821,49 +1031,22 @@ namespace S2A.DirectCompiler
                     writer.WriteEndObject();
                 }
                 writer.WriteEndArray();
-                writer.WriteStartArray("bindings");
-                foreach (DirectBinding binding in allocator.Bindings)
+                WriteBindings(writer, "bindings", allocator.Bindings);
+                if (vertexCompute != null)
                 {
-                    writer.WriteStartObject();
-                    writer.WriteString("stage", binding.Stage);
-                    writer.WriteString("kind", binding.Kind);
-                    writer.WriteString("source", binding.Source);
-                    writer.WriteNumber("set", binding.Set);
-                    writer.WriteNumber("binding", binding.Binding);
-                    writer.WriteNumber("count", binding.Count);
-                    if (binding.Slot >= 0) writer.WriteNumber("slot", binding.Slot);
-                    if (binding.SamplerSlot >= 0) writer.WriteNumber("samp_slot", binding.SamplerSlot);
-                    if (binding.ConstSampler >= 0) writer.WriteNumber("constSampler", binding.ConstSampler);
-                    if (binding.Pool != null) writer.WriteString("pool", binding.Pool);   // 整池数组（ResolvePoolSlots）：没有 slot，宿主按池建快照
-                    if (binding.Kind == "spill") writer.WriteNumber("bytesPerGroup", binding.SpillBytesPerGroup);
-                    if (binding.Kind == "texture" && binding.UboSlot >= 0)
-                    {
-                        // 句柄在游戏 UBO 里（ResolvePoolSlots）：没有 slot，只有这两个来源字段
-                        writer.WriteNumber("uboSlot", binding.UboSlot);
-                        writer.WriteNumber("uboOffset", binding.UboOffset);
-                    }
-                    if (binding.Kind == "storage")
-                    {
-                        // Resolved and uniqueness-checked by ResolveStorageSlots above.
-                        writer.WriteBoolean("rw", binding.Writable);
-                        writer.WriteNumber("cbSlot", binding.CbSlot);
-                        writer.WriteNumber("cbOffset", binding.CbOffset);
-                        if (binding.NvnSlot >= 0) writer.WriteNumber("nvnSlot", binding.NvnSlot);
-                        else if (binding.UboPtr >= 0) writer.WriteNumber("uboPtr", binding.UboPtr);
-                        else if (binding.UboSlot >= 0)
-                        {
-                            writer.WriteNumber("uboSlot", binding.UboSlot);
-                            writer.WriteNumber("uboOffset", binding.UboOffset);
-                        }
-                        else if (binding.CbSlot >= PushFirstCbuf && binding.CbSlot < PushFirstCbuf + PushSlots)
-                        {
-                            writer.WriteNumber("pushSlot", binding.CbSlot - PushFirstCbuf);
-                            writer.WriteNumber("pushOffset", binding.CbOffset);
-                        }
-                    }
+                    // 顶点存储拆分：回放在这笔绘制之前按顶点范围派发这一份计算版（写存储的那部分），再用去写版顶点（stages 里的 vs）照常画。
+                    //   保留位的号取自翻译器 ResourceReservations（不手写）：vertexInfo = 常量缓冲（set 0），vertexOutput = 存储缓冲（set 1），indexBuffer、vertexBuffer + 位置 = 缓冲纹理（set 2）
+                    writer.WriteStartObject("vertexCompute");
+                    writer.WriteBase64String("spirv", vertexCompute.Shader.BinaryCode);
+                    writer.WriteNumber("vertexInfoBinding", vertexCompute.VertexInfoBinding);
+                    writer.WriteNumber("vertexOutputBinding", vertexCompute.VertexOutputBinding);
+                    writer.WriteNumber("indexBufferTextureBinding", vertexCompute.IndexBufferTextureBinding);
+                    writer.WriteNumber("outputBytesPerVertex", vertexCompute.OutputBytesPerVertex);
+                    // 顶点属性缓冲纹理（计算版按位置读属性，vb_data）的起始号：位置 i 在 + i（set 2）；宿主据此把 SPIR-V 里这些描述符认作保留位、回放按游戏的属性状态绑
+                    writer.WriteNumber("vertexBufferTextureBinding", vertexCompute.VertexBufferTextureBinding);
+                    WriteBindings(writer, "bindings", vertexCompute.Allocator.Bindings);
                     writer.WriteEndObject();
                 }
-                writer.WriteEndArray();
                 writer.WriteStartObject("supportLayout");
                 writer.WriteNumber("requiredSize", profile.Support.RequiredSize);
                 writer.WriteNumber("binding", profile.Support.Binding);

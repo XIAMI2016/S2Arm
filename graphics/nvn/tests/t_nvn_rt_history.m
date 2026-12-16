@@ -174,7 +174,7 @@ static void gpu_replay(void) {
 
 int main(void) {
     @autoreleasepool {
-        alarm(90); setenv("DM_NVN_FIRST_SKIP","1",1); setenv("DM_PRESENT_LINK","0",1);
+        alarm(90); setenv("DM_PRESENT_LINK","0",1);
         mtl_init(); printf("BACKEND %s\n",g_m3?"Metal3":"Metal4");
         REQUIRE(!posix_memalign((void **)&memory,65536,1<<20)); memset(memory,0,1<<20);
         NVNdeviceBuilder db; API(nvnDeviceBuilderSetDefaults)(&db); REQUIRE(API(nvnDeviceInitialize)(&device,&db));

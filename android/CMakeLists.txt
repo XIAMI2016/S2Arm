@@ -360,6 +360,9 @@ else()
         endif()
         separate_arguments(s2a_weak_u UNIX_COMMAND "${s2a_weak_u_out}")
     endif()
+    # 放行参数给这之后的每个宿主单测：逐个目标写时漏一个，Linux 照样绿、只有 macOS 链接红（12-14 nvk_longframe_test）。
+    # 漏登记由末尾的 android_weak_refs 在 Linux 上查出来。
+    add_link_options(${s2a_weak_u})
     add_test(NAME android_codec_archives
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/core-link/test_codec_archives.py"
             --cmake "${CMAKE_COMMAND}")
@@ -594,6 +597,13 @@ else()
     target_compile_options(adpf_hint_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(adpf_hint_test PRIVATE Threads::Threads)
     add_test(NAME android_adpf_hint COMMAND adpf_hint_test)
+    # 闲时省电状态机（#3035）：只替换单调钟
+    add_executable(idle_pace_test tests/idle_pace_test.c native/idle_pace.c)
+    target_include_directories(idle_pace_test PRIVATE native)
+    target_compile_definitions(idle_pace_test PRIVATE S2A_IDLE_TEST)
+    target_compile_options(idle_pace_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(idle_pace_test PRIVATE Threads::Threads)
+    add_test(NAME android_idle_pace COMMAND idle_pace_test)
     # Adreno GPU 提频。用模拟时间线和 KGSL 观测独立判定。
     add_executable(gpu_turbo_policy_test tests/gpu_turbo_policy_test.c)
     target_include_directories(gpu_turbo_policy_test PRIVATE native)
@@ -654,6 +664,11 @@ else()
     target_compile_options(direct_choice_test PRIVATE -Wall -Wextra -Werror)
     add_test(NAME android_direct_choice
         COMMAND direct_choice_test "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_session.c")
+    # meta.json 的最小字段读取（libraryName / [auto] 审计的 name、driverVersion）：缺失、目录分隔符、过长、超大文件。
+    add_executable(direct_meta_test tests/direct_meta_test.c native/direct_meta.c)
+    target_include_directories(direct_meta_test PRIVATE native)
+    target_compile_options(direct_meta_test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME android_direct_meta COMMAND direct_meta_test)
     # F4.1：编译诊断只能写私有目录；安装 revision 的逐文件清单/摘要前后不变。
     add_executable(direct_diag_test tests/direct_diag_test.c native/direct/diag.c ../runtime/src/s2a_sha256.c)
     add_executable(direct_program_cache_test tests/direct_program_cache_test.c
@@ -751,14 +766,12 @@ else()
     target_include_directories(direct_compile_worker_test PRIVATE native ../runtime/include)
     target_compile_options(direct_compile_worker_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(direct_compile_worker_test PRIVATE Threads::Threads)
-    target_link_options(direct_compile_worker_test PRIVATE ${s2a_weak_u})
     add_test(NAME android_direct_compile_worker COMMAND direct_compile_worker_test)
     # 真实 worker + 受控线程调度：同 SHA 重新附着和旧等待者跨重启。
     add_executable(direct_compile_worker_race_test tests/direct_compile_worker_race_test.c)
     target_include_directories(direct_compile_worker_race_test PRIVATE native ../runtime/include)
     target_compile_options(direct_compile_worker_race_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(direct_compile_worker_race_test PRIVATE Threads::Threads)
-    target_link_options(direct_compile_worker_race_test PRIVATE ${s2a_weak_u})
     add_test(NAME android_direct_compile_worker_race COMMAND direct_compile_worker_race_test)
     add_executable(nvn_first_use_test tests/nvn_first_use_test.c ../graphics/nvn/gfx/nvn/nvn_first_use.c)
     target_include_directories(nvn_first_use_test PRIVATE ../graphics/nvn/gfx/nvn)
@@ -815,5 +828,19 @@ else()
     # 金样可重现：rfx_gen 重出样例与提交的 samples/ 逐字节一致。
     add_test(NAME android_replay_fixture_repro
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_fixture/run_test.sh")
+    # 弱引用只查链接（Linux）：ELF 允许弱引用缺定义，macOS 要有登记才链得过。扫本文件全部宿主单测产物，没登记的弱引用即红。
+    # 放在最后，前面建的目标都在内；macOS 上由链接器自己报。
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        get_property(s2a_host_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+        set(s2a_host_bins "")
+        foreach(s2a_t IN LISTS s2a_host_targets)
+            get_target_property(s2a_t_type ${s2a_t} TYPE)
+            if(s2a_t_type STREQUAL "EXECUTABLE")
+                list(APPEND s2a_host_bins "$<TARGET_FILE:${s2a_t}>")
+            endif()
+        endforeach()
+        add_test(NAME android_weak_refs COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tools/weak_link_decl.py" refs androiddraw "${CMAKE_NM}" ${s2a_host_bins})
+    endif()
 endif()
 

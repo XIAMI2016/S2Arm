@@ -10,5 +10,7 @@ NSString *s2a_cloud_seed_etag(NSData *tsv);
 int s2a_cloud_seed_inflate(const char *gz_path, const char *out_path, const char *gid, const char *etag, long long *bytes);
 // 后台取这款的云端管线种子，写 <docs>/games/<程序号>/wire/<程序号>/pso_cloud.tsv。docs = 容器 Documents；force = 0（开局）表已在时带上次的 ETag 比对、变了才重取，1（导入）总是重取。立即返回
 void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force);
+// 等这一款在取的种子收尾（表已换好或这次不换），至多 timeout_s 秒：0 = 没有在取的了，1 = 到时还在取，-1 = 程序号不对。手机出包段 7 读种子前用（ios/onphone_pack.m）
+int s2a_cloud_seed_wait(const char *gid, double timeout_s);
 // 单测：因同一款已有一份在取而跳过的次数
 int s2a_cloud_seed_skipped(void);

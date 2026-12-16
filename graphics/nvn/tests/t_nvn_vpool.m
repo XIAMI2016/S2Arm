@@ -240,9 +240,68 @@ static void change_log(void) {
           n,(unsigned long long)r[0][0],(unsigned long long)r[0][1],(unsigned long long)r[1][0],(unsigned long long)r[1][1],(unsigned long long)p3,BLOCK,n1);
     API(nvnMemoryPoolFinalize)(&v); cases++;
 }
+extern int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n);
+extern uint64_t nvn_be_sparse_zero_uploads(void);
+static void expect_blank(NVNtexture *t) {
+    memset((uint8_t *)cmd_storage+READ_OFFSET,0xA5,TEX_BYTES);
+    NVNcopyRegion whole={0,0,0,W,H,1};
+    NVNbufferAddress dst=API(nvnMemoryPoolGetBufferAddress)(&cmd_pool)+READ_OFFSET;
+    uint64_t before=nvn_be_sparse_zero_uploads();
+    begin(); API(nvnCommandBufferCopyTextureToBuffer)(&commands,t,NULL,&whole,dst,0); submit();
+    uint64_t reused=nvn_be_sparse_zero_uploads()-before;
+    const char *e=getenv("DM_NVN_SPARSE_ZERO");
+    unsigned nonzero=0;
+    for (unsigned i=0;i<TEX_BYTES;i++) nonzero+=((uint8_t *)cmd_storage)[READ_OFFSET+i]!=0;
+    CHECK(!nonzero,"GPU read back %u nonzero bytes",nonzero);
+    CHECK(reused==(uint64_t)(!e || strcmp(e,"0")!=0),"shared zero uploads %llu",reused);
+}
+
+// Mapped pages are not contiguous. The third virtual block is a hole.
+static void zero_upload(void) {
+    phase="zero upload";
+    static NVNmemoryPool v, blank;
+    uint8_t *mem; REQUIRE(!posix_memalign((void **)&mem, BLOCK, 4*BLOCK)); memset(mem, 0, 4*BLOCK);
+    mem[4*BLOCK-1] = 1;
+    pool_init(&blank, mem, 4*BLOCK, NVN_MEMORY_POOL_FLAGS_PHYSICAL|NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    vpool_init(&v, 4*BLOCK);
+    uint64_t base=(uint64_t)(uintptr_t)((const pool_t *)&v)->mem;
+    map_req pages[]={{&blank, 2*BLOCK, 0, BLOCK, 0, 0}, {&blank, 0, BLOCK, BLOCK, 0, 0},
+                     {&blank, 3*BLOCK, 3*BLOCK, BLOCK, 0, 0}};
+    REQUIRE(API(nvnMemoryPoolMapVirtual)(&v, 3, (const NVNmappingRequest *)pages));
+    CHECK(nvn_sparse_zero(&v, base, 3*BLOCK), "zero data plus a hole");
+    // Every byte within a mapped page, including late vector lanes and the
+    // sign bit. The destination page follows a physically discontinuous run.
+    int missed = 0;
+    for (unsigned j = 0; j < 4096; j++) {
+        mem[j] = (uint8_t)(1u << (j & 7));
+        missed += nvn_sparse_zero(&v, base + BLOCK, 4096);
+        mem[j] = 0;
+    }
+    CHECK(!missed && nvn_sparse_zero(&v, base + BLOCK, 4096), "4096 byte positions, %d missed", missed);
+    CHECK(!nvn_sparse_zero(&v, base, 4*BLOCK), "last byte is set");
+    mem[4*BLOCK-1] = 0;
+    CHECK(nvn_sparse_zero(&v,base+2*BLOCK,BLOCK), "a hole reads as zero");
+    CHECK(nvn_sparse_zero(&v,base,4*BLOCK), "a zero range ending exactly at the pool boundary");
+    CHECK(!nvn_sparse_zero(&v,base+3*BLOCK,2*BLOCK), "do not certify a range extending beyond the pool");
+    CHECK(!nvn_sparse_zero(&v,base,0), "empty query falls back");
+    CHECK(!nvn_sparse_zero(&v,base,BLOCK-1), "partial final page falls back");
+    CHECK(!nvn_sparse_zero(&v, base+1, BLOCK-1), "unaligned query falls back");
+    CHECK(!nvn_sparse_zero(&phys, (uint64_t)(uintptr_t)phys_storage, BLOCK), "not a virtual pool");
+    NVNtexture t; tex_init(&t,&v,0);
+    expect_blank(&t);
+    uint64_t before=nvn_be_sparse_zero_uploads();
+    REQUIRE(map(&v,0,9,BLOCK)); REQUIRE(map(&v,BLOCK,5,BLOCK));
+    CHECK(!nvn_sparse_zero(&v,base,2*BLOCK), "remap must invalidate a former zero result");
+    tex_count(&t,9,5,"zero texture remapped to two colored blocks");
+    CHECK(nvn_be_sparse_zero_uploads()==before,"actual colors use the ordinary path");
+    REQUIRE(API(nvnMemoryPoolMapVirtual)(&v,2,(const NVNmappingRequest *)pages));
+    expect_blank(&t);   // merely skipping this upload leaves the preceding colors in the destination
+    API(nvnTextureFinalize)(&t); API(nvnMemoryPoolFinalize)(&v); API(nvnMemoryPoolFinalize)(&blank);
+    free(mem); cases++;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setvbuf(stdout,NULL,_IOLBF,0);   // 逐行出：旧实现上某例崩了，前面各例的结论仍在
-    static const struct { const char *name; void (*fn)(void); } all[]={{"change_log",change_log},{"two_runs",two_runs},{"negative_base",negative_base},{"remap",remap},{"buffer_before_map",buffer_before_map},{"beyond_reservation",beyond_reservation},{"many_pools",many_pools},{"no_host_va",no_host_va},{"frame_rec",frame_rec},{"zero_size",zero_size}};
+    static const struct { const char *name; void (*fn)(void); } all[]={{"zero_upload",zero_upload},{"change_log",change_log},{"two_runs",two_runs},{"negative_base",negative_base},{"remap",remap},{"buffer_before_map",buffer_before_map},{"beyond_reservation",beyond_reservation},{"many_pools",many_pools},{"no_host_va",no_host_va},{"frame_rec",frame_rec},{"zero_size",zero_size}};
     if (argc>2) { fprintf(stderr,"用法：%s [例名]\n",argv[0]); return 2; }
     setup();
     int ran=0; for (size_t i=0; i<sizeof all/sizeof *all; i++) if (argc==1 || !strcmp(argv[1],all[i].name)) { all[i].fn(); ran++; }

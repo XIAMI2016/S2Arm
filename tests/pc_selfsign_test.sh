@@ -13,7 +13,14 @@ set -u; cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/pc_selfsign.XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "  通 $1"; else echo "  【红】$1"; bad=1; fi; }
 B=${S2A_SELFSIGN_BIN:-build/selfsign/release/s2a-selfsign}
-CARGO=${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}   # 门禁机 PATH 里没有 cargo（同 launchers/macos/bundle_engine.py 的找法）
+# 找 cargo：PATH → $HOME → 真实用户家目录（门禁步的 HOME 是沙箱家目录，rustup 装在真实家目录；12-12 一台门禁 Mac 因此连续 8 小时「没有 cargo」，
+#   另一台 11-26 按台补过台配，按台补会一台台再撞，改在这里找）。用的是真实家目录下的 rustup 代理时补 RUSTUP_HOME / CARGO_HOME（代理按它们找工具链）
+_rh=$(eval echo "~$(id -un)")
+if [ -z "${CARGO:-}" ]; then   # 写成普通 if / for：门禁机上可能是系统 bash 3.2
+    CARGO=$(command -v cargo || true)
+    for h in "$HOME" "$_rh"; do [ -z "$CARGO" ] && [ -x "$h/.cargo/bin/cargo" ] && CARGO=$h/.cargo/bin/cargo; done
+fi
+case ${CARGO:-} in "$_rh"/*) [ -n "${RUSTUP_HOME:-}" ] || [ -d "$HOME/.rustup" ] || export RUSTUP_HOME="$_rh/.rustup" CARGO_HOME="${CARGO_HOME:-$_rh/.cargo}";; esac
 [ -x "$B" ] || { [ -x "$CARGO" ] || { echo "（环境未就绪：没有 cargo）"; exit 75; }; "$CARGO" build -q --release --manifest-path pack/selfsign/Cargo.toml --target-dir build/selfsign; } || { echo "✗ pc_selfsign：编不出 s2a-selfsign"; exit 1; }
 cd "$T"
 printf 'int f(void){return 1;}\nint g(void){return 2;}\n' > a.c && cc -arch arm64 -dynamiclib -o in.dylib a.c && codesign -f -s - in.dylib 2>/dev/null || { echo "✗ 造不出 ad-hoc dylib"; exit 1; }

@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 
-from merge_extract import STAGE_WORD, ctl_len, nx_key, records, split_rec
+from merge_extract import STAGE_WORD, Pack, ctl_len, nx_key, split_rec
 
 KEY = re.compile(r'[0-9a-f]{16}')
 CHAIN = re.compile(r'[0-9a-f]{12}')
@@ -97,7 +97,7 @@ def raw_record(cache, key, stage, index, packages):
         if package.is_symlink():
             raise ValueError('原料包不能为软链')
         if package not in packages:
-            packages[package] = records(package.read_bytes())
+            packages[package] = Pack(package)   # 按记录起点索引、现读，不整包读进内存（同 merge_extract）
         data = packages[package]
         if int(index) >= len(data):
             raise ValueError('原料记录序号越界')

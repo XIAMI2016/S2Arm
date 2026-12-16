@@ -1075,11 +1075,18 @@ def ue_inline_shaders(d, label, out):
         why = check(label, st, ctl, code)
         if why: red(f'{label}: shader at {at:#x} ({st}): {why}')
         out.append((f'{label}#UE{at:x}', st, ctl, code))
+    # 候选一律在原数据上看、不先切出来（D-KVAQ）：头前 4 字节多半是随机数，566 MB 的着色器存档里 3.8 万个假候选逐个切片要复制 4450 GB，
+    #   Windows 上半小时以上没有进展，玩家看到「编译着色器库」停住
+    v = memoryview(d)
     for m in ZLIB_HEAD.finditer(d):
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
         if not 2 <= n <= len(d) - i: continue
         z = zlib.decompressobj()
-        try: s = z.decompress(d[i:i + n])
+        # 先喂开头一小段：失败时 zlib 对象会把没用上的输入整段复制一份留着，整条喂等于没省（同一份存档还要 188 秒）。开头解出来不是 LSLG 就不是着色器
+        try:
+            s = z.decompress(v[i:i + min(n, 4096)])
+            if s[:4] != b'LSLG'[:len(s)] or z.eof and n > 4096: continue
+            s += z.decompress(v[i + 4096:i + n]) if n > 4096 else b''
         except zlib.error: continue
         if z.eof and not z.unused_data and s[:4] == b'LSLG': take(s, i)
     for m in OODLE_HEAD.finditer(d):
@@ -1092,7 +1099,7 @@ def ue_inline_shaders(d, label, out):
         if s and s[:4] == b'LSLG': take(s, i)
     for m in re.finditer(b'LSLG', d):
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
-        if 2 <= n <= len(d) - i and uepak.lslg(d[i:i + n]): take(d[i:i + n], i)
+        if 2 <= n <= len(d) - i and uepak.lslg(d, i, i + n): take(d[i:i + n], i)
 
 def yaz0(s):
     """Yaz0 decompress via graphics/tools/nxfmt.py (C shared library, pure Python if it does not build)."""

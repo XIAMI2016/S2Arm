@@ -111,7 +111,7 @@ extension S2ArmLauncherModel {
                                                   exportFolder: r["exported"] as? Bool == true ? r["outputPath"] as? String ?? "" : "",
                                                   exportGames: (r["games"] as? [Any])?.count ?? 0, exportBytes: (r["exportBytes"] as? NSNumber)?.int64Value,
                                                   exportFresh: r["fresh"] as? [String] ?? [], exportReused: (r["reused"] as? NSNumber)?.intValue ?? 0,
-                                                  exportUnwritten: r["unwritten"] as? [String] ?? [],
+                                                  exportUnwritten: r["unwritten"] as? [String] ?? [], exportNotes: r["notes"] as? [String] ?? [],
                                                   sgrade: (r["sgrade"] as? [String: Any] ?? [:]).sorted { $0.key < $1.key }
                                                       .map { SGradeGameResult(name: names[$0.key.uppercased()] ?? $0.key, outcome: SGradeOutcome($0.value as? [String: Any] ?? [:])) },
                                                   legacy: (r["legacy"] as? [[String: Any]] ?? []).compactMap { g in (g["gameId"] as? String).map { LegacyGame(id: $0.uppercased(), name: g["name"] as? String ?? $0) } },

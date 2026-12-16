@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // #778：纹理收尾（nvnTextureFinalize）之后，已录好的命令按旧编号采样，要读到 GPU 写过的内容，不能从全零客体存储重建。
 //   探针来自 #778 报告者 shengyifan 的最小复现（由本仓 t_nvn_pkg_sub.m 改出），原样收入；逐用例调用与结论行在 t_nvn_tex_finalize.sh、期望见 runtime/tests/mk/nvn_tex_finalize.mk
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 

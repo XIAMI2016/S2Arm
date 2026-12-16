@@ -36,7 +36,7 @@ import java.util.TreeSet;
  * </ul>
  */
 final class CheatsPanel {
-    static final String DIR = "cheats";
+    static final String DIR = GameSession.CHEATS_DIR;
     static final int PICK = 4;   // MainActivity 的 startActivityForResult 请求号（1–3 已用）
 
     /** status.txt 的状态值是与服务层约定的中文串，显示时换成当前语言（同 iOS cheat_status_text）；认不出的原样显示。 */

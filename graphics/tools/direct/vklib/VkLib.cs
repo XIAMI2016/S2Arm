@@ -70,11 +70,11 @@ namespace S2A.DshVkLib
             Directory.CreateDirectory(outDir); Directory.CreateDirectory(work);
             // 逐键互不依赖：键按名排好后并行翻（jobs 路，同 dsh_batch 的并行翻译）；结果按原顺序写回 rows，vk_build.tsv 与单路逐字节相同。
             //   每键的翻译状态（DshCompiler.PackFiles、DshVk.PackSpv、XIo.Mem）都是线程内的，SPIRV-Cross 命令行每次用独立临时名，缓存仓本来就支持并发写。
-            //   着色器包记录先全部读进来（原先边翻边懒读，并行会抢同一张表）。
+            //   着色器包先各建记录索引（只记起止位置），记录按序号现读：并行各读各的，不抢表，内存与包大小无关。
             var map = Map(profile).ToList();
-            var packs = new Dictionary<string, List<byte[]>>(StringComparer.Ordinal);
+            var packs = new Dictionary<string, PkgRead.Pack>(StringComparer.Ordinal);
             foreach (var (_, (pk0, _)) in map)
-                if (!packs.ContainsKey(pk0)) packs[pk0] = File.Exists(Path.Combine(pkg, pk0)) ? PkgRead.Records(File.ReadAllBytes(Path.Combine(pkg, pk0))) : new List<byte[]>();
+                if (!packs.ContainsKey(pk0)) packs[pk0] = File.Exists(Path.Combine(pkg, pk0)) ? PkgRead.Open(Path.Combine(pkg, pk0)) : PkgRead.Pack.Empty;
             var slots = new Row[map.Count];
             bool pack0 = DshCompiler.PackOut; DshCompiler.PackOut = true;
             CacheHits = CacheMisses = 0;
@@ -96,13 +96,13 @@ namespace S2A.DshVkLib
                     var (key, (pk, idx)) = map[n];
                     string stage = pk.Length >= 2 ? pk[..2] : pk;
                     var row = new Row { Key = key, Stage = stage, Status = "ok", Why = "" }; slots[n] = row;
-                    var recs = packs[pk];
-                    var cc = idx >= 0 && idx < recs.Count && PkgRead.Fits(recs[idx]) ? PkgRead.Split(recs[idx]) : ((byte[] Code, byte[] Ctl)?)null;   // 越界记 failed（dsh_batch 那边不核，坏记录整份出库停住）
+                    var recs = packs[pk]; var rec = idx >= 0 && idx < recs.Count ? recs[idx] : null;
+                    var cc = rec != null && PkgRead.Fits(rec) ? PkgRead.Split(rec) : ((byte[] Code, byte[] Ctl)?)null;   // 越界记 failed（dsh_batch 那边不核，坏记录整份出库停住）
                     if (cc == null) { row.Status = "failed"; row.Why = $"record {pk}#{idx} missing or truncated"; return; }
                     if (stage is "hs" or "ds") { row.Status = "skipped"; row.Why = stage + " 不出 .spv（DshVk）"; return; }
                     if (stage == "gs" && DshVk.GeometrySkip(cc.Value.Code, cc.Value.Ctl) is string gskip) { row.Status = "skipped"; row.Why = "gs: " + gskip; return; }
                     // 仓键：本工具身份 × 键名 × 包文件名 × 本键整条记录（代码 + 控制段）
-                    string ck = tid == null ? null : "vk/" + Sha(tid + "\0" + key + "\0" + pk + "\0" + Sha(recs[idx]));
+                    string ck = tid == null ? null : "vk/" + Sha(tid + "\0" + key + "\0" + pk + "\0" + Sha(rec));
                     var hit = ck == null ? null : Store.Get(ck);
                     if (hit != null && hit.Count > 0)
                     {

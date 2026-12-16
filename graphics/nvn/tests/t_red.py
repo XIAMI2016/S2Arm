@@ -21,7 +21,7 @@
 #      两个采样器）；反证：绑定的采样器（Metal 最近的三种之一 = 改前）必须有对不上的；零表项 = 原采样逐位
 #   ③ LOD 偏置 GPU 对拍（t_red_run.m --bias）：SPIRV-Cross 形态的计算核与片元核（隐式 / level / bias / gradient / 偏移 / 数组 / cube）原样 + fs_lb 改写后的主体；贴图第 L 级全部纹素 = L，
 #      最近点 + mip 线性 → 读数 = 夹到 [0, 3] 的实际 LOD。期望 = 基础 LOD + 偏置 b 手算；真结果 = 主体 + 不带偏置的采样器 + s2a_lb 表写 b（本机不原生那一路），逐位，
-#      唯一容差 gradient 形态 ±2/256 级（偏置只能乘进导数）；主体 + 带偏置的采样器 + 零表 与原样 main0 + 同一采样器逐位相等（任何 GPU；= Apple10 那一路）；本机原生偏置生效时另核它等于期望；
+#      唯一容差 gradient 形态 ±2/256 级（偏置只能乘进导数）；主体开启原生偏置特化 + 带偏置的采样器（表也写入偏置）与原样 main0 + 同一采样器逐位相等；本机原生偏置生效时另核它等于期望；
 #      反证：原样 main0 + 不带偏置的采样器（改写前本机不吃采样器偏置时）对不上手算
 #   ③' 比较采样 LOD 偏置 GPU 对拍（t_red_run.m --cmp，缺口族 31）：同 ③，贴图换 Depth32Float（第 L 级深度 0.1 + 0.25 L）、采样器比较 LESS，每项 = 参考值 0.2 / 0.45 / 0.7 三次比较之和
 #      （= 所采级号，mip 线性 → 实际 LOD），期望手算同 ③
@@ -38,6 +38,7 @@ def _call(name, src):
     return _memo[(name, src)]
 class R:   # 被测：C# S2A.Dsh（dsh_cmp --fn）。本测要的形态常量在下面按规格手写（VER / RED_PARAM / RED_CALL / RED_ENTRY），RED_HELP 从改写输出里取（GPU ② 核它的取值）
     fs_lb = staticmethod(lambda s: _call('fs_lb', s))
+    lbn = staticmethod(lambda s: _call('native_lod', s))
     fs_rd = staticmethod(lambda s: _call('fs_rd', s))
     next_id = staticmethod(lambda s: _call('next_id', s))
     helper_samples = staticmethod(lambda s: _call('helper_samples', s))
@@ -69,6 +70,16 @@ E2E_FS = ('#include <metal_stdlib>\nusing namespace metal;\n\n'
           '    main0_out out = {};\n'
           '    out.m_0 = float4(spvDescriptorSet0.cp_t_tcb_8.sample(spvDescriptorSet0.cp_t_tcb_8Smplr, float2(0.34375, 0.6875), level(0.0)).x);\n'
           '    return out;\n}\n')
+# --emit-se <计算> <片元> <计算正控>（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：同 --emit / --emit-fs 的主体再经 fs_se（main0 自带模拟、由函数常量 S2A_SE 开关，宿主特化 = 变体）；
+#   正控 = 计算那份把唯一一处采样点的开关换成常量 false（采样点不走模拟），宿主照样特化，读数必须对不上归约期望（t_nvn_red 核它红）
+if sys.argv[1:2] == ['--emit-se']:
+    cs = R.lbn(_call('fs_se', R.fs_lb(E2E))); fs = R.lbn(_call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS))))
+    for t in (cs, fs):
+        if 'constant bool S2A_SE [[function_constant(105)]];' not in t or 's2a_bsg(S2A_SE_ON, ' not in t or 's2a_red [[buffer(26)]]' not in t: sys.exit('✗ fs_se 没改写端到端核')
+    if cs.count('s2a_bsg(S2A_SE_ON, ') != 1 or cs.count('(S2A_SE_ON && ') != 1: sys.exit('✗ 计算核应恰好一处采样点（一个 s2a_bsg、一个归约判）')
+    bad = cs.replace('s2a_bsg(S2A_SE_ON, ', 's2a_bsg(false, ').replace('(S2A_SE_ON && ', '(false && ')
+    for f, t in zip(sys.argv[2:5], (cs, fs, bad)): open(f, 'w').write(t)
+    sys.exit(0)
 if sys.argv[1:2] in (['--emit'], ['--emit-fs']):
     lb = R.fs_lb(E2E if sys.argv[1] == '--emit' else E2E_FS)
     # 片元照出包的样子再加 Alpha 测试 / 多重采样关的函数常量声明（Dsh.cs FsAlphaMs，族 34 / 37）：变体由同一份翻译改写，带着同样的声明，宿主取它的入口必须先特化
@@ -348,6 +359,12 @@ ck(R.fs_rd(cfs) == cfs, "③' fs_rd：只有比较采样 → 不出变体（比�
 DCS = (CHEAD + '    device float4* cs_s0 [[id(6)]];\n};\n\nkernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
        f'    spvDescriptorSet0.cs_s0[0] = float4({SMC("t8", "float2(0.5)", "1.1", "level(0.0)")}, {SMC("t8", "float2(0.5)", "0.5", "level(0.0)")}, 0.0, 0.0);\n}}\n')
 dcs = R.fs_lb(DCS)
+LBN_DECL = 'constant bool S2A_LBN [[function_constant(106)]];'
+lbn = R.lbn(dcs)
+ck(lbn.count(LBN_DECL) == 1 and '(S2A_LBN_ON ? 0.0f : ' + L1 + ')' in lbn and RC('1.1', 1) in lbn and R.lbn(lbn) == lbn,
+   '④ 原生偏置只消掉前半张表的访问，定点深度标志照读；只改一次')
+ck(R.lbn(DCS) == DCS and R.lbn(dcs.replace(L1, 'spvDescriptorSet0.s2a_lb[192]')) == dcs.replace(L1, 'spvDescriptorSet0.s2a_lb[192]'),
+   '④ 无偏置表、只读表后半段的程序不改')
 ck(SMC('t8', 'float2(0.5)', RC('1.1', 1), f'level((0.0) + {L1})') in dcs, '④ 改写：比较采样参考值 → (s2a_lb[192 + 1] != 0.0 ? saturate(r) : (r))')
 ck(strip_lb(dcs) == DCS, '④ 守卫：按形态还原 = 原样逐字节')
 # ④' 同一核、深度贴图按 texture2d 声明、比较采样外包 spvDepthCast(…)（SPIRV-Cross 的另一种形态；#529 营地阴影就是这种，第一次修复只认直接调用）：
@@ -371,22 +388,41 @@ with tempfile.TemporaryDirectory() as tmp:
         if r.returncode and not any(l.startswith('✗') for l in lines): ck(False, f'执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
         VSM = 'vertex float4 vs_main(uint vid [[vertex_id]]) { return float4(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0, 0.5, 1.0); }\n\nstruct main0_out\n'
         fp = [os.path.join(tmp, f) for f in ('bcs.metal', 'bfs.metal', 'bcs_lb.metal', 'bfs_lb.metal')]
-        for p, t in zip(fp, (BCS, BFS.replace('struct main0_out\n', VSM, 1), bcs, bfs.replace('struct main0_out\n', VSM, 1))): open(p, 'w').write(t)
+        for p, t in zip(fp, (BCS, BFS.replace('struct main0_out\n', VSM, 1), R.lbn(bcs), R.lbn(bfs).replace('struct main0_out\n', VSM, 1))): open(p, 'w').write(t)
         r = subprocess.run([exe, '--bias', *fp], capture_output=True, text=True, timeout=150)
         lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
         for l in lines: ck(l.startswith('✓'), l[2:])
         if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'偏置执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
         fq = [os.path.join(tmp, f) for f in ('ccs.metal', 'cfs.metal', 'ccs_lb.metal', 'cfs_lb.metal')]
-        for p, t in zip(fq, (CCS, CFS.replace('struct main0_out\n', VSM, 1), ccs, cfs.replace('struct main0_out\n', VSM, 1))): open(p, 'w').write(t)
+        for p, t in zip(fq, (CCS, CFS.replace('struct main0_out\n', VSM, 1), R.lbn(ccs), R.lbn(cfs).replace('struct main0_out\n', VSM, 1))): open(p, 'w').write(t)
         r = subprocess.run([exe, '--cmp', *fq], capture_output=True, text=True, timeout=150)
         lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
         for l in lines: ck(l.startswith('✓'), l[2:])
         if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'比较偏置执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
         fd = [os.path.join(tmp, f) for f in ('dc.metal', 'dc_lb.metal')]
-        for p, t in zip(fd, (DCS, dcs)): open(p, 'w').write(t)
+        for p, t in zip(fd, (DCS, R.lbn(dcs))): open(p, 'w').write(t)
         r = subprocess.run([exe, '--dc', *fd], capture_output=True, text=True, timeout=150)
         lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
         for l in lines: ck(l.startswith('✓'), l[2:])
         if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'定点深度比较执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
+# S（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：两支（计算、片元）经 fs_se 后按出包成批合编（生产 Unity.Src，dsh_batch --unity src）拼一批 + 单键批：
+#   S2A_SE 声明行、辅助块（起止标记夹住）各只一次且在所有键命名空间之前（全局：宿主按编号认常量、批里只编一次声明头）；整批 xcrun metal -c 编得过
+sys.path.insert(0, TOOLS); import dsh_batch   # noqa: E402
+SE_DECL = 'constant bool S2A_SE [[function_constant(105)]];'; SE_HB = '// s2a:samp-emu-help 4 begin (S2A.Dsh FsSe)'
+se_cs = R.lbn(_call('fs_se', R.fs_lb(E2E))); se_fs = R.lbn(_call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS))))
+ck(all(t.count(SE_DECL) == 1 and t.count(SE_HB) == 1 for t in (se_cs, se_fs)), 'S fs_se：计算 / 片元各一行 S2A_SE 声明、一个辅助块')
+with tempfile.TemporaryDirectory(prefix='t_red_se_') as td:
+    for nm, items in (('两键批', [('aaaaaaaaaaaaaaaa', se_cs), ('bbbbbbbbbbbbbbbb', se_fs)]), ('单键批', [('cccccccccccccccc', se_fs)])):
+        args = []
+        for i, (k, txt) in enumerate(items):
+            f = os.path.join(td, f'{nm}{i}.metal'); open(f, 'w').write(txt); args += [k, f]
+        o = os.path.join(td, f'{nm}.metal'); r = subprocess.run([*dsh_batch.get()[0], '--unity', 'src', o, *args], capture_output=True, text=True)
+        if r.returncode: ck(False, f'S {nm}：dsh_batch --unity src 报错 {(r.stdout + r.stderr).strip()[-300:]}'); continue
+        u = open(o).read(); ns = u.index('namespace n')
+        ck(u.count(LBN_DECL) == 1 and u.index(LBN_DECL) < ns, f'S {nm}：原生 LOD 偏置常量只声明一次，且在命名空间之前')
+        ck(u.count(SE_DECL) == 1 and u.index(SE_DECL) < ns and u.count(SE_HB) == 1 and u.index(SE_HB) < ns and u.count('kernel void s2a_se_fold()') == 1,
+           f'S {nm}：S2A_SE 声明 {u.count(SE_DECL)} 行、辅助块 {u.count(SE_HB)} 个、折行标记核 {u.count("kernel void s2a_se_fold()")} 个（期望各 1，都在命名空间之前）')
+        r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', o, '-o', os.path.join(td, f'{nm}.air')], capture_output=True, text=True)
+        ck(r.returncode == 0, f'S {nm}：整批 xcrun -sdk macosx metal -c 编过' + ('' if r.returncode == 0 else f'：{r.stderr.strip()[:400]}'))
 print(f't_red：{n} 项，失败 {bad}（GPU 每项 {len(pts)} 个位置）')
 sys.exit(1 if bad else 0)

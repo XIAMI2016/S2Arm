@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# 编译依赖采集包装的 clang 入口：带上调用名转给同目录 cc（见 cc 文件头）
+S2A_CCDEPS_NAME=clang exec "$(dirname "$0")/cc" "$@"

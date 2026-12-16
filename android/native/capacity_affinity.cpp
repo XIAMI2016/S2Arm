@@ -11,6 +11,7 @@
 static bool s2a_debug_entries_open() { const char *v=std::getenv("S2A_TEST_DEBUG_GATE"); return v && v[0]=='1'; }
 #else
 #include "debug_gate.h"
+#include "idle_pace.h"
 #endif
 #include <sched.h>
 #include <sys/syscall.h>
@@ -133,6 +134,14 @@ void fallback_to_mode0(int role, pid_t tid, const char *reason, int error) {
     topology_failed=true;
     for (int i=0; i<2; ++i) restore(slots[i],i,true);
 }
+// 6+2 同构两档（骁龙 8 Elite Gen 5：cpu0-5 与 cpu6-7 是同一种核、只差主频 3.63 / 4.61 GHz，算力比约 0.79）。
+// 只按核数认会把「2 大核 + 6 个小核」的中端芯片也认进来（小核算力不到大核一半），把角色和游戏线程挪到小核上；
+// 所以还要低档算力不低于高档的六成。取放核与调度节拍两处共用这一个判据。
+bool oryon_6p2(const std::set<unsigned> &tiers, size_t top_n, size_t second_n) {
+    if (tiers.size() != 2 || top_n < 2 || second_n < 6) return false;
+    return *tiers.begin() * 10u >= *tiers.rbegin() * 6u;
+}
+
 void apply(Slot &s,int role) {
   try {
     if (!s.tid || s.applied || s.external) return;
@@ -176,18 +185,23 @@ void apply(Slot &s,int role) {
     std::set<unsigned> tiers_set;
     for (const auto &c_ : cap) if (c_.capacity > 0) tiers_set.insert(c_.capacity);
     const bool consolidate_4tier = tiers_set.size() >= 4 && groups.second.size() >= 3;
+    const bool consolidate_2tier_oryon = !consolidate_4tier && oryon_6p2(tiers_set, groups.first.size(), groups.second.size());
+    std::vector<unsigned> oryon_fg;
+    if (consolidate_2tier_oryon) {
+        for (size_t idx = 2; idx < groups.second.size(); ++idx) oryon_fg.push_back(groups.second[idx]);
+    }
     auto intersect_allowed = [&](std::vector<unsigned> ids) {
         ids.erase(std::remove_if(ids.begin(), ids.end(), [&](unsigned cpu) {
             return !CPU_ISSET_S(cpu,s.bytes,allowed);
         }),ids.end());
         return ids;
     };
-    auto main=intersect_allowed(consolidate_4tier ? groups.second : s2a::capacity_cpus(cap,mode,0));
+    auto main=intersect_allowed(consolidate_4tier ? groups.second : (consolidate_2tier_oryon ? oryon_fg : s2a::capacity_cpus(cap,mode,0)));
     if (main.empty() && (!std::strcmp(mode,"split") || !std::strcmp(mode,"split2")) && !groups.second.empty()) {
         const auto top=intersect_allowed(groups.first);
         if (!top.empty()) main={top.back()};
     }
-    const auto record=intersect_allowed(consolidate_4tier ? groups.second : s2a::capacity_cpus(cap,mode,1));
+    const auto record=intersect_allowed(consolidate_4tier ? groups.second : (consolidate_2tier_oryon ? oryon_fg : s2a::capacity_cpus(cap,mode,1)));
     const auto &selected=role==0 ? main : record;
     const auto original=mask_string(s.original,s.bytes);
     const auto allowed_ids=mask_string(allowed,s.bytes);
@@ -235,8 +249,26 @@ std::condition_variable sample_cv;
 pthread_t sampler{};
 bool sampling=false;
 uintptr_t sampler_generation=0;
+static std::atomic<uint64_t> g_cap_present_cnt{0};
+static std::atomic<uint64_t> g_cap_last_present_ns{0};
+// 只有 4 档 / 6+2 两档计划的调度节拍会写这两个量；其他设备上必须保持 false，否则放置核对永远跳过、采样一直 350 ms 快轮询
+static std::atomic<bool> g_cap_wide_active{false};
+static std::atomic<bool> g_cap_fast_poll{false};
+
+static uint64_t cap_mono_ns() {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+extern "C" void s2a_capacity_note_present(uint64_t now_ns) {
+    g_cap_present_cnt.fetch_add(1, std::memory_order_relaxed);
+    g_cap_last_present_ns.store(now_ns ? now_ns : cap_mono_ns(), std::memory_order_relaxed);
+}
+
 void check_placement(int role) {
     Slot &s=slots[role];
+    if (g_cap_wide_active.load(std::memory_order_relaxed)) return;
     if (!s.applied || !foreground || stopping) return;
     if (sched_getaffinity(s.tid,s.bytes,s.scratch)) {
         const int error=errno;
@@ -276,6 +308,9 @@ extern "C" void s2a_sd8g3_rebalance_tick(void);
 #endif
 void *sample_roles(void *arg) {
     s2a_capacity_pin_little();
+#if !defined(S2A_CAPACITY_TEST)
+    s2a_sd8g3_rebalance_tick();
+#endif
     const uintptr_t generation=reinterpret_cast<uintptr_t>(arg);
     std::unique_lock<std::mutex> lock(mu);
     while (sampling && generation==sampler_generation) {
@@ -283,7 +318,8 @@ void *sample_roles(void *arg) {
             sample_cv.wait(lock);
             continue;
         }
-        if (sample_cv.wait_for(lock,std::chrono::seconds(1)) != std::cv_status::timeout)
+        const auto sleep_ms = g_cap_fast_poll.load(std::memory_order_relaxed) ? std::chrono::milliseconds(350) : std::chrono::milliseconds(1000);
+        if (sample_cv.wait_for(lock,sleep_ms) != std::cv_status::timeout)
             continue;
         if (foreground && sampling && generation==sampler_generation) {
             try {
@@ -344,6 +380,7 @@ namespace {
 struct ClusterPlan {
     bool ready = false;
     bool active_4tier = false;
+    bool active_2tier_oryon = false;
     std::vector<unsigned> guest_cpus;
     std::vector<unsigned> little_cpus;
     std::vector<unsigned> mid_a_cpus;
@@ -379,9 +416,22 @@ const ClusterPlan &cluster_plan() {
                 if (std::find(plan.little_cpus.begin(), plan.little_cpus.end(), id) == plan.little_cpus.end())
                     plan.mid_all_cpus.push_back(id);
             }
-            placement_log("[s2a-capacity] 4-tier SD8G3 energy policy: midA=%s midAll=%s little=%s (parking prime)",
+            placement_log("[s2a-capacity] 4-tier SD8G3 v4 policy: midA=%s midAll=%s little=%s (boot/load burst enabled)",
                           ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.mid_all_cpus).c_str(),
                           ids_string(plan.little_cpus).c_str());
+        } else if (oryon_6p2(tiers, groups.first.size(), groups.second.size())) {
+            // 2-tier Oryon 6+2 SoC (Snapdragon 8 Elite Gen 5: cpu0-5 @ 3.63GHz + cpu6-7 @ 4.61GHz Prime).
+            // Steady state: light -> cpu0-1, heavy -> cpu2-5 (Prime cpu6-7 parked with 0 leaks).
+            // Boot / Loading / Present-Stall / Single-Thread Saturation: unpark Prime cpu6-7 onto heavy (cpu2-7)!
+            plan.active_2tier_oryon = true;
+            plan.little_cpus.assign(groups.second.begin(), groups.second.begin() + 2);
+            plan.mid_a_cpus.assign(groups.second.begin() + 2, groups.second.end());
+            plan.guest_cpus = groups.second;
+            plan.mid_all_cpus = plan.mid_a_cpus;
+            for (unsigned id : groups.first) plan.mid_all_cpus.push_back(id);
+            placement_log("[s2a-capacity] 2-tier Oryon v4 policy: fg=%s little=%s burst=%s (boot/load prime unpark enabled)",
+                          ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.little_cpus).c_str(),
+                          ids_string(plan.mid_all_cpus).c_str());
         }
         plan.ready = true;
     });
@@ -412,7 +462,7 @@ void apply_cpu_list_self(const std::vector<unsigned> &target) {
 }
 struct TidTrack {
     uint64_t last_ticks = 0;
-    int tier = -1;       // 0 = little (A520), 1 = midA (A720A), 2 = midAll (A720A+B)
+    int tier = -1;       // 0 = little, 1 = fg (midA), 2 = burst (midAll / +Prime)
     int cool_ticks = 0;
     uint32_t gen = 0;
 };
@@ -420,17 +470,30 @@ struct TidTrack {
 #if !defined(S2A_CAPACITY_TEST)
 extern "C" void s2a_sd8g3_rebalance_tick(void) {
     const auto &p = cluster_plan();
-    if (!p.ready || !p.active_4tier || p.mid_a_cpus.empty() || p.little_cpus.empty()) return;
+    if (!p.ready || (!p.active_4tier && !p.active_2tier_oryon) || p.mid_a_cpus.empty() || p.little_cpus.empty()) return;
     static std::unordered_map<pid_t, TidTrack> tracked;
     static uint32_t tick_gen = 0;
     static uint32_t call_cnt = 0;
+    static uint64_t last_tick_ns = 0;
     static int last_heavy = -1, last_light = -1, last_wide = -1;
-    static bool wide_active = false;
+    static bool wide_active = true;   // Start in boot turbo so cold boot uses full 4.61 GHz Prime!
     static int wide_cool = 0;
+
+    const uint64_t now_ns = cap_mono_ns();
+    const uint64_t p_cnt = g_cap_present_cnt.load(std::memory_order_relaxed);
+    const uint64_t p_last = g_cap_last_present_ns.load(std::memory_order_relaxed);
+    const bool idle_now = (s2a_idle_is_active() != 0);
+    const bool in_boot = (p_cnt < 120ULL);
+    const bool present_stalled = s2a::present_stalled(p_cnt, p_last, now_ns, idle_now);
+
     call_cnt++;
-    // Run every 1s during warmup (first 15s) or wide burst; relax to every 2s in calm steady-state
-    const uint64_t period_s = (!wide_active && call_cnt > 15) ? 2ULL : 1ULL;
-    if (period_s == 2ULL && (call_cnt & 1U) != 0U) return;
+    if (!in_boot && !present_stalled && !wide_active && call_cnt > 12 && (call_cnt & 1U) != 0U) return;
+
+    const uint64_t elapsed_ms = (last_tick_ns > 0 && now_ns > last_tick_ns)
+        ? std::max<uint64_t>(100ULL, (now_ns - last_tick_ns) / 1000000ULL)
+        : 1000ULL;
+    last_tick_ns = now_ns;
+
     tick_gen++;
     const long hz = sysconf(_SC_CLK_TCK);
     if (hz <= 0) return;
@@ -440,6 +503,7 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     if (!dir) return;
     std::vector<pid_t> heavy_tids, light_tids;
     uint64_t total_heavy_pct = 0;
+    uint64_t max_single_pct = 0;
     struct dirent *de;
     while ((de = readdir(dir)) != nullptr) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
@@ -473,12 +537,12 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
         tr.last_ticks = ticks;
         const bool first_seen = (tr.gen == 0);
         tr.gen = tick_gen;
-        const uint64_t pct = (dt * 100ULL) / (static_cast<uint64_t>(hz) * period_s);
+        const uint64_t pct = (dt * 100000ULL) / (static_cast<uint64_t>(hz) * elapsed_ms);
 
-        // Pin EVERY thread in the process so ZERO threads ever leak onto policy5 (cpu5-6) or policy7 (cpu7) in steady state!
         if (tid == main_pid || comm == "RenderThread" || comm == "s2a-vk-record") {
             heavy_tids.push_back(tid);
             total_heavy_pct += pct;
+            if (pct > max_single_pct) max_single_pct = pct;
             continue;
         }
         const bool is_nx = (comm.rfind("nx-", 0) == 0);
@@ -486,6 +550,7 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             if (pct >= 20) {
                 heavy_tids.push_back(tid);
                 total_heavy_pct += pct;
+                if (pct > max_single_pct) max_single_pct = pct;
             } else {
                 light_tids.push_back(tid);
             }
@@ -497,16 +562,18 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             continue;
         }
         if (tr.tier == 0) {
-            if (pct >= 8) {
+            const uint64_t promo_pct = p.active_2tier_oryon ? 5ULL : 8ULL;
+            if (pct >= promo_pct) {
                 tr.cool_ticks = 0;
                 heavy_tids.push_back(tid);
                 total_heavy_pct += (pct / 2 + 1);
+                if (pct > max_single_pct) max_single_pct = pct;
             } else {
                 light_tids.push_back(tid);
             }
         } else {
             if (pct <= 2) {
-                if (++tr.cool_ticks >= 4) {
+                if (++tr.cool_ticks >= (p.active_2tier_oryon ? 8 : 4)) {
                     light_tids.push_back(tid);
                 } else {
                     heavy_tids.push_back(tid);
@@ -516,6 +583,7 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
                 tr.cool_ticks = 0;
                 heavy_tids.push_back(tid);
                 total_heavy_pct += pct;
+                if (pct > max_single_pct) max_single_pct = pct;
             }
         }
     }
@@ -524,14 +592,20 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
         if (it->second.gen != tick_gen) it = tracked.erase(it);
         else ++it;
     }
+
+    const uint64_t wide_enter = p.active_2tier_oryon ? 280ULL : 235ULL;
+    const uint64_t wide_exit = p.active_2tier_oryon ? 210ULL : 180ULL;
+    const bool single_sat = p.active_2tier_oryon && (max_single_pct >= 72ULL);
+    const bool want_wide = !p.mid_all_cpus.empty() && (in_boot || present_stalled || single_sat || total_heavy_pct > wide_enter);
+
     if (!wide_active) {
-        if (total_heavy_pct > 235 && !p.mid_all_cpus.empty()) {
+        if (want_wide) {
             wide_active = true;
             wide_cool = 0;
         }
     } else {
-        if (total_heavy_pct < 180) {
-            if (++wide_cool >= 3) {
+        if (!in_boot && !present_stalled && max_single_pct < 60ULL && total_heavy_pct < wide_exit) {
+            if (++wide_cool >= 5) {
                 wide_active = false;
                 wide_cool = 0;
             }
@@ -539,6 +613,9 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             wide_cool = 0;
         }
     }
+    g_cap_wide_active.store(wide_active, std::memory_order_relaxed);
+    g_cap_fast_poll.store(in_boot || present_stalled || wide_active, std::memory_order_relaxed);
+
     const auto &heavy_cpus = wide_active ? p.mid_all_cpus : p.mid_a_cpus;
     const int heavy_tier = wide_active ? 2 : 1;
     for (pid_t tid : heavy_tids) {
@@ -557,16 +634,25 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     }
     if ((int)heavy_tids.size() != last_heavy || (int)light_tids.size() != last_light || (int)wide_active != last_wide) {
         last_heavy = (int)heavy_tids.size(); last_light = (int)light_tids.size(); last_wide = (int)wide_active;
-        placement_log("[s2a-capacity] sd8g3-energy: heavy=%d (%llu%%) on %s, light=%d on %s (policy5=%s, policy7=parked)",
-                      last_heavy, (unsigned long long)total_heavy_pct, ids_string(heavy_cpus).c_str(),
+        placement_log("[s2a-capacity] %s: heavy=%d (%llu%% max1=%llu%%) on %s, light=%d on %s (boot=%d stall=%d burst=%s prime=%s)",
+                      p.active_2tier_oryon ? "oryon2-v4" : "sd8g3-v4",
+                      last_heavy, (unsigned long long)total_heavy_pct, (unsigned long long)max_single_pct,
+                      ids_string(heavy_cpus).c_str(),
                       last_light, ids_string(p.little_cpus).c_str(),
-                      wide_active ? "active" : "parked");
+                      (int)in_boot, (int)present_stalled,
+                      wide_active ? "active" : "parked",
+                      (p.active_2tier_oryon && wide_active) ? "unparked" : "parked");
     }
 }
 #endif
 extern "C" void s2a_capacity_pin_guest_cluster(void) {
     const auto &p = cluster_plan();
-    if (p.ready && p.active_4tier) apply_cpu_list_self(p.mid_a_cpus.empty() ? p.guest_cpus : p.mid_a_cpus);
+    if (!p.ready || (!p.active_4tier && !p.active_2tier_oryon)) return;
+    if (g_cap_wide_active.load(std::memory_order_relaxed) && !p.mid_all_cpus.empty()) {
+        apply_cpu_list_self(p.mid_all_cpus);
+    } else {
+        apply_cpu_list_self(p.mid_a_cpus.empty() ? p.guest_cpus : p.mid_a_cpus);
+    }
 }
 extern "C" void s2a_capacity_pin_little(void) {
     const auto &p = cluster_plan();
@@ -581,8 +667,9 @@ extern "C" void s2a_capacity_child(void) {
         cpu_set_t *cur=static_cast<cpu_set_t *>(std::malloc(s.bytes)); if(!cur) return;
         if(!sched_getaffinity(tid,s.bytes,cur) && CPU_EQUAL_S(s.bytes,cur,s.preferred)) {
             const auto &cp_ = cluster_plan();
-            if (cp_.ready && cp_.active_4tier) {
-                apply_cpu_list_tid(tid, cp_.mid_a_cpus.empty() ? cp_.guest_cpus : cp_.mid_a_cpus, false);
+            if (cp_.ready && (cp_.active_4tier || cp_.active_2tier_oryon)) {
+                const auto &dst_ = (g_cap_wide_active.load(std::memory_order_relaxed) && !cp_.mid_all_cpus.empty()) ? cp_.mid_all_cpus : (cp_.mid_a_cpus.empty() ? cp_.guest_cpus : cp_.mid_a_cpus);
+                apply_cpu_list_tid(tid, dst_, false);
             } else {
                 int rc=sched_setaffinity(tid,s.bytes,s.original);
                 debug_log("[s2a-capacity] child tid=%d inherited role=%d mask=%s widened=%s errno=%d\n",tid,i,mask_string(s.preferred,s.bytes).c_str(),mask_string(s.original,s.bytes).c_str(),rc?errno:0);

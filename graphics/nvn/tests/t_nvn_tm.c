@@ -282,6 +282,7 @@ static void t_tm_lines(void) {
 #endif
 
 int main(int argc, char **argv) {
+    rp_perf_refresh();
     (void)argc; (void)argv;
     t_tm_flag();
     t_tm_frames();

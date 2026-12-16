@@ -7,7 +7,7 @@
 //   ② 四个引用按 ubo_float 读回：字节 1604 = 3.5、字节 0 = -2.0、字节 65532 = 7.25、字节 1016 = 0.125
 //   ③ 越界仍拒：vec4 4096 → 整条丢掉（uv_aff_attr[1] = -1）
 // 反证：撤修复（vec4 上限 63、编码 << 8）→ ① 红（uv_aff_attr[0] = -1），② 跟着读不到
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

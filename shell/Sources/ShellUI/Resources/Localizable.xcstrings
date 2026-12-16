@@ -41,6 +41,46 @@
         }
       }
     },
+    "Choose a file…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a file…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elegir un archivo…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisir un fichier…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを選択…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇檔案…"
+          }
+        }
+      }
+    },
     "Game location not found": {
       "localizations": {
         "en": {
@@ -117,6 +157,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "Sources de jeux"
+          }
+        }
+      }
+    },
+    "Pack on this iPhone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pack on this iPhone"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empaquetar en este iPhone"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empaqueter sur cet iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone でパッケージ化"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台 iPhone 上出包"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在這台 iPhone 上出包"
           }
         }
       }
@@ -317,6 +397,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看遊戲、存檔和快取在這台裝置上佔了多少空間。"
+          }
+        }
+      }
+    },
+    "Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game in your library, right on this iPhone. It takes a while; you can pause or cancel any time.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game in your library, right on this iPhone. It takes a while; you can pause or cancel any time."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Convierte tu propio archivo de juego (.nsp, .nsz, .xci o .xcz) en un juego de tu biblioteca, aquí mismo en este iPhone. Tarda un rato; puedes pausar o cancelar cuando quieras."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transformez votre propre fichier de jeu (.nsp, .nsz, .xci ou .xcz) en jeu de votre bibliothèque, directement sur cet iPhone. Cela prend un moment ; vous pouvez mettre en pause ou annuler à tout moment."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手持ちのゲームファイル（.nsp、.nsz、.xci、.xcz）を、この iPhone 上でライブラリのゲームに変換します。時間がかかります。いつでも一時停止・キャンセルできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把你自己的游戏文件（.nsp、.nsz、.xci 或 .xcz）直接在这台 iPhone 上出成游戏库里的一款。需要一段时间，随时可以暂停或取消。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把你自己的遊戲檔案（.nsp、.nsz、.xci 或 .xcz）直接在這台 iPhone 上出成遊戲庫裡的一款。需要一段時間，隨時可以暫停或取消。"
           }
         }
       }
@@ -14817,6 +14937,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "在電腦上的 S2Arm 裡對遊戲點「匯出…」並勾上這臺裝置，或者把 .s2arm 和 .img 放進「檔案」→「我的 iPhone」→「S2Arm」→「放这里导入」，它就會出現在這裡。"
+          }
+        }
+      }
+    },
+    "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿No tienes ordenador? Convierte tu propio archivo de juego (.nsp, .nsz, .xci o .xcz) en un juego aquí mismo, en este iPhone."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pas d’ordinateur ? Transformez votre propre fichier de jeu (.nsp, .nsz, .xci ou .xcz) en jeu directement sur cet iPhone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンがなくても、自分のゲームファイル（.nsp、.nsz、.xci、.xcz）をこの iPhone 上でそのままゲームにできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有电脑？也可以直接在这台 iPhone 上，把你自己的游戏文件（.nsp、.nsz、.xci 或 .xcz）出包成游戏。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有電腦？也可以直接在這臺 iPhone 上，把你自己的遊戲檔案（.nsp、.nsz、.xci 或 .xcz）出包成遊戲。"
           }
         }
       }

@@ -1337,15 +1337,16 @@ final class GameInstall {
      * 删一款游戏（游戏库长按卡片「删除游戏」，12-06 维护者）：删这款的私有包目录 games/<程序号>/（版本、对象库、current.json），
      * 和两件套导入放在共享存储的 game.img / game.img.prev（mediaGames/<程序号>/ 下只删这两个文件，目录空了才删目录，玩家放的别的文件不碰）。
      * 另删这款的着色器 / 程序缓存目录 cacheDir（GameSession 会话状态目录下的 direct-cache，调用方给；可重建，重新导入后第一次进游戏多等一会），计进腾出大小。
-     * 不动的：存档与每款附属数据都在包目录外、只按程序号定路径（GameSession.saveRoot = user/0/saves/<程序号>，游玩时间 / 金手指 / mods 在其下），
-     * 重新导入同一款照样读到；原地登记的游戏只删私有元数据（in-place.json），共享存储上的原件不碰（版本目录里只有元数据）。
+     * alsoDelete：调用方给的跟着删的目录（#2915，对齐 iOS / Mac「删游戏只留存档」）：缺省是这款的 mods/ 和 cheats/，
+     * 玩家勾了「同时删除存档」就是整个存档根（GameSession.saveRoot = user/0/saves/<程序号>）；都计进腾出大小。
+     * 不动的：存档根里其余的（存档、游玩时间等）只按程序号定路径，重新导入同一款照样读到；原地登记的游戏只删私有元数据（in-place.json），共享存储上的原件不碰（版本目录里只有元数据）。
      * 拿这款的锁做（GameStorage）：游戏在跑、正在导入 / 清理这一款时抛 GameStorage.Busy，什么都不删。
      * 先把包目录改名成 .<程序号>.deleting（游戏库扫描跳过点开头的目录）再删，删到一半被杀也不会剩一款「坏游戏」，下次启动 sweep 收尾。
      * 返回删掉的字节数（只算真文件，不跟随符号链接）。
      */
-    static long uninstall(File gamesDir, File mediaGames, File cacheDir, String titleId) throws IOException {
+    static long uninstall(File gamesDir, File mediaGames, File cacheDir, File[] alsoDelete, String titleId) throws IOException {
         try (GameStorage lease = GameStorage.acquireIn(gamesDir, titleId)) {
-            long bytes = footprint(gamesDir, mediaGames, cacheDir, titleId);
+            long bytes = footprint(gamesDir, mediaGames, cacheDir, alsoDelete, titleId);
             File game = new File(gamesDir, titleId), retiring = new File(gamesDir, "." + titleId + ".deleting");
             if (Files.exists(game.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 deleteTree(retiring);
@@ -1360,18 +1361,39 @@ final class GameInstall {
                 media.delete();   // 只在空了时成功
             }
             if (cacheDir != null) deleteTree(cacheDir);
+            for (File extra : alsoDelete) deleteTree(extra);
             return bytes;
         }
     }
 
-    /** 删这款能腾出多少空间（确认框里写）：私有包目录 + 共享存储上的 game.img / .prev + 着色器缓存，只算真文件、不跟随符号链接。 */
-    static long footprint(File gamesDir, File mediaGames, File cacheDir, String titleId) {
+    /** 删这款能腾出多少空间（确认框里写）：私有包目录 + 共享存储上的 game.img / .prev + 着色器缓存 + alsoDelete，只算真文件、不跟随符号链接
+     *  （alsoDelete 是整个存档根时，里面的着色器缓存不重复算）。 */
+    static long footprint(File gamesDir, File mediaGames, File cacheDir, File[] alsoDelete, String titleId) {
         long bytes = treeBytes(new File(gamesDir, titleId)) + (cacheDir == null ? 0 : treeBytes(cacheDir));
+        for (File extra : alsoDelete) bytes += treeBytes(extra, cacheDir == null ? java.util.Set.of() : java.util.Set.of(cacheDir.getAbsoluteFile()));
         if (mediaGames != null) {
             File media = new File(mediaGames, titleId);
             bytes += treeBytes(new File(media, BootContract.IMAGE)) + treeBytes(new File(media, BootContract.IMAGE + ".prev"));
         }
         return bytes;
+    }
+
+    /** 删这款后留下多少（确认框里写「保留存档（约 Y）」，#2915）：存档根里只算真文件、不跟随符号链接，
+     *  扣掉会一起删的（着色器缓存、mods/、cheats/ 都在存档根下面）。 */
+    static long keptBytes(File saveRoot, File... deleted) {
+        java.util.Set<File> skip = new java.util.HashSet<>();
+        for (File d : deleted) if (d != null) skip.add(d.getAbsoluteFile());
+        return treeBytes(saveRoot, skip);
+    }
+
+    private static long treeBytes(File f, java.util.Set<File> skip) {
+        java.nio.file.Path p = f.toPath();
+        if (Files.isSymbolicLink(p) || skip.contains(f.getAbsoluteFile())) return 0;
+        if (f.isFile()) return f.length();
+        long sum = 0;
+        File[] children = f.listFiles();
+        if (children != null) for (File c : children) sum += treeBytes(c, skip);
+        return sum;
     }
 
     private static long treeBytes(File f) {

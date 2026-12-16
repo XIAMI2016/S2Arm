@@ -47,6 +47,13 @@ current=$(root_cur fixture)
 { cmp -s "$T/source/unpack.tsv" "$current/unpack.tsv" && cmp -s "$T/source/direct-profile-input.json" "$current/direct-profile-input.json"; } || { echo "播种没带 unpack.tsv 或直连推导输入" >&2; exit 1; }
 rm "$T/source/unpack.tsv"; bash "$R/pack/seed_root.sh" fixture generic2 "$T/source" > /dev/null
 [ ! -e "$(root_cur fixture)/unpack.tsv" ] || { echo "源里没有 unpack.tsv，旧根的却留下了" >&2; exit 1; }
+# #2833：离线网页（nx_unpack 解出的 html/）播进产物根，资源包源清单（pack/pkg_srcs.py）才带得上；原先 SEED_DIRS 没有 html，真机包里没有页面
+mkdir -p "$T/source/html/html-document/legalterms.htdocs"; printf '<html>tos</html>' > "$T/source/html/html-document/legalterms.htdocs/termsofservice.html"
+bash "$R/pack/seed_root.sh" fixture with-html "$T/source" > /dev/null
+current=$(root_cur fixture)
+cmp "$T/source/html/html-document/legalterms.htdocs/termsofservice.html" "$current/html/html-document/legalterms.htdocs/termsofservice.html" || { echo "播种没带离线网页 html/" >&2; exit 1; }
+python3 "$R/pack/pkg_srcs.py" srcs "$current" | grep -qx "html=$current/html" || { echo "资源包源清单没带 html" >&2; exit 1; }
+rm -rf "$T/source/html"
 # #1233 P1-45: reseeding unchanged main plus changed subsdk/NRO must not inherit rewrite products.
 W=$(root_begin fixture stale-rewrite)
 rewrite_products=(.stage_rewrite .stage_rewrite.deps main.patched.bin subsdk0.patched.bin nro0.patched.bin main.fixups.tsv main.gates.tsv main.sites.tsv main.gaps.tsv nro_modules.tsv)

@@ -15,6 +15,11 @@ extern "C" {
 #define S2A_DPROMPT_SAVE_ATOMIC_IOS   "当前存储不能安全保存：保存过程中强退，可能留下写了一半的存档。请等游戏存完再退出。"
 #define S2A_DPROMPT_SAVE_ATOMIC_IOS_EN "This storage can't save safely: force-quitting while saving may leave a half-written save. Wait for the game to finish saving before you quit."
 // 键位映射读不懂（11-17 维护者：校验不过不再拒启）：这局用默认键位照常开始，提示条点名原因（%s = runtime/src/input_config.c 的英文原因）
+#define S2A_DPROMPT_NOLIB_TITLE      "这个包缺着色器库"
+#define S2A_DPROMPT_NOLIB_TITLE_EN   "This package is missing its shader library"
+#define S2A_DPROMPT_NOLIB_BODY       "游戏能玩，但画面首次出现时要现编，会明显卡顿（开头几分钟尤其严重）。在电脑上的 S2Arm 里重新出包即可补上；用 Windows 出包要先装好 Metal 工具。"
+#define S2A_DPROMPT_NOLIB_BODY_EN    "The game runs, but scenes are compiled the first time they appear, so it will stutter noticeably (especially in the first few minutes). Export the package again in S2Arm on your computer to fix it; on Windows, install the Metal tools first."
+
 #define S2A_DPROMPT_INPUT_BAD_TITLE    "键位设置没读懂"
 #define S2A_DPROMPT_INPUT_BAD_TITLE_EN "Couldn't read the button settings"
 #define S2A_DPROMPT_INPUT_BAD_MAC      "这局先用默认键位照常开始（%s）。回到 S2Arm 的按键设置里重新保存一次就能恢复。"
@@ -88,7 +93,10 @@ int s2a_save_atomic_poll(void);
 #define S2A_DPROMPT_NOPIC_BODY_EN  "This game's graphics data is incomplete. Export it again on your computer and send it to your iPhone to fix it."
 int s2a_no_picture_decide(double secs, unsigned long long fails, unsigned long long draws, unsigned long long presents);
 int s2a_no_picture_poll(void);
-int s2a_no_picture_poll_at(double now);   // 同上，时刻由调用方给（单调时钟秒；单测用）
+int s2a_no_picture_poll_at(double now);
+// 包里没带本宿主口径的直连着色器库（#3030：Windows 出包时没装 Metal 工具就不带库照出包，玩家只觉得卡）：会话跑起来、图形模式落定是直连、
+//   s2a_direct_packaged() 为 0 时返回 1，一局只一次；开发用 S2A_GFX=direct 强制直连的局不提示。安卓 / 鸿蒙恒 0（另有口径）
+int s2a_no_direct_lib_poll(void);   // 同上，时刻由调用方给（单调时钟秒；单测用）
 #ifdef __cplusplus
 }
 #endif

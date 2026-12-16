@@ -209,19 +209,26 @@ static uint8_t mask_slots(uint32_t color_write_mask) {
 // 通道规划（超集通道的挂法）：从本笔记录往后看到这个通道必然结束的地方，把途中每一笔按当时写掩码要写的槽并起来，开通道时只挂这些
 //   （不再一律挂全部槽：多挂一槽就多一次整张载入 + 保存）。只看状态里的写掩码（OP_BIND_STATE 第 2 类），不看后面各笔程序的输出掩码——
 //   宁多不少。规划只决定开通道时挂哪些；之后每一笔照旧自己判（要写没挂的槽 / 采样多挂的那张图 → 收通道重开），正确性不靠前瞻。
-//   停在一定收通道的命令（换目标、清除、拷贝、派发、屏障、等同步、子列表、结束）或看满 PLAN_SCAN 条；跟 OP_JUMP。
-enum { PLAN_SCAN = 4096 };
+//   停在一定收通道的命令（换到别的目标、清除、拷贝、派发、屏障、等同步、最外层结束）或看满 PLAN_SCAN 条；跟 OP_JUMP，
+//   跟进 OP_CALL 的子列表（同回放：解析目标、深度上限、环路保护，子列表结束回到调用处接着看），
+//   换回同一组目标（rt_same，nvk_rt_cont 开着时回放续接、不收通道）接着看。
+//   量过（12-15，一款大型 3D 游戏 720p）：「写掩码变了」收通道的 100% 是「要写的槽开通道时没挂」，前瞻原先停在子列表与同目标重设上。
+enum { PLAN_SCAN = 4096, PLAN_DEPTH = 16 };
+// 弱链接[replay]：nvn_cmd_call_resolve
+int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) __attribute__((weak));   // hle_nvn.c：同回放的 OP_CALL 目标解析
 // 本笔（rec 那一条）按它确切的写掩码算（w0：状态写掩码与程序输出掩码相与之后的槽），从下一条起往后只看状态写掩码
 #ifdef S2A_TEST_SEL_MEMO
 static unsigned g_plan_calls, g_plan_steps;
 unsigned rp_test_plan_calls(void) { return g_plan_calls; }
 unsigned rp_test_plan_steps(void) { return g_plan_steps; }
 #endif
+static int rt_same(const p_set_rt *a, const p_set_rt *b);
 static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t all) {
 #ifdef S2A_TEST_SEL_MEMO
     g_plan_calls++;
 #endif
     uint8_t w = w0; const uint8_t *p = rec;
+    const uint8_t *ret[PLAN_DEPTH]; uint64_t tgt[PLAN_DEPTH]; int depth = 0;
     const int fast = misc_fast_on();
     if (fast && (w & all) == all) return w;
     { op_hdr h0; memcpy(&h0, p, sizeof h0); if (h0.size < 8 || (h0.size & 7)) return w; p += h0.size; }
@@ -231,12 +238,27 @@ static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t
 #endif
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.size < 8 || (h.size & 7)) break;
+        if (h.op == OP_END && depth) { p = ret[--depth]; continue; }   // 子列表结束：回到调用处
         switch (h.op) {
             case OP_JUMP: { const uint8_t *to; memcpy(&to, p + 8, 8); if (!to) return w; p = to; continue; }
+            case OP_CALL: {
+                uint64_t t; memcpy(&t, p + 8, 8);
+                if (!nvn_cmd_call_resolve || depth >= PLAN_DEPTH) return w;
+                uint64_t to; int ck = nvn_cmd_call_resolve(t, &to);
+                if (ck == 2) { t = to; ck = 0; }
+                if (ck < 0 || !t) break;   // 回放跳过这次调用：越过
+                for (int i = 0; i < depth; i++) if (tgt[i] == t) return w;   // 环路：回放也跳过，保守停
+                ret[depth] = p + h.size; tgt[depth] = t; depth++;
+                p = (const uint8_t *)(uintptr_t)t;
+                continue; }
+            case OP_SET_RT: {
+                p_set_rt t; const p_set_rt *r = set_rt_rec(p + 8, h.size, &t);
+                if (!r || !P.has_rt || !rt_same(&P.rt, r) || !(misc_fast_on() ? g_fl_rt_cont : nvn_plat_flag("nvk_rt_cont", 1))) return w;
+                break; }   // 同一组目标：回放续接，接着看
             case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: w |= mask_slots(chmask); if (fast && (w & all) == all) return w; break;
             case OP_BIND_STATE: { p_bind_state b; if (h.size - 8 >= sizeof b) { memcpy(&b, p + 8, sizeof b); if (b.kind == 2) { chmask_st cm; memcpy(&cm, b.bytes, sizeof cm); chmask = cm.mask; } } break; }
-            case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
-            case OP_DISPATCH: case OP_BARRIER: case OP_WAIT_SYNC: case OP_CALL: case OP_END: case OP_DRAW_TEX: return w;
+            case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
+            case OP_DISPATCH: case OP_BARRIER: case OP_WAIT_SYNC: case OP_END: case OP_DRAW_TEX: return w;
             default: break;   // 其余（绑定、状态、计数器、常量更新等）不结束通道，越过
         }
         p += h.size;
@@ -553,12 +575,13 @@ static inline void pkg_set_used(int g, uint8_t v) {
 // 真机上一笔四个开关每帧一万六千多次，合 0.9 毫秒。
 // 因此中途改开关要到下一次换目标 / 开提交才生效。查过：没有用例或诊断依赖同一提交内中途切换
 //（鸿蒙的开关是起局时的环境变量；安卓 setprop 本来也隔 250 毫秒才重读）。
-static int g_fl_park = -1, g_fl_area = -1;
+static int g_fl_park = -1, g_fl_area = -1, g_fl_byres = -1;
 void rp_pass_flags_refresh(void) {
     g_fl_park = nvn_plat_flag("nvk_clear_park", 1) != 0;
+    g_fl_byres = nvn_plat_flag("nvk_park_byres", 1) != 0;
     g_fl_area = nvn_plat_flag("nvk_pass_area", 1) != 0;
-    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 0) != 0;
-    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 0) != 0;
+    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 1) != 0;
+    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 1) != 0;
     if (g_fl_misc) {
         g_fl_diag_load = nvn_plat_flag("nvk_diag_load_dontcare", 0) != 0;
         g_fl_diag_store = nvn_plat_flag("nvk_diag_store_dontcare", 0) != 0;
@@ -1662,6 +1685,71 @@ void rp_pass_flush_submit(nvn_gpu_cmd c) { g_land_why = RP_PERF_P_LAND_SUBMIT; r
 void rp_pass_flush(nvn_gpu_cmd c) { pass_flush(c, 1); }
 void rp_pass_flush_copy(nvn_gpu_cmd c) { pass_flush(c, 0); }
 
+// ---------- 通道外操作按资源落地挂起清除（开关 nvk_park_byres，缺省 1；0 = 同 rp_pass_flush）----------
+// 挂起的清除只写它那张附件的存储：一次既不读也不写这段存储的操作，排在清除之前还是之后，结果逐位相同。
+// 所以通道外操作只落地「它可能碰到的挂起目标」所在的组，其余留给下一个用它的通道折成 LOAD_OP_CLEAR，
+// 或照旧在提交收尾 / 被读（rp_pass_land_reads）/ 换到别名目标 / 挂起表满时落地。
+// 「可能碰到」从宽，判不了一律算碰：
+//   · texs：同序号或存储内存相交（tex_clear_overlap：任一方没池 / 没地址 / 长度 0 / 虚拟池 / 稀疏 → 算相交）；
+//   · spans：缓冲一侧读写的游戏内存 [lo, hi)，与目标存储 [mem, mem + L.size) 相交，或目标内存身份拿不到；
+//   · reads：后端贴图 / 整池快照，比法同绘制前的 rp_pass_land_reads（rp_tex_is_read）。
+//   ntex < 0 = 调用方列不全身份 → 全部落地（同 rp_pass_flush）。三样都空 = 操作不碰任何贴图存储（屏障一类），只收通道。
+// 已折进通道的贴图清除表（rp_tex_clear_active）照旧在这里整表落地，不改。
+// 弱链接[replay]：nvn_sparse_pool
+// 弱链接[replay]：nvn_sparse_runs
+int nvn_sparse_pool(const void *pool) __attribute__((weak));
+int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) __attribute__((weak));
+#define PARK_RUNS_MAX 64
+// [lo, hi) 碰不碰目标：目标自己的地址区间，或（虚拟池目标）背后的物理页段
+static int park_hit(uint64_t lo, uint64_t hi, uint64_t tlo, uint64_t thi, const uint64_t (*runs)[2], int nrun) {
+    if (lo < thi && tlo < hi) return 1;
+    for (int r = 0; r < nrun; r++) if (lo < runs[r][0] + runs[r][1] && runs[r][0] < hi) return 1;
+    return 0;
+}
+// 挂起清除的目标碰不碰这些区间（spans 两两一对 [lo, hi)，游戏内存的宿主地址）：1 = 碰到或判不出（要落地），0 = 确定不碰（放过）。
+//   目标在虚拟池 / 稀疏贴图里时内容在映射过来的物理页上：按页表取背后的物理页段一起比
+//   （nvn_sparse_runs，与上传时读内容同一张页表）；页表接口不在 / 不是登记的虚拟池 / 段多于 PARK_RUNS_MAX → 判不出。
+//   区间可能落在虚拟池的缓冲别名里：按别名表换成背后物理页的地址也比一遍（rp_buf_alias_span）；跨段 → 判不出。
+static int park_span_touch(const tex_t *t, const uint64_t *spans, int nspan) {
+    if (!t || !t->mem || !t->pool || !t->L.size) return 1;
+    const uint64_t tlo = (uint64_t)(uintptr_t)t->mem, thi = tlo + t->L.size;
+    uint64_t runs[PARK_RUNS_MAX][2]; int nrun = 0;
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE)) {
+        if (!nvn_sparse_pool || !nvn_sparse_runs || !nvn_sparse_pool(t->pool)) return 1;
+        if ((nrun = nvn_sparse_runs(t->pool, tlo, t->L.size, runs, PARK_RUNS_MAX)) < 0) return 1;
+    }
+    for (int i = 0; i < nspan; i++) {
+        const uint64_t lo = spans[2 * i], hi = spans[2 * i + 1];
+        if (park_hit(lo, hi, tlo, thi, runs, nrun)) return 1;
+        uint64_t phys;
+        const int k = rp_buf_alias_span(lo, hi - lo, &phys);
+        if (k < 0) return 1;
+        if (k > 0 && park_hit(phys, phys + (hi - lo), tlo, thi, runs, nrun)) return 1;
+    }
+    return 0;
+}
+void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const uint64_t *spans, int nspan, const rp_pass_read *reads, int nread) {
+    if (g_fl_byres < 0) rp_pass_flags_refresh();
+    if (!c || ntex < 0 || nspan < 0 || nread < 0 || !g_fl_byres) { rp_pass_flush(c); return; }
+    rp_pass_end(c);
+    if (rp_tex_clear_active) rp_pass_land_tex_clear(c, RP_TF_FALL_BOUNDARY);
+    if (!g_pk_used) return;
+    unsigned groups = 0;
+    for (int e = 0; e < PK_ENT; e++) {
+        if (!g_pk[e].used) continue;
+        const unsigned group = 1u << g_pk[e].grp;
+        if (groups & group) continue;
+        const tex_t *target = park_texture(e);
+        int touch = !target;
+        for (int i = 0; i < ntex && !touch; i++) touch = !texs[i] || tex_clear_overlap(target, texs[i]);
+        if (!touch && nspan > 0) touch = park_span_touch(target, spans, nspan);
+        if (!touch && nread > 0) touch = rp_tex_is_read(target, reads, nread);
+        if (touch) groups |= group;
+    }
+    park_land_selected(c, groups);   // 落地原因照旧记「通道外操作」（g_land_why 缺省值）
+    for (int g = 0; g < PK_GRP; g++) if (g_pkg[g].used) rp_perf_add(RP_PERF_P_LAND_SPARED, 1);   // 放过、还挂着的组
+}
+
 // 着色器变体请求使用目标槽数与每槽有效颜色格式（见 rp_draw）；在取程序之前判断，不能等开通道再置脏。
 static int rt_shader_same(const p_set_rt *a, const p_set_rt *b) {
     if (a->n != b->n) return 0;
@@ -1878,8 +1966,8 @@ int rp_pass_sb_hit(uint64_t lo, uint64_t hi) {
     for (int i = 0; i < P.nsb; i++) if (lo < P.sb[i].hi && P.sb[i].lo < hi) return 1;
     return 0;
 }
-void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
-    if (!P.open || lo >= hi || P.sb_over) return;
+static inline void sb_note_range(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
     for (int i = 0; i < P.nsb; i++) if (lo <= P.sb[i].hi && P.sb[i].lo <= hi) {   // 相交或首尾相接：并成一段
         if (lo < P.sb[i].lo) P.sb[i].lo = lo;
         if (hi > P.sb[i].hi) P.sb[i].hi = hi;
@@ -1887,6 +1975,21 @@ void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
     }
     if (P.nsb == (int)(sizeof P.sb / sizeof P.sb[0])) { P.sb_over = 1; return; }
     P.sb[P.nsb].lo = lo; P.sb[P.nsb].hi = hi; P.nsb++;
+}
+void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
+    if (!P.open || P.sb_over) return;
+    sb_note_range(lo, hi);
+}
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) {
+    if (!P.open || P.sb_over || n <= 0) return;
+    for (int i = 0; i < n; i++) {
+#ifdef S2A_TEST_STORE_ORDER
+        void rp_test_store_note_range(void);
+        rp_test_store_note_range();
+#endif
+        sb_note_range(lo[i], hi[i]);
+        if (P.sb_over) break;
+    }
 }
 void rp_pass_order_split(nvn_gpu_cmd c) {
     rp_perf_add(RP_PERF_P_CUT_VSW, 1);
@@ -1914,7 +2017,7 @@ void rp_pass_reset(void) {
     __atomic_store_n(&g_tex_fold_stats.crossed_passes, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tex_fold_stats.read_cuts, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tex_fold_stats.other_cuts, 0, __ATOMIC_RELAXED);
-    memset(&P, 0, sizeof P); memset(g_shu, 0, sizeof g_shu); park_drop_all(); sel_drop(); g_fl_park = g_fl_area = g_fl_misc = -1;
+    memset(&P, 0, sizeof P); memset(g_shu, 0, sizeof g_shu); park_drop_all(); sel_drop(); g_fl_park = g_fl_area = g_fl_misc = g_fl_byres = -1;
     P.want_colors = 0xff; P.rs = 1.0f; P.ds_next_use = 1; g_rs_bound = 1.0f;   // 同 P 的初值：清零会把「下一笔用深度模板」变成「不用」
     for (int i = 0; i < 8; i++) { if (g_sh[i].v) nvn_gpu_view_release(g_sh[i].v); if (g_sh[i].g) nvn_gpu_tex_release(g_sh[i].g); }
     memset(g_sh, 0, sizeof g_sh);

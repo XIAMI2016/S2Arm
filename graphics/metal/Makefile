@@ -10,7 +10,7 @@ ROOT  := $(abspath ../..)
 _S2A_ENV_DD := $(DEVELOPER_DIR)
 include $(ROOT)/tools/toolchain.env
 # 前端 / 玩家机器用 S2A_DEVELOPER_DIR 指自己的 Xcode（同 tools/toolchain.sh，#49）：不设 = toolchain.env 那套（10-23 Spare-host 全新机器实测：Makefile 不认，没装 27.1 的机器着色器键算不出）
-DEVELOPER_DIR := $(or $(S2A_DEVELOPER_DIR),$(_S2A_ENV_DD),$(shell S2A_TC_QUIET=1 bash -c '. "$$1" > /dev/null && printf %s "$$DEVELOPER_DIR"' _ $(ROOT)/tools/toolchain.sh 2>/dev/null),$(shell xcode-select -p 2>/dev/null))
+DEVELOPER_DIR := $(or $(_S2A_ENV_DD),$(S2A_DEVELOPER_DIR),$(shell S2A_TC_QUIET=1 bash -c '. "$$1" > /dev/null && printf %s "$$DEVELOPER_DIR"' _ $(ROOT)/tools/toolchain.sh 2>/dev/null),$(shell xcode-select -p 2>/dev/null))
 export DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET   # iOS 下限只在 IOS_FLAGS 里显式用（见 tools/toolchain.sh）
 OUT   := $(ROOT)/build/gal
 # 配方失败就删掉它已写出的目标（10-25 门禁「首跑红、重跑绿」：t_fbrp_lib.sh 先写出 fbr.tsv、后面的合编核对才失败，
@@ -22,7 +22,8 @@ SRCS  := $(sort $(wildcard gal_*.m))
 HDRS  := $(wildcard *.h)
 # 源码绝对路径（__FILE__ / 调试信息目录）映射成仓库相对路径：发布出去的库与工具不带出包机的用户目录（10-23 beta.2 前）
 # 单独加在各编译行、不进 OBJCFLAGS：翻译键（graphics/tools/shbake/xc_key.sh）哈希 OBJCFLAGS，进去就带上仓库绝对路径、换目录键就变
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 # macOS 宿主编译固定用所选 Xcode 的 macOS SDK（10-26 22:4x：不给 -isysroot 时 clang 按各机默认挑 SDK——本机落到 CommandLineTools 的 MacOSX26.4、gate-host 落到
 #   Xcode-27.1 的 MacOSX.sdk，同一提交编出的 gal_xc 不同，远端出包的着色器产物不能复用）。和 PFX 一样单独加在编译行、不进 OBJCFLAGS（不让 SDK 路径进翻译键）
 MAC_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk macosx --show-sdk-path 2>/dev/null)
@@ -133,7 +134,12 @@ $(HELPERS): $(OUT)/gal_xc
 #   EXTRA_FLAGS / EXTRA_SRCS：目标各自的追加旗标 / 追加源码（缺省空——其余单测命令行一字不变）
 $(OUT)/t_%: tests/t_%.* $(SRCS) $(HDRS) $(wildcard tests/*.h) $(DSX_MAC_A) $(GENH) | $(HELPERS)
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
+
+# t_dsh_phone_fallback（P2-a D 路兜底单测）：额外链 ios/onphone_pack_shader.m，需要 libcompression
+$(OUT)/t_dsh_phone_fallback: EXTRA_SRCS := $(ROOT)/ios/onphone_pack_shader.m
+$(OUT)/t_dsh_phone_fallback: EXTRA_FLAGS := -DS2A_MPP_STANDALONE -lcompression
+$(OUT)/t_dsh_phone_fallback: $(ROOT)/ios/onphone_pack_shader.m $(ROOT)/ios/onphone_pack_shader.h
 
 # t_present_hdr（PR7 gal HDR 闭环，评审稿 v3 §4 PR7）：链生产策略存储 graphics/nvn/gfx/nvn/nvn2.c（纯 C）——
 #   gal 经 dlsym 接缝（RTLD_DEFAULT，同 gal_present.m ap_direct 先例）消费策略入口：宿主里由直连图形层给，
@@ -147,7 +153,7 @@ $(OUT)/t_present_hdr: ../nvn/gfx/nvn/nvn2.c
 #   全程不提交任何命令缓冲（用「登记了栅栏但从不推进完成号」造挂死，主线程用 read 空管道冒充 waitUntilCompleted）
 $(OUT)/t_gpuwd: tests/t_gpuwd.c gal_gpuwd.h gal_gpuwd.m
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
 
 # t_pso_registry 的着色器离线编成 metallib 放在可执行文件旁（10-23：单测不再现场编 MSL / 建归档，归档夹具按工具链指纹缓存，见 tests/fixture.h）
 $(OUT)/t_pso_registry_in/registry.metallib: tests/t_pso_registry.metal

@@ -1,4 +1,5 @@
 using System;
+using SpvOp = Spv.Specification.Op;
 using System.Collections.Generic;
 using System.Linq;
 using Ryujinx.Graphics.Shader;
@@ -46,8 +47,53 @@ class Program
         var parameters = new CodeGenParameters(new AttributeUsage(gpu), defs, manager.Properties, caps, gpu, TargetApi.Vulkan);
         return SpirvGenerator.Generate(info, parameters);
     }
+    // Exercise the final sampler declaration, not the operand's guessed dimension.
+    static void CheckSizeQuery(SamplerType type, int lane, string expected, string output = null)
+    {
+        var gpu = new Accessor();
+        var manager = new ResourceManager(ShaderStage.Compute, gpu);
+        var binding = manager.GetTextureOrImageBinding(Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, 0, 16);
+        var query = new TextureOperation(Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None,
+            binding.SetIndex, binding.Binding, lane, [Local()], [Const(0)]);
+        byte[] bytes = EmitQuery(manager, gpu, query);
+        if (output != null) System.IO.File.WriteAllBytes(output, bytes);
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes);
+        var values = new Dictionary<uint, string>();
+        string stored = null;
+        for (int i = 5; i < words.Length;)
+        {
+            int count = (int)(words[i] >> 16);
+            if (count == 0 || count > words.Length - i) throw new Exception("Malformed instruction");
+            var op = (SpvOp)(words[i] & 0xffff);
+            switch (op)
+            {
+                case SpvOp.OpConstant: values[words[i + 2]] = $"constant {words[i + 3]}"; break;
+                case SpvOp.OpImageQueryLevels: values[words[i + 2]] = "levels"; break;
+                case SpvOp.OpCompositeExtract: values[words[i + 2]] = $"lane {words[i + 4]}"; break;
+                case SpvOp.OpBitcast: values[words[i + 2]] = values.GetValueOrDefault(words[i + 3]); break;
+                case SpvOp.OpStore: stored = values.GetValueOrDefault(words[i + 2]); break;
+            }
+            i += count;
+        }
+        if (stored != expected) throw new Exception($"TXQ {type}[{lane}]: expected {expected}, got {stored}");
+    }
+
     static void Main(string[] args)
     {
+        CheckSizeQuery(SamplerType.Texture2D, 2, "constant 1", args.Length > 2 ? args[2] : null);
+        CheckSizeQuery(SamplerType.Texture2D, 0, "lane 0");
+        CheckSizeQuery(SamplerType.Texture2D, 1, "lane 1");
+        CheckSizeQuery(SamplerType.Texture2D, 3, "levels");
+        CheckSizeQuery(SamplerType.Texture2D | SamplerType.Array, 2, "lane 2");
+        CheckSizeQuery(SamplerType.Texture3D, 2, "lane 2");
+        CheckSizeQuery(SamplerType.Texture2D | SamplerType.Multisample, 2, "constant 1");
+        CheckSizeQuery(SamplerType.Texture2D | SamplerType.Shadow, 2, "constant 1");
+        CheckSizeQuery(SamplerType.TextureCube, 2, "constant 1", args.Length > 3 ? args[3] : null);
+        CheckSizeQuery(SamplerType.TextureCube, 0, "lane 0");
+        CheckSizeQuery(SamplerType.TextureCube, 1, "lane 1");
+        CheckSizeQuery(SamplerType.TextureCube, 3, "levels");
+        CheckSizeQuery(SamplerType.TextureCube | SamplerType.Array, 2, "lane 2");
+        Console.WriteLine("PASS TXQ 2D/Cube depth and dimension controls");
         var gpu = new Accessor { OobEnabled = true }; var manager = new ResourceManager(ShaderStage.Compute, gpu);
         if (!manager.TryGetS2AStorageOobRecordBinding(out int oob) || oob != 31) throw new Exception("OOB binding missing");
         var before = manager.GetStorageBufferDescriptors();

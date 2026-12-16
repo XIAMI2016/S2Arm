@@ -19,3 +19,4 @@ void rp_buf_thread_log_mark(void) {}
 uint64_t rp_buf_thread_ev_ser(void) { return 0; }
 // 虚拟池连续物理别名（rp_buf.c）：本夹具不链 rp_buf.c，没有别名
 int rp_buf_has_aliases(void) { return 0; }
+uint64_t rp_buf_alias_seq(void) { return 0; }   // 别名发布序号（rp_draw_same.inc 核它）：没有别名发布，恒为偶数

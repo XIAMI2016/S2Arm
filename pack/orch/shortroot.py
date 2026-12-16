@@ -15,12 +15,41 @@ import sys
 from .winlong import parse_table, to_short   # noqa: F401  映射规则放 winlong：子进程的 sitecustomize 按文件路径加载它，不依赖 pack 包
 
 ENV = "S2A_SHORT_ROOTS"
+ENTRY_ENV = "S2A_SHORT_ENTRY_DIR"   # 本任务实际用的入口目录（enter 选定后写进环境，子进程与 show 照它）
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 def entry_dir(env=None):
-    base = (env if env is not None else os.environ).get("LOCALAPPDATA")
+    e = env if env is not None else os.environ
+    if e.get(ENTRY_ENV):
+        return e[ENTRY_ENV]
+    base = e.get("LOCALAPPDATA")
     return ntpath.join(base, "S2A", "j") if base else None
+
+
+def entry_dirs(env=None):
+    """候选入口目录：先 <LOCALAPPDATA>\\S2A\\j，隔着联接建不了目录时退到 <TEMP>\\S2A\\j（实机：某些安全软件 / 沙盒的过滤规则管着
+    AppData\\Local\\S2A，隔着那里的联接建子目录报 WinError 183「已存在」、建文件却正常，出包第一步 work_temp 就失败）"""
+    e = env if env is not None else os.environ
+    out = []
+    for d in (entry_dir(e), ntpath.join(e["TEMP"], "S2A", "j") if e.get("TEMP") else None):
+        if d and ntpath.normcase(d) not in [ntpath.normcase(x) for x in out]:
+            out.append(d)
+    return out
+
+
+def _usable(link):
+    """隔着联接真能建子目录（建一个探测目录再删）"""
+    probe = ntpath.join(link, f".s2a-probe-{os.getpid()}")
+    try:
+        os.mkdir(probe)
+    except OSError:
+        return False
+    try:
+        os.rmdir(probe)
+    except OSError:
+        pass
+    return True
 
 
 def codes(target):
@@ -108,7 +137,14 @@ def show(text, readlink=None):
     out = str(text)
     for _, long, short in table_now():
         out = re.sub(re.escape(short), lambda m, long=long: long, out, flags=re.IGNORECASE)
-    root = entry_dir()
+    base = os.environ.get("LOCALAPPDATA")
+    for root in dict.fromkeys(entry_dirs() + ([ntpath.join(base, "S2A", "j")] if base else [])):   # 本任务的入口目录、缺省位置、退到 TEMP 的位置都认
+        out = _show_root(out, root, readlink)
+    return out
+
+
+def _show_root(out, root, readlink):
+    import re
     if root and ntpath.normcase(root) in ntpath.normcase(out):
         def target(m):
             try:
@@ -172,8 +208,14 @@ def _owner(link):
 
 
 def sweep(root=None, alive=_alive):
-    """拆掉崩溃残留：记录的进程已不在的入口；没有 .pid 的联接也算残留；写了 .pid、联接还没建成就被杀的，进程不在就删 .pid（审计 P2-217）。→ 拆了几个"""
-    root = root or entry_dir()
+    """拆掉崩溃残留：记录的进程已不在的入口；没有 .pid 的联接也算残留；写了 .pid、联接还没建成就被杀的，进程不在就删 .pid（审计 P2-217）。
+    不给 root（启动器空闲清扫）时扫所有候选入口目录——退到 TEMP 建的入口也在射程内（#2374，否则那里崩了没人清）。→ 拆了几个"""
+    if root is None:
+        return sum(_sweep_one(d, alive) for d in entry_dirs())
+    return _sweep_one(root, alive)
+
+
+def _sweep_one(root, alive):
     n = 0
     try:
         names = os.listdir(root)
@@ -225,16 +267,36 @@ def needed(paths):
 
 
 def enter(*paths):
-    """给这些工作区建短入口；→ {原路径: 短路径}，不需要（路径够短，见 needed）或建不了 → None（已打印原因）。设 S2A_SHORT_ROOTS，进程退出时拆"""
+    """给这些工作区建短入口；→ {原路径: 短路径}，不需要（路径够短，见 needed）或建不了 → None（已打印原因）。设 S2A_SHORT_ROOTS，进程退出时拆。
+    入口目录按 entry_dirs() 依次试：建好后隔着每个联接建一个探测目录，建不了就拆掉、换下一个候选目录"""
     full = [ntpath.abspath(str(p)) for p in paths if p]
     if not needed(full):
         print(f"工作区路径够短（最长 {max(map(len, full), default=0)} 字符），直接用原路径、不建短入口", file=sys.stderr)
         return None
-    import _winapi
-    root = entry_dir()
-    if not root:
+    roots = entry_dirs()
+    if not roots:
         print("【黄】没有 LOCALAPPDATA，建不了短路径入口，仍用长路径", file=sys.stderr)
         return None
+    for i, root in enumerate(roots):
+        got = _enter_at(root, full)
+        if got is None:
+            continue
+        mapping, made = got
+        if all(_usable(link) for link in made):
+            os.environ[ENTRY_ENV] = root
+            atexit.register(leave, made)
+            return mapping
+        for link in made:
+            remove_entry(link)
+        os.environ.pop(ENV, None)
+        nxt = roots[i + 1] if i + 1 < len(roots) else None
+        print(f"【黄】隔着短路径入口（{root}）建不了目录（安全软件 / 沙盒拦着？）" + (f"，改用 {nxt}" if nxt else "，仍用长路径"), file=sys.stderr)
+    return None
+
+
+def _enter_at(root, full):
+    """在 root 下给 full 建入口；→ (映射, 建出的联接)，建不了 → None（已打印原因）"""
+    import _winapi
     made = []
     try:
         if not _is_ntfs(root):
@@ -270,12 +332,12 @@ def enter(*paths):
         print(f"【黄】建不了短路径入口（{error}），仍用长路径", file=sys.stderr)
         return None
     os.environ[ENV] = "\n".join(rows)
-    atexit.register(leave, made)
-    return mapping
+    return mapping, made
 
 
 def leave(links):
     os.environ.pop(ENV, None)
+    os.environ.pop(ENTRY_ENV, None)
     for link in links:
         try:
             remove_entry(link)

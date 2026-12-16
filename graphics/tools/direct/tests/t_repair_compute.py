@@ -151,6 +151,25 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(json.loads(patched.read(8, 1))["fn_lib"], "shared_batch")
         self.assertEqual(patched.read(8, 0), b"old batch")
 
+    def test_empty_library_container(self):
+        # 空库：0 分片 0 记录，同 dsh LibPack.cs 离线一支都没出时写的、宿主照收的样子（#2823）
+        empty = Path(self.temp.name) / "empty"
+        empty.mkdir()
+        header = bytearray(48)
+        header[:8] = b"S2ALIB\0\0"
+        struct.pack_into("<III", header, 8, 1, 0, 0)
+        (empty / "lib.idx").write_bytes(header)
+        self.assertEqual(repair.Library(empty).records, {})
+        # 有记录却没分片：记录指不到任何分片，照旧拒
+        struct.pack_into("<III", header, 8, 1, 1, 0)
+        (empty / "lib.idx").write_bytes(header + struct.pack("<QBBHIQ", 7, 0, 0, 0, 3, 0))
+        with self.assertRaises(ValueError):
+            repair.Library(empty)
+        # 版本不对照旧拒
+        struct.pack_into("<III", header, 8, 2, 0, 0)
+        (empty / "lib.idx").write_bytes(header)
+        with self.assertRaises(ValueError):
+            repair.Library(empty)
 
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(RepairTest))

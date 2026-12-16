@@ -26,7 +26,7 @@
 #include <time.h>
 // 手机自身当掌机（phone_motion.m）：没有外接 NS2 Pro 时，六轴取手机陀螺仪、震动走手机马达
 int s2a_phone_motion_available(void); void s2a_phone_motion_enable(int on); int s2a_phone_motion_read(s2a_pad_motion *out);
-uint64_t s2a_phone_rumble_session(void); void s2a_phone_rumble_pair(const s2a_pad_vibration v[2]); void s2a_phone_rumble_stop(void);
+uint64_t s2a_phone_rumble_session(void); int s2a_phone_rumble_supported(void); void s2a_phone_rumble_pair(const s2a_pad_vibration v[2]); void s2a_phone_rumble_stop(void);
 
 @interface S2AController : NSObject
 - (instancetype)initWithRoot:(UIView *)root touchEnabled:(void (^)(BOOL))callback;
@@ -268,9 +268,19 @@ static void system_play_on_queue(s2a_pad_vibration pair[2]) {
     system_arm_stop_timer();
 }
 
+// 手柄有没有马达：系统不给 haptics 就是没有；给了也不一定有（ios/haptic_retry.h s2a_hp_use_phone）。玩家的回答按「名字|类别」记在 S2APadMotor
+static NSString *pad_motor_key(GCController *c) { return [NSString stringWithFormat:@"%@|%@", c.vendorName ?: @"?", c.productCategory ?: @"?"]; }
+static int pad_motor_answer(GCController *c) {
+    id a = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"S2APadMotor"][pad_motor_key(c)];
+    return [a isKindOfClass:NSNumber.class] ? [a boolValue] : -1;
+}
+static BOOL pad_has_motor(GCController *c) { return c.haptics && !s2a_hp_use_phone(pad_motor_answer(c), c.vendorName.UTF8String); }
+static GCController *g_system_device;   // 玩家 1 的系统手柄，g_feedback_mu 下读写
 static void system_select_device(GCController *device) {
+    BOOL motor = pad_has_motor(device);
     pthread_mutex_lock(&g_feedback_mu);
-    g_system_present = device != nil; g_system_supported = device.haptics != nil; g_system_dead = NO;
+    g_system_device = device;
+    g_system_present = device != nil; g_system_supported = motor; g_system_dead = NO;
     g_system_selected = NO;
     uint64_t epoch = ++g_system_epoch; g_system_pending = NO; g_system_transition = YES;
     memset(g_system_pair, 0, sizeof g_system_pair);
@@ -283,7 +293,7 @@ static void system_select_device(GCController *device) {
         s2a_pad_wake();
     });
     pthread_mutex_unlock(&g_feedback_mu);
-    if (device) LOG("系统手柄震动：%s", device.haptics ? "支持" : "不支持震动，游戏震动改用手机马达");
+    if (device) LOG("系统手柄震动：%s", motor ? "支持" : device.haptics ? "这只手柄没有马达（已知型号或玩家试震后说没震），游戏震动改用手机马达" : "不支持震动，游戏震动改用手机马达");
     s2a_ea_rumble_refresh();   // 换手柄：重判是不是走配件协议的那只
 }
 static void system_sync_selection(void) {
@@ -442,7 +452,7 @@ static _Atomic int32_t g_slot_sticks[S2A_IOS_MAX_PADS][4];
 static _Atomic int g_slot_live = 1;    // 占到的最高槽位 + 1（触屏也算一位，同 Mac 键盘）
 static _Atomic int g_slots_active;     // 前台才喂槽 1–3（后台清零，同 pad.c s2a_pad_set_active）
 // 单只一代 Joy-Con 的样式（#2244 D-75PV：iPad 上拆开的两只都被配成 Pro，游戏手柄设置要横握、样式收左 / 右单只）：
-//   g_slot_phys = 每格实体是不是单只（左 8 / 右 16，planSlots 写，服务层任意线程读）；g_slot_game = 服务层告诉的这一格现在报给游戏的样式（s2a_vpad_set_slot_style）。
+//   g_slot_phys = 每格实体样式（单只左 8 / 右 16、合起来的一对 4，pad_profile.h s2a_pad_slot_phys；planSlots 写，服务层任意线程读）；g_slot_game = 服务层告诉的这一格现在报给游戏的样式（s2a_vpad_set_slot_style）。
 //   两者都是同一只单只时采样换回物理键位（pad_profile.h s2a_pad_single_physical），同 Mac 宿主照它那一格定原始方向 / 横握（macos/front_mac.m）
 static _Atomic int g_slot_phys[S2A_IOS_MAX_PADS], g_slot_game[S2A_IOS_MAX_PADS];
 static void slot_single_physical(int slot, uint32_t *buttons, int32_t axes[4]) {
@@ -836,6 +846,7 @@ static void pad_face_sync(void) {
 - (BOOL)screenTouched {
     if (atomic_load(&g_kb_state) == KB_IDLE || s2a_vpad_touch_only() == 1) return NO;
     dispatch_sync(_inputQueue, ^{ [self keyboardEnd]; });
+    s2a_ios_keyboard_screen_touched();   // 按着的键马上放开（原样交给游戏时键盘区也清，#3168）
     [self updateVisibility];
     return YES;
 }
@@ -908,8 +919,10 @@ static void pad_face_sync(void) {
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) { old[i] = _slotOwner[i]; _slotId[i] = NULL; _slotOwner[i] = nil; }
     for (int j = 0; j < n; j++) if (slot_of[j] >= 0) { _slotId[slot_of[j]] = ids[j]; _slotOwner[slot_of[j]] = ctrls[j]; }
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244）：单只左 8 / 右 16，别的 0（一对 / Pro / NS2 Pro 照服务层原来的配法，不在这里改）
-        GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_single_joycon(c.productCategory, c.extendedGamepad != nil) : 0;
-        if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys) LOG("系统手柄：玩家 %d 是单只 Joy-Con（%s），游戏收单只样式时报这一侧", i + 1, phys == 1 << 3 ? "左" : "右");
+        GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_slot_phys(c.productCategory, c.extendedGamepad != nil) : 0;
+        if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys)
+            LOG("系统手柄：玩家 %d 是%s，游戏收%s样式时报这%s", i + 1, phys == 1 << 3 ? "单只 Joy-Con（左）" : phys == 1 << 4 ? "单只 Joy-Con（右）" : "合起来的一对 Joy-Con",
+                phys == 1 << 2 ? "双 Joy-Con " : "单只", phys == 1 << 2 ? "一对" : "一侧");
     }
     // 系统玩家号（#2142）：分到槽的手柄按槽号设 playerIndex（玩家灯固定亮第 N 颗），没分到的清掉。一般 iOS 游戏都会设；有的兼容 Pro 手柄
     //   （D-FZCQ / D-4X5W 同型、盖世小鸡启明星 NS 蓝牙）没被分配玩家号就不送体感：打开传感器后只回 1 个全 0 样本，原装 Pro 不在乎（约 240 个 / 秒）
@@ -1300,7 +1313,7 @@ void s2a_controller_set_foreground(int foreground) {
 //   read_pad 读槽 1–3。槽 0（玩家 1）服务层走 s2a_pad_read_ex，这里不代读——那次读会清掉 pad.c 的短按锁存，回零
 __attribute__((visibility("default"), used)) int s2a_vpad_pad_count(void) { return atomic_load(&g_slot_live); }
 // 单只 Joy-Con 样式（#2244，同 Mac 游戏窗口 macos/front_mac.m 的同名导出；服务层 InputPump 按符号查，四个都在才接）：
-//   s2a_vpad_slot_style：这一格的实体样式（单只左 8 / 右 16，别的 0）——多手柄时 SetPrimary 照它配格（SlotPick：游戏收就用）
+//   s2a_vpad_slot_style：这一格的实体样式（单只左 8 / 右 16、合起来的一对 4，别的 0）——多手柄时 SetPrimary 照它配格（SlotPick：游戏收就用）
 //   s2a_vpad_joycon_style：玩家 1 是单只时它那一侧（FollowJoyconStyle：只有一个手柄时游戏收这个样式就改成它）
 //   s2a_vpad_set_style / s2a_vpad_set_slot_style：每次改配告诉宿主每格现在报给游戏的样式，宿主据此给物理键位还是横握视角（slot_single_physical）
 __attribute__((visibility("default"), used)) int s2a_vpad_slot_style(int slot) { return slot >= 0 && slot < S2A_IOS_MAX_PADS ? atomic_load(&g_slot_phys[slot]) : 0; }
@@ -1451,6 +1464,33 @@ void s2a_rumble_preview(void) {
     uint64_t session = s2a_pad_rumble_session(); if (!session) { LOG("游戏震动：试震跳过（现在没有可震的设备）"); return; }
     s2a_pad_set_rumble_pair(session, v);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ s2a_pad_stop_rumble(session); });
+}
+// 试震之后要不要问玩家「手柄震了吗」（vpad.m 震动菜单，#1974）：1 = 问（有系统手柄、系统说能震、没答过、手机自己能震）；
+//   2 = 这只手柄的震动现在由手机代劳，菜单里列一行改回去；0 = 都不用。走配件协议的手柄有自己的马达通道，不问
+int s2a_pad_motor_state(void) {
+    pthread_mutex_lock(&g_feedback_mu);
+    GCController *c = g_system_device; BOOL dead = g_system_dead;
+    pthread_mutex_unlock(&g_feedback_mu);
+    if (!c.haptics || dead || s2a_ea_rumble_active() || !s2a_phone_rumble_supported()) return 0;
+    if (!pad_has_motor(c)) return 2;
+    return pad_motor_answer(c) < 0 ? 1 : 0;
+}
+void s2a_pad_motor_set(int shakes) {   // 玩家答了：记下来，当场换路，再按新的那一路试震一下
+    pthread_mutex_lock(&g_feedback_mu); GCController *c = g_system_device; pthread_mutex_unlock(&g_feedback_mu);
+    if (!c) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [NSMutableDictionary dictionaryWithDictionary:[d dictionaryForKey:@"S2APadMotor"] ?: @{}];
+    all[pad_motor_key(c)] = @(shakes != 0); [d setObject:all forKey:@"S2APadMotor"];
+    if (!shakes) [d setBool:YES forKey:@"S2APhoneHaptics"];   // 玩家点的是「改用手机震」：手机震动关着就一并打开
+    LOG("系统手柄震动：玩家说 %s %s", c.vendorName.UTF8String ?: "?", shakes ? "震了，震动发给手柄" : "没震，震动改用手机马达");
+    BOOL motor = pad_has_motor(c);
+    pthread_mutex_lock(&g_feedback_mu);
+    if (g_system_device == c && g_system_supported != motor) { g_system_supported = motor; g_system_epoch++; g_system_pending = NO; }   // 换代次：旧会话迟到的提交不再震
+    pthread_mutex_unlock(&g_feedback_mu);
+    if (!motor && g_system_haptics_queue) dispatch_async(g_system_haptics_queue, ^{ system_stop_on_queue(); });
+    phone_refresh_availability();
+    system_sync_selection();
+    s2a_pad_wake();
 }
 __attribute__((visibility("default"), used)) void s2a_pad_stop_rumble(uint64_t session) {
     if ((session & 0xffff000000000000ull) == PHONE_SESSION_BASE) {

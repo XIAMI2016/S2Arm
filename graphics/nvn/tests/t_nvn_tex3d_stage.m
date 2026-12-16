@@ -8,7 +8,7 @@
 //   ⑤ 同一张贴图（贴图号 3）再被别的着色器当 2D 数组读（tex_fit 建类型视图）：3D 副本仍在、tex_fit 仍交出它（#2685：两者原先共用一个槽，
 //     换视图就把副本扔了，下一笔 3D 读重建副本、插拷贝断渲染通道，一个地图页每帧约 1800 次）。12-07 在改前的树上加这一项跑过：⑤ 不过
 // 旧代码 ① 红（只看片元），② ③ 绿。需要 GPU：真 MTLTexture，副本用独立的拷贝命令读回
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
@@ -30,6 +30,42 @@ static void reg(int tid, id<MTLTexture> t) {   // 贴图号表的快路径（tex
 static NvShader *shader_with(int reg_no, MTLTextureType dtt) {
     NvShader *s = [NvShader new]; s->rf.nb = 1; s->rf.b = calloc(1, sizeof *s->rf.b); REQUIRE(s->rf.b); s->rf.b[0].kind = NVN_RB_TEX; s->rf.b[0].reg = (uint16_t)reg_no; s->rf.b[0].dtt = (uint8_t)dtt; return s;
 }
+
+// A cached absence is just as important as a hit. Exercise the cold and hot
+// lookups, then change a single stage of the same program, including slot 65.
+static void check_preparation(void) {
+    NvProg *pr = [NvProg new];
+    NvShader *plain = shader_with(0, MTLTextureType2D);
+    pr->sh[0] = plain;
+    VERIFY(draw_prep(pr) == 0 && plain->fb_tex && draw_prep(pr) == 0, "ordinary 2D binding needs no prepass");
+    pr->sh[4] = shader_with(0, MTLTextureType3D);
+    NvShader *mixed = [NvShader new];
+    mixed->rf.nb = 66;
+    mixed->rf.b = calloc(66, sizeof(*mixed->rf.b)); REQUIRE(mixed->rf.b);
+    mixed->rf.b[63] = (nvn_rbind){.kind = NVN_RB_TBUFU};
+    mixed->rf.b[64] = (nvn_rbind){.kind = NVN_RB_GMEM};
+    mixed->rf.b[65] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureTypeTextureBuffer, .tbl = 1};
+    pr->sh[1] = mixed;
+    VERIFY(draw_prep(pr) == (PREP_TEX3D | PREP_TBUF | PREP_POOL_TBUF | PREP_GMEM), "all graphics stages, including the reflection tail");
+    pr->sh[4] = nil;
+    pr->sh[1] = plain;
+    pr->sh[5] = mixed;
+    VERIFY(draw_prep(pr) == 0 && shader_prep(pr->sh[5]) == (PREP_TBUF | PREP_POOL_TBUF | PREP_GMEM), "compute and graphics requirements stay separate");
+    const struct { nvn_rbind binding; unsigned want; } cases[] = {
+        {{.kind = NVN_RB_TEXD, .dtt = MTLTextureTypeTextureBuffer}, PREP_TBUF},
+        {{.kind = NVN_RB_TBUF}, PREP_TBUF},
+        {{.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .f1d = 2}, PREP_TBUF},
+        {{.kind = NVN_RB_TEX, .dtt = MTLTextureTypeTextureBuffer}, PREP_TBUF},
+        {{.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .f1d = 1, .tbl = 1}, 0},
+        {{.kind = NVN_RB_TBUFU, .tbl = 1}, 0},
+        {{.kind = NVN_RB_TEXP, .dtt = MTLTextureTypeTextureBuffer, .rw = 1}, 0},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        NvShader *s = shader_with(0, MTLTextureType2D);
+        s->rf.b[0] = cases[i].binding;
+        VERIFY(shader_prep(s) == cases[i].want, "texture preparation case %u", i);
+    }
+}
 // 副本（私有存储）读回：独立队列拷进共享缓冲，不经被测代码
 static int copy_matches(id<MTLTexture> c) {
     id<MTLBuffer> b = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared]; REQUIRE(b); memset(b.contents, 0xa5, b.length);
@@ -45,6 +81,7 @@ static id<MTLTexture> alt_of(int tid) { treg_t *r = &g_treg[tid]; return r->t3 ?
 int main(void) {
     @autoreleasepool {
         mtl_init();
+        check_preparation();
         g_treg = calloc(8, sizeof *g_treg); g_ntreg = 8;
         id<MTLTexture> t3 = make_2d(), t4 = make_2d(), t5 = make_2d();
         reg(3, t3); reg(4, t4); reg(5, t5);

@@ -9,7 +9,7 @@
 //   ② [整屏清 0][设目标 A][剪裁 x<4][清 1.0][剪裁全][P0 绘制][结束]：最后一笔写 0.5 → 读回全 0.5（旧代码：全 0，同御天之剑黑屏）
 //   ③ 对照 [整屏清 0][设目标 A][P0 绘制][结束]：绘制开遍本来就收等着的清除 → 全 0.5（新旧都对，证明单测框架本身没问题）
 // 反证：把 rp_begin_ex_ 开头落地等着清除那行删掉 → ① ② 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

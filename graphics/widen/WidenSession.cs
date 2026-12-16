@@ -107,13 +107,13 @@ namespace S2Arm.Gfx.Widen
             if (id == 0 || src != 0 && !_rt.Contains(src) && !_rt.Contains(Root(src))) return 0;
             _rt.Add(id); _drawn.Add(id); return 1;
         }
-        uint Root(uint id) => _root.TryGetValue(id, out uint r) ? r : id;
+        uint Root(uint id) => _root.Count != 0 && _root.TryGetValue(id, out uint r) ? r : id;
 
         // ---------- 直连：常量绑定 ----------
         public const int Stages = 6, Slots = 18;
         // 游戏内存 CPU 地址 → (影子键, 偏移)：高位当键、低 24 位当偏移（影子页表按偏移稠密分配，偏移要小）。同一段内存从不同 16 MB 段起绑会有两份影子，只多扫、结果相同
         const int KeyShift = 24;
-        struct Bind { public ulong Key; public int Off, Len; public nint Ptr; public CbufShadow.Buf Buf; }   // Buf：绑定时扫描用的影子缓冲（BuildReads 免按键查表；键对不上 / 已删就重查）
+        struct Bind { public ulong Key; public int Off, Len; public nint Ptr; public CbufShadow.Buf Buf; public int HitHint; }   // Buf：绑定时扫描用的影子缓冲（BuildReads 免按键查表；键对不上 / 已删就重查）
         readonly Bind[] _bind = new Bind[Stages * Slots];
         readonly uint[] _bound = new uint[Stages];   // 各阶段非空的槽（位）：BuildReads 每笔只走这些，不扫满 18 槽
 
@@ -148,15 +148,15 @@ namespace S2Arm.Gfx.Widen
         {
             if ((uint)stage >= Stages || (uint)slot >= Slots) { BadArgs++; return 0; }
             ref readonly Bind b = ref _bind[stage * Slots + slot];
-            if (b.Len <= 0 || !Rewriter.On || _orig || _noHit[stage * Slots + slot]) return 0;
+            if (b.Len <= 0 || !Rewriter.On || _orig || (_noHit[stage] & (1u << slot)) != 0) return 0;
             int n;
-            unsafe { n = Frame.Emit(b.Key, b.Off, new ReadOnlySpan<byte>((void*)b.Ptr, b.Len), scratch); }
+            unsafe { n = Frame.Emit(b.Key, b.Off, new ReadOnlySpan<byte>((void*)b.Ptr, b.Len), scratch, b.HitHint); }
             if (n < 0) { ScratchShort++; return 0; }
             return n;
         }
 
         // ---------- 直连：着色器常量读法 ----------
-        readonly List<CbufUse[]> _shaders = new() { null };   // 句柄 → 各槽读法（下标 = 槽号，null = 不读）；句柄 0 = 没登记
+        readonly List<(CbufUse[] Uses, uint Mask, ulong[] Prefix)> _shaders = new() { default };   // 句柄 → 各槽读法（下标 = 槽号，null = 不读）；句柄 0 = 没登记
         readonly List<bool> _push = new() { false };
         static readonly CbufUse[] s_unknown = MakeUnknown();
         static CbufUse[] MakeUnknown() { var u = new CbufUse[Slots]; for (int i = 0; i < Slots; i++) u[i] = new CbufUse { Binding = i, Dynamic = true }; return u; }
@@ -166,7 +166,14 @@ namespace S2Arm.Gfx.Widen
         {
             CbufUse[] u = string.IsNullOrEmpty(useText) ? s_unknown : SpirvCbufUseText.Parse(useText, Slots);
             if (u == s_unknown) UnknownShaders++;
-            _shaders.Add(u); _push.Add(push);
+            uint mask = 0;   // 登记时保留非空槽，绘制及相机观察时只遍历与绑定的交集
+            ulong[] prefix = new ulong[Slots];
+            for (int i = 0; i < Slots; i++) if (u[i] != null)
+            {
+                mask |= 1u << i;
+                if (!u[i].Dynamic) foreach (int j in u[i].Indices) if ((uint)j < 64) prefix[i] |= 1UL << j;
+            }
+            _shaders.Add((u, mask, prefix)); _push.Add(push);
             return _shaders.Count - 1;
         }
 
@@ -175,7 +182,7 @@ namespace S2Arm.Gfx.Widen
         int _fragN, _centerSaid;
         bool _orig;   // 本笔按原样铺满（见 Draw）：各槽出数 0 = 游戏原值   // 上一笔填进片元槽位表的条数（下一笔清掉多出来的）
 
-        readonly bool[] _noHit = new bool[Stages * Slots];   // 本笔（BuildReads 之后）影子里没有命中的槽：出数直接 0
+        readonly uint[] _noHit = new uint[Stages];   // 本笔（BuildReads 之后）影子里没有命中的槽：出数直接 0
         int BuildReads(ReadOnlySpan<int> shader, int onlyStage)
         {
             int n = 0; Array.Clear(_noHit);
@@ -184,16 +191,15 @@ namespace S2Arm.Gfx.Widen
                 if (onlyStage >= 0 && s != onlyStage) continue;
                 int h = s < shader.Length ? shader[s] : 0;
                 if (h <= 0 || h >= _shaders.Count) continue;
-                CbufUse[] uses = _shaders[h];
-                for (uint m = _bound[s]; m != 0; m &= m - 1)
+                var (uses, mask, prefix) = _shaders[h];
+                for (uint m = _bound[s] & mask; m != 0; m &= m - 1)
                 {
                     int slot = System.Numerics.BitOperations.TrailingZeroCount(m);
-                    if (uses[slot] == null) continue;
-                    ref readonly Bind b = ref _bind[s * Slots + slot];
+                    ref Bind b = ref _bind[s * Slots + slot];
                     // 这段在影子里一个命中都没有：判改写 / 界面正交 / 写回原值对它都是空操作、出数必为 0，不进读列表（10-24 直连真机热点：每个读区间被各处反复查影子表）
                     CbufShadow.Buf sb = b.Buf is { Deleted: false } c && c.Key == b.Key ? c : Frame.Shadow.TryGet(b.Key);
-                    if (sb == null || !sb.OverlapsHit(b.Off, b.Off + b.Len)) { _noHit[s * Slots + slot] = true; continue; }
-                    _reads[n++] = new CbufRead(b.Key, b.Off, b.Len, uses[slot]);
+                    if (sb == null || !sb.OverlapsHit(b.Off, b.Off + b.Len, ref b.HitHint)) { _noHit[s] |= 1u << slot; continue; }
+                    _reads[n++] = new CbufRead(b.Key, b.Off, b.Len, uses[slot], b.HitHint, prefix[slot]);
                 }
             }
             return n;
@@ -209,11 +215,10 @@ namespace S2Arm.Gfx.Widen
             {
                 int h = s < shader.Length ? shader[s] : 0;
                 if (h <= 0 || h >= _shaders.Count) continue;
-                CbufUse[] uses = _shaders[h];
-                for (uint m = _bound[s]; m != 0; m &= m - 1)
+                var (uses, mask, _) = _shaders[h];
+                for (uint m = _bound[s] & mask; m != 0; m &= m - 1)
                 {
                     int slot = System.Numerics.BitOperations.TrailingZeroCount(m);
-                    if (uses[slot] == null) continue;
                     ref Bind b = ref _bind[s * Slots + slot];
                     if (sync) unsafe { b.Buf = Frame.OnGuestBound(b.Key, b.Off, new ReadOnlySpan<byte>((void*)b.Ptr, b.Len)); }
                     _camReads[n++] = new CbufRead(b.Key, b.Off, b.Len, uses[slot]);
@@ -251,7 +256,7 @@ namespace S2Arm.Gfx.Widen
             LightTgt g = LightOf(Frame.Target0); if (g.Bad) return;
             g.FullFrame = Frame.Frames;
             bool nz = false; foreach (float v in push) nz |= v != 0;
-            bool rw = false; if (m == ViewportMode.ScaleK && !nz && !UvExtend) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsRewritten(r.Buffer, r.Offset, r.Size, r.Use)) { rw = true; break; }
+            bool rw = false; if (m == ViewportMode.ScaleK && !nz && !UvExtend) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsRewritten(r)) { rw = true; break; }
             if (m != ViewportMode.ScaleK || nz || rw || UvExtend)
             {
                 g.Bad = true; LightTargetsBad++;
@@ -293,7 +298,7 @@ namespace S2Arm.Gfx.Widen
             }
             LightTgt g = LightOf(Frame.Target0); if (g.Bad || g.Full < LightLearn) return;   // 只核按学习规则本会旁路的笔（抽样复核那 1/16 也算在内：核的是「旁路会不会错」）
             LightChecks++;
-            bool rw = false; foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsRewritten(r.Buffer, r.Offset, r.Size, r.Use)) { rw = true; break; }
+            bool rw = false; foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsRewritten(r)) { rw = true; break; }
             bool nz = false; foreach (float v in push) nz |= v != 0;
             if (m == ViewportMode.ScaleK && !nz && !rw && !UvExtend) return;
             if (++LightBad <= 12) Console.Error.WriteLine($"[宽屏·核心] 写深度旁路校验不符 #{LightBad}：帧 {Frame.Frames} 目标 {Frame.Target0} 画法 {m}、出推量 {nz}、读改写 {rw}、采样外扩 {UvExtend}");
@@ -318,7 +323,7 @@ namespace S2Arm.Gfx.Widen
             foreach (ref readonly Tex t in tex)
             {
                 uint r = Root(t.Id);
-                if (Frame.IsWide(t.Id) || Frame.IsNative(t.Id) || Frame.IsScreenCopy(t.Id) || Frame.IsWide(r) || Frame.IsNative(r) || Frame.IsScreenCopy(r)) { wide = true; break; }
+                if (Frame.IsScreenSource(t.Id) || r != t.Id && Frame.IsScreenSource(r)) { wide = true; break; }
             }
             Frame.DrawSamplesWide = wide;
             // 采样了没放宽、也不属 16:9 一族的渲染目标（游戏按原比例画的特效离屏层，如你裁我剪登场光晕 1024×512）：认不出镜头矩阵时按原尺寸居中合成
@@ -331,9 +336,9 @@ namespace S2Arm.Gfx.Widen
             if (!wide && !Frame.GameWide)
                 foreach (ref readonly Tex t in tex)
                 {
-                    uint r = Root(t.Id); bool isRt = _rt.Contains(t.Id) || _rt.Contains(r);
+                    uint r = Root(t.Id); bool isRt = _rt.Contains(t.Id) || r != t.Id && _rt.Contains(r);
                     if (!isRt && !Small(t)) { narrowRt = false; break; }
-                    if (isRt && !WidenRewriter.Family(t.W, t.H)) narrowRt = true;
+                    if (isRt && !WidenRewriter.Family(t.W, t.H) && ScreenShaped(t.W, t.H)) narrowRt = true;
                 }
             Frame.DrawSamplesNarrowRt = narrowRt;
             bool fragY = (flags & DrawFragCoord) != 0, colorOut = (flags & DrawColor) != 0;
@@ -353,7 +358,7 @@ namespace S2Arm.Gfx.Widen
             if (cls == DrawClass.Scene && _depth != 0 && Frame.TargetWide && colorOut && !page)
             {
                 bool ok = Frame.DrawReadCam || wide;
-                if (!ok) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsWideProjection(r.Buffer, r.Offset, r.Size, r.Use)) { ok = true; break; }
+                if (!ok) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsKind(r, WidenKind.WideProjection)) { ok = true; break; }
                 if (ok) StretchOk++; else if (m == ViewportMode.ScaleK) StretchRisk++; else if (m == ViewportMode.CenterNative) SqueezeRisk++; else StretchOk++;
             }
             if (m == ViewportMode.CenterNative && _centerSaid < 8 && s_diag)
@@ -478,15 +483,19 @@ namespace S2Arm.Gfx.Widen
         {
             int w0 = Frame.TargetW0, cw = w0; float vw = MathF.Abs(vpW), vh = MathF.Abs(vpH);
             if (MathF.Abs(vpX) < 0.5f && vh > 0 && MathF.Abs(vw / vh / (16f / 9f) - 1) < 0.01f && vw >= 0.6f * w0 && vw < w0) cw = (int)MathF.Round(vw);
+            if (!WidenFrame.IsPageTarget((int)vh, ts)) return false;
             bool any = false;
             foreach (ref readonly Tex t in tex)
             {
                 if (t.H <= 0) continue;
-                if (t.Id != 0 && (Frame.IsWide(t.Id) || Frame.IsWide(Root(t.Id)))) return false;
-                if (t.Id != 0 && (_rt.Contains(t.Id) || _rt.Contains(Root(t.Id)) || _drawn.Contains(t.Id) || _drawn.Contains(Root(t.Id)))) continue;   // GPU 画出来的目标，不是图片来源
-                if (WidenFrame.IsPagePicture(t.W, t.H, t.Scale > 0 ? t.Scale : 1f, cw, ts) && (t.Flags & TexTileU) == 0) any = true;
+                uint root = Root(t.Id);
+                if (t.Id != 0 && (Frame.IsWide(t.Id) || root != t.Id && Frame.IsWide(root))) return false;
+                // 已有候选也要继续排除后面的放宽图。仅可能起页的图片才需查它和根图的写入来历。
+                if (any || (t.Flags & TexTileU) != 0 || !WidenFrame.IsPagePicture(t.W, t.H, t.Scale > 0 ? t.Scale : 1f, cw, ts)) continue;
+                if (t.Id != 0 && (_rt.Contains(t.Id) || _drawn.Contains(t.Id) || root != t.Id && (_rt.Contains(root) || _drawn.Contains(root)))) continue;
+                any = true;
             }
-            if (!any || !WidenFrame.IsPageTarget((int)vh, ts)) return false;
+            if (!any) return false;
             uint rt = Frame.Target0;
             if (!Frame.BeginPage(rt, 0, cw, out int c0, out int c1, out int m0, out int m1)) return false;
             _sides = (m0, c0, c1, m1); _sidesNew = true; PageDraws++; Frame.NoteSidesWritten(rt);
@@ -520,6 +529,10 @@ namespace S2Arm.Gfx.Widen
             foreach (ref readonly Tex t in tex) sb.Append($" {t.Id}:{t.W}×{t.H}");
             Console.Error.WriteLine($"[宽屏·核心] 铺满画布的{what}：目标 {Frame.Target0}（原宽 {Frame.TargetW0} → {Frame.TargetW1}）视口 {vpX},{vpW}×{MathF.Abs(vpH)}；采样{(sb.Length > 0 ? sb.ToString() : " 无")}（第 {n} 笔）");
         }
+        /// <summary>形状像一幅横屏画面（宽 > 高、不宽过 4:1：最宽的屏 32:9 ≈ 3.6）：只有这样的渲染目标才可能是按原比例画好的离屏层。
+        /// 方的（256×256 天空散射表、阴影图、探针）、竖的、细长条（256×16 调色表）是查找表：采它们的全屏笔仍是整幅画面处理，按 k 铺满。
+        /// 12-09 #2905：天空后处理只采 256×256 散射表，被判成离屏层原尺寸居中，iPad 上下加高的两条没画，第 72 行一道横缝</summary>
+        internal static bool ScreenShaped(int w, int h) => w > h && w <= 4 * h;
         bool Small(in Tex t) => WidenFrame.IsSmallTexture(t.W, t.H, t.Scale > 0 ? t.Scale : 1f, SmallTex);
         // 整屏副本登记（同包装层 WidenRenderer.NoteScreenCopy，WidenFrame.OnTargetFilled）：视口铺满整张颜色目标 0、采样的全是整屏画面（宽 = 高 × 屏幕比）/ 整屏副本
         //   （≤8×8 的噪声 / 查找表不算）→ 目标记为整屏副本；采样它的铺满层按「采样了宽内容」铺满，不当界面层收进中间。
@@ -537,14 +550,15 @@ namespace S2Arm.Gfx.Widen
         public void NoteFill(uint rt, int w, int h, ReadOnlySpan<Tex> tex) { if (rt != 0 && tex.Length > 0 && w > 0 && h > 0) Filled(rt, w, h, 1f, tex); }
         void Filled(uint rt, int w, int h, float s, ReadOnlySpan<Tex> tex)
         {
-            bool scr = false, other = false;
+            bool scr = false;
             foreach (ref readonly Tex t in tex)
             {
                 if (t.Id == 0 || t.H <= 0) continue;
-                if (Frame.IsScreenAspect(t.W, t.H, t.Scale > 0 ? t.Scale : 1f) || Frame.IsScreenCopy(t.Id) || Frame.IsScreenCopy(Root(t.Id))) scr = true;
-                else if (!Small(t)) other = true;
+                uint root = Root(t.Id);
+                if (Frame.IsScreenAspect(t.W, t.H, t.Scale > 0 ? t.Scale : 1f) || Frame.IsScreenCopy(t.Id) || root != t.Id && Frame.IsScreenCopy(root)) scr = true;
+                else if (!Small(t)) return;   // 杂有普通大图，后面的采样不可能让它成为整屏副本
             }
-            Frame.OnTargetFilled(rt, w, h, scr && !other, s);
+            Frame.OnTargetFilled(rt, w, h, scr, s);
         }
         // 同包装层 WidenPipeline.FullCanvasViewport：从原点起、宽 = 目标原宽，或 16:9 且不窄于原宽 60%（掌机档在主机尺寸缓冲里只用左上 1280×720）
         bool FullCanvas(float vpX, float vpW, float vpH)
@@ -554,7 +568,12 @@ namespace S2Arm.Gfx.Widen
         }
         bool SamplesBands(ReadOnlySpan<Tex> tex)
         {
-            foreach (ref readonly Tex t in tex) if (t.Id != 0 && (Frame.IsBands(t.Id) || Frame.IsBands(Root(t.Id)))) return true;
+            foreach (ref readonly Tex t in tex)
+            {
+                if (t.Id == 0) continue;
+                uint root = Root(t.Id);
+                if (Frame.IsBands(t.Id) || root != t.Id && Frame.IsBands(root)) return true;
+            }
             return false;
         }
         // 同包装层 WidenPipeline.OnlyBackground：片元只采小图或横向平铺的贴图
@@ -711,6 +730,8 @@ namespace S2Arm.Gfx.Widen
         public long StateGen => Frame.ScanGen + Frame.Restores + Frame.Reapplies;
         /// <summary>本笔各槽出数全为 0（Draw 判成按原样铺满）。</summary>
         public bool EmitsNone => _orig;
+        // 同 CbufEmit 的提前返回条件。未登记读法、未走 BuildReads 的槽不能靠猜测省略。
+        internal void CopyNoHit(Span<uint> masks) => _noHit.AsSpan(0, masks.Length).CopyTo(masks);
 
         // ---------- 计数（s2a_widen_report） ----------
         long _pushLog0 = -2, _pushLog1;

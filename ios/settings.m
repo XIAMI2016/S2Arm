@@ -73,6 +73,7 @@ NSArray *s2a_ios_per_game_keys(void) {
              @"S2AAudioDevice", @"S2AAudioVsSpeakers", @"S2AAudioVsHeadphones",   // 输出设备类型 + 两个虚拟环绕开关（#189 后续，5.1 虚拟环绕第二片，按游戏存）
              @"S2AKeyboardMap",   // 外接键盘键位（ios/keyboard_settings.m，#1869）：按款存，同 Mac 启动器每款一份 input.json
              @"S2AMouseOff",     // 改键页「使用鼠标 / 触控板」关掉（#2072）：按款存，同键位一起设为所有游戏的默认
+             @"S2AKeyboardRaw",  // 改键页「把键盘原样交给游戏」（#3168）：按款存、缺省关，不进所有游戏的默认
              @"S2AHdrSdrMap"];    // S4「SDR 转 HDR」按款开关（#625 第二阶段 PR-B，评审终稿：只放游戏库每款设置页）：按款存（缺省关 = 字节级回现状，起局只转玩家明确拨过的开 1 / 关 0——不联动 S2A_HDR）
 }
 NSArray<NSString *> *s2a_ios_game_languages(void) {

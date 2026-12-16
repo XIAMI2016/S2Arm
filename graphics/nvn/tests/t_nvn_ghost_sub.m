@@ -7,7 +7,7 @@
 //   ③ 512 个已销毁的贴图对象各自建在同一块存储、同一描述上（共享表持有那张贴图），在一次提交里逐个解析：每个都解析到共享表那张贴图；
 //      幽灵环放入次数 +0、序号表代号 g_ser_gen +0（不再每个挤一格环、让全部纹理 ID 缓存重查）。改前：放入 +512、代号 +512
 // 负对照（11-05 手工做过，写在报告里）：去掉 tex_get / tex_put 里「编码中记进 g_ghost_active」两处 → ① 红；去掉 tex_mtl_ 里已销毁共享直接返回那一行 → ③ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 // GPU 完成等待上限 30 秒（原 10 秒：负载高时只会更慢，等不到 REQUIRE 判红）
 
 static unsigned checks, fails;

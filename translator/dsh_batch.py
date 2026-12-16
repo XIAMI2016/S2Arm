@@ -12,7 +12,8 @@ REPO = os.path.normpath(os.path.join(DSH, '../../../..'))
 PROPS = {'Nx': os.path.join(REPO, 'graphics/nvn') + '/', 'Ryu': os.path.join(REPO, 'compat/tree/src') + '/'}   # S2A.Dsh.csproj 里路径用到的两个属性（同值）
 
 
-def src_digest(proj):   # 工程按内容的摘要：ProjectReference 闭包里每个工程目录的全部文件（除 bin / obj / __pycache__ 与 .pyc / 点文件）+ 工程目录外单列的 Compile / DshXfpInput 文件 + 上层 Directory.Build.props
+def src_files(proj):   # src_digest 读的文件集（手机出包子集清单 pack/onphone/subset_manifest.py 按它收，同一个函数，新加的源文件不会漏）
+    # 工程按内容的摘要：ProjectReference 闭包里每个工程目录的全部文件（除 bin / obj / __pycache__ 与 .pyc / 点文件）+ 工程目录外单列的 Compile / DshXfpInput 文件 + 上层 Directory.Build.props
     #   重编按它判、不信时间戳（11-02 gate-host 时钟被手设慢 16 小时：旧 obj 时间戳落在将来，dotnet 增量把新源码当成旧的不重编，nxgal_fp_test 跑到旧 dll）
     #   __pycache__ / .pyc 不是源码：12-04 0.7.0 候选 Mac App 里 vklib/ 下有发版时 import dsh_vklib 顺手生成的 .pyc，摘要收进去后与写进内置件的 .src_digest
     #   对不上，玩家机判「内置 dsh_vklib 不符」、安卓包不带直连库；玩家机上任何不带 -B 的 python 一跑也会同样生出 .pyc
@@ -41,8 +42,12 @@ def src_digest(proj):   # 工程按内容的摘要：ProjectReference 闭包里�
                 #   由 android/builder/prebuilt_vklib.sh 按同一裁剪集、同一函数算出，两边文件集相同才相等；桌面树工程都在，结果不变
                 if kind == 'ProjectReference' and os.path.isfile(f): todo.append(f)
                 elif os.path.isfile(f): files.add(f)
+    return files
+
+
+def src_digest(proj):
     h = hashlib.sha256()
-    for f in sorted(files):
+    for f in sorted(src_files(proj)):
         h.update(os.path.relpath(f, REPO).encode() + b'\0' + hashlib.sha256(open(f, 'rb').read()).digest())
     return h.hexdigest()
 
@@ -55,17 +60,58 @@ def _dotnet():  # 本机的 dotnet 命令（源码树现编用；发版件是原
     )
 
 
+INPROC = 'in-process'   # 手机（App 内出包）：预编的 dsh_batch 就是 App 里的进程内库 s2a_nx_unpack（导出 s2a_dsh_build_main），没有可执行文件可起
+
+
+def _prebuilt_dir():   # 预编件记录目录 <S2A_PREBUILT_TOOLS>/dsh_batch（Mac / Windows 发版：内置程序旁写 .src_digest / .xfp；手机：随件记录）
+    d = os.environ.get('S2A_PREBUILT_TOOLS')
+    return os.path.join(d, 'dsh_batch') if d else None
+
+
+_CHECK_CACHE: dict = {}   # S2A_PREBUILT_TOOLS 值 → check_prebuilt_digest 结果；整个进程只算一次摘要
+
+def check_prebuilt_digest():
+    """开头预检：<S2A_PREBUILT_TOOLS>/dsh_batch/.src_digest 是否与本树摘要一致。
+    按 S2A_PREBUILT_TOOLS 值缓存，整个进程只算一次；后续 prebuilt() / prebuilt_xfp() 隐式享用同一份已验摘要。
+    返回 dict:
+      ok(bool)、kind('ok'|'missing'|'mismatch')、
+      computed(str 64 字符摘要)、recorded(str|None)、prebuilt_dir(str|None)。
+    S2A_PREBUILT_TOOLS 未设时 ok=True、kind='ok'、其余 None。
+    """
+    pb = os.environ.get('S2A_PREBUILT_TOOLS')
+    if not pb:
+        return {'ok': True, 'kind': 'ok', 'computed': None, 'recorded': None, 'prebuilt_dir': None}
+    if pb in _CHECK_CACHE:
+        return _CHECK_CACHE[pb]
+    p = _prebuilt_dir()   # <S2A_PREBUILT_TOOLS>/dsh_batch
+    computed = src_digest(os.path.join(DSH, 'batch', 'dsh_batch.csproj'))
+    stamp = os.path.join(p, '.src_digest')
+    try:
+        recorded = open(stamp).read().strip()
+    except OSError:
+        r = {'ok': False, 'kind': 'missing', 'computed': computed, 'recorded': None, 'prebuilt_dir': p}
+        _CHECK_CACHE[pb] = r; return r
+    if recorded != computed:
+        r = {'ok': False, 'kind': 'mismatch', 'computed': computed, 'recorded': recorded, 'prebuilt_dir': p}
+        _CHECK_CACHE[pb] = r; return r
+    r = {'ok': True, 'kind': 'ok', 'computed': computed, 'recorded': recorded, 'prebuilt_dir': p}
+    _CHECK_CACHE[pb] = r; return r
+
+
 def prebuilt(
     dg,
 ):  # 启动器内置的一份（launchers/macos/bundle_engine.py 发版时编进 <App>/…/Binaries/Prepare/dsh_batch，并写下按 App 内源码算的摘要）：摘要相同才用，不同（源码被改过）不用。
     #   → 内置件程序的路径：Mac / Windows 发版都是 NativeAOT 单文件（直接执行、不要 .NET 运行时；Windows 是 dsh_batch.exe，launchers/windows/bundle_prepare_win.py）
-    d = os.environ.get('S2A_PREBUILT_TOOLS')
-    if not d: return None
-    p = os.path.join(d, 'dsh_batch')
-    try: same = open(os.path.join(p, '.src_digest')).read().strip() == dg
-    except OSError: return None
-    if not same:
+    #   手机：同一份摘要判据，只是那份预编件是进程内库（见 INPROC）。
+    #   摘要判据只走 check_prebuilt_digest（唯一的判断处）：这里读它的缓存结果，不自己重读 .src_digest。
+    p = _prebuilt_dir()
+    if not p: return None
+    if dg is None: return None   # 防御：没给摘要就没得比（调用方都给 src_digest() 的结果或 None）
+    c = check_prebuilt_digest()   # 结果按 S2A_PREBUILT_TOOLS 缓存，整进程只算一次
+    if c['kind'] != 'ok' or c['computed'] != dg:   # 摘要不符 / 记录不在 / 与调用方给的摘要不同 → 都不用内置件
         return None
+    if os.environ.get('S2A_ONPHONE_INPROC') == '1':
+        return INPROC
     for name in ("dsh_batch.exe", "dsh_batch"):
         f = os.path.join(p, name)
         if os.path.isfile(f):
@@ -75,14 +121,16 @@ def prebuilt(
 
 def prebuilt_xfp():  # 启动器内置的 dsh_batch 在用（与 prebuilt() 同一判据：App 内源码摘要相同）时，发版按 App 内源码算好的翻译器指纹（bundle_engine.py 写的 .xfp，
     #   dmsh_chain.py --xfp 现算，非内置程序自报）；不在用 / 没记 → None。dmsh_chain.tree_xfp 用它：玩家机不带 .NET（预编件全为原生单文件）、没有 SDK，
-    #   dotnet msbuild 展不开 DshXfpInput 清单（11-06 直连库印章核对）；源码树里内置件不在用时 build() 本就要 SDK 现编，照常现算
+    #   dotnet msbuild 展不开 DshXfpInput 清单（11-06 直连库印章核对）；源码树里内置件不在用时 build() 本就要 SDK 现编，照常现算。
+    #   摘要判据只经 prebuilt()（它读 check_prebuilt_digest 的缓存），这里不再独立算 src_digest。
     if not os.environ.get("S2A_PREBUILT_TOOLS"):
         return None
-    f = prebuilt(src_digest(os.path.join(DSH, "batch", "dsh_batch.csproj")))
-    if not f:
+    # 只问「内置件在不在用」：直接读缓存结果，不再单独算摘要
+    c = check_prebuilt_digest()
+    if c['kind'] != 'ok':
         return None
     try:
-        x = open(os.path.join(os.path.dirname(f), ".xfp")).read().strip()
+        x = open(os.path.join(_prebuilt_dir(), ".xfp")).read().strip()
     except OSError:
         return None
     return x if re.fullmatch(r"[0-9a-f]{16}", x) else None
@@ -94,6 +142,8 @@ def build():
     out = prebuilt(
         dg
     )  # 11-06 维护者「玩家体验至上」：玩家首次出包不再现编（Spare-host 约 25 秒 CPU）
+    if out == INPROC:   # 手机：预编件是进程内库，没有命令行可起（调用方应经 pack/onphone/shader_build.py 的 Runner）
+        sys.exit("[RED] 手机出包里 dsh_batch 是进程内库（s2a_nx_unpack 的 s2a_dsh_build_main），起不了命令行：改经 pack/onphone/shader_build.py 调用")
     if out is None:
         if os.environ.get("S2A_PREBUILT_TOOLS"):
             # App 里摘要不符 / 预编件缺 = App 装坏了（engine.json 逐文件封存的快照与预编件本是一对）：玩家机不现编、也没有 SDK（同 services/prebuilt_lib.sh 的口径），报重新安装

@@ -8,7 +8,7 @@
 //   ⑤ 同一周期里第一笔之后改了字节、不换周期 → 下一次提交读到新字节（这次写不能被周期内的复用「吃掉」）
 //   反证（11-02 手工核过）：同一测试编改前的 nvn_mtl.m：③ 第二笔照样重核（同字节跳过 +1），其余通，作正对照；
 //      第一版把复用放在 tex_mtl 里提前返回（外层 tex_by_id 仍按 nvn_dirty_now 记「核过」）：③ 下一次提交不核、④⑤ 读到旧字节 0x80
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 

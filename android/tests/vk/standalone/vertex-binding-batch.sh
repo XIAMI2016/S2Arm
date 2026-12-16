@@ -22,6 +22,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]}" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 # run.sh 在调用此独立入口之后才开同步校验，不能依赖父进程或本地包装器。
 # 同计算写入负控一样同时打开 shader 访问启发式；仅加载 validation 层不够。
 export VK_LAYER_VALIDATE_SYNC=1

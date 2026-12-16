@@ -21,8 +21,9 @@ import java.util.regex.Pattern;
  * 和 iOS 不一样的（维护方在 #528 定的）：
  * <ul>
  * <li>画面类 gfx: 全列，由玩家自己选（iOS 只列降负载的；安卓运行时本来就不挡提画质的，cpatch.c cp_ios_blocked 只在 iOS 生效）。</li>
- * <li>不列 fps:（跟帧率开关）和 wsauto:（跟满屏开关）：安卓没有这两个开关，它们照运行时口径（没选过 = 开）。
- *     玩家动过任何一个开关、写出列表时，把表里的 wsauto: 族编号一并写进去，免得动了别的开关把自适应满屏一起关掉。</li>
+ * <li>不列 fps:（跟游戏库这款的「帧率」开关，#3176）和 wsauto:（跟满屏开关）。fps: 的补丁位由运行时按 S2A_FPS60 开，不看 S2A_CPATCH_ON。
+ *     wsauto: 跟游戏库这款的「满屏」开关（#2921，同 iOS settings.m s2a_ios_set_fullscreen：没选过 = 开，关 = 写出的列表里不带族编号）；
+ *     动了别的补丁开关时族编号按满屏开关现在的状态带上或不带，不把满屏顺手打开或关掉。</li>
  * <li>「没选过」时谁开着照安卓运行时：other: 不开、降负载的 gfx:（第 14 列 load）不开，其余开。</li>
  * <li>定画幅变体按运行时的画幅范围（0.2 &lt; 画幅 &lt; 8）认，同 cpatch.c；范围外的那行运行时当普通行，这里也单列。</li>
  * </ul>
@@ -77,7 +78,8 @@ final class CommunityPatches {
     static final class Table {
         final List<Group> groups;
         final List<String> families;   // 表里的自适应满屏族（wsauto:<族>），不列，写列表时带上
-        Table(List<Group> groups, List<String> families) { this.groups = groups; this.families = families; }
+        final int fpsTarget;   // 帧率补丁（fps:，不列、跟「帧率」开关）里最高的目标帧率；0 = 表没写，-1 = 表里没有帧率补丁
+        Table(List<Group> groups, List<String> families, int fpsTarget) { this.groups = groups; this.families = families; this.fpsTarget = fpsTarget; }
         boolean isEmpty() { return groups.isEmpty(); }
         List<Item> items() {
             List<Item> all = new ArrayList<>();
@@ -146,7 +148,7 @@ final class CommunityPatches {
         return String.format(Locale.ROOT, "%.2f:1", a);
     }
 
-    /** 第 11 列画幅：同 cpatch.c 的 atof（读不出数字 = 0）。 */
+    /** 第 10 列目标帧率、第 11 列画幅：同 cpatch.c 的 atof（读不出数字 = 0）。 */
     private static double aspect(String s) {
         Matcher m = Pattern.compile("^\\s*[+-]?(\\d+\\.?\\d*|\\.\\d+)").matcher(s);
         return m.find() ? Double.parseDouble(m.group().trim()) : 0;
@@ -156,13 +158,15 @@ final class CommunityPatches {
         String[] lines = text.split("\n", -1);
         Map<String, Item> seen = new LinkedHashMap<>();
         Set<String> families = new LinkedHashSet<>();
+        int fpsTarget = -1;
         List<List<Item>> byKind = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
         for (int i = 1; i < lines.length; i++) {   // 第一行表头：编号 / 模块 / 位 / 类别 / 段名 / 许可 / 来源 / 数据写入 / 缺省开 / 目标帧率 / 画幅 / 模式 / 组 / 方向
             String line = lines[i].endsWith("\r") ? lines[i].substring(0, lines[i].length() - 1) : lines[i];
             String[] c = line.split("\t", -1);
             if (c.length < 9 || c[0].isEmpty()) continue;
             String id = c[0];
-            if (id.startsWith("cheat:") || id.startsWith("mod:") || id.startsWith("fps:")) continue;   // 金手指、mod 自带的、跟帧率开关的：不在这里列
+            if (id.startsWith("cheat:") || id.startsWith("mod:")) continue;   // 金手指、mod 自带的：不在这里列
+            if (id.startsWith("fps:")) { fpsTarget = Math.max(fpsTarget, c.length > 9 ? (int) aspect(c[9]) : 0); continue; }   // 跟「帧率」开关：不列，记最高目标
             if (id.startsWith("wsauto:")) {   // 跟满屏开关：不列，记下族编号（去掉末尾 :w / :n），写列表时带上
                 int side = id.lastIndexOf(':');
                 String tail = id.substring(side + 1);
@@ -194,7 +198,7 @@ final class CommunityPatches {
             g.items.addAll(byKind.get(k));
             groups.add(g);
         }
-        return new Table(groups, new ArrayList<>(families));
+        return new Table(groups, new ArrayList<>(families), fpsTarget);
     }
 
     /** 现在开着的（null = 没选过，按 defaultOn；none = 全关；逗号串 = 只开串里的，逐项全等，同 cpatch.c in_list）。 */
@@ -206,16 +210,112 @@ final class CommunityPatches {
         return on;
     }
 
-    /** 玩家拨了一个开关：回新的存值（页面顺序的开着的项 + 表里的自适应满屏族；一个都没有写 none）。不是这一页的编号：原样回。 */
+    /** 玩家拨了一个开关：回新的存值（页面顺序的开着的项 + 满屏开着时表里的自适应满屏族；一个都没有写 none）。不是这一页的编号：原样回。 */
     static String set(Table table, String saved, String ident, boolean on) {
         boolean known = false;
         for (Item it : table.items()) known |= it.ident.equals(ident);
         if (!known) return saved;
         Set<String> now = enabled(table, saved);
         if (on) now.add(ident); else now.remove(ident);
+        return write(table, now, familiesOn(table, saved));
+    }
+
+    /** 存值里自适应满屏族开没开（同运行时 cpatch.c wsauto 行：没选过 = 开；none = 关；列表 = 带了族编号才开）。表里没有族 = false。 */
+    static boolean familiesOn(Table table, String saved) {
+        if (table == null || table.families.isEmpty()) return false;
+        if (saved == null) return true;
+        if (saved.equals(NONE)) return false;
+        Set<String> listed = new HashSet<>(Arrays.asList(saved.split(",", -1)));
+        for (String family : table.families) if (listed.contains(family)) return true;
+        return false;
+    }
+
+    /** 会让画面铺满的补丁：自适应满屏族（不列在补丁页）和列在补丁页的社区宽屏补丁（编号 widescreen:，含定画幅变体合成的一项）。 */
+    static boolean fills(Item it) { return it.ident.startsWith("widescreen:"); }
+
+    static boolean hasFill(Table table) {
+        if (table == null) return false;
+        if (!table.families.isEmpty()) return true;
+        for (Item it : table.items()) if (fills(it)) return true;
+        return false;
+    }
+
+    /** 照存值起局，有没有会铺满画面的补丁开着。 */
+    static boolean fillOn(Table table, String saved) {
+        if (table == null) return false;
+        if (familiesOn(table, saved)) return true;
+        Set<String> now = enabled(table, saved);
+        for (Item it : table.items()) if (fills(it) && now.contains(it.ident)) return true;
+        return false;
+    }
+
+    /** 铺满画面的补丁跟「满屏」开关（#2921、#3151）：关 = 族编号和 widescreen: 各项一起拿掉，回 16:9；开 = 带回族编号，
+     *  表里没有族、宽屏补丁也都关着时按缺省带回宽屏补丁。别的补丁项保持现在的开关。 */
+    static String setFullscreen(Table table, String saved, boolean on) {
+        Set<String> now = enabled(table, saved);
+        boolean any = false;
+        for (Item it : table.items()) if (fills(it)) { if (!on) now.remove(it.ident); else any |= now.contains(it.ident); }
+        if (on && !any && table.families.isEmpty()) for (Item it : table.items()) if (fills(it) && it.defaultOn()) now.add(it.ident);
+        return write(table, now, on);
+    }
+
+    /** 起局要给的补丁选择。明确关过满屏、补丁却从没选过（旧版只记了开关，宽屏补丁按缺省全开，关了照样铺满）：按关满屏算。 */
+    static String launchPatches(Table table, String saved, Boolean chosen) {
+        return saved == null && Boolean.FALSE.equals(chosen) && hasFill(table) ? setFullscreen(table, null, false) : saved;
+    }
+
+    // ---- 游戏库「满屏」开关（#2921），口径同 iOS ios/settings.m s2a_ios_fullscreen_state / 起局那段 ----
+
+    /** 能力清单（s2a_caps.tsv）判满屏坏：widen 0 且原因是强信号（tools/caps_policy.py「强信号：宽屏画面坏 / 崩溃归因」）= 改不动，如实显示关。 */
+    static boolean fullscreenBlocked(String caps) {
+        if (caps == null) return false;
+        for (String line : caps.split("\n", -1)) if (line.startsWith("widen\t0") && line.contains("强信号")) return true;
+        return false;
+    }
+
+    /** 开关显示的生效值：改不动 = 关；带铺满补丁的款 = 照存值起局补丁开没开；别的款 = 选的，没选过 = 关（我方通用满屏缺省不开，手动打开才走）。 */
+    static boolean fullscreenOn(Boolean chosen, boolean blocked, Table table, String saved) {
+        if (blocked) return false;
+        if (hasFill(table)) return fillOn(table, launchPatches(table, saved, chosen));
+        return chosen != null && chosen;
+    }
+
+    /** 起局要给的 S2A_WIDESCREEN：null = 不设（没选过 / 改不动 / 由补丁铺满）；"0" = 明确关（原比例加黑边，我方通用满屏也不顶上来）；
+     *  "1" = 明确开、又没有铺满画面的补丁 → 走我方通用满屏（同时设 S2A_WIDEN_VERIFIED=1，不看已验证名单，满屏自检兜底）。 */
+    static String fullscreenLaunch(Boolean chosen, boolean blocked, Table table) {
+        if (chosen == null || blocked) return null;
+        if (!chosen) return "0";
+        return hasFill(table) ? null : "1";
+    }
+
+    // ---- 游戏库「帧率」开关（#3176），口径同 iOS ios/settings.m s2a_ios_fps60_on_for / ios/game_options.m ----
+
+    /** 有社区帧率补丁的款才出这一行（同 iOS：没有补丁的款拿到的就是游戏原本的帧率）。 */
+    static boolean hasFps(Table table) { return table != null && table.fpsTarget >= 0; }
+
+    /** 能力清单 fps60 行的速度是不是已验证：同 runtime/src/caps.c s2a_caps_fps60_verified（发布口径），没选过时照它定开关。 */
+    static boolean fpsVerified(String caps) {
+        if (caps == null) return false;
+        for (String line : caps.split("\n", -1)) {
+            if (!line.startsWith("fps60\t")) continue;
+            int why = line.indexOf('#');
+            if (!line.startsWith("fps60\t1") || why < 0) return false;
+            return line.indexOf("游戏原生 60 帧", why) >= 0
+                || (line.indexOf("社区帧率补丁", why) >= 0 && line.indexOf("逻辑速度同局 A/B 绿", why) >= 0);
+        }
+        return false;
+    }
+
+    /** 开关显示的生效值：被停帧救场关着（StallOff）= 关；明确选过照选的；没选过照清单。 */
+    static boolean fpsOn(Boolean chosen, boolean stalled, String caps) {
+        if (stalled) return false;
+        return chosen != null ? chosen : fpsVerified(caps);
+    }
+
+    private static String write(Table table, Set<String> now, boolean fullscreen) {
         List<String> out = new ArrayList<>();
         for (Item it : table.items()) if (now.contains(it.ident)) out.add(it.ident);
-        out.addAll(table.families);
+        if (fullscreen) out.addAll(table.families);
         return out.isEmpty() ? NONE : String.join(",", out);
     }
 }

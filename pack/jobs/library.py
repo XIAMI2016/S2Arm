@@ -303,6 +303,28 @@ def store_meta_background(c, ids=None):
         return False
 
 
+def banner_for_export(c, gid, wait=STORE_QUIET_WAIT, budget=STORE_BUDGET):
+    """出包要这款的商店横图（#2913）：横图是导入后在后台抓的（store_meta_background，导入不等联网），导入后马上出包会赶在它前面，
+    包里只有方图标、手机上没地方补。所以出包前这款还缺横图、商店也还没给定论（store_todo：7 天内给过定论的不再查）时：
+    后台那一轮正在查就等它查完（store-meta 锁，最多 wait 秒；它一轮联网有 STORE_BUDGET 上限），还缺就当场查这一款（同 budget）。
+    等不到锁 / 断网 / 商店没有 → 照出，不挡出包（横图是锦上添花）。返回横图路径，没有给 None"""
+    def have():
+        d = layout.find_game(c, gid)
+        b = d / "banner.jpg" if d is not None else None
+        return b if b is not None and b.is_file() else None
+    if have() or os.environ.get("S2A_BANNER_FETCH", "1") == "0" or gid not in store_todo(c):
+        return have()
+    try:
+        with c.lock("store-meta", wait=wait):
+            layout.reload_index(c)   # 等锁期间后台那一轮可能已把横图写进（或建了）这款的文件夹
+            if not have() and gid in store_todo(c):
+                store_meta(c, {gid}, budget=budget)
+    except Failure as e:
+        if e.code not in ("library_busy", "library_lock_stuck"):   # 锁等不到：照出（横图不挡出包）
+            raise
+    return have()
+
+
 def store_meta(c, ids=None, budget=STORE_BUDGET):
     """游戏库的商店元数据（与出到哪个平台无关，Mac / iPhone / Windows 都读这一份）：按程序号打开美区商品页一次，
     取横版封面放进这款文件夹（banner.jpg）、英文标题补进 catalog 的 englishName（NACP 没有英文标题时的第二来源：NACP 有的导入时已记，优先）。
@@ -359,6 +381,55 @@ def store_meta(c, ids=None, budget=STORE_BUDGET):
         except Failure:   # 目录锁被别的任务拿着：下次再查
             return 0
     return len(got)
+
+
+def _dir_title(source):
+    """解包目录没有 NACP 时拿目录名当游戏名。Switch 2 导出常见「<游戏名>/<版本号>/{exefs,romfs}」，版本号目录（全是数字，如 131072）
+    当名字玩家认不出（12-12 火纹导入后库里只显示「131072」）：这种取上一层目录名"""
+    source = Path(source)
+    if source.name.isdigit() and source.parent.name and source.parent != source:
+        return source.parent.name
+    return source.name
+
+
+def nacp_names(c, root):
+    """目录里 control.nacp（ctl/ 或 exefs/）的各语言标题 {lproj: 名字}（display_name.title_names）；没有 / 读不了 → {}"""
+    for rel in ("ctl/control.nacp", "exefs/control.nacp"):
+        p = Path(root) / rel
+        if p.is_file():
+            try:
+                return engine_tool(c, "display_name").title_names(p.read_bytes())
+            except (OSError, ValueError):
+                return {}
+    return {}
+
+
+def ui_title(c, game):
+    """游戏库里显示的名字：玩家改过名用改的；否则按这次请求的界面语言（uiLanguage）从各语言标题里选（12-15 #2560：繁体界面一直显示简体名）；
+    选不出（没带界面语言、这款还没记各语言标题）用库里原来的名字"""
+    custom = game_custom(c, game["id"])["name"]
+    if custom:
+        return custom
+    return pick_title(game.get("names"), c.r.get("uiLanguage")) or game.get("name") or game["id"]
+
+
+# 界面语言 → 依次看哪几种语言的标题（lproj 代码，同 pack/display_name.py LPROJ）；界面语言同 runtime/include/s2a_ui_lang.h 的六种。
+#   放作业层不放引擎：游戏库列表在引擎还没准备好时也要能显示。手机端同一张表在 shell/Sources/S2ArmShellHost/Catalogue.swift uiPrefer
+UI_PREFER = {"zh-Hant": ("zh-Hant", "zh-Hans"), "zh-Hans": ("zh-Hans", "zh-Hant"), "en": ("en", "en-GB"), "ja": ("ja",),
+             "es": ("es", "es-419"), "fr": ("fr", "fr-CA")}
+
+
+# 界面语言那几种都没有时的次序：简中、繁中、美式英语、英式英语（同 pack/display_name.py title() 的 ORDER）
+TITLE_FALLBACK = ("zh-Hans", "zh-Hant", "en", "en-GB")
+
+
+def pick_title(names, ui_language):
+    """取标题的唯一规则（电脑游戏库、导出名、手机 App 游戏库同一条；手机端 Swift 照抄在 Catalogue.swift pickTitle，单测核两边表一致）：
+    界面语言那几种（UI_PREFER）→ TITLE_FALLBACK → 空串（调用方用原来的名字）"""
+    for code in UI_PREFER.get(ui_language or "", ()) + TITLE_FALLBACK:
+        if (names or {}).get(code):
+            return names[code]
+    return ""
 
 
 def extract_inspect(c, source, icon_dir):
@@ -441,7 +512,7 @@ def extract_inspect(c, source, icon_dir):
             english = name
             name = name_zh or name or source.name
         except (OSError, UnicodeDecodeError):
-            name, display = source.name, ""
+            name, display = _dir_title(source), ""
     else:
         # dump 取 ctl/control.nacp，loose 取 exefs/control.nacp
         nacp_path = source / "ctl" / "control.nacp" if fmt == "dump" else source / "exefs" / "control.nacp"
@@ -450,14 +521,14 @@ def extract_inspect(c, source, icon_dir):
                 nacp = nacp_path.read_bytes()
                 if len(nacp) == 0x4000:
                     english = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 1) or ""
-                    name = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 14) or dump.nacp_title(nacp, 13) or source.name
+                    name = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 14) or dump.nacp_title(nacp, 13) or _dir_title(source)
                     display = nacp[0x3060:0x3070].split(b"\0")[0].decode("ascii", "replace")
                 else:
-                    name, display = source.name, ""
+                    name, display = _dir_title(source), ""
             except (OSError, UnicodeDecodeError):
-                name, display = source.name, ""
+                name, display = _dir_title(source), ""
         else:
-            name, display = source.name, ""
+            name, display = _dir_title(source), ""
 
     # 封面：dump 取 ctl/icon.jpg，loose 取 exefs/icon.jpg
     icon_path = source / "ctl" / "icon.jpg" if fmt == "dump" else source / "exefs" / "icon.jpg"
@@ -481,7 +552,7 @@ def extract_inspect(c, source, icon_dir):
         cells = dict(l.split("\t", 1) for l in (source / "unpack.tsv").read_text(encoding="utf-8").splitlines() if "\t" in l)
         version = int(cells.get("update") or 0) if (cells.get("update") or "0").isdigit() else 0
     return [dict(titleId=f"{tid:016X}", baseId=f"{tid:016X}", type="base", version=version, name=name, englishName=english,
-                 display=display, guestIsa="unknown", builds={}, contentBytes=total, format=fmt, sha256=sha)]
+                 display=display, guestIsa="unknown", builds={}, contentBytes=total, format=fmt, sha256=sha, names=nacp_names(c, source))]
 
 
 def nup_inspect(c, source, icon_dir):
@@ -1619,6 +1690,9 @@ def check_pack_space(c, game, *, compiler_policy=None):
     真写满由出包中途的磁盘写满识别报错"""
     require_fat32_fits(c, game, _pack_paths(c, game)[0])
     budget = space_budget(c, game)
+    short = [v["needBytes"] for v in budget["volumes"] if v["role"] == "library" and not v["enough"]]
+    if short and evict_extracts(c, need=max(short), skip=game["id"]):   # 先让出别的款留着的解包（能重解），不够再动编库缓存
+        budget = space_budget(c, game)
     cache_result = None
     if compiler_policy is not None:
         from cache_retention import trim
@@ -1900,6 +1974,9 @@ def record_import_packages(c, cat, source, packages, icons, sha, extracted):
         if not same:
             icon = Path(icons) / (metadata["titleId"] + ".jpg")
             english_name = metadata.pop("englishName", "") or ""
+            names = metadata.pop("names", None) or {}
+            if names:   # 各语言标题（读取器 / 目录导入读 control.nacp）：游戏库按界面语言选名（ui_title）
+                game["names"] = names
             if english_name and not game.get("englishName"):   # #765：旧记录里英文名是空串也补上（原先只判键在不在，空串挡住新读到的英文名，文件夹落成游戏号）
                 game["englishName"] = english_name
             if icon.is_file():
@@ -2149,7 +2226,9 @@ def catalog(c):
     if startup:
         sweep_residue(c)   # 崩溃 / 断电 / 被杀留下的解包与中间产物：启动时扫一次（剃刀 H14：原先每次刷新都扫两遍；正常失败与取消由 clean_after_stop 当场清）
         sweep_trash(c)   # 删除时挪进 .s2a-trash 而当时没删干净的：同在启动时清一次（玩家反馈 11-11 删除先挪再删）
+        sweep_shared_due(c)   # 删除时有别的款在出包、没清成的共用编译缓存：启动时补清（#2916）
         sweep_private_tmp(c)   # 作业被打断（卡死 / 强退 / 断电）留在私有目录的临时目录：同在启动时清一次（#1471）
+        layout.heal_title_names(c)   # 旧库只记了简中名的款：从已有产物的 control.nacp 补各语言标题（游戏库按界面语言选名，#2560）
         unseal_builds(c)   # 旧版本留下的只读 RomFS 共享存储：每款一次加回写权限，玩家手动删旧产物不再被挡
     cat = c.catalog()
     input_supported, input_reason = toolchain.input_interface(c)
@@ -2205,7 +2284,7 @@ def catalog(c):
                                 volume=_volume(root) if root else "", default=root == c.library if root else True)
         custom = game_custom(c, game["id"])
         game["customName"], game["customCover"] = bool(custom["name"]), custom["cover"] is not None
-        game["name"] = custom["name"] or game["name"]
+        game["name"] = ui_title(c, game)
         game["cover"] = game_cover(c, game["id"], custom)
         banner = layout.path(c, game["id"], "banner.jpg", create=False)
         # 已下载的商店横图另给一份（#378）：Mac 游戏库顶部大图按「玩家换的 → 横图 → 封面」取，不把 256×256 的图标放大；列表卡片照旧用 cover
@@ -2343,15 +2422,35 @@ def delete_shared_caches(c, gid, root):
     from core import trace
     out = []
     with c.idle("execution") as free:
+        caches = [p for p in (root / "cache" / "air", root / "cache" / "pso", root / "run" / "gal_dl_cache") if p.exists() or p.is_symlink()]   # = shared_compiler_caches：游戏文件夹已挪走，这里认不出这款，用删前取的根
         if not free:
-            trace(c, "删除游戏：有别的款在出包 / 在玩，这次不清共用编译缓存（air / pso / 直连库下载缓存）")  # 非玩家句
+            if caches:   # #2916：原先这次不清就再没人清（之后只在磁盘剩不到 10 GiB 时按款修剪），删掉的游戏留下几个 GB；记一笔，下次启动没人在出包 / 在玩时补清
+                (root / SHARED_DUE).write_text(gid, encoding="utf-8")
+            trace(c, "删除游戏：有别的款在出包 / 在玩，这次不清共用编译缓存（air / pso / 直连库下载缓存），记下次启动补清")  # 非玩家句
             return out
-        for p in (root / "cache" / "air", root / "cache" / "pso", root / "run" / "gal_dl_cache"):   # = shared_compiler_caches：游戏文件夹已挪走，这里认不出这款，用删前取的根
-            if p.exists() or p.is_symlink():
-                moved = _to_trash(c, root, p, gid)
-                if moved:
-                    out.append((root, moved))
+        for p in caches:
+            moved = _to_trash(c, root, p, gid)
+            if moved:
+                out.append((root, moved))
+        (root / SHARED_DUE).unlink(missing_ok=True)
     return out
+
+
+SHARED_DUE = ".s2a-shared-caches-due"   # 工具缓存根下：删除游戏时共用编译缓存没清成（delete_shared_caches），内容是那次删的游戏号
+
+
+def sweep_shared_due(c):
+    """删除游戏时没清成的共用编译缓存（#2916）：启动时补清。同样只在没有任何一款在出包 / 在玩时清，这次还清不了就留着标记下次再试"""
+    for root in dict.fromkeys([layout.resolve_path(loc) / "tool-cache" for _, loc, ok in layout.locations(c) if ok] + [c.tool_root()]):   # 同 layout.tool_root：各存放位置一份
+        mark = root / SHARED_DUE
+        if not mark.is_file():
+            continue
+        gid = mark.read_text(encoding="utf-8").strip() or "shared"
+        for r, p in delete_shared_caches(c, gid, root):
+            try:
+                _rm(c, r, p)
+            except (Failure, OSError):
+                pass   # 回收站里没删干净的 sweep_trash 下次接着删
 
 
 def _direct_base(c, direct):
@@ -2693,6 +2792,87 @@ def _build_entries(c, gid):
     return [q for q in build.iterdir() if q != out] + [q for q in out.iterdir() if q.name != "logs"]
 
 
+KEEP_EXTRACT_RESERVE = 20 << 30   # 留着解包的前提：存放位置所在的盘至少还剩这么多给下一次出包
+KEPT_MARK = "extract.kept"   # build/ 下：这份解包是出包成功后特意留给下一次用的。修改时刻 = 最近一次用它出完包，盘紧时从最旧的删起
+KEPT_NAMES = ("extract", "extract-checkpoint.json", KEPT_MARK)
+
+
+def _kept_mark(c, gid):
+    return layout.build_dir(c, gid, create=False) / KEPT_MARK
+
+
+def drop_kept_mark(c, gid):
+    """解包要重做 / 要边写边删之前调：标记先没，中途断了这份残的就算残留，照常清"""
+    _kept_mark(c, gid).unlink(missing_ok=True)
+
+
+def _build_children(c, gid, kept=False):
+    """build/ 下逐个可删项（不把整棵 build 打成一个条目）；kept：留着的那份解包不算"""
+    build, out = layout.build_dir(c, gid, create=False), layout.ios_work(c, gid, create=False)
+    if not build.is_dir():
+        return []
+    entries = [q for q in build.iterdir() if q != out and not (kept and q.name in KEPT_NAMES)]
+    if out.is_dir():
+        entries += [q for q in out.iterdir() if q.name != "logs"]
+    return entries
+
+
+def _extract_intact(c, gid):
+    """这款的解包还能给下一次用：包没换、文件逐个对得上（打 iPhone 包写 IMG 时可能已边写边删掉一部分）"""
+    from build import extract_valid   # build 顶层 import 本模块，这里函数内取
+    game = next((g for g in read(c.library / "catalog.json", {}).get("games", []) if g.get("id") == gid), None)
+    return game is not None and extract_valid(c, game)
+
+
+def _disk_free(path):
+    return shutil.disk_usage(path).free
+
+
+def kept_room(c, game):
+    """写完这款的 IMG 之后，盘上还剩得下 KEEP_EXTRACT_RESERVE → 不用边写边删解包，留给下一次。量不出按不够"""
+    try:
+        return _disk_free(layout.root_of(c, game["id"])) - pack_input_bytes(selected_packages(game)) >= KEEP_EXTRACT_RESERVE
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _roots_linked_to(build, extract):
+    """build/<键>/roots 里有版本的 romfs.std 是指向 extract（真实路径）之下的软链 → 那些 roots 目录"""
+    out = []
+    for roots in sorted(Path(build).glob("*/roots")):
+        for v in os.scandir(roots):   # 只看各版本目录顶层那一个文件名，不遍历 RomFS
+            std = os.path.join(v.path, "romfs.std")
+            if os.path.islink(std) and (os.readlink(std) + "/").startswith(extract.rstrip("/") + "/"):
+                out.append(roots); break
+    return out
+
+
+def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
+    """存放位置所在的盘剩得比 need 少 → 从最久没用的那份留着的解包删起，够了就停；skip 这款不动。→ 删了哪几款"""
+    kept = []
+    for game in c.catalog()["games"]:
+        mark = _kept_mark(c, game["id"])
+        with contextlib.suppress(OSError):
+            kept.append((mark.stat().st_mtime, game["id"]))
+    gone = []
+    for _, gid in sorted(kept):
+        root = layout.root_of(c, gid)
+        if gid == skip or _disk_free(root) >= need:
+            continue
+        build = layout.build_dir(c, gid, create=False)
+        drop_kept_mark(c, gid)
+        ext = os.path.realpath(build / KEPT_NAMES[0])
+        for name in KEPT_NAMES[:2]:
+            if os.path.lexists(build / name):
+                (rm or _rm)(c, root, build / name)
+        for roots in _roots_linked_to(build, ext):   # 12-15：romfs.std 软链到这份解包的产物根（存放位置不能克隆时）随解包一起删——留着只剩断链，下次出包白跑一次失败
+            (rm or _rm)(c, root, roots)
+        gone.append(gid)
+    if gone:
+        print(f"[s2a] 盘剩得少，删掉最久没用的解包：{' '.join(gone)}", file=sys.stderr, flush=True)  # 非玩家句
+    return gone
+
+
 def _residue_disposable(c, gid):
     """解包和中间产物能不能删：有容器件，或这款没有已出好的 IPA。老玩家有 IPA 没容器件时，现行产物根是装机的唯一来源，留给「旧版残留」项先存容器件再删。"""
     return layout.has_ios_kit(c, gid) or not (layout.ios_pack(c, gid) / "manifest.json").is_file()
@@ -2707,7 +2887,12 @@ def _keep_stage_logs(c, gid):
              # 阶段失败时各阶段把自己的日志拷进产物根旁的 .failed/（如改写 pack/stage_rewrite.sh 的 <款>_<模块>.log）：玩家报出包超时 / 改写失败时要的就是它（#251 诊断包里没有）
              *work.glob("roots/.failed"), *layout.build_dir(c, gid, create=False).glob("*/roots/.failed"),
              *work.glob("work/roots/.failed")]   # Windows 一键出包的产物根在工作目录下（pack/jobs/ipa.py win_oneclick --out <工作目录>/work）：改写失败留的 <款>_<模块>.rewrite.log（#1476 诊断包里只有 light.log）
-    dest = c.logs / (c.task + "-stages")
+    copy_stage_logs(roots, c.logs / (c.task + "-stages"))
+
+
+def copy_stage_logs(roots, dest):
+    """各目录下的 *.log 拷进 dest（诊断包按任务收 logs/<任务>-stages/）：只拷文件，单份 8 MB 以内，最多 64 份。
+    iPhone 失败收尾（_keep_stage_logs）与安卓出包失败（pack/targets/android/adapter.py：一键出包写在 <游戏库>/Android/<款>/，不在私有日志目录下）同用"""
     count = 0
     for root in roots:
         for log in sorted(p for p in root.glob("*.log") if not layout.os_junk(p.name)):
@@ -2727,6 +2912,7 @@ def clean_after_stop(c):
         with c.idle("execution") as idle:
             if idle and _residue_disposable(c, gid):
                 _keep_stage_logs(c, gid)
+                drop_kept_mark(c, gid)   # 这次失败可能就是解包坏了：不留，重试从头解
                 prune_build(c, gid, record=False)
     except NotManaged as error:   # 不是这次失败的原因：只记日志，不作为第二个错误码给玩家看
         print(f"[s2a] 清理中间产物跳过了不在存放位置里的路径：{c.redact(str(error))}", file=sys.stderr)  # 非玩家句
@@ -2739,7 +2925,7 @@ def _residue(c):
     found = []
     for game in c.catalog()["games"]:
         gid = game["id"]
-        stale = bool(_build_entries(c, gid))   # 解包、Mac 产物根、iPhone 出包工作目录 build/ios 都在这里（出包日志不算残留）
+        stale = bool(_build_children(c, gid, kept=_kept_mark(c, gid).is_file()))   # 解包、Mac 产物根、iPhone 出包工作目录 build/ios 都在这里（出包日志、特意留着的解包不算残留）
         stale = stale and _residue_disposable(c, gid)
         partials = list(layout.path(c, gid, "image", "mac.partial", create=False).parent.glob("mac.partial")) + list(layout.path(c, gid, "image", "mac.old", create=False).parent.glob("mac.old"))
         if stale or partials:
@@ -2808,7 +2994,8 @@ def sweep_residue(c):
         if moved:
             trashed.append((root, moved))
     try:
-        if not _residue(c):
+        low = any(_kept_mark(c, g["id"]).is_file() and _disk_free(layout.root_of(c, g["id"])) < KEEP_EXTRACT_RESERVE for g in c.catalog()["games"])
+        if not low and not _residue(c):
             return
         with c.idle("execution") as idle:
             if not idle:
@@ -2818,6 +3005,8 @@ def sweep_residue(c):
                     prune_build(c, gid, record=False, rm=aside)
                 for partial in partials:
                     aside(c, layout.root_of(c, gid), partial)
+            if low:
+                evict_extracts(c, rm=aside)
     except (Failure, OSError, ValueError):
         pass   # 清不掉不影响读游戏库，下次再扫
     for root, p in trashed:
@@ -2827,7 +3016,8 @@ def sweep_residue(c):
 
 def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None):
     """出包结束后清本款解包和中间产物，保留共享编库缓存；显式清缓存用 retain_compiler=False。
-    交付件（容器件、资源包）出包收尾已搬进 image/ios，build/ 整个删；有资源包没容器件时留现行产物根，免得装机报 container_stale。
+    交付件（容器件、资源包）出包收尾已搬进 image/ios，build/ 里除出包日志与留给下一次的解包外都删；有资源包没容器件时留现行产物根，免得装机报 container_stale。
+    出包成功（record）且解包还完整：留着给下一次同款出包，再按盘余量从最久没用的那款删起（evict_extracts，这款最新、最后才轮到）。
     出包成功后的清理先记一行出包实测（record_pack_usage）：要量清之前的整套占用。
     rm(c, 托管根, 路径)：整块目录怎么去掉，缺省当场删；启动清扫传「先挪进回收站」（sweep_residue）"""
     rm = rm or _rm
@@ -2839,8 +3029,16 @@ def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None):
     n = 0
     kit_ready = _residue_disposable(c, gid)
     if retain_compiler and kit_ready:
-        for p in _build_entries(c, gid):   # 含 iPhone 出包工作目录 build/ios（交付件已搬进 image/ios），只留出包日志 build/ios/logs
+        mark = _kept_mark(c, gid)
+        if record and _extract_intact(c, gid):
+            mark.touch()   # 已有标记的刷新时刻
+        elif record:
+            drop_kept_mark(c, gid)
+        kept = mark.is_file()
+        for p in _build_children(c, gid, kept=True) if kept else _build_entries(c, gid):   # 含 iPhone 出包工作目录 build/ios（交付件已搬进 image/ios），只留出包日志 build/ios/logs
             rm(c, layout.root_of(c, gid), p); n += 1
+        if kept and record:
+            n += len(evict_extracts(c, rm=rm))
     elif out.is_dir():
         # 有资源包没容器件（只会是出包收尾存容器件前被打断）：现行产物根是装机的唯一来源，留着，其余照清
         for p in out.iterdir():
@@ -2932,6 +3130,11 @@ def delete(c):
                 moved = _to_trash(c, root, d, gid)
                 if moved:
                     trashed.append((root, moved))
+        docs = c.library / "temp" / gid   # Mac 游玩的运行目录（build.launch 的 S2A_DOCS：现编着色器兜底等）只属于这一款，原先删游戏不删（#2916）
+        if docs.exists():
+            moved = _to_trash(c, c.library, docs, gid)
+            if moved:
+                trashed.append((c.library, moved))
         cat = c.catalog()
         cat["games"] = [g for g in cat["games"] if g["id"] != gid]
         atomic(c.library / "catalog.json", cat)
@@ -2979,37 +3182,43 @@ def _to_trash(c, root, item, gid):
 # 私有目录里作业建的临时目录：TemporaryDirectory(dir=c.private) 的缺省名 tmp + 8 位，装机 / 下游装机的 mkdtemp 前缀。只认这几种名字（我们自己建的）
 PRIVATE_TMP = re.compile(r"(tmp|s2a-install-|s2a-ds-install-)[a-z0-9_]{8}")
 PRIVATE_TMP_AGE_S = 24 * 3600
+ANDROID_TMP = re.compile(r"\.android-(roots|delivery)-[a-z0-9_]{8}")   # 安卓出包在交付文件夹 <库>/Android/<程序号>/ 里建的临时根与临时交付目录
 
 
 def sweep_private_tmp(c, now=None):
     """作业被打断后留在私有目录的临时目录（#1471：S 级优化给 Mac 补着色器的临时产物根 tmp*/roots 被打断就留下，玩家看到几十 GB）。
     启动器开局时清：只清我们自己建的名字（PRIVATE_TMP）、真目录（不跟软链）、本库没有任务在跑（执行锁与自动重活锁都拿得到）、
-    且它和第一层内容超过一天没动过（防另一份游戏库 / 另一个启动器实例的任务还在用）。删不掉的下次再试；→ 删了几个"""
+    且它和第一层内容超过一天没动过（防另一份游戏库 / 另一个启动器实例的任务还在用）。删不掉的下次再试；→ 删了几个。
+    安卓出包的临时目录建在 <库>/Android/<程序号>/ 里（ANDROID_TMP；强杀 / 断电后留着一整份游戏镜像，#3141），同一条规矩一起清"""
     now = time.time() if now is None else now
-    try:
-        cands = [p for p in c.private.iterdir() if PRIVATE_TMP.fullmatch(p.name) and p.is_dir() and not _is_link(p)]
-    except OSError:
-        return 0
+    def named(folder, pattern):
+        try:
+            return [p for p in folder.iterdir() if pattern.fullmatch(p.name) and p.is_dir() and not _is_link(p)]
+        except OSError:
+            return []
+    cands = [(c.private, p) for p in named(c.private, PRIVATE_TMP)]
+    for game in named(c.library / "Android", re.compile(r"[0-9A-Fa-f]{16}")):
+        cands += [(c.library, p) for p in named(game, ANDROID_TMP)]
     if not cands:
         return 0
     n, old = 0, []
     with c.idle("execution") as free, c.idle("auto-heavy") as auto_free:   # 锁内只判没人在用；新任务各建新名字，不会再用到这些
         if not (free and auto_free):
             return 0
-        for p in cands:
+        for root, p in cands:
             try:
                 newest = max([p.lstat().st_mtime] + [e.stat(follow_symlinks=False).st_mtime for e in os.scandir(p)])
                 if now - newest >= PRIVATE_TMP_AGE_S:
-                    old.append(p)
+                    old.append((root, p))
             except OSError:
                 continue
-    for p in old:   # 真删放锁外（同 sweep_residue）
+    for root, p in old:   # 真删放锁外（同 sweep_residue）
         try:
-            _rm(c, c.private, p); n += 1
+            _rm(c, root, p); n += 1
         except (Failure, OSError):
             continue
     if n:
-        print(f"清掉私有目录里作业被打断留下的临时目录 {n} 个", file=sys.stderr)  # 非玩家句
+        print(f"清掉作业被打断留下的临时目录 {n} 个", file=sys.stderr)  # 非玩家句
     return n
 
 
@@ -3592,7 +3801,18 @@ def diagnostics(c):
         with os.fdopen(fd, "w+b") as output:
             created = os.fstat(output.fileno())
             with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                def late(member):
+                    # 「上传给开发者」给打包留的时间用完了（diag_upload.PACK_S）：剩下的一份份跳过、记下来，已收的照常上传——原先打包超时整包作废，一份都收不到
+                    if getattr(c, "diag_deadline", None) is None or time.monotonic() < c.diag_deadline:
+                        return False
+                    if not time_skipped:
+                        time_step.append(step)
+                    time_skipped.append(member)
+                    return True
+
                 def fits(member, estimate):
+                    if late(member):
+                        return False
                     # 整包预算：已写进 zip 的字节（顺序写，output.tell() 即压缩后已用）+ 这份的压缩后估算放得下才放；放不下记一笔
                     if output.tell() + estimate + 512 > DIAGNOSTIC_ZIP_BUDGET or len(archive.filelist) >= DIAGNOSTIC_ZIP_MEMBERS:
                         budget_skipped.append(member)
@@ -3679,6 +3899,9 @@ def diagnostics(c):
                                 carry, piece = (piece[cut:], piece[:cut]) if cut else (piece, b"")
                                 if piece:
                                     out.write(redact(piece.decode(errors="replace")).encode())
+                                if late(public_member):   # 单份大日志也可能跑很久：收到哪算哪
+                                    omitted, kept, carry = 0, 0, b""
+                                    break
                             if carry:
                                 out.write(redact(carry.decode(errors="replace")).encode())
                         if omitted:
@@ -3688,6 +3911,8 @@ def diagnostics(c):
                 truncated = []
                 changed = []   # 导出期间一直在换、跳过的（#917）
                 budget_skipped = []   # 整包预算放不下、跳过的成员（DIAGNOSTIC_ZIP_BUDGET）
+                time_skipped = []   # 打包时间用完、跳过或只收了前一段的成员
+                time_step = []   # 时间用完时正收到哪一步
                 # 只带最近 DIAG_JOBS 个任务（按记录改动时间）+ 还没结束的：任务记录 / 各任务日志原先整目录收，用久了上万个文件，
                 #   超过上传服务 1000 个文件上限（「文件数超过 1000 个」）、打包也慢（11-13 维护者机器 703 个任务 + 12296 个任务日志）
                 picked, job_total, included, pack_games = set(), 0, 0, set()   # pack_games：收了出包任务的游戏号（下面按任务记录填；补采 build.log 末尾用）
@@ -3734,9 +3959,11 @@ def diagnostics(c):
                 skipped_logs = [0]
 
                 def logs(directory_fd, relative=""):
+                    found = []   # 新的在前：时间 / 整包预算不够时丢的是旧的
                     for name in sorted(winproc.listdir(directory_fd) if os.name == "nt" else os.listdir(directory_fd)):
+                        found.append((name, winproc.stat_at(name, directory_fd) if os.name == "nt" else os.stat(name, dir_fd=directory_fd, follow_symlinks=False)))
+                    for name, info in sorted(found, key=lambda x: -x[1].st_mtime):
                         c.check()
-                        info = winproc.stat_at(name, directory_fd) if os.name == "nt" else os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         member = relative + name
                         if not relative and name == "jobs":
                             continue   # 任务记录上面已按 jobs/ 收过
@@ -3799,6 +4026,8 @@ def diagnostics(c):
                                 return
                             for entry in entries:
                                 c.check()
+                                if late(member + "!" + redact_member_component(entry.filename)):
+                                    continue
                                 if entry.is_dir():
                                     continue
                                 parts = [x for x in entry.filename.replace("\\", "/").split("/") if x not in ("", ".", "..")]
@@ -4012,6 +4241,8 @@ def diagnostics(c):
                 manifest["files"] = sorted(archive.namelist() + ["manifest.json"])
                 if budget_skipped:   # 整包预算放不下跳过的成员（有才写，免得改动现有 manifest 形状）
                     manifest["budget"] = dict(limit=DIAGNOSTIC_ZIP_BUDGET, members=DIAGNOSTIC_ZIP_MEMBERS, skipped=budget_skipped)
+                if time_skipped:   # 打包时间用完没收的成员（有才写）
+                    manifest["timeSkipped"] = dict(step=time_step[0], members=len(time_skipped), skipped=time_skipped[:200])
                 manifest["truncated"] = truncated   # 超过单份上限被截的日志 / 任务记录：原长、留下、截掉的字节（空 = 全部整份）
                 manifest["changed"] = changed   # 导出期间一直在被替换、没收进来的（#917；空 = 全收到）
                 # 每局属于哪款、哪一局（新的在前）：log = 包里这局的日志（没有 = 这局没留下日志）；选了游戏时只有这款的局，一局没有就写明，不拿别款顶

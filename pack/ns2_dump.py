@@ -39,6 +39,10 @@ import sys
 
 NACP_SIZE = 0x4000
 SKIP = {'.listing'}
+FOREIGN_LINE = '跳过不属于游戏的文件：'   # 后接个数；作业层按这行给出包结果加一句（pack/jobs/build.py extract_folder）
+SHORTCUT_EXT = ('.url', '.webloc', '.lnk')   # 系统快捷方式：Switch 游戏的 romfs 里没有这类文件
+FOREIGN_MAX = 64 << 10   # 外来说明文件都很小；大文件不参与判定，也就不必读它的内容
+FOREIGN_MIN_DIRS = 8     # 目录太少时「几乎每个目录都有」说明不了什么
 
 
 def red(msg):
@@ -120,6 +124,45 @@ def walk(root):
             a = os.path.join(dp, f)
             out[os.path.relpath(a, root)] = a
     return out
+
+
+def foreign_files(files):
+    """一棵游戏文件树里不属于游戏的文件（相对路径集合）。files = walk() 的结果。只在读取时跳过，不删不改玩家的文件。
+    起因：下载站打包时往 romfs 每个目录都塞了快捷方式和说明文件，游戏按目录里的文件名拼路径，读到它们就中止（#3186）。
+    认法只看规律、不列文件名：① 系统快捷方式；② 同名、同大小、同内容的小文件出现在九成以上的目录里（连只放子目录的中间目录也算，
+    游戏自己的文件不会这样放）。目录不到 FOREIGN_MIN_DIRS 个时只认①。"""
+    dirs, same = {''}, {}
+    for rel, a in files.items():
+        d, f = os.path.split(rel)
+        same.setdefault(f, []).append(rel)
+        while d not in dirs:
+            dirs.add(d)
+            d = os.path.dirname(d)
+    out = {rel for rel in files if rel.lower().endswith(SHORTCUT_EXT)}
+    if len(dirs) < FOREIGN_MIN_DIRS:
+        return out
+    need = -(-len(dirs) * 9 // 10)
+    for rels in same.values():
+        if len(rels) < need or rels[0] in out:
+            continue
+        by = {}
+        for rel in rels:
+            if os.path.getsize(files[rel]) <= FOREIGN_MAX:
+                with open(files[rel], 'rb') as f:
+                    by.setdefault(f.read(), []).append(rel)
+        for group in by.values():
+            if len(group) >= need:
+                out.update(group)
+    return out
+
+
+def own_files(files, skipped):
+    """去掉外来文件后的同一张表；跳过的个数记进 skipped。"""
+    if any(isinstance(a, tuple) for a in files.values()):   # 从 NUP 容器直接读的清单：不经玩家的文件夹，没有外来文件
+        return files
+    bad = foreign_files(files)
+    skipped.append(len(bad))
+    return {rel: a for rel, a in files.items() if rel not in bad} if bad else files
 
 
 _libc = ctypes.CDLL(None, use_errno=True) if sys.platform == 'darwin' else None
@@ -345,7 +388,10 @@ def write_image(rom, out):
     finally:
         os.unlink(lst)
     if r.returncode:
-        red(f'建 romfs.std 失败（nx_unpack 退出 {r.returncode}）：{(r.stderr or "").strip()[-300:]}')
+        # nx_unpack 自己失败的每条路径都先往标准错误写一行红字；非 0 又一个字节都没有 = 刚启动就被外部结束（#3081 Windows：退出码 5、0 字节，再跑就好）
+        why = (r.stderr or '').strip()[-300:] or ('没有任何输出：刚启动就被结束，不是 nx_unpack 自己退出的；'
+                                                  '装了安全软件的话，把 S2Arm 安装目录和游戏库目录加进信任后再试')
+        red(f'建 romfs.std 失败（nx_unpack 退出 {r.returncode}）：{why}')
 
 
 def same_file(rb, ru, limit=64):
@@ -463,8 +509,9 @@ def convert(dump, out, name=None, base=None, consume=False):
             red(miss)
 
     # romfs
-    rb = romfs_of(base)
-    ru = romfs_of(upd) if upd else {}
+    skipped = []
+    rb = own_files(romfs_of(base), skipped)
+    ru = own_files(romfs_of(upd), skipped) if upd else {}
     same = same_file(rb, ru)
     if ru and not rb:
         rom, how = ru, f'更新 {ups[-1]}（本体没带 romfs）'
@@ -514,7 +561,7 @@ def convert(dump, out, name=None, base=None, consume=False):
             print(f'🟡 DLC {d} 没有 romfs（只有授权？），记仅授权')
             aoc_rows.append(f'{idx}\t{atid:016x}\t0\t-1\t0')
             continue
-        fs = walk(rd)
+        fs = own_files(walk(rd), skipped)
         nbytes = sum(os.path.getsize(a) for a in fs.values())   # 挪之前量（--consume 挪走后来源就不在了）
         for rel, a in fs.items():
             take(a, os.path.join(tmp, 'aoc', str(idx), rel), consume)
@@ -550,6 +597,8 @@ def convert(dump, out, name=None, base=None, consume=False):
     shutil.rmtree(out, ignore_errors=True)
     from orch.dirrename import rename_dir   # 刚写完整份解包，Windows 上杀软 / 索引扫描开着句柄时目录改名报 WinError 5：按 #361 同一套退避重试
     rename_dir(tmp, out)
+    if sum(skipped):
+        print(f'{FOREIGN_LINE}{sum(skipped)}')
     print(f'🟢 Switch 2 导出目录 → {out}：程序号 {tid:016x}；exefs {" ".join(b.split(":")[0] for b in builds)}；'
           f'romfs {len(rom)} 个文件 {nb >> 20} MB（{how}）；DLC {len(aoc_idx)} 个；{ctl_note}；标题「{nm}」')
     return 0

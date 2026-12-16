@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -72,7 +76,7 @@ def main():
         (directory / "Proof.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AllowUnsafeBlocks>true</AllowUnsafeBlocks><InvariantGlobalization>true</InvariantGlobalization><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault></PropertyGroup></Project>')
         (directory / "NuGet.Config").write_text('<configuration><packageSources><clear /></packageSources></configuration>')
         build = [str(args.dotnet), "build", str(directory / "Proof.csproj"), "--configfile", str(directory / "NuGet.Config"), "-v:q"]
-        built = subprocess.run(build, capture_output=True, text=True, timeout=90)
+        built = subprocess.run(build, capture_output=True, text=True, **dotnet_timeout.kw(build, 90))
         (directory / "build.log").write_text(built.stdout + built.stderr)
         if built.returncode: raise SystemExit(built.stdout + built.stderr)
         command = [str(args.dotnet), str(directory / "bin/Debug/net10.0/Proof.dll"), str(directory / "capture")]

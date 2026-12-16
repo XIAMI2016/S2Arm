@@ -37,10 +37,11 @@ static void count_writes(void) {
 }
 
 static void mask_case(struct s2a_vk_device *device, const char *dir) {
-    observer_reset();
-    observed_expect_samples = 3;
+    observer_stop();
     nvn_gpu_open_desc od = {.host_device = device, .app_label = "feedback-dirty-mask"};
     GPU(nvn_gpu_open(&od, &err));
+    observer_reset();
+    observed_expect_samples = 3;
 
     nvn_gpu_layout_ent ent[4] = {0};
     for (unsigned i = 0; i < 4; i++) {

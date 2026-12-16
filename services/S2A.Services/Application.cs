@@ -66,6 +66,7 @@ namespace S2A.Services
             ProgramIndex = 0;
             _applicationId = 0;
             _nacp = default;
+            SaveOwner.Reset();
             Ryujinx.HLE.S2AHooks.DataStorageAliasIndex = -1;
             LazyHostFile.CloseAll();
         }
@@ -75,6 +76,7 @@ namespace S2A.Services
             if (device == null || _applicationId == 0 || _nacp.ByteSpan.Length == 0)
                 return;
             ProcessLoaderHelper.EnsureSaveData(device, new ApplicationId(_applicationId), _nacp);
+            SaveOwner.Repair(device.System.LibHacHorizonManager.RyujinxClient, _applicationId, _nacp.Value.SaveDataOwnerId);
         }
 
         public static void Register(Switch device, string gameDir, bool requireSuccess = false)
@@ -129,6 +131,7 @@ namespace S2A.Services
             Native.Mark("服务：npdm / NACP 读、等 Horizon 服务就绪\0"u8);
 
             device.System.LibHacHorizonManager.InitializeApplicationClient(new ProgramId(ProgramId), in npdm);
+            SaveOwner.Set(ProgramId, applicationId, npdm.FsAccessControlData, npdm.FsAccessControlDescriptor);   // 建存档前：存档属主按本程序访问控制许可的来（D-6BQ7）
             RegisterProgramMap(device, applicationId, Math.Max(ProgramCount(gameDir), standalone ? ProgramIndex + 1 : 0), requireSuccess);
 
             ref readonly Meta meta = ref npdm.Meta;
@@ -213,6 +216,7 @@ namespace S2A.Services
             if (Saves.Dir() == null) { if (!LocalPlayer.Select(device, applicationId)) SaveFolder.SelectUser(device, applicationId); }
             else if (!File.Exists(Path.Combine(Saves.Dir(), "user"))) LocalPlayer.Select(device, applicationId);
             Result saveResult = ProcessLoaderHelper.EnsureSaveData(device, new ApplicationId(applicationId), nacp);
+            SaveOwner.Repair(device.System.LibHacHorizonManager.RyujinxClient, applicationId, nacp.Value.SaveDataOwnerId);   // 旧版按不许可的属主建好的存档
             if (requireSuccess) saveResult.ThrowIfFailure();
             Saves.Seed(device, applicationId);
             if (Saves.Dir() == null) SaveFolder.ReadIn(device, applicationId);   // 存档位置 SaveData：玩家放了新存档就读进来（SaveFolder.cs）；测试 / 导入种子局不读

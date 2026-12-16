@@ -105,7 +105,7 @@ private final class DownstreamRunner: JobProcessRunner {
     init(gid: String) { self.gid = gid }
 
     private func offer() -> [String: Any] {
-        var d: [String: Any] = ["id": "demo", "name": "Demo-Port", "eligible": eligible,
+        var d: [String: Any] = ["id": "demo", "name": "Demo-Port", "eligible": eligible, "targets": ["ios"],   // 作业层 info() 带登记了专属方案的平台：勾了其中之一才弹确认页
                                 "reason": ["zh": "Demo-Port 只支持 1.2.3 更新，你导入的是 1.2.4。导入 1.2.3 更新后可选", "en": "Demo-Port supports update 1.2.3 only"],
                                 "copy": ["zh": ["title": "这款有专门的深度优化方案", "body": "用原版方案出的包，这款会停在联网验证，进不了主菜单。推荐用 Demo-Port 方案：离线单机、60 帧、整套触屏操作。",
                                                 "points": ["只支持 1.2.3 更新", "手机要 iOS 26 及以上", "手机上会多一个独立 App"],

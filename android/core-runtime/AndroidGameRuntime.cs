@@ -41,6 +41,7 @@ namespace S2A.Android.Aot
         [DllImport("s2a_native")] private static extern void s2a_frame_log_dump();
         // 手机六轴 / 震动（#528 第 10 项，android/native/phone_feedback.c）：宿主函数地址登记给服务层（主程序句柄查不到本库导出）
         [DllImport("s2a_native")] private static extern void s2a_android_pad_feedback(InputPump.HostFeedback* hooks);
+        [DllImport("s2a_native")] private static extern void s2a_android_pads(InputPump.HostPads* hooks);
 
         [UnmanagedCallersOnly]
         [DynamicDependency("get_SurfaceFlinger", typeof(Ryujinx.HLE.HOS.Horizon))]
@@ -354,6 +355,9 @@ namespace S2A.Android.Aot
                 InputPump.HostFeedback feedback;
                 s2a_android_pad_feedback(&feedback);
                 InputPump.Feedback = feedback;
+                InputPump.HostPads pads;   // 本地多手柄：二号起的槽位读取口（android/native/input.c）
+                s2a_android_pads(&pads);
+                InputPump.RegisteredPads = pads;
                 S2A.Android.Video.AndroidVideo.Register();   // 平台 adapter P1（#1069）：Nvdec 只走 S2AVideoDecoders 登记的工厂
 
                 stage = ServiceError.Initialize;

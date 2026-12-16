@@ -50,7 +50,7 @@ preamble = r'''
 #define REF_BUF 2
 struct nvn_gpu_tex_s { uint32_t w,h,depth,levels,target,layers,format,nvn_format,aspect; VkImage image; int bc_decoded; };   /* bc_decoded：压缩贴图现解；本测试的贴图都不是 */
 struct nvn_gpu_buf_s { VkBuffer buffer; uint64_t size; };
-struct nvn_gpu_cmd_s { int sticky,in_pass,xfer_dirty,wb_active,tb_active; VkCommandBuffer cb; };
+struct nvn_gpu_cmd_s { int sticky,in_pass,xfer_dirty,wb_active,tb_active,desw_n,bcb_active; VkCommandBuffer cb; };   /* desw_n / bcb_active：批量去交织、BC 解码合批（#3054）——夹具置 0，不走合批 */
 static const struct { VkPipeline pipe; } g_d24_readback = {.pipe = VK_NULL_HANDLE};
 static const struct { int tex_upload_pool; } g = {0};
 enum { TP_UPLOADS = 0, TP_FULL_BAR = 1, TP_IMG_BAR = 2, TP_COPY_CMD = 3, TP_STAT_N = 4 };
@@ -76,6 +76,9 @@ static void cmd_ref(struct nvn_gpu_cmd_s *c, void *p, int type) { (void)c; (void
 static void xfer_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; tex_batch_flushes++; }
 static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, struct nvn_gpu_tex_s *t, const VkBufferImageCopy *bc) { (void)c; (void)b; (void)t; (void)bc; tex_batch_records++; }
+static struct { int batch_on; } g_deswizzle;   /* 批量去交织开关（backend_vulkan_deswizzle.inc）：夹具关 */
+static void desw_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
+static void bc_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout layout, uint32_t n, const VkBufferImageCopy *r) { (void)cb; (void)b; (void)i; (void)layout; (void)n; copies++; last=*r; }
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage i, VkImageLayout layout, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { (void)cb; (void)i; (void)layout; (void)b; (void)n; copies++; last=*r; }
 '''

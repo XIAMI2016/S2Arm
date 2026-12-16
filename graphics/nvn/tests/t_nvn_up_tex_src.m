@@ -8,7 +8,7 @@
 //   ② 池 Q 给出过地址（nvn_be_pool_addressed，GetBufferAddress 等的去处）：上传 → Q 照旧进常驻（res = 1）、常驻池数 +1；临时源不变；内容对
 //   ③ 池 R 没给过地址但已常驻（缓冲绑定等别的 GPU 用途查过它）：上传 → 临时源不变（直接用已常驻的池缓冲）；内容对
 // 反证（修前）：同一单测编改前的 nvn_mtl.m → ① 的 res = 1、常驻池数 +1、临时源计数不存在（编不过时把 ① 的计数检查换成 0 再看前两条）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

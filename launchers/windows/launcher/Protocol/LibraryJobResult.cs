@@ -130,9 +130,9 @@ public sealed record LibraryGame(string Id, string Name, string Version, string 
 };
 
 /// <summary>下游深度方案（catalog 每款的 downstream，pack/jobs/downstream.py describe；同 Mac DownstreamOffer）：方案、能不能选与原因、
-/// 确认页文案（按语言）、玩家上次的选择（null = 没选过，导出 iPhone 前弹确认页；"" = 仍用原版）。</summary>
+/// 确认页文案（按语言）、玩家上次的选择（null = 没选过，导出前弹确认页；"" = 仍用原版）、这台电脑上能出它的哪些平台（Here：ios / android；旧作业层不带这一项时按只有 ios）。</summary>
 public sealed record DownstreamOffer(string Id, string Name, bool Eligible, IReadOnlyDictionary<string, string> Reason,
-    IReadOnlyDictionary<string, DownstreamOffer.Copy> Copies, string? Choice)
+    IReadOnlyDictionary<string, DownstreamOffer.Copy> Copies, string? Choice, IReadOnlyList<string> Here)
 {
     public sealed record Copy(string Title, string Body, IReadOnlyList<string> Points, string Recommend, string Original);
 
@@ -141,6 +141,8 @@ public sealed record DownstreamOffer(string Id, string Name, bool Eligible, IRea
         (language.StartsWith("zh", StringComparison.Ordinal) ? map.GetValueOrDefault("zh") : map.GetValueOrDefault(language.Length >= 2 ? language[..2] : language))
         ?? map.GetValueOrDefault("en") ?? map.GetValueOrDefault("zh");
     public Copy? Text(string language) => Pick(Copies, language);
+    /// <summary>这次要出的平台里有没有它在这台电脑上能出的：有才弹确认页</summary>
+    public bool Covers(bool ios, bool android) => (ios && Here.Contains("ios")) || (android && Here.Contains("android"));
     public string Why(string language) => Pick(Reason, language) ?? "";
 
     /// <summary>缺 id / name 或不是对象 → null（这款没有下游方案）</summary>
@@ -162,7 +164,9 @@ public sealed record DownstreamOffer(string Id, string Name, bool Eligible, IRea
                             ? pts.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString() ?? "").ToList() : [],
                         S(p.Value, "recommend"), S(p.Value, "original"));
         string? choice = e.TryGetProperty("choice", out var ch) && ch.ValueKind == JsonValueKind.String ? ch.GetString() ?? "" : null;
-        return new(id, name, e.TryGetProperty("eligible", out var el) && el.ValueKind == JsonValueKind.True, reason, copies, choice);
+        IReadOnlyList<string> here = e.TryGetProperty("here", out var hs) && hs.ValueKind == JsonValueKind.Array
+            ? hs.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString() ?? "").ToList() : ["ios"];
+        return new(id, name, e.TryGetProperty("eligible", out var el) && el.ValueKind == JsonValueKind.True, reason, copies, choice, here);
     }
 }
 

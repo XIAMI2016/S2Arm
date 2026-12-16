@@ -21,6 +21,9 @@ import main   # noqa: E402
 
 JOBS = Path(__file__).resolve().parents[1]
 A, B = "0100000000000A00", "0100000000000B00"
+# 编排规则（同一款先 Mac 后 iPhone 等）按 Mac 出包机手写：「这台电脑能出的平台」钉成 Mac 那一组（export_plan.SUPPORTED 按 sys.platform 取，
+#   非 Mac 上 Mac 版那步直接记「出不了」、不起子作业）；只测「出不了的平台」的那条在用例里另行收窄
+MAC_SUPPORTED = ("mac", "iphone", "appletv")
 
 # 桩子作业：按 scenario.json 里给这一款这一平台的结局打事件；把收到的请求存一份（核 followUp / parentPid / location / target）
 STUB = textwrap.dedent('''
@@ -59,6 +62,7 @@ HARNESS = textwrap.dedent('''
     import sys
     sys.path.insert(0, sys.argv[1])
     import export_plan, main
+    export_plan.SUPPORTED = ("mac", "iphone", "appletv")   # 同 MAC_SUPPORTED：子进程里也按 Mac 出包机走
     export_plan.child_command = lambda p: [sys.executable, sys.argv[2], "run", "--request", str(p)]
     sys.exit(main.run_request(sys.argv[3]))
 ''')
@@ -67,6 +71,7 @@ HARNESS = textwrap.dedent('''
 class ExportPlanTests(JobCase):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.object(export_plan, "SUPPORTED", MAC_SUPPORTED))
         self.stubdir = self.root / "stub"; self.stubdir.mkdir()
         (self.stubdir / "stub.py").write_text(STUB)
         self.scenario({})

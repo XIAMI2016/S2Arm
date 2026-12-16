@@ -257,9 +257,13 @@ def translate(src, stage, key, tmp):
     reflection = json.loads(run(["spirv-cross", spv, "--reflect"]))
     varyings = reflection.get("outputs" if stage == "vert" else "inputs", [])
     if stage in ("vert", "frag"):
+        # 按名配对（gl_xlate.c 同口径）：SPIRV-Cross 把矩阵拆成按列「名字_0 / _1 …」、一维数组拆成「名字_0 / _1 …」、结构体拆成「名字_成员」，
+        #   两个阶段由同一个 GL 名字得出同一串，下面 varying_names 改成 [[user(<拆后的名字>)]] 后照样按名配上（D-RHP9 / D-R5PY 都是矩阵）；
+        #   Metal 收不了的只有矩阵数组 / 结构体数组 / 多维数组（多维与结构体数组 ES 本就编不出）
         for item in varyings:
-            if item.get("array") or item["type"].startswith(("_", "mat")):
-                raise ValueError(f"varying {item['name']}：数组 / 接口块 / 矩阵尚未接入按名链接")
+            dims = item.get("array") or []
+            if len(dims) > 1 or (dims and item["type"].startswith(("_", "mat"))):
+                raise ValueError(f"varying {item['name']}：矩阵数组 / 结构体数组 / 多维数组，Metal 阶段输入输出收不了")
     mapping = normalize_resources(spv, reflection)
     function = f"gl_{key}_{stage[0]}"
     row = spirv_to_msl(

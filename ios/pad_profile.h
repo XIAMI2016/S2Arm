@@ -19,6 +19,13 @@ static inline int s2a_pad_single_joycon(NSString *category, BOOL extended) {
     if ([category hasPrefix:@"Nintendo Switch Joy-Con (R)"]) return 1 << 4;
     return 0;
 }
+// 每一格的实体样式（服务层 InputPump 多手柄按它配格，s2a_vpad_slot_style；同 Mac front_mac.m 的口径）：单只左 8 / 右 16（同上），
+//   iOS 里合起来的一代双 Joy-Con（productCategory「Nintendo Switch Joy-Con (L/R)」、带扩展档）报一对 4（Ryujinx JoyconPair），别的 0。
+//   #2244 D-GKAP：原先合起来的一对报 0，服务层不重配，这一格停在拆开时的单只右只，宿主照单只横握换键，整只按什么都对不上
+static inline int s2a_pad_slot_phys(NSString *category, BOOL extended) {
+    if (!extended) return s2a_pad_single_joycon(category, NO);
+    return category && [category hasPrefix:@"Nintendo Switch Joy-Con (L/R)"] ? 1 << 2 : 0;
+}
 
 // 游戏收下单只样式的那一格（服务层 InputPump 经 s2a_vpad_set_slot_style 告诉宿主：JoyconLeft 8 / JoyconRight 16，同 s2a_pad_single_joycon 的值）：
 //   真机上 HID 报这只的物理键、游戏按 NpadJoyHoldType 自己转；系统给的是横握视角（上面 s2a_pad_profile_sample 的结果），这里换回物理键位。

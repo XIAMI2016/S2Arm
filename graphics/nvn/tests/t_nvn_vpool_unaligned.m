@@ -10,7 +10,7 @@
 //   ⑤ 对齐的 16 KB 别名 [0x20000, +0x4000) ← 物理 0x20000，再按 4 KB 撤掉 [0x21000, +0x1000)：0x20000 处仍读物理 0x20000，0x21000 处读 0（旧实现别名还在、读到旧物理页）；
 //   ⑥ 没挂任何页的地址（虚拟 0x30000）：解析失败（不给假内存），拷贝缓冲路照报红；
 //   ⑦ 拷贝（CopyBufferToBuffer 经 nvn_be_addr）从虚拟 0x3000 + 0x40 读 4 字节 = ④ 后的物理 0x31040 处的字
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <sys/mman.h>
 #include <sys/stat.h>

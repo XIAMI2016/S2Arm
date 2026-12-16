@@ -20,10 +20,12 @@
 #   store/cpso/ 下时由直连缓存回收认得、按最近使用淘汰）。命中刷新修改时间。
 # 输出：标准输出最后一行一句读数；有支编不出 → 照出其余、退出 3（调用方打黄）；参数 / 库读不了 → 退出 1。
 import argparse
+import atexit
 import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import struct
@@ -40,6 +42,8 @@ from repair_compute import Library   # 直连库容器（lib.idx + lib.NNN.pak�
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
+sys.path.insert(0, str(ROOT / 'graphics/tools'))
+from spirv_msl import win_args   # Windows 版 Metal 工具的参数改相对路径，全仓一份
 from progress import Ticker   # 出包进度（S2A_PROGRESS）：这段原先没有计数，界面停在「刷新各阶段 n/11 · 剩 0 秒」
 
 FORMAT = 'cs-pipelines 1'   # 改了产物形状（描述、文件名、脚本格式）就加一，旧缓存全部不中
@@ -102,6 +106,44 @@ def lib_functions(b):
     return out
 
 
+
+def single_fn_lib(b, fn):
+    """从整段 metallib 逐字节切出只含 fn 的单函数库 → bytes；库里没有 fn / 模块 sha256 对不上函数表 HASH / 形状不认得 → ValueError。
+    函数表项原样（HASH、名字、类型、版本都不动），只把 OFFT 三个偏移改成 0；公开 / 私有元数据取这个函数那一片，位码模块原样。
+    不经 xcrun metallib：12-09 Xcode 27.1 的 metallib（32023.921.6）重包时把模块里的 producer 串改写成自己的版本（直连库是 32023.850.1 出的），
+      HASH 随之变了，设备拿原库按 HASH 查归档就不命中；校验不过只能退回整段库，而 metal-tt 对整段库里私有元数据偏移非 0 的函数报
+      「cannot find private metadata at offset N」（一款 23 对里只出 2 对）"""
+    if len(b) < 88 or b[:4] != b'MTLB':
+        raise ValueError('不是 metallib')
+    flo, fls, pubo, pubs, prvo, prvs, bco, bcs = struct.unpack_from('<8Q', b, 24)
+    if flo != 88 or bco + bcs != len(b) or not flo + fls <= pubo <= prvo <= bco:
+        raise ValueError('metallib 区段排布不认得')
+    n = struct.unpack_from('<I', b, flo)[0]; p = flo + 4; offs, hit = [], None
+    for _ in range(n):
+        ln = struct.unpack_from('<I', b, p)[0]; q, end = p + 4, p + ln; f = {}
+        while q + 4 <= end:
+            tag = b[q:q + 4]; q += 4
+            if tag == b'ENDT': break
+            tl = struct.unpack_from('<H', b, q)[0]; f[tag] = (q + 2, b[q + 2:q + 2 + tl]); q += 2 + tl
+        if b'OFFT' not in f or b'MDSZ' not in f or b'NAME' not in f:
+            raise ValueError('函数表项缺 NAME / OFFT / MDSZ')
+        o = struct.unpack_from('<3Q', f[b'OFFT'][1]); offs.append(o)
+        if f[b'NAME'][1].rstrip(b'\0').decode('utf-8', 'replace') == fn:
+            hit = (p, ln, f[b'OFFT'][0], o, struct.unpack_from('<Q', f[b'MDSZ'][1])[0], f.get(b'HASH', (0, b''))[1].hex())
+        p = end
+    if not hit:
+        raise ValueError(f'库里没有函数 {fn}')
+    ep, ln, op, (po, qo, mo), sz, h = hit
+    mod = b[bco + mo:bco + mo + sz]
+    if len(mod) != sz or hashlib.sha256(mod).hexdigest() != h:
+        raise ValueError('模块 sha256 与函数表 HASH 不符')
+    nxt = lambda i, at, total: min([o[i] for o in offs if o[i] > at] + [total])   # 这个函数那一片元数据到下一个函数的起点（或区段末尾）为止
+    pub, prv = b[pubo + po:pubo + nxt(0, po, pubs)], b[prvo + qo:prvo + nxt(1, qo, prvs)]
+    entry = bytearray(b[ep:ep + ln]); entry[op - ep:op - ep + 24] = bytes(24)
+    fl = struct.pack('<I', 1) + bytes(entry); gap = b[flo + fls:pubo]   # 函数表后到公开元数据前的扩展头结尾（ENDT），原样
+    o_pub = flo + len(fl) + len(gap); o_prv = o_pub + len(pub); o_bc = o_prv + len(prv); total = o_bc + len(mod)
+    return b[:16] + struct.pack('<Q', total) + struct.pack('<8Q', flo, len(fl), o_pub, len(pub), o_prv, len(prv), o_bc, len(mod)) + fl + gap + pub + prv + mod
+
 def tt_command(plat):
     sdk = 'iphoneos' if plat == 'ios' else 'macosx'
     if os.environ.get('S2A_METAL_TT'):
@@ -123,6 +165,23 @@ def tt_suffix(path):
     if p.returncode or not p.stdout.strip():
         raise SystemExit(p.stderr.strip() or '【红】tt_env：取不到 metal-tt 查询缓存后缀')
     return p.stdout.strip()
+
+
+def tt_env(ttpath, ttver):
+    """metal-tt 子进程的环境。Windows：它起的 applegpu-nt.exe 打不开带非 ASCII 字符的临时目录（12-13 Windows 出包机实测：工作目录是中文照过，TEMP 是中文就报
+    「cannot execute air-nt.exe」、一份不出；带空格没事）。出包时 TEMP 跟产物目录或用户名走，带中文 / 全角的换成一个纯英文的临时目录，进程退出时删"""
+    if ttver == 'fake':
+        return dict(os.environ)
+    env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath))
+    if WIN and not tempfile.gettempdir().isascii():
+        for base in (os.environ.get('ProgramData'), os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'Temp'), os.environ.get('PUBLIC')):
+            try: d = tempfile.mkdtemp(prefix='s2a-metal-', dir=base) if base and base.isascii() else None
+            except OSError: continue
+            if d:
+                atexit.register(shutil.rmtree, d, True); env.update(TEMP=d, TMP=d)
+                return env
+        print('【黄】临时目录带非英文字符，又建不出纯英文的临时目录：随包管线多半编不成', file=sys.stderr)
+    return env
 
 
 # 子进程一律不走 fork（11-20 本机实测：18 路线程池里每对起 3 个子进程——metallib 包库、metal-tt、cp 克隆——fork 要复制整个大进程且持全局锁，
@@ -147,18 +206,109 @@ def run_tool(argv):
     return subprocess.run(argv, capture_output=True, close_fds=False)
 
 
+# 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 Windows 出包机实测：Metal 32023.850 对 iOS 27 当场报
+#   「Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'」）。原先照旧逐支起 metal-tt、支支同样失败，一款中型游戏白跑 26–45 分钟、什么都不出。
+#   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理
+TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target')
+TOOL_STOP = threading.Event(); TOOL_WHY = []
+
+
+def tool_level(text):
+    return any(s in text for s in TOOL_LEVEL)
+
+
 def run_tt(argv, env, log):
-    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)"""
-    if WIN:   # Windows：普通子进程，超时杀它（metal-tt.exe 自己起的 applegpu-nt / air-nt 随它退出）
-        with open(log, 'wb') as f:
-            try:
-                rc = subprocess.run(argv, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=TT_TIMEOUT).returncode
-            except subprocess.TimeoutExpired:
-                rc = 124
-        text = log.read_bytes().decode('utf-8', 'replace')
-        if rc == 124:
-            text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, killed'; log.write_text(text)
-        return rc, text
+    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)
+    工具级失败（TOOL_LEVEL）撞上过就不再起进程，回 (1, 那句原话)"""
+    if TOOL_STOP.is_set():
+        return 1, TOOL_WHY[0] if TOOL_WHY else 'metal-tt 不认这个目标'
+    rc, text = _run_tt(argv, env, log)
+    if rc and tool_level(text) and not TOOL_STOP.is_set():
+        TOOL_WHY.append((text.strip().splitlines() or [''])[-1][:200]); TOOL_STOP.set()
+    return rc, text
+
+
+# Windows 绕开 metal-tt 的查询锁（12-14 Windows 出包机实测，32 核）：metal-tt 每跑一次都先查「装了哪些翻译器、各支持什么」，拿一把每用户一份的锁、
+#   把 %LOCALAPPDATA%\air-config\default-queries.cache 整份重写（内容不变也写）。单跑 0.9 秒里它占 0.6 秒；并行的全排在这把锁后面，16–32 路每份均摊 0.6–1.0 秒，
+#   一款五千多对的大作基础管线要一个多小时，机器却闲着。真正编的是它随后起的 applegpu-nt（每个架构一次）、air-lipo（多架构时）、air-pack（metal-tt -verbose 打印的就是这几条）：
+#   直接照样起就互不排队：同一份计算脚本 32 路每份均摊 0.017 秒；真库 150 对 × 4 个架构 4 路 72 秒、16 路 29 秒，剩下的是翻译器真在编。
+#   每个目标（脚本种类、平台版本、架构）头一份两种都出、内容相同（tt_core）才对其余的直调；工具包布局不认得、内容对不上就照旧走 metal-tt。直调没成的那一份也交回 metal-tt，报错是它的原话
+_DIRECT, _DMU = {}, threading.Lock()   # 目标 → 翻译器所在目录，None = 不直调
+
+
+def nt_dir(tt):
+    """<工具包>/bin/metal-tt.exe 是外壳 → 真工具所在的 <工具包>/metal/<版本>/bin；认不出来 → None"""
+    ds = [p.parent for p in Path(tt).parent.parent.glob('metal/*/bin/applegpu-nt.exe')]
+    return ds[0] if len(ds) == 1 and all((ds[0] / f'{n}.exe').is_file() for n in ('air-lipo', 'air-pack')) else None
+
+
+def tt_target(argv):
+    """metal-tt 命令行 → (架构表, 平台, 版本, 脚本, 输出)"""
+    archs = tuple(argv[i + 1] for i, x in enumerate(argv) if x == '-arch')
+    i = next(i for i, x in enumerate(argv) if x.endswith('-version-min'))
+    return archs, argv[i][1:-len('-version-min')], argv[i + 1], argv[i + 2], argv[argv.index('-o') + 1]
+
+
+def nt_direct(d, argv, env, log, out):
+    """照 metal-tt 的步骤直接起翻译器与打包器，结果写 out（log 同目录下的文件名）→ 成没成"""
+    archs, plat, ver, script, _ = tt_target(win_args(argv, log.parent))
+    work, parts = log.parent, [f'{log.stem}.nt{i}' for i in range(len(archs))]
+    cmds = [['applegpu-nt', '-arch', x, '-platform_version', plat, ver, ver, '-sysroot', '\\', '-N', script, '-o', p] for x, p in zip(archs, parts)]
+    if len(parts) > 1:
+        cmds.append(['air-lipo', '-create', *parts, '-output', f'{log.stem}.fat'])
+    whole = f'{log.stem}.fat' if len(parts) > 1 else parts[0]
+    cmds.append(['air-pack', whole] + [x for k in ('metallibs', 'descriptors', 'reflections', 'sources') for x in (f'-pack-{k}', 'internal')] + ['-o', out])
+    try:
+        for c in cmds:
+            if subprocess.run([str(d / f'{c[0]}.exe'), *c[1:]], env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TT_TIMEOUT).returncode:
+                return False
+        return (work / out).is_file() and (work / out).stat().st_size > 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        for p in {*parts, whole}: (work / p).unlink(missing_ok=True)
+
+
+def tt_core(b):
+    """归档去掉每跑一次都变的部分再比：带特化函数时翻译器写进随机临时名 specialize-xxxxxx.metallib 和由它算出的 UUID，目录表又按 UUID 排序、条目先后跟着变；
+    metal-tt 自己连出两遍也这样不同（12-14 实测 9 份里 8 份）。抹掉名字和 UUID，再按 8 字节字不计次序地比：代码差一个字节仍是不同"""
+    for u in set(re.findall(rb'(?:UUID\x10\0|\x1b\0\0\0\x18\0\0\0)(.{16})', b, re.S)): b = b.replace(u, bytes(16))
+    b = re.sub(rb'specialize-[0-9a-f]{6}\.metallib', b'specialize-xxxxxx.metallib', b)
+    return sorted(b[i:i + 8] for i in range(0, len(b), 8))
+
+
+def win_tt(argv, env, log):
+    """Windows 上出一份：先直调，没成 / 不能直调就 metal-tt。→ (退出码, 输出)"""
+    out = Path(tt_target(argv)[4]); key = (*tt_target(argv)[:3], Path(tt_target(argv)[3]).suffix)
+    with _DMU:
+        if key not in _DIRECT:
+            rc, text = win_run(argv, env, log)
+            if rc == 0:
+                d, probe = nt_dir(argv[0]), log.with_suffix('.probe')
+                same = bool(d) and nt_direct(d, argv, env, log, probe.name) and tt_core(probe.read_bytes()) == tt_core(out.read_bytes())
+                probe.unlink(missing_ok=True); _DIRECT[key] = d if same else None
+            return rc, text
+    if _DIRECT[key] and nt_direct(_DIRECT[key], argv, env, log, out.name):
+        return 0, ''
+    return win_run(argv, env, log)
+
+
+def win_run(argv, env, log):
+    """起一次 metal-tt.exe：普通子进程，超时杀它（它自己起的 applegpu-nt / air-nt 随它退出）；脚本、输出、日志都在同一个临时目录，按相对路径给（win_args；12-13 游戏名带空格时一对都没编成）"""
+    with open(log, 'wb') as f:
+        try:
+            rc = subprocess.run(win_args(argv, log.parent), env=env, cwd=log.parent, stdout=f, stderr=subprocess.STDOUT, timeout=TT_TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+    text = log.read_bytes().decode('utf-8', 'replace')
+    if rc == 124:
+        text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, killed'; log.write_text(text)
+    return rc, text
+
+
+def _run_tt(argv, env, log):
+    if WIN:
+        return win_tt(argv, env, log)
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     proc = None
     try:
@@ -205,13 +355,23 @@ def _clonefile(src, dst):
     return bool(_LIBC[0]) and _LIBC[0](os.fsencode(src), os.fsencode(dst), 0) == 0
 
 
-def clone(src, dst):
+def put_same(tmp, dst):
+    """临时件改名到 dst；只给「目标名定死了内容」的地方用（名字是内容哈希 / 缓存键）。Windows 上目标正被别的线程或 metal-tt 读着就不许覆盖（WinError 5 / 32）：
+    目标已在 = 同一份内容先到了，删掉自己的临时件、用现成的（12-13：两条线程同切一个函数，整步基础管线作废、包里一份都没有）。目标不在照抛"""
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        if not dst.is_file(): raise
+        tmp.unlink(missing_ok=True)
+
+
+def clone(src, dst, put=os.replace):
     # 临时件名带进程号 + 线程号：base_pipelines / 本工具用线程池并发出管线，两路碰上同一缓存键时同写一个目标；只带进程号时同进程两条线程共用一个临时件，
     #   先改名的一条把它挪走，后一条 os.replace 报 FileNotFoundError，整阶段软失败、包里一份管线都没有（Ori 2 出包实例）。各写各的临时件，改名原子，后到的覆盖先到的、内容相同
     tmp = dst.with_name(dst.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     if not _clonefile(src, tmp):   # APFS 克隆（进程内 clonefile，不起 cp 子进程）；别的文件系统 / 没有这个调用退回普通拷贝
         shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+    put(tmp, dst)
 
 
 def main():
@@ -225,7 +385,7 @@ def main():
     lib = container(a.direct)
     keys, nolib = compute_keys(a.direct, lib)
     argv0, ttpath, ttver = tt_command(a.plat)
-    env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath)) if ttver != 'fake' else dict(os.environ)
+    env = tt_env(ttpath, ttver)
     a.out.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='cs_pipelines.', dir=a.out.parent))
     try:
@@ -245,7 +405,6 @@ def main():
             else:
                 if sh not in segs: segs[sh] = work / f'{sh}.metallib'; segs[sh].write_bytes(data)
                 jobs.append((k, 's' + sh, fn, None))
-        sdk = 'iphoneos' if a.plat == 'ios' else 'macosx'
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
         stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': []}, threading.Lock()
@@ -255,18 +414,16 @@ def main():
                 if k == 'fail': stat[k].append(v)
                 else: stat[k] += 1
 
-        def single(fn, h, mod):
-            """单函数库：模块原样存成 .air、metallib 包一下，核包出来的函数表里同名函数 HASH 不变；不成返回 None"""
-            air, ml = work / f'{h}.air', work / f'{h}.metallib'
+        def single(k, fn, h):
+            """单函数库：从库段逐字节切出（single_fn_lib，不经 metallib 重包），核切出的函数表里同名函数 HASH 不变；不成返回 None"""
+            ml = work / f'{h}.metallib'
             if ml.is_file(): return ml
-            tmp = work / f'{h}.{threading.get_ident()}.metallib'
-            air.write_bytes(mod)
-            p = run_tool(sdk_tool(sdk, 'metallib') + [str(air), '-o', str(tmp)])
             try:
-                if p.returncode or lib_functions(tmp.read_bytes()).get(fn, ('',))[0] != h: return None
-            except (OSError, ValueError, struct.error):
+                b = single_fn_lib(lib.read(int(k, 16), 0), fn)
+                if lib_functions(b).get(fn, ('',))[0] != h: return None
+            except (ValueError, struct.error):
                 return None
-            os.replace(tmp, ml); return ml
+            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); put_same(tmp, ml); return ml
 
         def one(job):
             k, ident, fn, mod = job
@@ -275,7 +432,7 @@ def main():
             cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             if cf and cf.is_file() and cf.stat().st_size:
                 clone(cf, dst); os.utime(cf); note('hit', 1); return
-            libf = single(fn, ident[1:], mod) if mod else None
+            libf = single(k, fn, ident[1:]) if mod else None
             if not libf:   # 取不出单函数模块：按整段出（照样命中，归档背整段）
                 sh = hashlib.sha256(lib.read(int(k, 16), 0)).hexdigest()
                 with mu:
@@ -285,7 +442,7 @@ def main():
                 cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             script = work / f'{k}.mtlp-json'
             script.write_text(json.dumps({'generator': 'MetalFramework', 'version': [0, 1, 0],
-                                          'libraries': {'paths': [{'label': 'L', 'path': str(libf)}]},
+                                          'libraries': {'paths': [{'label': 'L', 'path': libf.name if WIN else str(libf)}]},
                                           'pipelines': {'render_pipelines': [], 'compute_pipelines': [{'compute_function': f'alias:L#{fn}'}]}}))
             tmp = work / f'{k}.bin'
             for n in range(6):
@@ -295,7 +452,7 @@ def main():
             if rc or not tmp.is_file() or not tmp.stat().st_size:
                 note('fail', (k, rc, text.strip().splitlines()[-1][:160] if text.strip() else '无输出')); return
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); note('built', 1)
 
         tk = Ticker('直连库·计算管线', len(jobs))
@@ -306,7 +463,9 @@ def main():
     files = [a.out / f'{ckey(k)}.metalarchive' for k in keys]
     size = sum(p.stat().st_size for p in files if p.is_file())
     ok = len(keys) - len(stat['fail'])
-    for k, rc, why in stat['fail'][:8]:
+    if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
+        print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
+    for k, rc, why in ([] if TOOL_STOP.is_set() else stat['fail'][:8]):
         print(f'【黄】计算管线 {k} 没编成（metal-tt 退出 {rc}）：{why}', file=sys.stderr)
     print(f'计算管线归档：计算着色器 {len(keys)} 支（表里有、库里缺 {nolib} 支不算），出 {ok} 支（缓存命中 {stat["hit"]}、现编 {stat["built"]}，其中按整段库出 {stat["whole"]}）、'
           f'失败 {len(stat["fail"])} 支；{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；共 {size} 字节，每支 {size // ok if ok else 0} 字节')

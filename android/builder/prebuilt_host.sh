@@ -182,7 +182,7 @@ OBJ=$STAGE/obj BIN=$OUT/host
 rm -rf "$OBJ" && mkdir -p "$OBJ" "$BIN"
 CFLAGS="--target=aarch64-linux-gnu --sysroot=$SYSROOT --gcc-install-dir=$SYSROOT/usr/lib/gcc/aarch64-linux-gnu/14 -fuse-ld=lld -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas -D_GNU_SOURCE -D$MACRO"
 INC="-I$STAGE -I$STAGE/runtime/include -I$STAGE/runtime/src -I$STAGE/platform -I$STAGE/android/native -I$STAGE/graphics/nvn/gfx/nvn/include -I$STAGE/graphics/track -I$STAGE/shim -I$STAGE/graphics/nvn/gfx/nvn"
-CORE="gfxmode alt ap_host caps cpatch gdefaults det dguard direct_host emul_ld emul_sp emul_st fps gate layout libc loader loadprog logcap nrodefer glslc_tool oodle_tool os pack_apply patch patch_data playtime qladder qladder_host qprompt qprompt_host selfcheck session snapsw svc_mem text_input thread widen widen_remember"
+CORE="gfxmode alt ap_host caps cpatch gdefaults det dguard direct_host emul_ld emul_sp emul_st fps gate layout libc loader loadprog logcap nrodefer glslc_tool oodle_tool os pack_apply patch patch_data playtime qladder qladder_host qprompt qprompt_host selfcheck session snapsw svc_mem text_input thread web_page widen widen_remember"
 SRCS=""
 for n in $CORE; do SRCS="$SRCS $STAGE/runtime/src/$n.c"; done
 SRCS="$SRCS $STAGE/runtime/src/boot.c $STAGE/runtime/src/crash.c $STAGE/runtime/src/logcon.c $STAGE/runtime/src/lowva.c \

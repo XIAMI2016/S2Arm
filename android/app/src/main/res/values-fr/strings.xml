@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">Connexion à %1$s:30456 impossible en 3 secondes, ou connexion refusée. Lancez le jeu du relais, gardez-le au premier plan et vérifiez le VPN/réseau et le pare-feu. Vous pouvez quand même enregistrer et réessayer plus tard.</string>
     <string name="ldn_saved">Enregistré. Quittez complètement l\'app et rouvrez-la pour appliquer.</string>
     <string name="ldn_help">Tous les joueurs doivent utiliser le même relais. Gardez l\'app du relais au premier plan. Utilisez une IPv4 joignable : publique, de réseau local ou d\'un VPN configuré séparément ; aucun VPN n\'est inclus. Le port TCP fixe 30456 doit être joignable. L\'hébergement écoute sur toutes les interfaces réseau et ouvre le port 30456 aux appareils qui peuvent le joindre ; utilisez-le uniquement sur des réseaux de confiance. Le mode manuel ne découvre ni n\'élit de relais. Après une modification, quittez complètement l\'app et rouvrez-la ; revenir à un jeu en cours conserve ses réglages précédents.</string>
-    <string name="fps_overlay_show">Afficher les FPS et la mémoire (FPS = images soumises avec succès)</string>
+    <string name="fps_overlay_show">Afficher les FPS, la mémoire et la température (FPS = images soumises avec succès)</string>
     <string name="quality_high">Haute qualité</string>
     <string name="quality_saver">Économie de batterie</string>
     <string name="quality_note">Haute qualité active la mise à l\'échelle spatiale adaptative aux contours et des fonctions similaires pour une image plus nette.</string>
-    <string name="fps_overlay_description">Images du jeu soumises avec succès par seconde, pas la fréquence de rafraîchissement de l\'écran ; et la mémoire de cette app, mise à jour toutes les 5 secondes</string>
+    <string name="fps_overlay_description">Images du jeu soumises avec succès par seconde, pas la fréquence de rafraîchissement de l\'écran ; la mémoire de cette app, mise à jour toutes les 5 secondes ; la température de la batterie et le niveau de chauffe du système, mis à jour chaque seconde</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">Batterie %1$s · Chauffe %2$s</string>
+    <string-array name="thermal_levels">
+        <item>normale</item>
+        <item>légère</item>
+        <item>modérée</item>
+        <item>forte</item>
+        <item>critique</item>
+        <item>urgence</item>
+        <item>arrêt</item>
+    </string-array>
+    <string name="fps_overlay_position">Position de l\'indicateur</string>
+    <string-array name="fps_overlay_positions">
+        <item>En haut au centre</item>
+        <item>En haut à gauche</item>
+        <item>En haut à droite</item>
+        <item>En bas à gauche</item>
+        <item>En bas à droite</item>
+    </string-array>
     <string name="export_diagnostics">Exporter le diagnostic…</string>
     <string name="export_diagnostics_running">Export du diagnostic…</string>
     <string name="export_diagnostics_done">Diagnostic prêt : %1$s</string>
@@ -195,10 +213,12 @@
     <string name="library_delete">Supprimer le jeu</string>
     <string name="library_delete_cancel">Annuler</string>
     <string name="library_delete_title">Supprimer « %1$s » ?</string>
-    <string name="library_delete_message">Le paquet du jeu sera supprimé, ce qui libère environ %1$s.\n\nVos sauvegardes sont conservées : réimportez le même jeu plus tard pour reprendre où vous en étiez.\n\nCette action est irréversible.</string>
+    <string name="library_delete_message">Le paquet du jeu, ses mods et ses codes de triche seront supprimés, ce qui libère environ %1$s.\n\nVos sauvegardes sont conservées (environ %2$s) : réimportez le même jeu plus tard pour reprendre où vous en étiez. Cochez « Supprimer aussi les sauvegardes » pour les effacer aussi.\n\nCette action est irréversible.</string>
     <string name="library_delete_busy_playing">Ce jeu est en cours d’exécution. Quittez le jeu, puis supprimez-le.</string>
     <string name="library_delete_busy_import">Un jeu est en cours d’importation. Supprimez-le une fois l’importation terminée.</string>
     <string name="library_deleted">« %1$s » supprimé, %2$s libérés. Vos sauvegardes sont conservées.</string>
+    <string name="library_deleted_with_saves">« %1$s » et ses sauvegardes supprimés, %2$s libérés.</string>
+    <string name="library_delete_saves">Supprimer aussi les sauvegardes</string>
     <string name="library_delete_failed">Impossible de supprimer « %1$s ». Rouvrez S2Arm et réessayez ; si ça échoue encore, signalez le problème dans Réglages.</string>
     <string name="library_your_games">VOS JEUX</string>
     <string name="library_position">%1$d sur %2$d</string>
@@ -240,9 +260,18 @@
     <string name="mods_note_empty">Le romfs de « %1$s » est vide ; ignoré</string>
     <string name="mods_note">Les mods s\'appliquent au prochain lancement et s\'empilent par nom de dossier (les suivants l\'emportent). Décochez-en un pour le désactiver. Modifiez les mods quand le jeu n\'est pas en cours.</string>
     <string name="touch_appearance_opacity">Opacité des commandes</string>
+    <string name="touch_menu_page_auto">Page tactile : automatique (actuelle : %1$s)</string>
+    <string name="touch_menu_page_locked">Page tactile : %1$s (touchez pour la suivante)</string>
     <string name="touch_appearance_smaller">Plus petit</string>
     <string name="touch_appearance_larger">Plus grand</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">Bouton %1$s</string>
+    <string name="touch_key_size">Taille</string>
+    <string name="touch_key_opacity">Opacité</string>
+    <string name="touch_key_hide">Masquer ce bouton</string>
+    <string name="touch_key_reset">Réinitialiser ce bouton</string>
+    <string name="touch_key_hint">Glisser pour déplacer. Toucher un bouton pour ajuster sa taille / opacité (pour ce jeu uniquement).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">Correctifs de la communauté</string>
     <string name="cpatch_notice">Le plein écran et les fréquences d\'images plus élevées augmentent la charge et consomment plus d\'énergie en échange d\'une meilleure expérience ; activez-les selon vos besoins sur les appareils moins puissants.</string>
     <string name="cpatch_footer">Les modifications prendront effet au prochain démarrage du jeu.</string>
@@ -285,11 +314,33 @@
     <string name="game_language_restart">Prend effet la prochaine fois que vous ouvrez ce jeu.</string>
     <string name="game_language_fallback">Ce jeu n\'a pas %1$s ; il démarre en %2$s.</string>
     <string name="game_language_got_it">Compris</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Langue de l\'interface</string>
+    <string name="ui_language_item">Langue de l\'interface : %1$s</string>
+    <string name="ui_language_system">Identique au système</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Fermez et rouvrez S2Arm pour utiliser la nouvelle langue.</string>
+    <string name="ui_language_save_failed">Impossible d’enregistrer la langue de l’interface.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Son</string>
     <string name="game_volume_item">Son : %1$s</string>
     <string name="game_volume_mute">Muet</string>
     <string name="game_volume_save_failed">Impossible d’enregistrer le réglage du son pour ce jeu.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Intensité de vibration</string>
+    <string name="rumble_strength_item">Intensité de vibration : %1$s</string>
+    <string name="rumble_level_0">Très faible</string>
+    <string name="rumble_level_1">Faible</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Fort</string>
+    <string name="rumble_level_4">Très fort</string>
+    <string name="rumble_level_5">Explosion maximale</string>
+    <string name="rumble_strength_save_failed">Impossible d’enregistrer l’intensité de vibration pour ce jeu.</string>
     <string name="cheats_title">Codes de triche</string>
     <string name="cheats_import">Importer .txt</string>
     <string name="cheats_footer">Activez les entrées une par une ; chacune prend effet en environ une seconde, sans redémarrage. Les codes de triche peuvent affecter les sauvegardes, faites une copie d\'abord.</string>
@@ -387,6 +438,7 @@
     <string name="odpack_pick_folder">Choisir le dossier des jeux</string>
     <string name="odpack_change_folder">Changer de dossier</string>
     <string name="odpack_pick_keys_note">Ce dossier ne contient pas de prod.keys. Choisissez votre fichier prod.keys.</string>
+    <string name="odpack_wrong_keys_note">Ce fichier n’est pas prod.keys. Choisissez votre fichier prod.keys.</string>
     <string name="odpack_scanning">Lecture du dossier des jeux…</string>
     <string name="odpack_no_games">Aucun fichier .nsp / .xci / .nsz / .xcz dans %1$s</string>
     <string name="odpack_space">Fichiers du jeu : %1$s. L’empaquetage a besoin d’environ %2$s d’espace libre supplémentaire pendant son exécution (libre actuellement : %3$s). S’il n’y a plus de place, il s’arrête avec une erreur.</string>
@@ -407,4 +459,33 @@
     <string name="odpack_channel">Empaquetage</string>
     <string name="game_session_channel">Sessions de jeu</string>
     <string name="game_session_active">Jeu en cours ; reste actif en arrière-plan</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">Plein écran</string>
+    <string name="settings_fullscreen_patch_note">Correctif plein écran de la communauté</string>
+    <string name="settings_fps_title">Fréquence d\'images</string>
+    <string name="settings_fps_patch_note">Correctif de la communauté · jusqu\'à %1$d fps</string>
+    <string name="settings_patch_note">Correctif de la communauté</string>
+    <string name="game_back_confirm">Appuyez de nouveau sur Retour pour quitter le jeu</string>
+    <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
+    <string name="gpu_driver_import">Importer un pilote GPU tiers…</string>
+    <string name="gpu_driver_zip">Depuis une archive .zip</string>
+    <string name="gpu_driver_folder">Depuis un dossier</string>
+    <string name="gpu_driver_clear">Revenir au pilote du système</string>
+    <string name="gpu_driver_none">Pilote actuel : système</string>
+    <string name="gpu_driver_current">Pilote actuel : %1$s (pris en compte au prochain lancement d\'un jeu)</string>
+    <string name="gpu_driver_ok">Pilote %1$s importé ; pris en compte au prochain lancement d\'un jeu</string>
+    <string name="gpu_driver_cleared">Retour au pilote du système ; pris en compte au prochain lancement d\'un jeu</string>
+    <string name="gpu_driver_not_archive">Ce fichier n\'est pas une archive .zip</string>
+    <string name="gpu_driver_too_big">Ce paquet de pilote est trop volumineux (256 fichiers et 512 Mo au maximum)</string>
+    <string name="gpu_driver_bad">Cela ne ressemble pas à un paquet de pilote (il faut meta.json avec libraryName et le fichier de bibliothèque)</string>
+    <string name="gpu_driver_no_external">Cette app n\'a pas de dossier de stockage externe où enregistrer le choix</string>
+    <string name="gpu_driver_io">Échec de l\'importation ; réessayez</string>
+    <string name="gpu_driver_io_detail">Échec de l\'importation : %1$s</string>
+    <string name="gpu_readiness_open">Vérification du GPU…</string>
+    <string name="gpu_readiness_title">État du GPU</string>
+    <string name="gpu_readiness_copy">Copier</string>
+    <string name="gpu_readiness_copied">Rapport copié</string>
+    <string name="gpu_readiness_system">Pilote du système</string>
+    <string name="gpu_readiness_empty">Pas encore de profil d\'appareil. Lancez un jeu une fois, puis rouvrez cette page.</string>
+    <string name="gpu_driver_known_bad">Remarque : %1$s est une version connue pour poser problème (image rayée ou menus cassés sur certains téléphones Adreno). Importé quand même ; choisissez un autre pilote si le jeu s\'affiche mal.</string>
 </resources>

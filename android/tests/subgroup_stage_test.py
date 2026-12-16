@@ -10,6 +10,7 @@ count changes, the exact Ballot replacement, the constants it adds), never deriv
   - each lowered module passes spirv-val and keeps no GroupNonUniform instruction, capability or subgroup builtin;
   - a module whose stage the device supports, or with nothing to lower, comes back byte-identical (status 0);
   - an operation the lowering does not cover leaves the module byte-identical with status -1.
+The 64-lane cases also execute a straight-line probe in a host interpreter (subgroup64.py).
 Requires a C compiler, spirv-val and glslc or glslangValidator (PATH, or --shader-tools).
 """
 import argparse
@@ -95,9 +96,9 @@ BUILTIN_FS = HEAD + FS_IO + ('void main(){uvec4 e=gl_SubgroupEqMask;'
 
 HELPER = r'''
 #include <stdio.h>
-#include "nvn_vk_subgroup_stage.h"
+#include "nvn_vk_subgroup64.h"
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 9) return 2;
     FILE *f = fopen(argv[1], "rb");
     if (!f) return 3;
     fseek(f, 0, SEEK_END);
@@ -111,7 +112,16 @@ int main(int argc, char **argv) {
     memcpy(copy, w, (size_t)z);
     uint32_t n = 0, c = 0;
     int st = 9;
-    uint32_t *o = nvn_vk_subgroup_stage(w, (uint32_t)(z / 4), (uint32_t)strtoul(argv[3], NULL, 0), &n, &c, &st);
+    uint32_t supported = (uint32_t)strtoul(argv[3], NULL, 0);
+    uint32_t *o = NULL;
+    if (argc == 4) {
+        o = nvn_vk_subgroup_stage(w, (uint32_t)(z / 4), supported, &n, &c, &st);
+    } else {
+        n = (uint32_t)(z / 4);
+        st = 0;
+        if (nvk_sg64_enabled(atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), supported, (uint32_t)atoi(argv[8])))
+            st = nvn_vk_subgroup64(w, n, (uint32_t)atoi(argv[7]), &o, &n);
+    }
     if (memcmp(w, copy, (size_t)z)) return 5;                       // input never modified
     if ((st == NVK_SG_REWRITTEN) != (o != NULL)) return 6;
     if (!o && n != (uint32_t)z / 4) return 6;
@@ -284,5 +294,7 @@ with tempfile.TemporaryDirectory(prefix='s2a-subgroup-stage-') as tmp:
         if src.read_bytes() != dst.read_bytes():
             bad.append(name + ': changed')
 
+    from subgroup64 import check_subgroup64
+    check_subgroup64(d, exe, HEAD, compile_glsl, VAL, words, insts)
     assert not bad, '\n'.join(bad)
     print('%d modules + builtins (2) + pointer-use (2) + 3 bounds cases passed; GPU not exercised' % len(CASES))

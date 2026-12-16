@@ -1,0 +1,22 @@
+<!-- ue_orch 的源码（ExtractOrch / UePak / RomfsImage / GlslcNeed）编成类库：nx_unpack_lib 以别名引用它，
+     Mac 对拍控制台 ue_cli 仍直接编同一批 .cs（同一份源码，两个宿主共用）。
+     三个目录各有同名类型（RomfsImage / UePak / PakCrypto / Py / IReader），不能编进同一个程序集，所以按目录分三个工程、由 nx_unpack_lib 以 extern alias 引用。 -->
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="BaseIntermediateOutputPath">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>S2A.UeOrch</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- obj 路径见同目录 Directory.Build.props 的开头说明 -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ue_orch/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

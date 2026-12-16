@@ -8,11 +8,13 @@
 //   ③ 再调一次：已同址，不动
 //   ④ 清单窗口 0x7180000000 +59392 MB，但 0x7fe0000000 被别人占了 → 占不到，窗口退回 0x7200000000 +23856 MB 且仍占着（hint 映射落不到那里）
 //   ⑤ 窗口里放开过一页（读写）→ 不重占，窗口不动
+//   ⑥ 宿主高位区挑法（纯函数 s2a_host_hi_pick，见用例注释）
 #include "../src/native.h"
 #include <sys/mman.h>
 __attribute__((constructor(100))) static void need(void) { setenv("S2A_WIN_NEED_MB", "81920", 1); setenv("S2A_IPHONE_VA", "0", 1); }   // 先于 vawin.c 的构造函数（101）
 int s2a_snap_retake_plan(uint64_t wb, uint64_t ws, uint64_t cb, uint64_t cl, uint64_t mwb, uint64_t mws, uint64_t mcb, uint64_t mcl);
 int s2a_window_reserve_late(void);
+int s2a_host_hi_pick(uint64_t keep_lo, uint64_t base, uint64_t size, uint64_t ca, uint64_t ca_len, uint64_t h, int far_at_end, uint64_t *lo, uint64_t *hi);
 void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused);
 uint64_t s2a_snap_arena_len(void);
 static int g_restoring; static uint64_t g_mwb, g_mws, g_mcb, g_mcl;
@@ -31,6 +33,32 @@ int main(void) {
     eq(s2a_snap_retake_plan(1, 2, 3, 4 * GB, 1, 2, 7, 4 * GB), 2, "① 命令记录区不同");
     eq(s2a_snap_retake_plan(1, 2, 0, 0, 5, 2, 7, 3 * GB), 3, "① 两样都不同（当前没有命令记录区）");
     eq(s2a_snap_retake_plan(1, 2, 3, 4 * GB, 0, 0, 0, 0), 0, "① 清单没记");
+    {   // ⑥ 宿主高位区怎么挑（s2a_host_hi_pick，12-11 D-F63J）。期望手写，H = 2^39：
+        //   甲 D-F63J 现场：宿主段 0x7000000000 起、底部 3 GB 是命令记录区，重占后窗口 0x70c0000000 +34892 MB 紧贴它、窗口之上不是远端
+        //     → 宿主段扣完命令记录区为空，给窗口之上 [0x7944c00000, 2^39)（原先给 [0x7000000000, 0x70c0000000)，全被命令记录区占着）
+        //   乙 普通乙布局：宿主段 6 GB、没有命令记录区、窗口之上是远端 → [0x7000000000, 0x7180000000)
+        //   丙 宿主段 9 GB、底部 3 GB 是命令记录区 → 从命令记录区之后算 [0x70c0000000, 0x7240000000)
+        //   丁 宿主段被命令记录区占满、窗口之上是远端 → 没有（0）
+        //   戊 没有宿主段（甲布局）：窗口 0x7180000000 +30 GB → [0x7900000000, 2^39)
+        const uint64_t H = 1ull << 39; uint64_t lo, hi; int r;
+        r = s2a_host_hi_pick(0x7000000000ull, 0x70c0000000ull, 34892 * MB, 0x7000000000ull, 3 * GB, H, 0, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥甲 有高位区"); eq(lo, 0x7944c00000ull, "⑥甲 起点 = 窗口末"); eq(hi, H, "⑥甲 终点 = 2^39");
+        r = s2a_host_hi_pick(0x7000000000ull, 0x7180000000ull, 20 * GB, 0, 0, H, 1, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥乙 有高位区"); eq(lo, 0x7000000000ull, "⑥乙 起点 = 宿主段底"); eq(hi, 0x7180000000ull, "⑥乙 终点 = 窗口底");
+        r = s2a_host_hi_pick(0x7000000000ull, 0x7240000000ull, 20 * GB, 0x7000000000ull, 3 * GB, H, 1, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥丙 有高位区"); eq(lo, 0x70c0000000ull, "⑥丙 起点 = 命令记录区末"); eq(hi, 0x7240000000ull, "⑥丙 终点 = 窗口底");
+        r = s2a_host_hi_pick(0x7000000000ull, 0x70c0000000ull, 20 * GB, 0x7000000000ull, 3 * GB, H, 1, &lo, &hi);
+        eq((uint64_t)r, 0, "⑥丁 没有高位区");
+        r = s2a_host_hi_pick(0, 0x7180000000ull, 30 * GB, 0, 0, H, 0, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥戊 有高位区"); eq(lo, 0x7900000000ull, "⑥戊 起点 = 窗口末"); eq(hi, H, "⑥戊 终点 = 2^39");
+        // 己 12-14 iPhone 实机现场：宿主段 0x7000000000 底部 3 GB 命令记录区，重占后窗口 0x7100000000 +32830 MB、之上不是远端
+        //   → ① [0x70c0000000, 0x7100000000) 1 GB，② [0x7903e00000, 2^39) 约 28 GB，给大的 ②（原先给 ① 那 1 GB）
+        r = s2a_host_hi_pick(0x7000000000ull, 0x7100000000ull, 32830 * MB, 0x7000000000ull, 3 * GB, H, 0, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥己 有高位区"); eq(lo, 0x7903e00000ull, "⑥己 起点 = 窗口末（② 大）"); eq(hi, H, "⑥己 终点 = 2^39");
+        // 庚 ① 比 ② 大：窗口 0x7800000000 +28 GB 贴近 2^39，宿主段扣完命令记录区 [0x70c0000000, 0x7800000000) 29 GB → 给 ①
+        r = s2a_host_hi_pick(0x7000000000ull, 0x7800000000ull, 28 * GB, 0x7000000000ull, 3 * GB, H, 0, &lo, &hi);
+        eq((uint64_t)r, 1, "⑥庚 有高位区"); eq(lo, 0x70c0000000ull, "⑥庚 起点 = 命令记录区末（① 大）"); eq(hi, 0x7800000000ull, "⑥庚 终点 = 窗口底");
+    }
     uint64_t wb, ws, cb, cu, cv;
     s2a_window_get(&wb, &ws); eq(wb, 0x7180000000ull, "② 构造期窗口基址"); eq(ws, 59392 * MB, "② 构造期窗口长度");
     g_restoring = 1; g_mwb = 0x7180000000ull; g_mws = 23856 * MB; g_mcb = 0x7f00000000ull; g_mcl = 3 * GB;

@@ -48,6 +48,26 @@ namespace S2A.Services.Tests
             Row("游戏不收改之前的 Pro：不换回", "Unknown None", InputPump.JoyconPick(HH | Pair, None, 1, Pair, Pro, PlayerIndex.Player1));
             // ⑯ 同上但游戏收 Pro：照旧换回（⑦ 的样式集缩到 Pro / 双 Joy-Con）
             Row("游戏收改之前的 Pro：换回", "Player1 ProController", InputPump.JoyconPick(Pro | Pair, None, 1, Pair, Pro, PlayerIndex.Player1));
+            // 多手柄每一格（SlotPick / SlotNeedsRepick，#2244 D-GKAP）：期望按「实体是单只或合起来的一对、游戏收它 → 用实体；否则照原来的配法」手写
+            void Slot(string what, string expect, ControllerType got)
+            {
+                bool ok = expect == got.ToString(); if (!ok) bad++;
+                Console.WriteLine($"{(ok ? "✓" : "✗")} 每格样式 {what}：{expect} → {got}");
+            }
+            void Repick(string what, bool expect, bool got)
+            {
+                bool ok = expect == got; if (!ok) bad++;
+                Console.WriteLine($"{(ok ? "✓" : "✗")} 要不要重配 {what}：{expect} → {got}");
+            }
+            Slot("左只、游戏全收", "JoyconLeft", InputPump.SlotPick(L, R, t => (all & t) != 0));
+            Slot("合起来的一对、游戏收一对", "JoyconPair", InputPump.SlotPick(Pair, R, t => (all & t) != 0));
+            Slot("合起来的一对、游戏不收一对", "JoyconRight", InputPump.SlotPick(Pair, R, t => ((Pro | L | R) & t) != 0));
+            Slot("Pro 手柄：照原来的配法", "JoyconRight", InputPump.SlotPick(Pro, R, t => (all & t) != 0));
+            Repick("拆开时配成右只、合回一对、游戏收一对", true, InputPump.SlotNeedsRepick(Pair, R, true));
+            Repick("合回一对、游戏不收一对", false, InputPump.SlotNeedsRepick(Pair, R, false));
+            Repick("已是一对", false, InputPump.SlotNeedsRepick(Pair, Pair, true));
+            Repick("右只换左只", true, InputPump.SlotNeedsRepick(L, R, true));
+            Repick("实体报 Pro / 0：不跟", false, InputPump.SlotNeedsRepick(Pro, R, true) || InputPump.SlotNeedsRepick(None, R, true));
             // 告诉宿主的样式（ReportedStyle）：期望按「Pro / 双 Joy-Con 这一对看游戏收不收 Pro」手写
             void Rep(string what, string expect, ControllerType got)
             {
@@ -61,7 +81,7 @@ namespace S2A.Services.Tests
             // ⑭ 单只样式、掌机、游戏还没声明：原样
             Rep("单只右", "JoyconRight", InputPump.ReportedStyle(all, R));
             Rep("游戏没声明", "ProController", InputPump.ReportedStyle(None, Pro));
-            Console.WriteLine($"{(bad == 0 ? "🟢" : "🔴")} Joy-Con 样式单测：19 项，不符 {bad}");
+            Console.WriteLine($"{(bad == 0 ? "🟢" : "🔴")} Joy-Con 样式单测：28 项，不符 {bad}");
             return bad == 0 ? 0 : 1;
         }
     }

@@ -20,10 +20,11 @@ def run(name, dirty):
     try:
         roots.remove_owned(e); return "删净" if not e.exists() else "还在"
     except OSError as x:
-        return "抛" + errno.errorcode.get(x.errno, "?")
+        note = " ".join(getattr(x, "__notes__", ()))   # 期望手写：附注点名剩下的文件
+        return "抛" + errno.errorcode.get(x.errno, "?") + ("·点名" if ".DS_Store" in note else "·没点名")
     finally:
         Path.rmdir = orig
 print(run("a", 1), run("b", 99))
 PY
 )
-[ "$o" = "删净 抛ENOTEMPTY" ] && echo "通 冒一次重列删净、一直冒照抛（${o}）" && echo "remove_owned_enotempty 单测全过" || { echo "不通（${o}）"; exit 1; }
+[ "$o" = "删净 抛ENOTEMPTY·点名" ] && echo "通 冒一次重列删净、一直冒照抛（${o}）" && echo "remove_owned_enotempty 单测全过" || { echo "不通（${o}）"; exit 1; }

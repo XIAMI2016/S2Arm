@@ -4,7 +4,7 @@
 #   与库源码编成一个动态库，按原参数在进程内调用：走命令行同一段代码，输出与命令行逐字节相同（spvc_cli/shim.h：exit 改抛异常、stderr 按线程收集）。
 # 库按「源码 + 胶水 + 编译参数 + 编译器版本」的摘要编到 <仓库>/build/spvc_cli/<摘要>/，首次约 10 秒（文件锁，多进程只编一次）；Spare-host 同样从仓库源码编，不依赖 Homebrew。
 # run(args) → subprocess.CompletedProcess(args, 返回码, stdout, stderr)：args 不含程序名；没给 --output 时补一个临时文件、读回作 stdout（同命令行打印到 stdout）
-import ctypes, hashlib, os, shutil, subprocess, sys, tempfile, threading
+import ctypes, hashlib, os, re, shutil, subprocess, sys, tempfile, threading
 WIN = sys.platform == 'win32'
 LINUX = sys.platform.startswith('linux')   # Linux 出包机：用宿主 clang++ 编 .so
 # Windows 出包机（#1100 W6）：LLVM clang++ 编 libspvc_cli.dll，胶水换 spvc_cli/win/shim.cpp（没有 fmemopen / open_memstream），输出身份不变
@@ -21,6 +21,11 @@ def _cxx():   # 编译器命令前缀：Mac 走 xcrun；Windows 走 PATH 上的 
 _lib, _id, _lk = None, None, threading.Lock()
 
 
+def src_files():   # identity 读的源文件（顺序即摘要顺序；手机出包子集清单 pack/onphone/subset_manifest.py 按它收）
+    return [os.path.join(d, n) for d in (SRC, SHIM) for n in sorted(os.listdir(d))
+            if os.path.isfile(os.path.join(d, n)) and n.endswith(('.cpp', '.hpp', '.h')) and not n.startswith('._')]
+
+
 def identity():
     """输出的身份：源码、胶水、编译参数的摘要（进工具指纹，dmsh_build.py tool_fingerprint）。不含编译器版本：MSL 只由源码与参数定，
     11-01 实测 brew 编的命令行与本机 clang 编的库 26618/26618 逐字节一致；带上编译器版本则本机（clang-2100.1.1.101）与 Spare-host（clang-2100.3.34.2）
@@ -29,10 +34,7 @@ def identity():
     if _id is None:
         h = hashlib.sha256()
         # 「._」开头的是 macOS 在 exFAT 等盘上给每个文件配的 AppleDouble 附属文件（存扩展属性），不是源码：算进来同一份源码换个盘身份就变
-        for d, names in ((SRC, sorted(os.listdir(SRC))), (SHIM, sorted(os.listdir(SHIM)))):
-            for n in names:
-                p = os.path.join(d, n)
-                if os.path.isfile(p) and n.endswith(('.cpp', '.hpp', '.h')) and not n.startswith('._'): h.update(n.encode() + b'\0' + open(p, 'rb').read() + b'\0')
+        for p in src_files(): h.update(os.path.basename(p).encode() + b'\0' + open(p, 'rb').read() + b'\0')
         h.update(' '.join(FLAGS).encode())
         _id = h.hexdigest()[:16]
     return _id
@@ -49,11 +51,12 @@ def _own_objects(tmp, units):
     return [os.path.join(tmp, f) for f in os.listdir(tmp) if f in own]
 
 
-def _build(out):
+def _build(out, sdk=None, minver=None):   # sdk：'iphoneos' 时按 iOS 真机切片编（手机随包用），None = 本机（Mac / Windows 出包与单测）；minver 只对 iOS 有用
     tmp = tempfile.mkdtemp(prefix='spvc_', dir=os.path.dirname(out))
     try:
+        cxx = _cxx() if not sdk else ['xcrun', '-sdk', sdk, 'clang++', '-arch', 'arm64', *([f'-m{("ios" if sdk == "iphoneos" else "macosx")}-version-min=' + minver] if minver else [])]
         # Windows 另带 -fmacro-prefix-map：MSVC 运行库的 assert 把 __FILE__ 编进库，检出路径不同字节就不同（见下 /Brepro 注）；不进 FLAGS（FLAGS 进输出身份，Mac 键不动）
-        cc = [*_cxx(), *[f for f in FLAGS if not (WIN and f == '-fPIC')], *(['-fmacro-prefix-map=' + ROOT + '=.'] if WIN else []), *(['-DSPVC_LINUX=1'] if LINUX else []), '-I' + SRC]
+        cc = [*cxx, *[f for f in FLAGS if not (WIN and f == '-fPIC')], *(['-fmacro-prefix-map=' + ROOT + '=.'] if WIN else []), *(['-DSPVC_LINUX=1'] if LINUX else []), '-I' + SRC]
         procs = [subprocess.Popen([*cc, '-c', os.path.join(SRC, u + '.cpp'), '-o', os.path.join(tmp, u + '.o')]) for u in UNITS]
         procs.append(subprocess.Popen([*cc, '-I' + SHIM, '-include', os.path.join(SHIM, 'shim.h'), '-c', os.path.join(SRC, 'main.cpp'), '-o', os.path.join(tmp, 'main.o')]))
         procs.append(subprocess.Popen([*cc, '-c', os.path.join(SHIM, 'win' if WIN else '', 'shim.cpp'), '-o', os.path.join(tmp, 'shim.o')]))
@@ -63,9 +66,18 @@ def _build(out):
         #   Windows 出包机每份新检出全部着色器翻译缓存作废；/Brepro 时间戳取内容哈希。Mac 照旧（ToolLib.Fp 按 Mach-O 节内容算，不看文件头）
         # 只链接上面自己编出的目标文件。原先按「目录里所有 .o」收：引擎在 exFAT 盘上时 macOS 给每个 .o 另写一个 AppleDouble「._<名>.o」，
         #   一并交给 ld 报 unknown file type，直连库每次都出不来（#1529）。仍按目录列出的顺序链接：APFS 上这个顺序固定，库各节内容与原先相同
-        subprocess.run([*_cxx(), *(['-shared', '-Wl,/Brepro'] if WIN else (['-shared'] if LINUX else ['-dynamiclib'])), '-o', lib, *_own_objects(tmp, [*UNITS, 'main', 'shim'])], check=True)
+        # 随包切片（sdk 给了）的库 ID 写 @rpath/<库名>：不写时记成上面的随机临时目录，链接 UUID 跟着变，同源码每编一次字节不同（暂存指纹进壳号）
+        subprocess.run([*cxx, *(['-shared', '-Wl,/Brepro'] if WIN else (['-shared'] if LINUX else ['-dynamiclib'])), *(['-install_name', '@rpath/' + LIB] if sdk else []), '-o', lib, *_own_objects(tmp, [*UNITS, 'main', 'shim'])], check=True)
         os.replace(lib, out)
     finally: shutil.rmtree(tmp, ignore_errors=True)
+
+
+def build_for(out, sdk=None, minver=None):
+    """编到指定路径（同 _build 的那几个目标文件与链接参数）：手机随包时用 sdk='iphoneos' 编 iOS 真机切片，库文件名仍是 LIB。
+    身份与 lib_path() 那份同一套（identity() 是源码 + 胶水 + 参数，与平台无关）"""
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    _build(out, sdk, minver)
+    return out
 
 
 def prebuilt_id():   # 预编件身份：输出身份 + Windows 胶水（同 _build_id，但不含编译器版本：玩家机上没有编译器可问）
@@ -82,6 +94,17 @@ def prebuilt(*rel):
     except OSError: return None
     q = os.path.join(p, *rel)
     return q if same and os.path.isfile(q) else None
+
+
+def release():
+    """进程内库的发布版本号（手机口径的工具身份）：源码包是 vulkan-sdk-<版本> 标签原样，版本取自 spvc_cli/gitversion.h 里那条标签。
+    手机不能问命令行、也不该按字节认，按发布版本号与链锁 dmsh_chain.lock 的 spirv-cross 行对，不同照停（不同版本写的 MSL 不同）。取不到 → missing 开头，由 check_tools 点名报红"""
+    try:
+        s = open(os.path.join(SHIM, 'gitversion.h'), encoding='utf-8').read()
+    except OSError:
+        return 'missing (no spvc_cli/gitversion.h record)'
+    m = re.search(r'vulkan-sdk-([0-9][^"\s)]*)', s)
+    return m.group(1) if m else 'missing (no vulkan-sdk tag in spvc_cli/gitversion.h)'
 
 
 def lib_path():   # 库在哪（首次按需编）：本进程 ctypes 载入，出包 C# 批量进程（dsh/batch）也载这一份

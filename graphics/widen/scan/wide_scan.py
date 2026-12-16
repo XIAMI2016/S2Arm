@@ -46,7 +46,7 @@
   每块只产出起点在本块的候选、前后窗口照读全段，结果合并后与逐条串行逐字节相同；capsz 要全段的 lytsz 位置，先并行出 lytsz 再并行出 capsz。"""
 import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', '..', 'tools')); from pool_workers import process_pool_size, env_jobs  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import multiprocessing, os, struct, sys
-import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '../../../tools')); from nso_plain import plain as _nso_plain   # ZBIC（NSO 标志 0x80）先经 nx_unpack 规整成不压缩段，不各写一份解码（tools/nso_plain.py）
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '../../nvn/tools')); import nso_image   # NSO 映像共用加载器（按段现读；ZBIC 在那里经 tools/nso_plain.py 规整）
 
 CLS = ((1920, 1080), (1280, 720), (1600, 900), (960, 540), (2560, 1440), (3840, 2160), (1024, 576), (640, 360))   # 旧宿主 loader.c WIDE_CLS 同序
 
@@ -57,18 +57,12 @@ _TEXT_END = None   # 最近一次 load 的原版 NSO 代码段末（第二段 ro
 def load(path):
     """原版 NSO（按段 LZ4 解压铺成内存映像）或已铺好的映像。"""
     global _TEXT_END
-    b = open(path, 'rb').read()
-    if b[:4] != b'NSO0': _TEXT_END = None; return b
-    b = _nso_plain(b, path)
-    import lz4.block
-    fl = struct.unpack_from('<I', b, 0xC)[0]; segs = []
-    for k in range(3):
-        fo, mo, sz = struct.unpack_from('<III', b, 0x10 + 0x10 * k); csz = struct.unpack_from('<I', b, 0x60 + 4 * k)[0]
-        d = b[fo:fo + csz]; segs.append((mo, lz4.block.decompress(d, uncompressed_size=sz) if fl >> k & 1 else d[:sz]))
-    _TEXT_END = segs[1][0]
-    img = bytearray(max(mo + len(d) for mo, d in segs))
-    for mo, d in segs: img[mo:mo + len(d)] = d
-    return bytes(img)
+    with open(path, 'rb') as f: magic = f.read(4)
+    if magic != b'NSO0':
+        with open(path, 'rb') as f: _TEXT_END = None; return f.read()   # 已铺好的映像：整份就是要用的映像
+    img, h = nso_image.load(path)   # 按段现读的共用加载器（graphics/nvn/tools/nso_image.py，ZBIC 也在那里规整）；映像是 bytearray
+    _TEXT_END = h.segs[1][1]
+    return img
 
 
 def movz(w, v): return (w & 0x7FFFFFE0) == (0x52800000 | (v << 5))         # MOVZ W/X,#v

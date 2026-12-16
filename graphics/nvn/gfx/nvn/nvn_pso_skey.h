@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "nvn_obj.h"
 
 typedef struct {
@@ -74,29 +77,71 @@ static inline const char *pso_key_fmt_bad(const pso_key *k) {
     return 0;
 }
 
+// 12-10：vs_stage 最高位 = 顶点着色器用的是图层入口（entry_layer：几何着色器只写图层时 nvn_mtl.m prog_fold_gs 换上的那一版）。图层版的管线描述
+//   与同键的普通版不同（顶点函数换了、带输入图元类），键里不分就记成同一行：预热 / 出包预建按普通版建、归档里没有图层版，玩家首遇现编（真机 xse 首开
+//   第 213 帧一条 1092.8 ms）。键长与十六进制格式不变；旧种子没有这一位，照旧当普通版建。哪个着色器是图层版由引用方给 PSO_SKEY_VS_LAYER（宿主读 lay_ent）
+#define PSO_SKEY_LAYER 0x80u
+#ifndef PSO_SKEY_VS_LAYER
+#define PSO_SKEY_VS_LAYER(vs) 0
+#endif
+#ifdef __OBJC__
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
     out->k.vs = out->k.fs = out->k.fsfn = NULL;
-    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
+    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)(vs->stage | (PSO_SKEY_VS_LAYER(vs) ? PSO_SKEY_LAYER : 0)); }
     if (fs) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
     out->merged = merged != 0;
     out->fz = k->fsfn != NULL;
     if (fz) memcpy(&out->fz_desc, fz, sizeof out->fz_desc);
 }
 
+#endif
+
 static inline void pso_skey_hex(const pso_skey *key, char *out) {
     static const char hex[] = "0123456789abcdef";
     const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < sizeof *key; i++) { out[i * 2] = hex[p[i] >> 4]; out[i * 2 + 1] = hex[p[i] & 15]; }
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // 一次查 16 个字节的高、低四位，交错写出小写十六进制。
+    uint8x16_t table = vld1q_u8((const uint8_t *)hex);
+    for (; i + 16 <= sizeof *key; i += 16) {
+        uint8x16_t x = vld1q_u8(p + i);
+        uint8x16x2_t pair = {{vqtbl1q_u8(table, vshrq_n_u8(x, 4)),
+                              vqtbl1q_u8(table, vandq_u8(x, vdupq_n_u8(15)))}};
+        vst2q_u8((uint8_t *)out + 2 * i, pair);
+    }
+#endif
+    for (; i < sizeof *key; i++) { out[i * 2] = hex[p[i] >> 4]; out[i * 2 + 1] = hex[p[i] & 15]; }
     out[sizeof *key * 2] = 0;
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint8x16_t pso_nibbles(uint8x16_t x, uint8x16_t *bad) {
+    uint8x16_t digit = vsubq_u8(x, vdupq_n_u8('0'));
+    uint8x16_t alpha = vsubq_u8(vorrq_u8(x, vdupq_n_u8(32)), vdupq_n_u8('a'));
+    uint8x16_t numeric = vcleq_u8(digit, vdupq_n_u8(9));
+    *bad = vorrq_u8(*bad, vbicq_u8(vcgtq_u8(alpha, vdupq_n_u8(5)), numeric));
+    return vbslq_u8(numeric, digit, vaddq_u8(alpha, vdupq_n_u8(10)));
+}
+#endif
 
 static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     size_t n = sizeof *out * 2;
     if (!hex || strlen(hex) != n) return -1;
     uint8_t *p = (uint8_t *)out;
-    for (size_t i = 0; i < n; i += 2) {
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 32 <= n; i += 32) {
+        uint8x16_t bad = vdupq_n_u8(0);
+        uint8x16x2_t chars = vld2q_u8((const uint8_t *)hex + i);
+        uint8x16_t hi = pso_nibbles(chars.val[0], &bad);
+        uint8x16_t lo = pso_nibbles(chars.val[1], &bad);
+        if (vmaxvq_u8(bad)) return -1;
+        vst1q_u8(p + i / 2, vorrq_u8(vshlq_n_u8(hi, 4), lo));
+    }
+#endif
+    for (; i < n; i += 2) {
         int a = hex[i] >= '0' && hex[i] <= '9' ? hex[i] - '0' : hex[i] >= 'a' && hex[i] <= 'f' ? hex[i] - 'a' + 10 : hex[i] >= 'A' && hex[i] <= 'F' ? hex[i] - 'A' + 10 : -1;
         int b = hex[i + 1] >= '0' && hex[i + 1] <= '9' ? hex[i + 1] - '0' : hex[i + 1] >= 'a' && hex[i + 1] <= 'f' ? hex[i + 1] - 'a' + 10 : hex[i + 1] >= 'A' && hex[i + 1] <= 'F' ? hex[i + 1] - 'A' + 10 : -1;
         if (a < 0 || b < 0) return -1;

@@ -8,6 +8,26 @@ public final class GamepadStateTest {
     // MainActivity turns them into the Switch-position bits 1 / 0 / 3 / 2 (bottom = Switch B ...).
     private static final int[] BOTTOM_RIGHT_LEFT_TOP = {1, 0, 3, 2};
     private static final int A = 1, B = 2, X = 4, Y = 8;
+    /** First input decides the player; a slot stays with its controller and is reused after it disconnects. */
+    private static void padSlots() {
+        PadSlots slots = new PadSlots();
+        check(slots.find(7) == PadSlots.NONE && slots.occupied() == 0);
+        check(slots.take(7) == 0 && slots.take(4) == 1 && slots.take(7) == 0 && slots.take(9) == 2 && slots.occupied() == 7);
+        slots.remove(4);
+        check(slots.find(9) == 2 && slots.occupied() == 5);
+        check(slots.take(12) == 1);
+        for (int id = 20; id < 25; id++) check(slots.take(id) == id - 17);
+        check(slots.take(30) == PadSlots.NONE);
+        slots.remove(30);
+        check(slots.occupied() == 255);
+        GamepadState drift = new GamepadState(), pad = new GamepadState();
+        drift.motion(0.3f, 0, 0, 0, 0, 0, 0, 0, 0.15f);
+        check(drift.leftX() != 0 && !drift.deliberate());
+        drift.motion(0, 0, 0, 0.8f, 1, 0, 0, 0, 0.15f);
+        check(drift.deliberate());
+        pad.button(4, true); pad.copyMotion(drift);
+        check(pad.buttons() == (1 << 4 | 1 << 14) && pad.rightY() == drift.rightY());
+    }
     private static int press(GamepadState pad, int bit) {
         pad.button(bit, true);
         int result = pad.buttons();
@@ -111,6 +131,7 @@ public final class GamepadStateTest {
     }
 
     public static void main(String[] args) {
+        padSlots();
         GamepadState pad = new GamepadState();
         check(pad.face() == GamepadState.FACE_AUTO);   // padFace default, as iOS / Mac
         pad.setMapping("switch");

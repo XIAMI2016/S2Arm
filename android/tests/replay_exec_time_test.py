@@ -57,28 +57,28 @@ static void check_count1266(void) {
     put_count(a,0);put_count(a+N,1);put_hdr(a+2*N,OP_JUMP,16);
     const uint8_t *target=b;memcpy(a+2*N+8,&target,8);
     put_count(b,2);put_count(b+N,3);put_end(b+2*N);
-    batch_calls=0;batch_n=0;exec_list(a);
+    batch_calls=0;batch_n=0;exec_list(a, &replay_poll_each_record);
     CHECK(batch_calls==1);CHECK(batch_n==4);
     uint8_t endcase[N+8]={0};put_count(endcase,0);put_end(endcase+N);
-    count_exit_calls=0;batch_calls=0;exec_list(endcase);CHECK(batch_calls==1);CHECK(batch_n==1);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
-    put_hdr(endcase+N,OP_END,7);count_exit_calls=0;batch_calls=0;exec_list(endcase);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
+    count_exit_calls=0;batch_calls=0;exec_list(endcase, &replay_poll_each_record);CHECK(batch_calls==1);CHECK(batch_n==1);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
+    put_hdr(endcase+N,OP_END,7);count_exit_calls=0;batch_calls=0;exec_list(endcase, &replay_poll_each_record);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
     CHECK(batch_calls==1);CHECK(batch_n==1);CHECK(!strcmp(g_unimpl_name,"bad_record"));
-    count_exit_calls=0;batch_calls=0;exec_list(NULL);CHECK(batch_calls==0);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
+    count_exit_calls=0;batch_calls=0;exec_list(NULL, &replay_poll_each_record);CHECK(batch_calls==0);CHECK(count_exit_calls==1);CHECK(count_exit_pending==0);
     // Prefix is submitted before a state command; later nonzero records are not re-grouped.
     uint8_t statecase[N*3+16]={0};put_count(statecase,0);put_count(statecase+N,1);
     put_work(statecase+2*N,OP_UPDATE_UB);put_count(statecase+2*N+8,2);put_end(statecase+3*N+8);
-    batch_calls=0;exec_list(statecase);CHECK(batch_calls==1);CHECK(batch_n==2);
+    batch_calls=0;exec_list(statecase, &replay_poll_each_record);CHECK(batch_calls==1);CHECK(batch_n==2);
     // 1024 is the immediate submission boundary; the following nonzero record does not open a group.
     uint8_t *limit=calloc(1025*N+8,1);CHECK(limit!=NULL);
     if(limit) { for(int i=0;i<1025;i++)put_count(limit+i*N,i);put_end(limit+1025*N);
-        batch_calls=0;exec_list(limit);CHECK(batch_calls==1);CHECK(batch_n==1024);free(limit); }
+        batch_calls=0;exec_list(limit, &replay_poll_each_record);CHECK(batch_calls==1);CHECK(batch_n==1024);free(limit); }
     // Real render-enable records: submit prefix, skip a draw, resume with a new zero sequence.
     enum { R=8+sizeof(p_render_cond) };
     uint8_t cond[N*3+R*2+8]={0};p_render_cond off={3,0,0},on={2,0,0};
     put_count(cond,0);put_hdr(cond+N,OP_RENDER_COND,R);memcpy(cond+N+8,&off,sizeof off);
     put_count(cond+N+R,0);put_hdr(cond+2*N+R,OP_RENDER_COND,R);memcpy(cond+2*N+R+8,&on,sizeof on);
     put_count(cond+2*N+2*R,0);put_end(cond+3*N+2*R);
-    batch_calls=0;exec_list(cond);CHECK(batch_calls==2);CHECK(batch_n==1);CHECK(g_rc_skip==0);
+    batch_calls=0;exec_list(cond, &replay_poll_each_record);CHECK(batch_calls==2);CHECK(batch_n==1);CHECK(g_rc_skip==0);
     // Direct state of production grouping helper, separate from exec_list exit observations.
     struct rp_count_group group={0};p_draw d={0};d.prim=3;d.ind=0x1000;d.mdi_cnt=0x9000;
     struct rp_rec owner={.cmd=(nvn_gpu_cmd)(void *)&group};

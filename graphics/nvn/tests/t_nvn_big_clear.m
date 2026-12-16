@@ -9,7 +9,7 @@
 //   ⓪ 平台前提（原生 Metal，不经被测实现）：256x256 颜色 + 1280x1280 深度同遍载入时清除并画一笔，深度只清到 256x256（4%）；不画时整张清——
 //      所以只落清除的遍看不出错，①② 另按「单独清了 1 次、主遍改为载入」核机制，③ 同尺寸不单独清
 // 反证：去掉 rp_begin_ex_ 里的 size_clears → ①② 单独清 0 次，红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -21,7 +21,7 @@ static void put(uint32_t op, const void *pay, uint32_t n) {
     uint32_t sz=(uint32_t)((8+n+7)&~7u); REQUIRE(g_on+sz<=sizeof g_ops);
     op_hdr h={op,sz}; memcpy(g_ops+g_on,&h,8); memset(g_ops+g_on+8,0,sz-8); if (n) memcpy(g_ops+g_on+8,pay,n); g_on+=sz;
 }
-static pool_t *g_pool; static id<MTLCommandQueue> g_q; static unsigned g_slot;
+static pool_t *g_pool; static unsigned g_slot;   // g_q 用 nvn_mtl.m 的（视图里有声明）
 static tex_t *mk(int depth, unsigned w) {
     tex_t *t=calloc(1,sizeof *t); REQUIRE(t); t->magic=MAGIC('T','E','X',0); t->serial=nvn_new_serial();
     t->d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=depth?NVN_FORMAT_DEPTH32F_STENCIL8:NVN_FORMAT_RGBA8,.width=w,.height=w,.depth=1,.levels=1};

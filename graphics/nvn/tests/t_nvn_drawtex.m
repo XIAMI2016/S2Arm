@@ -4,7 +4,7 @@
 //   ② 目标 (6,2)→(2,6)（x 反向）、源同上：目标像素 (2+i, 2+j) = 源 (3−i, j)（Ryujinx：目标反向时源也反着走）
 //   ③ 目标 (0,0)→(8,8)、源 (0,0)→(4,4)：每个源纹素铺 2×2，目标 (x, y) = 源 (x/2, y/2)
 //   状态：画完后游戏的视口 / 剔除 / 深度测试原样（draw_tex 只临时改）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

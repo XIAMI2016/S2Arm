@@ -40,9 +40,15 @@ game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
 with the iOS grouping, titles and strings (`CommunityPatches`, same rules as
 `ios/cpatch_model.m`), except that every `gfx:` patch is listed (the maintainer
 chose not to block quality-raising ones on Android) and `fps:` / `wsauto:` /
-`cheat:` / `mod:` rows are not (they follow their own switches; `wsauto:`
-families are written into the list so touching another switch does not turn
-adaptive full screen off). Each game keeps its own choice in the `cpatch`
+`cheat:` / `mod:` rows are not (they follow their own switches). The panel also has a
+"Full screen" switch for every game (#2921, same wording, default and rules as
+iOS): not chosen means on for games whose pack has an adaptive full-screen
+(`wsauto:`) patch and off otherwise. On lets the patch fill the screen, or for
+games without one launches with `S2A_WIDESCREEN=1 S2A_WIDEN_VERIFIED=1` (our
+generic full screen). Off drops the `wsauto:` families from the patch list and
+launches with `S2A_WIDESCREEN=0`, so the game keeps its original ratio with
+black bars. A capabilities list (`s2a_caps.tsv`) that marks full screen as
+broken on a strong signal shows the switch off and locked. Each game keeps its own choice in the `cpatch`
 preferences: not chosen (no `S2A_CPATCH_ON`, the runtime uses its defaults),
 only these ids, or `none`. The library puts the choice into the launch intent
 and the `:game` process sets `S2A_CPATCH_ON` once before the host starts; the
@@ -77,6 +83,33 @@ preferences do not refresh across processes. At launch the `:game` process sets
 session (`android/cs/audio/AAudioHardwareDeviceSession.cs`) multiplies by it
 before every write to the ring. 100 is a factor of exactly 1, so output is
 unchanged when it was never set. Not verified on a device.
+
+"Interface language" in the library panel's App section sets the app's own
+language, as on iOS (`S2AUILanguageKey`): Same as system, 简体中文, 繁體中文,
+English, 日本語, Español, Français, in the iOS order. **It takes effect after the
+app is closed and reopened**; the row says so, and so does a prompt after a
+change. The choice lives in `ui_language` in the app's private files (no file =
+same as system). Each process applies it once at start-up: `S2ArmApplication`
+and every activity and service wrap their base context with a configuration
+that only sets the locale, and the process default locale is set to it, so a
+game whose language is "Same as system" follows the interface language too
+(same as iOS). The system per-app language (`LocaleManager`, `localeConfig`) is
+not used: it switches live and would recreate the running game's activities,
+whose `configChanges` do not include `locale`. Not verified on a device.
+
+"Rumble strength" sets how strongly the game's rumble drives the motors, per
+game, as on iOS (`S2ARumbleLevel`): six levels from Weakest to Max blast, with
+the gains of the shared settings table (`launchers/shared/game_settings.v1.json`
+`rumbleLevel.scale`: 0.35 / 0.7 / 1 / 1.4 / 1.8 / 5), default Standard (×1, so
+nothing changes until a player picks another level). The in-game four-finger
+menu is the only entry; picking a level applies at once and gives a 0.3 s test
+buzz. The row is greyed out when neither the phone motor nor a controller motor
+can rumble. The level lives in `game_rumble/<title id>` (no file = Standard), is
+handed to the native side with `NativeBridge.setRumbleLevel` at launch and on
+change, and `android/native/phone_feedback_policy.h` multiplies each amplitude by
+it before the "≤ 0.01 means stop" check and the 255 cap, for the phone motor and
+both controller motors alike. The iOS feel curve (`s2a_hp_feel`) is not applied
+on Android. Not verified on a device.
 
 Cheats work as on iOS, from the in-game four-finger menu ("Cheats"); the library
 has no cheats entry (the maintainers keep the game page to Update and Export).
@@ -192,6 +225,13 @@ In the game library, **Show FPS and memory (FPS = successful frame submissions)*
 game overlay for this app package. It is off by default and persists across
 launches. The existing `s2arm.fps=on|off` Intent override writes the same
 `display` / `fps` preference; returning to the library refreshes its checkbox.
+**Overlay position** (below the checkbox) docks it top center (default), top left,
+top right, bottom left or bottom right (`display` / `fps_pos` 0–4; Intent override
+`s2arm.fps_pos=0..4` on the launch intent; a running game picks up a change at its next start). The second line shows the
+battery temperature (sticky battery broadcast, tenths of a degree) and the system
+heat level (`PowerManager.getCurrentThermalStatus`, 0–6); either reads `—` when
+unavailable. CPU / GPU temperature, load and per-part power are not shown: an
+ordinary app cannot read those sysfs nodes on Android 12+ on most devices.
 The library does not load the native runtime or start an overlay timer.
 
 The overlay refreshes once per second. NVN direct sessions read the atomic
@@ -688,7 +728,9 @@ shuffle as a cross-check), the per-side motor levels and the source routing.
   the four direction keys form one D-pad disc. Unlike iOS, Android sticks are
   fixed at the centre of their activation region.
 - **Touch menu (no adb):** hold four fingers for 1.5 s. *Edit button positions*
-  dims the game and lets every key, the D-pad and both sticks be dragged; *Save*
+  dims the game and lets every key, the D-pad and both sticks be dragged; a key
+  touched there also gets its own size, opacity and hidden switch (F01 `keyStyles`,
+  the same object iOS exports and imports). *Save*
   writes the player's layout for this game to `files/touch-layouts/<title id>.json`
   (the diagnostic app uses `app.json`), *Default* deletes it. *Touch passthrough*
   sends touches that miss the controls to the game, and is remembered per game;
@@ -1070,7 +1112,7 @@ are; the replacement is bound to that exact installed APK.
     extra the running Activity does not handle (cold-start extras such as
     `s2arm.console_mode`), or carries none at all (a plain `am start -n`).
   - A control intent carries only the extras the running Activity handles
-    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.orientation`,
+    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.fps_pos`, `s2arm.orientation`,
     `s2arm.panel`, `s2arm.touchpad`, `s2arm.touchlog`, `s2arm.experimental_touch`,
     `s2arm.release_stall_ms`, `s2arm.stop_stall_ms`, `s2arm.request_stop`). It steers the
     running session whatever library it runs.

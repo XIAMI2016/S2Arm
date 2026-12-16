@@ -6,6 +6,7 @@
 
 static NSString *const kKey = @"S2AKeyboardMap";   // 同 keyboard.h S2AKeyboardMapKey（那份头带 dispatch / UIKit 声明，这里只要键名）
 static NSString *const kOffKey = @"S2AMouseOff";   // 同 keyboard.h S2AMouseOffKey（#2072）
+static NSString *const kRawKey = @"S2AKeyboardRaw";   // 同 keyboard.h S2AKeyboardRawKey（#3168）
 
 static NSString *json_of(const s2a_input_config *c) {
     char json[4096]; int n = s2a_kbd_config_json(c, json, sizeof json);
@@ -63,3 +64,5 @@ void s2a_kbd_store_undo(NSUserDefaults *game, NSUserDefaults *app, NSDictionary 
     put_back(app, kKey, snapshot[@"app"]); put_back(game, kKey, snapshot[@"game"]);
     put_back(app, kOffKey, snapshot[@"appOff"]); put_back(game, kOffKey, snapshot[@"gameOff"]);
 }
+int s2a_kbd_store_raw(NSUserDefaults *game) { return [game boolForKey:kRawKey]; }
+void s2a_kbd_store_set_raw(NSUserDefaults *game, int on) { if (on) [game setBool:YES forKey:kRawKey]; else [game removeObjectForKey:kRawKey]; }   // 关 = 缺省，不留记录

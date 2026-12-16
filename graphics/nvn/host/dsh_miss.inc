@@ -284,7 +284,9 @@ static void dsh_eager_start(const uint8_t key[8], int st, const uint8_t *cd, uin
             dsh_comp_fn comp = dsh_comp(); uint64_t t0 = now_ns();
             int rc = !comp ? -1 : dsh_comp_locked(comp, k, j->st, j->code, j->ncode, j->ctl, j->nctl, o);
             j->ns = now_ns() - t0; atomic_store(&j->state, rc ? DSH_JOB_FAILED : DSH_JOB_OK);
-            if (!rc) { uint64_t n = atomic_fetch_add(&g_dsh_eager_ok, 1) + 1; LOG("直连着色器后台预编 %llu 支：%s（%s，%.1f ms）", (unsigned long long)n, k, dsh_nm[j->st], j->ns / 1e6); }
+            if (!rc) { uint64_t n = atomic_fetch_add(&g_dsh_eager_ok, 1) + 1; LOG("直连着色器后台预编 %llu 支：%s（%s，%.1f ms）", (unsigned long long)n, k, dsh_nm[j->st], j->ns / 1e6);
+                // 翻译完：补登记阶段（同 dsh_have 复用分支）并重投预取，Metal 库在后台编好，首遇不再在提交线程上现编（12-12 冷缓存缺口：原先预取在翻译完成前就判「不可加载」放弃了）
+                mtl_shmap_rt_add(k, dsh_nm[j->st]); nvn_be_shader_prefetch(j->key); }
         }
         dispatch_semaphore_signal(j->done); free(o); dsh_job_put(j);
     });

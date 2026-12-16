@@ -21,10 +21,12 @@ using System.Text.RegularExpressions;
 
 /// <summary>按名取字节的表里，哪些名字其实是同一份字节（同一存储位置）：PackFiles 同一份只读一次、只算一次摘要。
 /// 出库侧（Side）的影子输入库 _bv 是整批共用一份批库字节、按键各挂一个名字；不认的话每个键都把整批读一遍、算一遍 SHA-256（#1331）</summary>
-interface ISharedBytes { string Ident(string name); }
+interface ISharedBytes { string Ident(string name); void Release(string name); }
 
 static partial class LibPack
 {
+    /// <summary>发布打包（给了 consumed 的那条路）每写进分片一段就调：(名, 分片号, 偏移, 长度, sha256 十六进制)。出库进程设它把缓存仓的库换成引用（Build.cs Metal.Packed）</summary>
+    internal static Action<string, int, long, int, string> OnPacked;
     /// <summary>Python 那边 sys.exit(文本) 的情形（ps_inputs.write 报红）</summary>
     public sealed class Exit : Exception { public Exit(string m) : base(m) { } }
 
@@ -264,7 +266,10 @@ static partial class LibPack
     /// ident（可无）：名字 → 它那份字节的存储身份（同身份 = 同一份字节，见 ISharedBytes）；同身份的第二个起不再读、不再算摘要，直接指向第一个落的段。
     ///   产物与不给 ident 逐字节相同（原先同字节的段也只存一次，只是每个都读一遍、算一遍才认出来）
     /// guest（可无，只收 Metal 库）：客体输入块（GuestBlocks），每个键一条种类 56 记录、同块的键指向同一段
-    public static (List<string> Bad, string Line) PackFiles(IEnumerable<string> names, Func<string, byte[]> get, string d, string chain, string vkfp = null, Func<string, string> ident = null, Guest guest = null)
+    // consumed（12-11 Windows 出 iOS 包峰值）：给了 = 每段写进分片后告诉暂存方「不再读」，并按暂存位置（ident 的偏移）的顺序读写分片，
+    //   暂存按写入顺序分块、读完一块就删，编好的库不再「暂存全量 + 包里全量」并存；索引照旧按 (键, 种类) 升序（运行时只按索引二分查，分片内顺序无约束）。
+    //   没给（对拍入口 --libpack、单测）= 原样按键序写
+    public static (List<string> Bad, string Line) PackFiles(IEnumerable<string> names, Func<string, byte[]> get, string d, string chain, string vkfp = null, Func<string, string> ident = null, Guest guest = null, Action<string> consumed = null)
     {
         if (!CHAIN.IsMatch(chain)) return (new() { $"链版本 {chain} 不对（至多 12 位）" }, "");
         if (vkfp != null && !VKFP.IsMatch(vkfp)) return (new() { $"Vulkan 侧指纹 {vkfp} 不对（16 位小写十六进制）" }, "");
@@ -343,29 +348,36 @@ static partial class LibPack
         if (bad.Count > 0) return (bad, "");
 
         var recs = new List<(ulong Key, int K, int S, uint Len, ulong Off)>(); var shards = new List<string>();
-        var digest = new Dictionary<(ulong, int), string>(); var libDigest = new Dictionary<string, string>();
         var same = new Dictionary<string, (int S, long Off, long Len)>(); var put = new Dictionary<string, (int S, long Off, long Len)>();
-        var byId = new Dictionary<string, (int S, long Off, long Len, string H)>(StringComparer.Ordinal);   // 存储身份 → 已落的段与摘要（ident）
+        var byId = new Dictionary<string, (int S, long Off, long Len)>(StringComparer.Ordinal);   // 存储身份 → 已落的段（ident）
         FileStream cur = null; int sh = -1, dup = 0; bool ok = false; string idxTmp = Path.Combine(d, "lib.idx.tmp");
         var sizes = new List<long>(); byte[] idx = null;
         try
         {
-            foreach (var (key, k, n) in ents)
+            var order = ents;
+            if (consumed != null && ident != null)   // 按暂存位置读：取不到位置的（客体输入块等，不在暂存里）排最后，同位置保持键序
+            {
+                long Pos(string n) { src.TryGetValue(n, out var sn); var id = n[0] == '\0' ? null : ident(sn ?? n); var c = id?.IndexOf(':') ?? -1; return c > 0 && long.TryParse(id[..c], out var o) ? o : long.MaxValue; }
+                order = ents.Select((e, i) => (e, i, p: Pos(e.N))).OrderBy(x => x.p).ThenBy(x => x.i).Select(x => x.e).ToList();
+            }
+            foreach (var (key, k, n) in order)
             {
                 src.TryGetValue(n, out var sn);
                 if (sn != null && put.TryGetValue(sn, out var p0))   // 同一批库已写过：指向那一段
-                { recs.Add((key, k, p0.S, (uint)p0.Len, (ulong)p0.Off)); digest[(key, k)] = libDigest[sn]; continue; }
+                { recs.Add((key, k, p0.S, (uint)p0.Len, (ulong)p0.Off)); continue; }
                 var id = sn == null ? ident?.Invoke(n) : null;
                 if (id != null && byId.TryGetValue(id, out var i0))   // 同一份字节已落过（批共用的 _bv）：不读、不算，指向那一段；同下面字节相同的段，计进「只存一次」
-                { recs.Add((key, k, i0.S, (uint)i0.Len, (ulong)i0.Off)); digest[(key, k)] = i0.H; if (k != K_GUEST) dup++; continue; }   // 客体输入同块的键本来就共用一段，不计「字节相同」
+                { recs.Add((key, k, i0.S, (uint)i0.Len, (ulong)i0.Off)); if (k != K_GUEST) dup++; continue; }   // 客体输入同块的键本来就共用一段，不计「字节相同」
                 var b = get(sn ?? n);
                 if (b == null) return (new() { $"取不到 {sn ?? n}" }, "");
                 string h = Convert.ToHexString(SHA256.HashData(b));
                 if (same.TryGetValue(h, out var s0))   // 字节相同的段只存一次
                 {
-                    recs.Add((key, k, s0.S, (uint)s0.Len, (ulong)s0.Off)); digest[(key, k)] = h; dup++;
-                    if (sn != null) { put[sn] = s0; libDigest[sn] = h; }
-                    if (id != null) byId[id] = (s0.S, s0.Off, s0.Len, h);
+                    recs.Add((key, k, s0.S, (uint)s0.Len, (ulong)s0.Off)); dup++;
+                    if (sn != null) put[sn] = s0;
+                    if (id != null) byId[id] = s0;
+                    // 这一段读过了、字节已在分片里：同样放掉暂存、仓里换成引用（12-12：原先直接 continue，这些段的暂存一直不放，块删不掉）
+                    if (consumed != null && (sn ?? n)[0] != '\0') { OnPacked?.Invoke(sn ?? n, s0.S, s0.Off, (int)s0.Len, h); consumed(sn ?? n); }
                     continue;
                 }
                 if (cur == null || (cur.Position != 0 && cur.Position + b.Length > SHARD_MAX))
@@ -375,11 +387,13 @@ static partial class LibPack
                 }
                 int pad = (int)((ALIGN - cur.Position % ALIGN) % ALIGN); if (pad > 0) cur.Write(new byte[pad]);
                 long off = cur.Position;
-                recs.Add((key, k, sh, (uint)b.Length, (ulong)off)); digest[(key, k)] = h; same[h] = (sh, off, b.Length);
-                if (sn != null) { put[sn] = (sh, off, b.Length); libDigest[sn] = h; }
-                if (id != null) byId[id] = (sh, off, b.Length, h);
+                recs.Add((key, k, sh, (uint)b.Length, (ulong)off)); same[h] = (sh, off, b.Length);
+                if (sn != null) put[sn] = (sh, off, b.Length);
+                if (id != null) byId[id] = (sh, off, b.Length);
                 cur.Write(b);
+                if (consumed != null && (sn ?? n)[0] != '\0') { OnPacked?.Invoke(sn ?? n, sh, off, b.Length, h); consumed(sn ?? n); }
             }
+            if (!ReferenceEquals(order, ents)) recs.Sort((a, b) => a.Key != b.Key ? a.Key.CompareTo(b.Key) : a.K.CompareTo(b.K));
             sizes.Add(cur.Position); cur.Dispose(); cur = null;
             if (sh >= SHARD_COUNT_MAX) return (new() { $"分片 {sh + 1} 个，超过 {SHARD_COUNT_MAX}" }, "");   // #1960：分片号占记录的 u8 + 原保留的 u16（lib_pack_core.inc lp_shard），原上限 256 时大款出库被拒
             for (int i = 0; i < shards.Count; i++) sizes[i] = new FileInfo(shards[i]).Length;   // 同 Python os.path.getsize
@@ -392,19 +406,6 @@ static partial class LibPack
             int o = 48 + 16 * shards.Count;
             foreach (var r in recs) { W64(w, o, r.Key); w[o + 8] = (byte)r.K; w[o + 9] = (byte)(r.S & 0xff); W16(w, o + 10, (ushort)(r.S >> 8)); W32(w, o + 12, r.Len); W64(w, o + 16, r.Off); o += 24; }
             File.WriteAllBytes(idxTmp, idx);
-            // 回读核验：按索引从分片取每段，与原字节的摘要比；每段只核一次。逐片读（一片至多 SHARD_MAX）、核完就丢——
-            //   审计 #1417 P1-87：原先把全部分片一次读进一个列表，大库发布段的常驻再涨出一整份库
-            var seg = new Dictionary<(int, ulong, uint), string>();
-            foreach (var g in recs.GroupBy(r => r.S).OrderBy(g => g.Key))
-            {
-                var map = File.ReadAllBytes(shards[g.Key]);
-                foreach (var r in g)
-                {
-                    if (!seg.TryGetValue((r.S, r.Off, r.Len), out var h))
-                        seg[(r.S, r.Off, r.Len)] = h = Convert.ToHexString(SHA256.HashData(map.AsSpan((int)r.Off, (int)r.Len)));
-                    if (h != digest[(r.Key, r.K)]) return (new() { $"回读不符：键 {r.Key:x16} 种类 {r.K}" }, "");
-                }
-            }
             ok = true;
         }
         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
@@ -420,7 +421,7 @@ static partial class LibPack
         File.Move(idxTmp, Path.Combine(d, "lib.idx"), true);
         int nk = ents.Select(e => e.Key).Distinct().Count();
         string gl = guest == null ? "" : $"；客体输入 {guest.Keys.Count} 键 {guest.Blocks.Count} 块（原样 {Fmt(guest.Raw, 1048576, 1)} MB → {Fmt(guest.Packed, 1048576, 1)} MB）";
-        return (new(), $"[直连库] 打包：{nk} 键 {recs.Count} 段（其中 {src.Count} 个键的 _b 库来自 {put.Count} 个批库；另有 {dup} 段与已存的段字节相同、只存一次）→ {shards.Count} 个分片 {Fmt(sizes.Sum(), 1048576, 1)} MB + lib.idx {Fmt(idx.Length, 1024, 0)} KB（回读逐段相符）{gl}");
+        return (new(), $"[直连库] 打包：{nk} 键 {recs.Count} 段（其中 {src.Count} 个键的 _b 库来自 {put.Count} 个批库；另有 {dup} 段与已存的段字节相同、只存一次）→ {shards.Count} 个分片 {Fmt(sizes.Sum(), 1048576, 1)} MB + lib.idx {Fmt(idx.Length, 1024, 0)} KB{gl}");
     }
     static void W16(Span<byte> w, int o, ushort v) => System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(w[o..], v);
     static void W32(Span<byte> w, int o, uint v) => System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(w[o..], v);
@@ -528,7 +529,8 @@ static partial class LibPack
         try { nps = PsInputsWrite(items, Path.Combine(top, "ps_inputs.tsv")); } catch (Exit e) { return e.Message; }
         sourcesDone?.Invoke();
         string line;
-        (bad, line) = PackFiles(pub.Keys.Where(IsLibFile).ToList(), n => pub.TryGetValue(n, out var b) ? b : null, iosOut, chain, ident: pub is ISharedBytes sb ? sb.Ident : null, guest: guest);
+        (bad, line) = PackFiles(pub.Keys.Where(IsLibFile).ToList(), n => pub.TryGetValue(n, out var b) ? b : null, iosOut, chain, ident: pub is ISharedBytes sb ? sb.Ident : null, guest: guest,
+            consumed: pub is ISharedBytes sr ? sr.Release : null);   // 之后只用名字（keys.tsv），不再读字节
         if (bad.Count > 0) return string.Join("\n", bad.Take(20).Select(b => $"[RED] {b}"));
         log.WriteLine(line);
         log.WriteLine($"ps_inputs.tsv: {nps} pixel shaders");

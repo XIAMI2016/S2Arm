@@ -28,6 +28,7 @@ cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -We
     -Wl,--gc-sections -Wl,--wrap=nvn_gpu_pass_begin -Wl,--wrap=nvn_gpu_clear_view -Wl,--wrap=nvn_gpu_clear_kept_view \
     -Wl,--wrap=nvn_gpu_clear_kept_batch -Wl,--wrap=nvn_gpu_format_caps -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.validate_sync = true

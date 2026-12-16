@@ -6,7 +6,7 @@ ROOT  := $(abspath ../..)
 # Xcode 选法同 graphics/metal/Makefile（S2A_DEVELOPER_DIR > 环境 DEVELOPER_DIR > xcode-select）
 _S2A_ENV_DD := $(DEVELOPER_DIR)
 include $(ROOT)/tools/toolchain.env
-DEVELOPER_DIR := $(or $(S2A_DEVELOPER_DIR),$(_S2A_ENV_DD),$(shell xcode-select -p 2>/dev/null))
+DEVELOPER_DIR := $(or $(_S2A_ENV_DD),$(S2A_DEVELOPER_DIR),$(shell xcode-select -p 2>/dev/null))
 export DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET
 OUT   := $(ROOT)/build/dsx
 # SRCDIR：本库 C 源所在目录（缺省本目录；可指向副本另编一份，SPIRV-Cross 仍取本树那份）
@@ -15,7 +15,8 @@ SRCDIR ?= $(ROOT)/graphics/dsx
 SRCS  := $(sort $(notdir $(wildcard $(SRCDIR)/*.c)))
 HDRS  := $(wildcard $(SRCDIR)/*.h)
 # 路径映射（PFX / MACSYS）同 graphics/metal/Makefile：发布的库不带出包机用户目录，各机同一份 SDK 路径映射成固定名
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 MAC_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk macosx --show-sdk-path 2>/dev/null)
 XC_APP := $(if $(DEVELOPER_DIR),$(abspath $(DEVELOPER_DIR)/../..))
 XC_APP_REAL := $(if $(XC_APP),$(shell cd $(XC_APP) 2>/dev/null && pwd -P))

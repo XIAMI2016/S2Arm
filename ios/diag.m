@@ -501,7 +501,10 @@ static NSString *g_crash_off;
 // 弱链接[lab]：s2a_dprompt_notice（dprompt.m 提供的提示条；输入工作台不编 dprompt.m，取不到就不提示）
 void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double seconds) __attribute__((weak_import));
 // 弱链接[lab]：s2a_iml_lost
-int s2a_iml_lost(void) __attribute__((weak_import));   // iml_probe.m：这次安装确定丢了「提高内存上限」权限
+int s2a_iml_lost(void) __attribute__((weak_import));
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签 → .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
+static int iml_third(void) { return s2a_iml_third_party && s2a_iml_third_party(); }   // iml_probe.m：这次安装确定丢了「提高内存上限」权限
 // 弱链接[lab]：s2a_iml_claim
 // 弱链接[lab]：s2a_ios_note_up
 int s2a_iml_claim(void) __attribute__((weak_import));  // iml_probe.m：这次打开还没别处说过「丢了权限」→ 取到 1 由这里说（每次打开只说一处）
@@ -532,9 +535,9 @@ static void prompt(NSString *why, BOOL iml) {
 #endif
     NSString *off = g_crash_off; g_crash_off = nil;
     BOOL say_iml = iml && s2a_iml_claim && s2a_iml_claim();
-    if (say_iml && !off) why = S2AL(@"diag.prompt.imlLost");
+    if (say_iml && !off) why = iml_third() ? S2AL(@"diag.prompt.imlLost.thirdParty") : S2AL(@"diag.prompt.imlLost");
     NSString *msg = off ? [NSString stringWithFormat:S2AL(@"crash.off.prompt"), off] : [NSString stringWithFormat:S2AL(@"diag.prompt.message"), why];
-    if (say_iml && off) msg = [msg stringByAppendingFormat:@"\n\n%@", S2AL(@"iml.lost.body")];
+    if (say_iml && off) msg = [msg stringByAppendingFormat:@"\n\n%@", (iml_third() ? S2AL(@"iml.lost.body.thirdParty") : S2AL(@"iml.lost.body"))];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:off ? S2AL(@"crash.off.title") : S2AL(@"diag.prompt.title")
         message:msg preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:S2AL(@"diag.prompt.no") style:UIAlertActionStyleCancel handler:nil]];

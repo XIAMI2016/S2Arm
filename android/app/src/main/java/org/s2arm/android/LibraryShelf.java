@@ -419,11 +419,13 @@ final class LibraryShelf extends FrameLayout {
         if (art != null && art.getWidth() * 9 > art.getHeight() * 14) {   // 横图（商店封面）：铺满
             image.setScaleType(ImageView.ScaleType.CENTER_CROP); image.setImageBitmap(art);
         } else if (art != null) {                                           // 方图标：照 iOS IconCard（ShellStyle.swift）——自己模糊压暗做底，图标完整居中
-            ImageView under = new ImageView(c); under.setScaleType(ImageView.ScaleType.CENTER_CROP); under.setImageBitmap(art);
+            ImageView under = new ImageView(c); under.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            // 安卓 12 起用系统模糊；更早没有 RenderEffect：先缩成 16 像素再放大（同上面背景的 48 像素小图办法），一样是模糊铺底、不露图标细节（#2913）
+            under.setImageBitmap(android.os.Build.VERSION.SDK_INT >= 31 ? art : Bitmap.createScaledBitmap(art, 16, 16, true));
             ColorMatrix tone = new ColorMatrix(); tone.setSaturation(1.15f);               // .saturation(1.15)
             tone.postConcat(new ColorMatrix(new float[] {0.7f, 0, 0, 0, 0, 0, 0.7f, 0, 0, 0, 0, 0, 0.7f, 0, 0, 0, 0, 0, 1, 0}));   // 盖 30% 黑
             under.setColorFilter(new ColorMatrixColorFilter(tone));
-            if (android.os.Build.VERSION.SDK_INT >= 31)   // 安卓 11 没有系统模糊：底图只压暗不模糊
+            if (android.os.Build.VERSION.SDK_INT >= 31)   // 安卓 11 及更早没有系统模糊：上面已换成 16 像素小图放大
                 under.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {           // blur(radius: max(8, 高 × 0.14))，按卡片实际高度
                     float radius = Math.max(8 * dp, (b - t) * 0.14f);
                     v.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP));

@@ -37,7 +37,9 @@ endif
 VAGUARD := $(BUILD)/libs2a_vaguard.dylib
 $(VAGUARD): macos/vaguard.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -dynamiclib -install_name @executable_path/libs2a_vaguard.dylib -o $@ $<
+# 先链到本进程独有的临时名再 mv（12-12）：只编预检几组并行各起一个 make、同时链这个共享库，ld 撞上对方刚建的输出文件报
+#   「open() failed, errno=17 (File exists)」，随机挂一组。mv 同盘原子替换，谁后到谁覆盖，内容相同；带 -g 时的 .dSYM 照 s2arm-host 一样跟着挪
+	$(CC) $(CFLAGS) -dynamiclib -install_name @executable_path/libs2a_vaguard.dylib -o $@.tmp.$$$$ $< && mv -f $@.tmp.$$$$ $@ && { [ ! -d $@.tmp.$$$$.dSYM ] || { rm -rf $@.dSYM && mv $@.tmp.$$$$.dSYM $@.dSYM; }; } || { rm -rf $@.tmp.$$$$ $@.tmp.$$$$.dSYM; exit 1; }
 $(BUILD)/s2arm-host: platform/plat.h platform/plat_asm.h $(VAGUARD)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(NATIVE_INC) -o $@.tmp.$$$$ $(HOST_SRCS) $(HOST_LIBS) -Wl,-weak_library,$(VAGUARD) $(S2A_HOST_WEAK) && mv -f $@.tmp.$$$$ $@ && { [ ! -d $@.tmp.$$$$.dSYM ] || { rm -rf $@.dSYM && mv $@.tmp.$$$$.dSYM $@.dSYM; }; } || { rm -rf $@.tmp.$$$$ $@.tmp.$$$$.dSYM; exit 1; }   # 弱引用：链了就取，没链为空指针
@@ -59,7 +61,7 @@ ifeq ($(S2A_UNAME),Darwin)
 #   （10-24 gate-host 门禁 t_ios_prewarm 红：窗口按真实空洞选址后，没装上护栏的进程里 malloc 预留的 24 GB 让 2^39 以下最大空洞只剩 26–29 GB）
 TEST_VAGUARD := $(BUILD)/tests/libs2a_vaguard.dylib
 $(TEST_VAGUARD): $(VAGUARD)
-	@mkdir -p $(BUILD)/tests && cp -f $(VAGUARD) $@
+	@mkdir -p $(BUILD)/tests && cp -f $(VAGUARD) $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 endif
 
@@ -95,8 +97,9 @@ endif
 # Apple TV（S2A_APPLE_OS=tvos，11-15）：电视上没有的 iPhone 界面整文件不编（触屏虚拟手柄与它的设置 / 金手指 / Mod 页、「文件」App 存档导入导出、
 #   外接屏、手机当手柄、外接键盘改键页（含它的两层存取 keyboard_store.m）/ 分配玩家（入口在 vpad.m 齿轮菜单）、触控板 / 鼠标（指针锁定 tvOS 没有）），它们被别处调到的入口由 ios/tv_host.m 给电视版；iOS 不编 tv_host.m
 TVOS_EXCLUDE := ios/vpad.m ios/vpad_settings.m ios/vpad_mods.m ios/vpad_cheats.m ios/vpad_shell.m ios/app_settings.m ios/cpatch_settings.m \
-  ios/touch_config.m ios/save_transfer.m ios/extdisplay.m ios/phone_motion.m ios/keyboard_settings.m ios/keyboard_store.m ios/mouse.m ios/player_assign.m
+  ios/touch_config.m ios/save_transfer.m ios/extdisplay.m ios/phone_motion.m ios/keyboard_settings.m ios/keyboard_store.m ios/mouse.m ios/player_assign.m ios/web_page.m
 IOS_SRCS   += $(HOST_SRCS) $(filter-out $(if $(filter tvos,$(S2A_APPLE_OS)),$(TVOS_EXCLUDE),ios/tv_host.m),$(sort $(wildcard ios/*.m)))
+IOS_LIBS   += $(if $(filter tvos,$(S2A_APPLE_OS)),,-framework WebKit)   # 离线网页小程序的网页视图（ios/web_page.m；tvOS 没有 WebKit，不编、离线网页照旧应答）
 # 桌面显示名（pack/ipa.sh 传「<游戏自带名> S2Arm[ 后缀]」，取名见 pack/display_name.py；注释单独成行：make 会把值后到 # 前的空格算进值）
 IOS_DISPLAY ?= S2Arm
 ifneq ($(origin IOS_VAMM_LAYOUT),undefined)
@@ -110,6 +113,7 @@ IOS_LIBS   +=   # ExternalAccessory：GameSir G8+ MFi 有线的马达走配件�
 IOS_LIBS   += -framework MetricKit $(if $(filter tvos,$(S2A_APPLE_OS)),,-framework CoreTelephony)   # CoreTelephony：上传断网时认「无线数据」授权被拒（CTCellularData）
 # 静音键下照样出声（ios/app.m audio_category_apply，#789）：AVAudioSession
 IOS_LIBS   += -framework AVFAudio
+IOS_LIBS   += -framework BackgroundTasks   # 手机出包的后台任务（ios/onphone_pack_ui.m：BGTaskScheduler / iOS 26+ BGContinuedProcessingTask）
 IOS_LIBS   += -framework Security   # 手机端自签（runtime/src/selfsign.c）
 # 诊断包自己写 zip（文件放根目录、文件名带 UTF-8 标记；系统「为上传而读」会多套一层文件夹、中文名按 cp437 解成乱码）：deflate 用系统 zlib
 IOS_LIBS   += -lz
@@ -212,16 +216,21 @@ ios-ns2pro:
 	@mv -f $(NS2_FRAMEWORK)/Info.plist.tmp $(NS2_FRAMEWORK)/Info.plist
 	@cp runtime/ns2pro/LICENSE $(NS2_FRAMEWORK)/LICENSE
 ns2pro-test: native-test-ns2pro
+# 手机出包探针（实验，pack/onphone/stage_ios.sh 出暂存、ios/onphone_probe.m 用）：S2A_ONPHONE_STAGE=<暂存目录> 时把暂存里的 Frameworks/*（两个原生库 framework、
+#   CPython 框架与标准库扩展模块 framework）与 onphone/（标准库、仓库子集）原样拷进 App，主程序加 @executable_path/Frameworks 运行路径
+#   （扩展模块按安装名 @rpath/Python.framework/Python 找解释器；壳原先没有运行路径，NS2Pro 按全路径加载）。不给 = 与原来一样的壳
+IOS_ONPHONE_LD := $(if $(S2A_ONPHONE_STAGE),-Xlinker -rpath -Xlinker @executable_path/Frameworks)
 ios: ios-ns2pro
 	@[ -z "$(IOS_MODS)" ] || { echo "🔴 make ios 只出与游戏无关的壳（11-04 全外置）：不再收 IOS_MODS；按款组装用 pack/ship_ext.py build"; exit 1; }
 	@rm -rf $(IOS_APP) && mkdir -p $(IOS_APP) $(BUILD)/ios
 	@mkdir -p $(IOS_APP)/Frameworks && cp -R $(NS2_FRAMEWORK) $(IOS_APP)/Frameworks/
+	@[ -z "$(S2A_ONPHONE_STAGE)" ] || { cp -R $(S2A_ONPHONE_STAGE)/Frameworks/. $(IOS_APP)/Frameworks/ && cp -R $(S2A_ONPHONE_STAGE)/onphone $(IOS_APP)/onphone; } || { echo "🔴 手机出包探针暂存拷不进 App（$(S2A_ONPHONE_STAGE)）"; exit 1; }
 	@cp -R ios/Settings.bundle $(IOS_APP)/Settings.bundle
 	@cp -R ios/l10n/*.lproj $(IOS_APP)/   # 宿主界面字符串表（ios/s2a_l10n.h S2AL）：<语言>.lproj/S2ArmHost.strings 放主 bundle；同目录 InfoPlist.strings 是权限说明的译文（#316）
 	@for l in zh-Hans zh-Hant en ja es fr; do python3 launchers/shared/experience_strings.py --lang $$l > $(BUILD)/ios/error_$$l.strings || { echo "🔴 装机 / 导入失败文案生成失败（launchers/shared/experience_strings.py --lang $$l）"; exit 1; }; cat $(BUILD)/ios/error_$$l.strings >> $(IOS_APP)/$$l.lproj/S2ArmHost.strings; done   # 失败按码说人话（app.m install_error_text）：码表单一来源 experience.v1.json，生成的键只进包、不进仓库表
 	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
 	$(IOS_LD_REPRO) $(IOS_CC) -fobjc-arc $(IOS_LD_DET) -Wl,-oso_prefix,$(IOS_BUILD_ABS)/ -o $(IOS_APP)/S2Arm $(call ios_objlist,$(BUILD)/ios/obj_app,$(IOS_SRCS)) $(IOS_LIBS) \
-	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) -Wl,-S
+	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) $(IOS_ONPHONE_LD) -Wl,-S
 	@rm -rf $(BUILD)/ios/S2Arm.dSYM $(IOS_APP)/S2Arm.dSYM   # 主程序链接带 -Wl,-S（不留调试映射），没有调试符号包可出；函数符号表照留，atos / 宿主 dladdr 照常符号化
 	@[ "$(S2A_SHELLUI)" != 1 ] || cp -R $(SHELLUI_PRODUCTS)/S2ArmShellUI_ShellUI.bundle $(IOS_APP)/   # 游戏库界面资源包（本地化 + 字体）
 	@[ "$(S2A_SHELLUI)" != 1 ] || python3 pack/feature_bundle.py docs/site $(IOS_APP)/Feature   # 新功能介绍（iPhone 两页，和电脑共用 docs/site/feature.json 与图）
@@ -259,6 +268,7 @@ ios: ios-ns2pro
 	@/usr/bin/plutil -insert NSLocalNetworkUsageDescription -string "Local multiplayer: find other devices on the same Wi-Fi and join the same room." $(IOS_APP)/Info.plist; /usr/bin/plutil -insert NSBonjourServices -json '["_s2arm-ldn._tcp"]' $(IOS_APP)/Info.plist   # ldn_lan.m；主值英文（开发区域 en），中文在 ios/l10n/zh-Hans.lproj/InfoPlist.strings（#316，上面 cp -R 一并拷进包）
 	@[ $(S2A_APPLE_OS) != ios ] || /usr/bin/plutil -insert UISupportedExternalAccessoryProtocols -json '["com.xiaoji.M2boot"]' $(IOS_APP)/Info.plist   # 配件协议白名单：没声明就开不了 EASession（ios/ea_rumble.h，#462）
 	@/usr/bin/plutil -insert NSBluetoothAlwaysUsageDescription -string "Connect a Switch 2 Pro Controller when enabled in Settings." $(IOS_APP)/Info.plist
+	@[ $(S2A_APPLE_OS) != ios ] || /usr/bin/plutil -insert BGTaskSchedulerPermittedIdentifiers -json '["$(IOS_BUNDLE).onphonepack.*"]' $(IOS_APP)/Info.plist   # 手机出包的「继续处理」后台任务（iOS 26+ BGContinuedProcessingTask，ios/onphone_pack_ui.m）：名字要以包名开头、通配结尾；包名被改（装机工具改包名）时注册不上，只剩 beginBackgroundTask
 	@/usr/bin/plutil -insert NSMicrophoneUsageDescription -string "Lets games that use the microphone (such as humming or blowing into it) hear you." $(IOS_APP)/Info.plist   # 游戏开输入流时收音（#2151，C# AppleHardwareDeviceSessionInput）；没有这键首次收音即被系统杀掉。译文在 ios/l10n/*.lproj/InfoPlist.strings
 	@/usr/bin/plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Default","UISceneDelegateClassName":"S2ASceneDelegate"}]}}' $(IOS_APP)/Info.plist   # iOS 27 场景生命周期（27.1 SDK 强制 UIScene adoption，否则启动即崩）：指向 app.m 的 S2ASceneDelegate
 	@[ "$(S2A_SHELLUI)" != 1 ] || /usr/bin/plutil -insert CFBundleURLTypes -json '[{"CFBundleURLName":"s2arm","CFBundleURLSchemes":["s2arm"]}]' $(IOS_APP)/Info.plist   # 主屏小组件点封面：s2arm://play/<游戏号>（app.m 场景代理交给游戏库「开始」）
@@ -279,13 +289,30 @@ NVN_TEST_HOST_SRCS := $(filter-out runtime/src/host_main.c,$(NATIVE_SRCS)) $(APP
 NVN_TEST_HOST_OBJS := $(addprefix $(NVN_TEST_DIR)/host/,$(addsuffix .o,$(NVN_TEST_HOST_SRCS)))
 NVN_TEST_LIB := $(NVN_TEST_DIR)/nvn/mac/libnvn.a
 NVN_TEST_WIDEN := $(NVN_TEST_DIR)/widen/S2Arm.Gfx.Widen.dylib
+# nvn_mtl.m 只编一次、各单测共用（见下方 nvn_mtl_view 一段）
+NVN_MTL_VIEW_DIR := $(NVN_TEST_DIR)/mtl
+NVN_MTL_VIEW_LIB := $(NVN_MTL_VIEW_DIR)/libnvn_mtl_view.a
 # 宽屏核心 dylib 的 dotnet：不经 tools/gate.sh 的 dotnet 垫片直接 make native-test-*（脚本 / 门禁外的本机跑法）时 dotnet 常不在 PATH——
 #   按仓库惯例解析 ${DOTNET:-~/.dotnet/dotnet}（tools/gate.sh：各步大多按这个口径调，少数直接调 dotnet；直跑 make 就归到这里）。
 #   PATH 上有 dotnet（垫片或系统装）时行为不变
 DOTNET_CMD := $(or $(DOTNET),$(shell command -v dotnet 2>/dev/null),$(HOME)/.dotnet/dotnet)
 # Tests that include nvn_mtl.m use the same generated AA headers as their
 # production library prerequisite, including when BUILD selects another tree.
-$(BUILD)/tests/t_nvn_%: CFLAGS += -I$(abspath $(NVN_TEST_DIR)/nvn/gen)
+$(BUILD)/tests/t_nvn_%: CFLAGS += -I$(abspath $(NVN_TEST_DIR)/nvn/gen) -I$(NVN_MTL_VIEW_DIR) -iquote . -fno-common
+# nvn_mtl.m 只编一次、各单测共用（tools/nvn_mtl_view.py 头注释）：单测 #include "nvn_mtl_view.h"（声明视图）并在链接行
+#   $(NVN_TEST_LIB) 前面放 $(NVN_MTL_VIEW_LIB)（共用对象）。原先每个单测各自 #include 整个 nvn_mtl.m，改一行它一百多个单测全部冷编；
+#   现在只改函数体 / 注释时视图逐字不变，单测编译命中缓存，只重编共用对象一次、各单测重链。
+#   仍整份 #include 的：包含前自定义宏改 nvn_mtl.m 行为的、编译行带 -D 改它的、要 ASan 连 nvn_mtl.m 一起插桩的（各自一份编译才对）
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_view.stamp: tools/nvn_mtl_view.py $(NVN_MTL_DEPS)
+	python3 tools/nvn_mtl_view.py graphics/nvn/gfx/nvn/nvn_mtl.m $(NVN_MTL_VIEW_DIR) && touch $@
+-include $(NVN_MTL_VIEW_DIR)/nvn_mtl_view.d
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_view.h $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.m $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.inc: $(NVN_MTL_VIEW_DIR)/nvn_mtl_view.stamp ;
+# 编译选项同单测编 nvn_mtl.m 时（各分片的编译行 + 上面 t_nvn_% 的 -I）；-fno-common：文件级 static 改成外部符号后跟别处全局符号同名时报重复，不静默合并
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.o: $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.m $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.inc $(NVN_TEST_LIB)
+	$(CC) $(CFLAGS) -I$(abspath $(NVN_TEST_DIR)/nvn/gen) -iquote . -fno-common -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
+	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include -c $< -o $@
+$(NVN_MTL_VIEW_LIB): $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.o
+	rm -f $@ && ar rcs $@ $<
 # NVN 单测不链原生层 / 渲染器：libnvn 里弱引用的宿主符号在链接行一律放行（新单测照用这个变量，别逐行抄标志——10-25 t_nvn_a / t_nvn_event 两次漏 _s2a_autoplay_on 链接失败）
 # Switch 2 视频解码接管（graphics/nvn/gfx/nvn/nvn2_codec.c，在 libnvn.a 里）用 VideoToolbox / CoreMedia / CoreVideo：系统框架，在 nvn2_codec.c 里登记「// 系统库[nvntest]：…」，NVN 单测链 libnvn.a 时由 S2A_WEAK_U 一起带上（同 graphics/build.mk HOST_LIBS）
 # 链宿主目标文件（NVN_TEST_HOST_OBJS）必带的系统框架：手机端自签（runtime/src/selfsign.c）要 Security 与 CoreFoundation（宿主本体的 HOST_LIBS 经 Foundation 转出 CoreFoundation，
@@ -302,7 +329,7 @@ $(NVN_TEST_WIDEN): $(if $(NVN_TEST_PREBUILT),,FORCE)
 	DOTNET="$(DOTNET_CMD)" bash graphics/widen/publish_native.sh $(abspath $(NVN_TEST_DIR)/widen-artifacts) $(abspath $(NVN_TEST_DIR)/widen)
 # runtime/gate.sh 并行跑组前先建一次 NVN 组共用的前置（10-28 门禁提速）；之后各组带 NVN_TEST_PREBUILT=1，上面两个 FORCE 不再生效、不会多组同时重写同一个库
 .PHONY: native-test-prereq
-native-test-prereq: $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+native-test-prereq: $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_MTL_VIEW_LIB)
 endif
 
 # B组复用A组真实生产对象/libnvn/Widen；只单独编译查询用例和最终可执行文件。

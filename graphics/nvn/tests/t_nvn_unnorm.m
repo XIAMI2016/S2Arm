@@ -12,7 +12,7 @@
 //   ④ no RECTANGLE bound: both stages bind the static support buffer itself (support_gpu()), s2a_flags = (X, 0, 0, 0): as before the change
 //   ⑤ a library without unnorm_bit (before #968's translator half): RECTANGLE bound, still the static buffer and (X, 0, 0, 0); the reflection carries no bit
 //   ⑥ unnorm_bit −1 (outside the bitmap) is counted, not a bit; a value outside −1..95 refuses the reflection
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

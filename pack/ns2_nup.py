@@ -72,12 +72,26 @@ ARTIFACTS = {b'.listing'}   # 导出工具留下的文件（SPEC §6.3），不�
 NO_BASE = '容器里没有本体：最新更新当整款写成 base/（容器证明不了更新是全量；游戏若缺文件停住，说明更新只含改动，要连本体一起打包）'
 
 
+def _zstd_lib():
+    """仓库唯一的 zstd 解压入口 graphics/tools/shbake/zstd_lib.py（ctypes 调 libzstd，S2A_ZSTD_LIB 或 zstd 命令旁边）：
+    Python 3.12 的出包机（鸿蒙 App 内、Windows 启动器）没有上面三样 zstd 模块时用它"""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'graphics', 'tools', 'shbake')
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import zstd_lib
+    return zstd_lib
+
+
 def _decompressor():
     if _zstd is not None:
         return _zstd.ZstdDecompressor(), _zstd.ZstdError
     if _zstandard is not None:
         return _zstandard.ZstdDecompressor().decompressobj(), _zstandard.ZstdError
-    raise Error('读 NUP 要 zstd 模块：compression.zstd（Python 3.14+）、pip install backports.zstd 或 zstandard')
+    try:
+        lib = _zstd_lib()
+        return lib.Decompressor(), lib.ZstdError
+    except (ImportError, ValueError) as e:   # 没有 zstd_lib 或 libzstd 加载不了（ZstdError 是 ValueError）
+        raise Error(f'读 NUP 要 zstd：compression.zstd（Python 3.14+）、pip install backports.zstd / zstandard，或 libzstd（S2A_ZSTD_LIB）（{e}）') from e
 
 
 class Package:
@@ -327,8 +341,9 @@ def scan(n):
                 raise Error(f'{n.path}：版本 0 的更新')
             vers[k.version] = k
         elif k.kind == ADDON:
-            if not 0 < k.title_id - first <= 2000:
-                raise Error(f'{n.path}：{k.title_id:016X} 不是 {app:016X} 的 DLC（DLC 号段从 {first + 1:016X} 起）')
+            if not 0 < k.title_id - first <= 2000:   # 号段只是元数据提示（#2896：Switch 2 版 RDR 的 DLC 在 Switch 1 号段、容器没写明）：记一行照常展开，序号由 ns2_dump 按真控制分区再判
+                why = f'控制分区写的号段从 {first + 1:016X} 起' if nacp and struct.unpack_from('<Q', nacp, 0x3070)[0] else f'没读到控制分区的号段，按应用号推是从 {first + 1:016X} 起'
+                print(f'🟡 {os.path.basename(n.path)}：DLC {k.title_id:016X} 不在 {app:016X} 的 DLC 号段（{why}），照常展开', flush=True)
             if k.romfs == NO_DIR:
                 raise Error(f'{n.path}：DLC {k.title_id:016X} 没有 romfs/')
             if k.title_id in dlc:

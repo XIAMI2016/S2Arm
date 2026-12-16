@@ -1,10 +1,11 @@
 # 上屏设置矩阵的链接清单：由 graphics/nvn/tests/t_present_settings_closure.py 按链接器实算生成，不要手改（改了也会被构建核对拦住）。
 # 构建（t_present_settings.sh）只编、只链 src 行；门禁按本清单的路径算 present_settings_test / present_settings_env_test 的输入。
-# 候选 109 个源文件，闭包 98 个。
+# 候选 113 个源文件，闭包 102 个。
 src graphics/track/glue.c
 src graphics/track/track.c
 src ios/cheats_parse.m
 src ios/ldn_lan.m
+src ios/web_page.m
 src macos/cheat_panel.m
 src macos/controller_view.m
 src macos/front_mac.m
@@ -52,6 +53,8 @@ src runtime/src/gclimit.c
 src runtime/src/gfxmode.c
 src runtime/src/glslc_tool.c
 src runtime/src/guest_main.c
+src runtime/src/guest_why.S
+src runtime/src/guest_why.c
 src runtime/src/hostmem_apple.c
 src runtime/src/hud.c
 src runtime/src/imgpack.c
@@ -96,6 +99,7 @@ src runtime/src/touch.c
 src runtime/src/traps.c
 src runtime/src/vawin.c
 src runtime/src/waived.c
+src runtime/src/web_page.c
 src runtime/src/widen.c
 src runtime/src/widen_remember.c
 src runtime/src/xstack.c
@@ -104,6 +108,8 @@ hdr graphics/metal/gal_abi.h
 hdr graphics/nvn/gfx/nvn/dmsh_chain.h
 hdr graphics/nvn/gfx/nvn/nvn_mtl.h
 hdr graphics/nvn/gfx/nvn/nvn_present_fit.h
+hdr graphics/nvn/gfx/nvn/par_ident.h
+hdr graphics/nvn/tests/test_window_top.h
 hdr graphics/track/s2a_track.h
 hdr ios/cheats_parse.h
 hdr ios/haptic_retry.h
@@ -166,6 +172,7 @@ hdr runtime/include/s2a_text_input_rules.h
 hdr runtime/include/s2a_ui_lang.h
 hdr runtime/include/s2a_ui_text.h
 hdr runtime/include/s2a_unattended.h
+hdr runtime/include/s2a_web_page.h
 hdr runtime/include/s2a_widen_remember.h
 hdr runtime/include/s2a_window.h
 hdr runtime/ns2pro/include/NS2Transport.h
@@ -178,13 +185,18 @@ hdr runtime/src/guest_main.h
 hdr runtime/src/imgpack.h
 hdr runtime/src/loader.h
 hdr runtime/src/native.h
+hdr runtime/src/reg_raw.inc
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
+hdr runtime/src/snap_dw.h
+hdr runtime/src/snap_hofix.h
 hdr runtime/src/snap_memfile.h
+hdr runtime/src/snap_wq.h
 hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
 hdr runtime/src/snapfmt.h
+hdr runtime/src/snapregions.h
 hdr runtime/src/span_seed.inc
 hdr runtime/src/thread_wait_diag.inc
 hdr runtime/src/xs_frame.h
@@ -242,6 +254,8 @@ lib graphics/nvn/gfx/gl/gl_tex.m
 lib graphics/nvn/gfx/gl/gl_widen.inc
 lib graphics/nvn/gfx/nvn/hle_nvn.c
 lib graphics/nvn/gfx/nvn/include/nvn.h
+lib graphics/nvn/gfx/nvn/mem_cap.h
+lib graphics/nvn/gfx/nvn/mono_wait.h
 lib graphics/nvn/gfx/nvn/nvn2.c
 lib graphics/nvn/gfx/nvn/nvn2.h
 lib graphics/nvn/gfx/nvn/nvn2_cmd.h
@@ -276,6 +290,7 @@ lib graphics/nvn/gfx/nvn/nvn_hmap.h
 lib graphics/nvn/gfx/nvn/nvn_host_wait_lock.h
 lib graphics/nvn/gfx/nvn/nvn_hybrid.inc
 lib graphics/nvn/gfx/nvn/nvn_key.h
+lib graphics/nvn/gfx/nvn/nvn_land_log.h
 lib graphics/nvn/gfx/nvn/nvn_link_backoff.h
 lib graphics/nvn/gfx/nvn/nvn_mdx_msl.h
 lib graphics/nvn/gfx/nvn/nvn_mem_account.inc
@@ -303,6 +318,9 @@ lib graphics/nvn/gfx/nvn/nvn_rscale_ops.inc
 lib graphics/nvn/gfx/nvn/nvn_session.inc
 lib graphics/nvn/gfx/nvn/nvn_size_abi.inc
 lib graphics/nvn/gfx/nvn/nvn_snap.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_gpu.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_rb.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_src.inc
 lib graphics/nvn/gfx/nvn/nvn_sparse_tex.inc
 lib graphics/nvn/gfx/nvn/nvn_stex.inc
 lib graphics/nvn/gfx/nvn/nvn_tensor.inc
@@ -315,11 +333,13 @@ lib graphics/nvn/gfx/nvn/nvn_unnorm.inc
 lib graphics/nvn/gfx/nvn/nvn_vbuf_read.h
 lib graphics/nvn/gfx/nvn/nvn_vpace.h
 lib graphics/nvn/gfx/nvn/nvn_warm.h
+lib graphics/nvn/gfx/nvn/nvn_wide.h
 lib graphics/nvn/gfx/nvn/nvn_xqueue.inc
 lib graphics/nvn/gfx/nvn/pso_archive.h
 lib graphics/nvn/gfx/nvn/rt_demote.h
 lib graphics/nvn/gfx/nvn/s2a_warm.h
 lib graphics/nvn/gfx/nvn/shader_overlay.h
+lib graphics/nvn/gfx/nvn/tensor_rules.h
 lib graphics/nvn/gfx/nvn/tensor_widen.h
 lib graphics/nvn/gfx/nvn/vp_prog_pick.h
 lib graphics/nvn/gfx/tex/nvn_bcd_msl.h

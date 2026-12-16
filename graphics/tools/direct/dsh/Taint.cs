@@ -10,6 +10,7 @@
 //      （写颜色的 w / 整个颜色、写深度 / 样本掩码 / 别的输出、设备内存、原子、函数调用语句、discard 条件……）→ 不进表
 //   只有颜色输出（[[color(n)]]）的 x / y / z 分量可以收污染值：alpha 会被 Alpha 测试读，算去处。
 //   函数体里一旦出现 goto / 指针写（->、* 解引用赋值）/ 局部函数调用语句，整份不出表（空表）。
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -21,7 +22,6 @@ namespace S2A.Dsh
 {
     public static class DshTaint
     {
-        static readonly Regex Ident = R(@"\b_\d+\b");
         static readonly Regex Head = R(@"^\s*(?:else\s+)?(if|while|for|switch)\s*\(");
         static readonly Regex Assign = R(@"^\s*(?:(?:const\s+)?[A-Za-z_][\w<>, ]*?\s+)?(_\d+)((?:\.[xyzw]+|\[[^\]]*\])*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)\s*(.*)$", RegexOptions.Singleline);
         static readonly Regex OutColor = R(@"^\s*out\.(m_\d+)\.([xyzw]+)\s*=(?!=)\s*(.*)$", RegexOptions.Singleline);
@@ -54,8 +54,10 @@ namespace S2A.Dsh
                     if (!tex.TryGetValue((long)r, out var l)) tex[(long)r] = l = new List<string>();
                     l.Add((string)n);
                 }
+            var pool = new Dictionary<string, string>(); var look = pool.GetAlternateLookup<System.ReadOnlySpan<char>>();   // 同名 _N 共用一个串
+            var pre = stmts.Select(x => new St(x.cond, x.text, look)).ToList();   // 每句只解析一次，各贴图槽共用
             foreach (var (reg, names) in tex)
-                if (ColorOnly(stmts, names, colors)) res.Add(reg);
+                if (ColorOnly(pre, names, colors)) res.Add(reg);
             return res;
         }
 
@@ -88,44 +90,85 @@ namespace S2A.Dsh
             return res;
         }
 
-        static bool Mentions(string s, HashSet<string> taint)
+        // 一句的全部判据，只与句子本身有关、与污染集合无关，所以每句算一次（12-09：原先每个贴图槽 × 每轮传播 × 每句都重跑正则、重拼右值串、
+        //   按贴图名现拼正则（名字多于正则缓存的 15 条就每次重建），Mac 判官一款大型 3D 游戏 2 万支累计分配 1.15 TB，占整个翻译收尾的 80%）。判法逐条同原来
+        sealed class St
         {
-            foreach (Match m in Ident.Matches(s)) if (taint.Contains(m.Value)) return true;
-            return false;
+            public readonly bool Cond; public readonly string Text;
+            public readonly string Lhs;          // Assign 成功时的左值 _N（否则 null）
+            public readonly string[] RhsIds;     // Assign 成功时「分量 / 下标」与右值里的 _N。两段之间隔一个空格（12-09 修漏判：原先直接拼，`_2.x = _1.y` 拼成 `.x_1.y`，
+                                                 //   _1 前面没有词边界被漏掉，污染在分量赋值处断链，槽被误判成「只进颜色」，宿主少做深度拷贝）
+            public readonly string[] Ids;        // 整句里的 _N（同原来 Mentions(s)）
+            public readonly bool IsDecl, RhsSide, OutRgb; public readonly string OutMember;
+            readonly string[] descs;             // 整句里 spvDescriptorSet0.<名> 的名字
+            public St(bool cond, string text, Dictionary<string, string>.AlternateLookup<System.ReadOnlySpan<char>> pool)
+            {
+                Cond = cond; Text = text;
+                var a = Assign.Match(text);
+                if (a.Success)
+                {
+                    Lhs = a.Groups[1].Value; Group g2 = a.Groups[2], g3 = a.Groups[3];
+                    var l = new List<string>(); Ids0(text, g2.Index, g2.Index + g2.Length, pool, l); Ids0(text, g3.Index, g3.Index + g3.Length, pool, l); RhsIds = l.ToArray();
+                    RhsSide = SideEffect.IsMatch(g3.Value);
+                }
+                var all = new List<string>(); Ids0(text, 0, text.Length, pool, all); Ids = all.ToArray(); IsDecl = Decl.IsMatch(text);
+                var o = OutColor.Match(text);
+                if (o.Success) { OutMember = o.Groups[1].Value; OutRgb = !o.Groups[2].Value.Contains('w'); }
+                descs = DescRef.Matches(text).Select(m => m.Groups[1].Value).Distinct().ToArray();
+            }
+            /// <summary>= Ident（\b_\d+\b）在 s[b..e) 这段子串上的全部匹配（子串两端算边界，同原来对子串 / 「分量 + 空格 + 右值」拼串跑正则），手扫不建 Match；
+            /// 同名的串从 pool 取同一个（12-09：ColorOnlyTex 每句两遍 Matches，一款大型 3D 游戏 2 万支累计分配 59 GB）。非 ASCII 字符按 .NET 的 \w / \d 判</summary>
+            static void Ids0(string s, int b, int e, Dictionary<string, string>.AlternateLookup<System.ReadOnlySpan<char>> pool, List<string> into)
+            {
+                for (int i = b; i < e; i++)
+                {
+                    if (s[i] != '_' || (i > b && Wc(s[i - 1]))) continue;
+                    int j = i + 1; while (j < e && Dc(s[j])) j++;
+                    if (j == i + 1 || (j < e && Wc(s[j]))) continue;
+                    var sp = s.AsSpan(i, j - i);
+                    if (!pool.TryGetValue(sp, out var id)) { id = sp.ToString(); pool[sp] = id; }
+                    into.Add(id); i = j - 1;
+                }
+            }
+            static readonly Regex WRx = new(@"\w", RegexOptions.CultureInvariant);
+            static bool Wc(char c) => c < 128 ? char.IsAsciiLetterOrDigit(c) || c == '_' : WRx.IsMatch(c.ToString());
+            static bool Dc(char c) => c < 128 ? char.IsAsciiDigit(c) : char.IsDigit(c);
+            /// <summary>同原来 Regex.IsMatch(s, @"\bspvDescriptorSet0\." + Regex.Escape(n) + @"\b")：名字全是单词字符时按预抽的名字比；否则照原式现算</summary>
+            public bool Refs(string n) => WordOnly(n) ? System.Array.IndexOf(descs, n) >= 0 : Regex.IsMatch(Text, @"\bspvDescriptorSet0\." + Regex.Escape(n) + @"\b");
+            static bool WordOnly(string n) { if (n.Length == 0) return false; foreach (char c in n) if (!(char.IsLetterOrDigit(c) || c == '_')) return false; return true; }
         }
+        static readonly Regex DescRef = R(@"\bspvDescriptorSet0\.(\w+)\b");
 
-        static bool ColorOnly(List<(bool cond, string text)> stmts, List<string> names, HashSet<string> colors)
+        static bool Any(string[] ids, HashSet<string> taint) { foreach (var x in ids) if (taint.Contains(x)) return true; return false; }
+
+        static bool ColorOnly(List<St> stmts, List<string> names, HashSet<string> colors)
         {
             var taint = new HashSet<string>();
-            foreach (var (cond, s) in stmts)
+            foreach (var s in stmts)
             {
-                if (!names.Any(n => Regex.IsMatch(s, @"\bspvDescriptorSet0\." + Regex.Escape(n) + @"\b"))) continue;
-                if (cond) return false;
-                var a = Assign.Match(s);
-                if (!a.Success) return false;
-                taint.Add(a.Groups[1].Value);
+                if (!names.Any(s.Refs)) continue;
+                if (s.Cond) return false;
+                if (s.Lhs == null) return false;
+                taint.Add(s.Lhs);
             }
             if (taint.Count == 0) return false;   // 这个槽在 main0 里没有可认的采样：不判
             for (bool changed = true; changed;)
             {
                 changed = false;
-                foreach (var (cond, s) in stmts)
+                foreach (var s in stmts)
                 {
-                    if (cond) continue;
-                    var a = Assign.Match(s);
-                    if (a.Success && !taint.Contains(a.Groups[1].Value) && Mentions(a.Groups[2].Value + a.Groups[3].Value, taint)) { taint.Add(a.Groups[1].Value); changed = true; }
+                    if (s.Cond) continue;
+                    if (s.Lhs != null && !taint.Contains(s.Lhs) && Any(s.RhsIds, taint)) { taint.Add(s.Lhs); changed = true; }
                 }
             }
-            foreach (var (cond, s) in stmts)
+            foreach (var s in stmts)
             {
-                if (!Mentions(s, taint)) continue;
-                if (cond) return false;
-                if (Decl.IsMatch(s)) continue;
-                var a = Assign.Match(s);
-                if (a.Success && !SideEffect.IsMatch(a.Groups[3].Value)) continue;
-                if (a.Success) return false;
-                var o = OutColor.Match(s);
-                if (o.Success && colors.Contains(o.Groups[1].Value) && !o.Groups[2].Value.Contains('w')) continue;
+                if (!Any(s.Ids, taint)) continue;
+                if (s.Cond) return false;
+                if (s.IsDecl) continue;
+                if (s.Lhs != null && !s.RhsSide) continue;
+                if (s.Lhs != null) return false;
+                if (s.OutMember != null && colors.Contains(s.OutMember) && s.OutRgb) continue;
                 return false;
             }
             return true;

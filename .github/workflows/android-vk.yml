@@ -37,28 +37,41 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   contract-sim:
-    # 每档都要整套 run.sh，十几档串行在一个 job 里会超时限：按片并行，片数随档数调（sim_tiers.sh 的 S2A_SIM_SHARD）。
+    # 每档都要整套 run.sh，十几档串行在一个 job 里会超时限：按片并行（sim_tiers.sh 的 S2A_SIM_SHARD）。
     # 11-30：契约用例一周里从一档 5–12 分钟涨到 18–30 分钟，4 片每片 3–4 档必超 45 分钟，近 200 次没有一次跑完。
     # 实测一档约七成时间在编译（同一组源在几十个模式里各从头编），下面把 tools/cc_cache.sh 接上（Linux 档）、片数 4 → 8；时限不动。
-    name: contract-sim (${{ matrix.shard }}/8)
+    name: contract-sim (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # PR 上同时最多 3 片、main 8 片全开（12-11）：几轮 PR 各 8 片顶满账户同时作业上限（20），main 的轮次排不上 runner，
+      #   排队中被下一次推送顶掉（同组只留最新排队者），一连十几轮 cancelled 且一个作业都没开跑；PR 限片后 main 总能排上
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 8 }}
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # 按「跑哪一部分」切，不按档切（12-13）：同一份夹具的 16 遍（基线 + 15 档）都在同一片里，目标文件只编一次。
+        #   原先每片 2 档、各把全部六百来个目标从头编一遍，第一档 1500–2300 秒、第二档只要 500–680 秒。
+        #   夹具 5 片 → 8 片（12-13）：夹具三天从 70 个加到 98 个，5 片时第 4 片连着三轮跑满 40 分钟只跑完 10–11 档
+        #   各片合起来恰好是全部由 android/tests/vk/sim_shard_test.sh 核（android/test.sh 里跑）
+        shard: [main-0of3, main-1of3, main-2of3, fixtures-0of8, fixtures-1of8, fixtures-2of8, fixtures-3of8, fixtures-4of8, fixtures-5of8, fixtures-6of8, fixtures-7of8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 系统包（lavapipe / validation / SPIR-V 工具 / profiles 层构建依赖）
         run: |
+          # runner 镜像自带 packages.microsoft.com 的源，本作业一个包也不从它装；它偶发 403 / 未签名时 apt-get update 整步退出 100
+          #   （12-15 main f343b753c 的 contract-sim main-2of3，同一轮另两片照常）。先摘掉这个源，第三方源出问题不再连带本作业
+          grep -rl 'packages.microsoft.com' /etc/apt/sources.list.d/ | sudo xargs -r rm -f
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             mesa-vulkan-drivers vulkan-validationlayers vulkan-tools glslc spirv-tools libvulkan-dev \
             build-essential git cmake ninja-build libjsoncpp-dev python3-jsonschema python3-pyparsing ccache
-      - name: 取编译缓存（上一次成功跑的 ccache 与 profiles 层）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      # 12-12：原先一体式 actions/cache 只在作业成功时存，而这条工作流近百次几乎没成功过（失败 / 45 分钟超时），缓存一直是冷的——
+      #   每片第一档从头编 1450–2112 秒、第二档吃到缓存只要 500–580 秒，两片因此超时。改成 restore + 下面「成功失败都存」的 save
+      - name: 取编译缓存（ccache 与 profiles 层）
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ~/.cache/s2a-ccache
@@ -70,14 +83,15 @@ jobs:
       - name: 编译缓存入口单测（Linux 档）
         run: bash tests/cc_cache_test.sh
       - name: 契约测试 + 模拟机型档
+        # 步时限比作业时限少 5 分钟：超时也给下面存缓存、传日志留时间
+        timeout-minutes: 40
         run: |
           set +e
-          # 编译走 ccache（tools/ccshim/shim 的 Linux 档：一步编链拆成逐源编 + 一次链接，按核并行）；统计打在最后
+          # 编译走 ccache（tools/ccshim/shim 的 Linux 档：一步编链拆成逐源编 + 一次链接，按核并行）；统计由下一步打
           export S2A_CCACHE_LINUX=1 S2A_CCACHE_DIR="$HOME/.cache/s2a-ccache" S2A_CCACHE_MAX=400M S2A_CCACHE_LOG="$RUNNER_TEMP/ccache.log"
           . tools/cc_cache.sh; s2a_ccache_on "$PWD"
-          S2A_SIM_SHARD=${{ matrix.shard }}/8 bash android/tests/vk/sim_tiers.sh
+          S2A_SIM_SHARD=${{ matrix.shard }} TMPDIR="$RUNNER_TEMP" bash android/tests/vk/sim_tiers.sh
           rc=$?
-          s2a_ccache_sum "$S2A_CCACHE_LOG"
           set -e
           if [ "$rc" -eq 75 ]; then
             # 维护方约定：环境不齐退出码 75，不记成测试失败；结论写进摘要和告警，不静默。
@@ -86,3 +100,22 @@ jobs:
             exit 0
           fi
           exit "$rc"
+      - name: 编译缓存命中（超时也打：缓存取回来却不命中，只有这一行看得出）
+        if: always()
+        run: . tools/cc_cache.sh; s2a_ccache_sum "$RUNNER_TEMP/ccache.log"
+      - name: 存编译缓存（成功失败都存）
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/s2a-ccache
+            ~/.cache/s2arm
+          key: android-vk-${{ matrix.shard }}-${{ github.sha }}
+      - name: 档红 / 超时时上传档日志（sim_tiers 失败时把日志留在 $RUNNER_TEMP/s2a-vk-sim.*）
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: android-vk-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/s2a-vk-sim.*/*.log
+          if-no-files-found: ignore
+          retention-days: 7

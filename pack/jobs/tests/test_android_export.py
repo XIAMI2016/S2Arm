@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
+import shutil
 import tempfile
 import threading
 import types
@@ -19,6 +20,7 @@ from unittest import mock
 JOBS = Path(__file__).resolve().parents[1]
 ROOT = JOBS.parents[1]
 sys.path.insert(0, str(JOBS))
+import downstream as ds
 sys.path.insert(0, str(ROOT))
 import android_export  # noqa: E402
 import export_plan  # noqa: E402
@@ -64,20 +66,26 @@ class SwitchTests(unittest.TestCase):
 
 class BannerTests(unittest.TestCase):
     def test_build_passes_library_banner(self):
-        # 游戏库这款文件夹里有商店横图 → 交给安卓出包（S2A_ANDROID_BANNER）；没有就不交
+        # 出包向游戏库要这款的横图（library.banner_for_export：缺了先等 / 补抓，#2913）：给了路径就交给安卓出包（S2A_ANDROID_BANNER），没有就不交
+        import library
         with tempfile.TemporaryDirectory() as tmp:
             banner = Path(tmp) / "banner.jpg"
             c = mock.Mock(engine=Path(tmp), r={"gameId": "0100000000ABCDEF"}, library=Path(tmp), **job_attrs(self))
             c.catalog.return_value = {"games": []}
-            seen = []
+            seen, asked = [], []
+            answers = iter([None, banner])
             fake = mock.Mock(build=lambda c, extra_env=None, on_line=None: seen.append(dict(extra_env)) or {})
+            real_path = android_export.layout.path   # layout 是共用模块：只把查横图那一次换成 banner，别的调用仍走真的
+            def layout_path(c, gid, *parts, **kw):
+                return banner if parts == ("banner.jpg",) else real_path(c, gid, *parts, **kw)
             with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
                     mock.patch.dict(sys.modules, {"pack.targets.android": mock.Mock(adapter=fake), "pack.targets.android.adapter": fake}), \
                     mock.patch.object(android_export, "engine_dir", return_value=None), \
-                    mock.patch.object(android_export.layout, "path", return_value=banner):
+                    mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append((c_, gid)) or next(answers)), \
+                    mock.patch.object(ds, "chosen", lambda c, g: ""):   # 这条测横图：这单没选下游方案
                 android_export.build_job(c)
-                banner.write_bytes(b"jpg")
                 android_export.build_job(c)
+            self.assertEqual(asked, [(c, "0100000000ABCDEF")] * 2)
             self.assertNotIn("S2A_ANDROID_BANNER", seen[0])
             self.assertEqual(seen[1]["S2A_ANDROID_BANNER"], str(banner))
 
@@ -357,6 +365,81 @@ class TwoPieceTests(unittest.TestCase):
         self.build(c, old, on_line=lambda text: None)
         self.assertIsNone(c.runs[-1]["on_line"])
 
+    def failing_context(self, tail):
+        """一键出包非 0 退出：替身照 core.run 的样子把输出写进日志、抛 tool_exit（原因原文 = 红行）"""
+        c = self.context()
+
+        def run(cmd, log, env=None, cwd=None, on_line=None):
+            Path(log).write_text("[13:55:02] 开始：安卓出包\n" + tail + "\n", encoding="utf-8")
+            import core
+            raise core.Failure("打安卓包失败（退出码 1）：" + tail.splitlines()[-1], code="tool_exit")
+        c.run = run
+        return c
+
+    def test_pack_failure_classified_like_ios(self):
+        """D-N69N（Windows 0.7.3）：安卓出包写满盘，红行「[Errno 28] No space left on device」，作业码却是笼统的 tool_exit，
+        玩家看不到「磁盘空间不够」；iPhone 出包同样的失败经 ipa.oneclick_failure 归成 disk_full。安卓同走这一条"""
+        c = self.failing_context("【红】android.log：rc=1；【红】Android 出包失败：[Errno 28] No space left on device")
+        with self.assertRaises(android_export.Failure) as raised:
+            self.build(c)
+        self.assertEqual(raised.exception.code, "disk_full")
+        self.assertIn("Errno 28", raised.exception.internal or "")   # 红行原文留在诊断里（复制错误摘要带走）
+
+    def test_negative_control_unclassified_pack_failure_is_caught(self):
+        print('【负对照开始】', flush=True)
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        guard = "if error.code != 'tool_exit':"
+        self.assertEqual(src.count(guard), 1)
+        old = types.ModuleType("adapter_without_cause")   # 改前：tool_exit 原样抛
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(guard, "if True:"), self.adapter.__file__, "exec"), old.__dict__)
+        c = self.failing_context("【红】Android 出包失败：[Errno 28] No space left on device")
+        with self.assertRaises(android_export.Failure) as raised:
+            self.build(c, old)
+        self.assertEqual(raised.exception.code, "tool_exit")
+
+    def stage_log_context(self):
+        """一键出包失败前在 --out 下写 light.log（Windows Run.sh 的位置）与 roots/.failed/ 下的改写日志"""
+        c = self.context()
+        self.red = "【红】编排中止：[WinError 1] Invalid function."
+        self.stack = '  File "pack/orch/roots.py", line 120, in _junction\n'
+
+        def run(cmd, log, env=None, cwd=None, on_line=None):
+            out = Path(str(cmd[cmd.index("--out") + 1]))
+            (out / "roots" / ".failed").mkdir(parents=True)
+            (out / "light.log").write_text(self.stack + self.red + "\n", encoding="utf-8")
+            (out / "roots" / ".failed" / "m.rewrite.log").write_text("x\n", encoding="utf-8")
+            Path(log).write_text("【红】light.log：rc=1；" + self.red + "\n", encoding="utf-8")
+            import core
+            raise core.Failure("打安卓包失败（退出码 1）：" + self.red, code="tool_exit")
+        c.run = run
+        return c
+
+    def test_failed_pack_stage_logs_reach_diagnostics(self):
+        """D-H965（Windows 0.8.3）：安卓轻阶段 rc=1，诊断包里只有「编排中止：[WinError 1]」一句，调用栈在 <游戏库>/Android/<款>/light.log，
+        诊断只收私有日志目录。期望：失败后 logs/<任务>-stages/ 里有 light.log（原文含栈）和 .failed 下的改写日志"""
+        c = self.stage_log_context()
+        with self.assertRaises(android_export.Failure):
+            self.build(c)
+        kept = c.private / "logs" / "t1-stages"
+        self.assertEqual((kept / "light.log").read_text(encoding="utf-8"), self.stack + self.red + "\n")
+        self.assertEqual((kept / "m.rewrite.log").read_text(encoding="utf-8"), "x\n")
+
+    def test_negative_control_stage_logs_not_kept_is_caught(self):
+        print('【负对照开始】', flush=True)
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        call = "copy_stage_logs([out, out / 'roots' / '.failed'], c.private / 'logs' / (c.task + '-stages'))"
+        self.assertEqual(src.count(call), 1)
+        old = types.ModuleType("adapter_without_stage_logs")   # 改前：失败不拷
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(call, "pass"), self.adapter.__file__, "exec"), old.__dict__)
+        c = self.stage_log_context()
+        with self.assertRaises(android_export.Failure):
+            self.build(c, old)
+        self.assertFalse((c.private / "logs" / "t1-stages" / "light.log").exists())
+
     def test_patches_prepared_like_ios_and_reach_oneclick(self):
         """同 iPhone 出包：解包后调 patches.prepare（target = android，按 S 级优化勾选），它写进 env 的补丁索引原样交给一键出包；一键出包从共用解包目录往下（--from-extract）。
         期望手写：prepare 调一次、参数 (程序号, 解包目录, android)；oneclick 的 env 带 S2A_CPATCH_DIRS=/idx/widescreen、命令带 --from-extract <解包目录>"""
@@ -488,6 +571,7 @@ REASON_CASES = [   # (adb 原文, pm path 查到通用 App 没有, 期望原因)
     ("adb: error: failed to copy 'a.img' to '/sdcard/…': remote couldn't create file: No space left on device", True, "storage"),
     ("write failed: ENOSPC", True, "storage"),
     ("手机空间不足", True, "storage"),
+    ("adb 没有进展：push 连续 300 秒没写进去，手机上停在 2048 KiB（/sdcard/x）\nerror: device offline", True, "stalled"),   # 主动停下的原因在前
     ("", False, "app_missing"),
     ("package:/data/app/x/base.apk", False, "app_missing"),
     ("adb: error: failed to copy: Permission denied", True, "other"),
@@ -530,18 +614,6 @@ class PushTests(unittest.TestCase):
         with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run):
             android_export.push_to_phone("adb", "SER1", Path("/lib/G/名字.s2arm"), Path("/lib/G/名字.img"), Path("/lib/G"))
 
-    def test_success_pushes_img_then_s2arm_then_starts_app(self):
-        self.answers["pm"] = (0, "package:/data/app/org.s2arm.android/base.apk\n")
-        self.push()
-        inbox = "/sdcard/Android/media/org.s2arm.android/放这里导入"
-        self.assertEqual(self.calls, [
-            ["shell", "pm", "path", "org.s2arm.android"],
-            ["shell", "mkdir", "-p", inbox],
-            ["push", "/lib/G/名字.img", inbox + "/名字.img"],
-            ["push", "/lib/G/名字.s2arm", inbox + "/名字.s2arm"],
-            ["shell", "monkey", "-p", "org.s2arm.android", "-c", "android.intent.category.LAUNCHER", "1"]])
-        self.assertFalse(any(c[0] == "install" for c in self.calls))   # 不再 adb install 每款 APK
-
     def test_app_missing_pushes_nothing(self):
         self.answers["pm"] = (1, "")
         with self.assertRaises(android_export.Failure) as raised:
@@ -550,14 +622,551 @@ class PushTests(unittest.TestCase):
         self.assertEqual(raised.exception.facts, dict(reason="app_missing", serial="SER1", s2arm="/lib/G/名字.s2arm", img="/lib/G/名字.img", folder="/lib/G"))
         self.assertEqual(len(self.calls), 1)   # 只查了 pm path：不推、不拉起
 
-    def test_push_failure_reason_and_facts(self):
-        self.answers["pm"] = (0, "package:/x\n")
-        self.answers["push"] = (1, "adb: error: failed to copy: No space left on device")
+
+class ResumablePushTests(unittest.TestCase):
+    """#2909：大文件推送断了从手机上已写到的字节续，不整份重来；写完之前导入文件夹里只有隐藏的 .part，App 看不到半截。
+    假 adb = 内存里的手机文件系统：shell 认 pm / mkdir / stat / dd|head|sha256sum / truncate / rm / mv / monkey，exec-in 认「cat >> 路径」。
+    flips：每次 exec-in 把它收到的第几个字节悄悄写坏（None = 不坏），模拟玩家遇到的「推完了但内容不对」。
+    期望值全按本地字节直接算（最终文件 == 本地字节、累计送出字节数），不复述实现。"""
+    INBOX = "/sdcard/Android/media/org.s2arm.android/放这里导入"
+
+    def setUp(self):
+        import hashlib, tempfile
+        self.hashlib = hashlib
+        self.tmp = Path(tempfile.mkdtemp(prefix="push2909-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.img = self.tmp / "名字.img"
+        self.s2arm = self.tmp / "名字.s2arm"
+        self.img.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3_000_000)))
+        self.s2arm.write_bytes(bytes((i * 11 + 5) % 241 for i in range(700_000)))
+        self.fs = {}             # 手机路径 → bytearray
+        self.sent = 0            # exec-in 累计收到的字节
+        self.drops = []          # 每次 exec-in：收满这么多字节后断开（None = 不断）；用完照常
+        self.flips = []          # 每次 exec-in：把这一次收到的第几个字节写坏（None = 不坏）；用完照常
+        self.final_seen_early = []
+        self.cut_text = "adb: error: 65544-byte write failed: Undefined error: 0"
+        self.calls = []
+        self.dead = None         # exec-in 累计收满这么多字节后再也写不进去、也不报错（#3175 玩家的样子）
+        self.sync_ok = True      # adb push 这条路通不通（接到 .part 上的字节也计进 sent）
+        self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
+        self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
+        self.chunk.start(); self.addCleanup(self.chunk.stop)
+        self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
+        for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
+            p = mock.patch.object(android_export.time, name, side_effect=fake)
+            p.start(); self.addCleanup(p.stop)
+        self.freeze = None       # (推到手机上这么多字节时停住, 停多少秒)：停住期间写入一个字节都进不去，adb 不报错、退 0（#3175 的样子）
+        self.thaw = None         # 停到假钟的这一刻
+        self.blind = 0           # 假钟走到这一刻之前，手机上的大小读不出来
+        self.blind_text = "stat: Transport endpoint is not connected"   # 读不出来时的原文
+        self.phone_says = "rc=0"   # 手机上那条写入留下的原文
+        self.said = []
+        self.slow = None         # (写到手机上这么多字节时停住, 停到假钟的哪一刻)：真机的样子——电脑上的 adb 全收下就退出，手机那头还没写完、进程也还在
+        self.pending = []        # 还压着没写进手机的 [.part 路径, 字节]
+        self.stopped = 0         # 停掉手机上旧写入的次数（真停到了一条才算）
+
+    def fake_sleep(self, seconds):
+        self.clock += seconds
+
+    def frozen(self):
+        return self.thaw is not None and self.clock < self.thaw
+
+    def part_name(self, local):
+        st = local.stat()
+        return f"{self.INBOX}/.{local.name}.{st.st_size}-{int(st.st_mtime)}.part"
+
+    def fake_run(self, cmd, **kw):
+        import shlex
+        cmd = [str(x) for x in cmd]
+        verb = cmd[3]
+        self.calls.append(verb if verb != "shell" else "shell:" + cmd[4].split()[0])
+        if verb == "wait-for-device":
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        if verb == "push":
+            if not self.sync_ok:
+                return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
+            self.fs[cmd[5]] = bytearray(Path(cmd[4]).read_bytes())
+            return mock.Mock(returncode=0, stdout="1 file pushed\n", stderr="")
+        assert verb == "shell", cmd
+        line = " ".join(cmd[4:])
+        if self.pending and self.clock >= self.slow[1]:   # 手机缓过来：压着的照样写进去
+            self.fs[self.pending[0]].extend(self.pending[1]); self.pending = []
+        pid, log = android_export.PHONE_PID, android_export.PHONE_LOG
+        if cmd[4].startswith("p=$(cat " + pid):
+            assert f"grep -q {pid} /proc/$p/cmdline" in line and "kill -9 $(pgrep -P $p) $p;" in line and line.endswith("rm -f " + pid), line
+            self.stopped += bool(self.pending); self.pending = []
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        if line == f"cat {log} 2>/dev/null":   # 写完退出才有退出码
+            return mock.Mock(returncode=0, stdout="" if self.pending else self.phone_says + "\n", stderr="")
+        wrap = (f"echo $$ > {pid}; ", f"; r=$?; rm -f {pid}; exit $r")
+        if cmd[4].startswith(wrap[0]):
+            assert cmd[4].endswith(wrap[1]), line
+            cmd[4] = cmd[4][len(wrap[0]):-len(wrap[1])]
+        if cmd[4].startswith("cat ") and " >> " in cmd[4]:   # cat 片段 >> .part
+            src, to = cmd[4][4:].split(" >> ")
+            if self.append_error:
+                return mock.Mock(returncode=1, stdout="", stderr=self.append_error)
+            if not self.frozen():
+                b = self.fs[shlex.split(src)[0]]
+                self.fs.setdefault(shlex.split(to)[0], bytearray()).extend(b); self.sent += len(b)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        argv = [w for w in shlex.split(line) if not w.startswith("2>")]   # 照手机 sh：重定向不是参数
+        out, rc = "", 0
+        if argv[0] == "pm":
+            out = "package:/data/app/org.s2arm.android/base.apk\n"
+        elif argv[0] in ("mkdir", "monkey"):
+            pass
+        elif argv[0] == "cat":    # cat PHONE_LOG; rm -f PHONE_LOG
+            assert argv[1] == android_export.PHONE_LOG, line
+            out = self.phone_says + "\n"
+        elif argv[0] == "stat" and self.clock < self.blind:
+            out, rc = self.blind_text + "\n", 1
+        elif argv[0] == "stat":
+            f = self.fs.get(argv[-1]); out, rc = (f"{len(f)}\n", 0) if f is not None else ("stat: No such file or directory\n", 1)
+        elif argv[0] == "dd":     # dd if=路径 bs=1048576 skip=K | head -c N | sha256sum
+            opt = dict(w.split("=", 1) for w in argv[1:4])
+            assert opt["bs"] == "1048576" and argv[4:7] == ["|", "head", "-c"] and argv[8:] == ["|", "sha256sum"], line
+            off, n = int(opt["skip"]) << 20, int(argv[7])
+            out = self.hashlib.sha256(bytes(self.fs.get(opt["if"], b"")[off:off + n])).hexdigest() + "  -\n"
+        elif argv[0] == "truncate":   # truncate -s N 路径
+            assert argv[1] == "-s", line
+            del self.fs[argv[3]][int(argv[2]):]
+        elif argv[0] == "rm":
+            for path in argv[2:]:
+                self.fs.pop(path, None)
+        elif argv[0] == "ls":     # ls -a 目录
+            out = "".join(k.rsplit("/", 1)[1] + "\n" for k in self.fs if k.rsplit("/", 1)[0] == argv[-1])
+        elif argv[0] == "mv":
+            self.fs[argv[-1]] = self.fs.pop(argv[-2])
+        else:
+            raise AssertionError("假 adb 不认：" + line)
+        return mock.Mock(returncode=rc, stdout=out, stderr="")
+
+    def fake_popen(self, cmd, **kw):
+        import shlex
+        cmd = [str(x) for x in cmd]
+        if cmd[3] == "push":   # adb_watch 起的：输出写进给它的文件
+            r = self.fake_run(cmd)
+            kw["stdout"].write((r.stdout + r.stderr).encode())
+            return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
+        assert cmd[3] == "exec-in", cmd
+        # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
+        raw = cmd[4]
+        pid = android_export.PHONE_PID
+        head, tail = f"echo $$ > {pid}; {{ cat >> ", '; echo "rc=$?" >&2; } 2>' + android_export.PHONE_LOG + f"; rm -f {pid}"
+        argv = shlex.split(raw[len(head):-len(tail)]) if raw.startswith(head) and raw.endswith(tail) else []
+        if len(argv) != 1:
+            self.calls.append("exec-in")
+            return mock.Mock(stdin=io.BytesIO(), communicate=lambda timeout=None: ("", None), returncode=0, wait=lambda timeout=None: 0, kill=lambda: None)
+        path = argv[0]
+        test = self
+        limit = self.drops.pop(0) if self.drops else None
+        flip = self.flips.pop(0) if self.flips else None
+        self.calls.append("exec-in")
+
+        class Sink:
+            def __init__(self):
+                self.got = 0
+                self.cut = False
+                self.closed = False
+            def write(self, b):
+                if self.cut:
+                    raise BrokenPipeError()
+                if test.dead is not None and test.sent >= test.dead:
+                    return len(b)   # 照收、什么也没落进手机、也不报错
+                if limit is not None and self.got + len(b) > limit:
+                    b = b[:limit - self.got]; self.cut = True
+                if test.freeze and test.thaw is None and len(test.fs.get(path, b"")) + len(b) >= test.freeze[0]:
+                    b = b[:test.freeze[0] - len(test.fs.get(path, b""))]; test.thaw = test.clock + test.freeze[1]
+                elif test.frozen():
+                    return len(b)   # adb 照收，手机上没写进去
+                if test.slow and (test.pending or len(test.fs.get(path, b"")) + len(b) > test.slow[0]) and test.clock < test.slow[1]:
+                    if not test.pending:
+                        n = test.slow[0] - len(test.fs.get(path, b""))
+                        test.fs.setdefault(path, bytearray()).extend(b[:n]); test.pending = [path, bytearray()]; test.sent += n; b = b[n:]
+                    test.pending[1].extend(b); test.sent += len(b)
+                    return len(b)
+                if flip is not None and self.got <= flip < self.got + len(b):
+                    b = bytearray(b); b[flip - self.got] ^= 0xff
+                test.fs.setdefault(path, bytearray()).extend(b); self.got += len(b); test.sent += len(b)
+                for name in (test.img.name, test.s2arm.name):   # 推送途中导入文件夹里不该出现正式名
+                    if f"{test.INBOX}/{name}" in test.fs and len(test.fs[f"{test.INBOX}/{name}"]) < (test.img if name.endswith(".img") else test.s2arm).stat().st_size:
+                        test.final_seen_early.append(name)
+                if self.cut:
+                    raise BrokenPipeError()
+                return len(b)
+            def flush(self):
+                if self.closed:
+                    raise ValueError("flush of closed file")
+                if self.cut:
+                    raise BrokenPipeError()
+            def close(self):
+                self.closed = True
+
+        sink = Sink()
+
+        def communicate(timeout=None):
+            # 照 Python 3.12 及以前（应用内置 3.12.16 实测）的 Popen._communicate：不看 stdin 关没关，先冲刷（只吞 BrokenPipeError）再关
+            try:
+                sink.flush()
+            except BrokenPipeError:
+                pass
+            sink.close()
+            return (self.cut_text if sink.cut else ""), None
+
+        proc = mock.Mock()
+        proc.stdin = sink
+        proc.communicate = communicate
+        type(proc).returncode = property(lambda _s: 1 if sink.cut else 0)
+        proc.wait = lambda timeout=None: 1 if sink.cut else 0
+        proc.kill = lambda: None
+        return proc
+
+    def push(self, **kw):
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            android_export.push_to_phone("adb", "SER1", self.s2arm, self.img, self.tmp, say=self.said.append, **kw)
+
+    def assert_landed(self):
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.s2arm"]), self.s2arm.read_bytes())
+        self.assertEqual([k for k in self.fs if k.endswith(".part")], [])
+        self.assertEqual(self.final_seen_early, [])
+
+    def test_push_reports_verified_bytes_progress(self):
+        # #3081：推送要报进度（已核对上的字节 / 两个文件合计）。期望（手写，块 1 MiB = 1048576）：
+        #   .img 3 000 000 字节 → 1048576、2097152、3000000；再 .s2arm 700 000 字节 → 3000000 + 700000 = 3700000；总数恒为 3700000
+        seen = []
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            android_export.push_to_phone("adb", "SER1", self.s2arm, self.img, self.tmp, progress=lambda d, t: seen.append((d, t)))
+        self.assert_landed()
+        self.assertEqual(seen, [(1048576, 3700000), (2097152, 3700000), (3000000, 3700000), (3700000, 3700000)])
+
+    def test_clean_push_lands_both_and_starts_app_last(self):
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(self.calls[-1], "shell:monkey")
+
+    def test_drop_mid_chunk_resumes_without_resending(self):
+        # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
+        # 照样落成，累计送出 = 两个文件总长（断过的不重送）
+        self.drops = [300_000, None, 0, 10]
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(self.calls.count("wait-for-device"), 1)
+
+    def test_unreadable_local_file_is_named_and_not_retried(self):
+        # #3147：.img 没有读权限时原先重试 5 轮后报「adb 推送没有进展」。期望：一次就停，原因里有文件名和 PermissionError，不等设备重连
+        real = open
+
+        def deny(path, *a, **k):
+            if str(path) == str(self.img):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+        with mock.patch.object(android_export, "open", deny, create=True), self.assertRaises(android_export.Failure) as got:
+            self.push()
+        self.assertEqual(got.exception.code, "android_install_failed")
+        self.assertIn("PermissionError", got.exception.internal)
+        self.assertIn("名字.img", got.exception.internal)
+        self.assertEqual(self.calls.count("exec-in"), 1)
+        self.assertEqual(self.calls.count("wait-for-device"), 0)
+
+    def test_part_from_earlier_run_is_resumed(self):
+        have = self.img.read_bytes()[:1_234_567]
+        self.fs[self.part_name(self.img)] = bytearray(have)
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000 - 1_234_567)
+
+    def test_silent_corruption_repushes_only_that_chunk(self):
+        # 第 2 次 exec-in（.img 先推；第 2 次是 .img 的第 1 块）写坏它收到的第 5 个字节、adb 照报成功：
+        # 这一块（1 MiB）重推一次，其余不重送 → 累计 = 两文件总长 + 1 048 576
+        self.flips = [None, 5]
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000 + 1_048_576)
+
+    def test_corrupt_chunk_inside_earlier_part_is_repushed(self):
+        # 上次留下的 .part 有 2 500 000 字节，坏在中间（第 1 块里的 1 500 000，不在末尾）：第 0 块核对上留着，
+        # 从第 1 块起点 1 048 576 重推 → .img 送 3 000 000 − 1 048 576，加 .s2arm 700 000
+        have = bytearray(self.img.read_bytes()[:2_500_000]); have[1_500_000] ^= 0xff
+        self.fs[self.part_name(self.img)] = have
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_000_000 - 1_048_576 + 700_000)
+
+    def test_persistent_corruption_gives_up_without_landing(self):
+        # 每次都写坏：同一块连续 PUSH_BAD 次对不上就放弃，正式名不落地、不拉起 App
+        self.flips = [0] * 50
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertEqual(raised.exception.code, "android_install_failed")
+        self.assertIn("校验不一致", raised.exception.internal)
+        self.assertNotIn("shell:monkey", self.calls)
+        self.assertEqual([k for k in self.fs if not k.endswith(".part")], [])
+        self.assertEqual(self.calls.count("exec-in"), android_export.PUSH_BAD)
+
+    def test_stale_or_corrupt_parts_are_dropped(self):
+        stale = f"{self.INBOX}/.名字.img.999-1.part"            # 换过源文件留下的
+        self.fs[stale] = bytearray(b"x" * 500)
+        bad = bytearray(self.img.read_bytes()[:2_000_000]); bad[-1] ^= 0xff   # 同源但尾巴对不上
+        self.fs[self.part_name(self.img)] = bad
+        self.fs[f"{self.INBOX}/名字.img"] = bytearray(b"half")    # 旧版本推断留下的半截正式名
+        self.push()
+        self.assertNotIn(stale, self.fs)
+        # 同源 .part 2 000 000 字节、坏在最后一个字节（第 1 块里）：第 0 块核对上留着；第 1 块先补满（97 152）再核，
+        # 对不上截回 1 048 576 重推整块，再推剩下的 902 848；加 .s2arm 700 000
+        self.assertEqual(self.sent, 97_152 + 1_048_576 + 902_848 + 700_000)
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
+
+    def test_no_space_reason_and_facts(self):
+        self.drops, self.sync_ok = [0] * 500, False
+        self.cut_text = "cat: xwrite: No space left on device"
         with self.assertRaises(android_export.Failure) as raised:
             self.push()
         self.assertEqual((raised.exception.code, raised.exception.facts["reason"]), ("android_install_failed", "storage"))
         self.assertEqual(set(raised.exception.facts), {"reason", "serial", "s2arm", "img", "folder"})
-        self.assertNotIn("monkey", sum(self.calls, []))
+
+    def test_silent_dead_exec_in_switches_to_push(self):
+        # #3175：推到一半 exec-in 再也写不进去、又不报错。期望：换 adb push 传余下的，两个文件逐字节落地，
+        #   手机和电脑上都不留片段；累计送出 = 两个文件总长（不重送）
+        import tempfile
+        self.dead = 1 << 20
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp)):
+            self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(sorted(self.fs), sorted([f"{self.INBOX}/名字.img", f"{self.INBOX}/名字.s2arm"]))
+        self.assertEqual(list(self.tmp.glob("s2a-push-*")), [])
+        self.assertEqual(self.calls.count("exec-in"), 3)   # 第一块、第二块没写进去、第二个文件开头各一次：换过去以后不再每块先撞一次坏的
+
+    def test_exec_in_dead_from_the_first_byte_switches_and_says_so(self):
+        # 第一条路从头到尾 0 字节。期望：换 adb push 推完、逐字节一致；日志写明换到哪条、从第几字节接、为什么
+        import contextlib
+        self.dead = 0
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        text = log.getvalue()
+        for word in ("改走 adb push", "从第 0 字节接着传", "推送停住：", "手机写入：rc=0"):
+            self.assertIn(word, text)
+
+    def test_both_ways_dead_leaves_only_the_resumable_part(self):
+        # 两条路都不通。期望：报手机端原文；手机上没有正式名的文件、没有片段，只留 App 不认的 .part（下次从那里接）；电脑上也不留片段
+        import tempfile
+        self.dead, self.append_error = 1 << 20, "cat: xwrite: I/O error"
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp)), self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertIn("cat: xwrite: I/O error", raised.exception.internal)
+        self.assertEqual(list(self.fs), [self.part_name(self.img)])
+        self.assertEqual(list(self.tmp.glob("s2a-push-*")), [])
+
+    def test_full_computer_disk_is_not_blamed_on_the_package(self):
+        # 换另一条路时电脑上放不下片段（盘满）。期望：报的是放不下，不是「读不了电脑上的 xx.img」
+        self.dead = 1 << 20
+
+        class Full(io.BytesIO):
+            def flush(self): raise OSError(28, "No space left on device")
+            def detach(self): return io.BytesIO()
+
+        def fdopen(fd, *_a, **_k):
+            os.close(fd)
+            return Full()
+        with mock.patch.object(android_export.os, "fdopen", fdopen), self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertIn("电脑上放不下", raised.exception.internal)
+        self.assertNotIn("读不了电脑上的", raised.exception.internal)
+        self.assertEqual(raised.exception.facts["reason"], "stalled")   # 不能说成手机空间不足
+
+    def test_dead_append_reports_phone_text(self):
+        # 两条路都接不上：报手机那头的原话
+        self.dead, self.append_error = 1 << 20, "sh: can't create .part: Permission denied"
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertIn("Permission denied", raised.exception.internal)
+        self.assertEqual(raised.exception.facts["reason"], "stalled")
+        self.assertNotIn("shell:monkey", self.calls)
+
+    def test_no_progress_gives_up_with_adb_text(self):
+        self.drops, self.sync_ok = [0] * 500, False
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertEqual(raised.exception.code, "android_install_failed")
+        self.assertIn("65544-byte write failed", raised.exception.internal)
+        self.assertNotIn("shell:monkey", self.calls)
+        self.assertNotIn(f"{self.INBOX}/名字.img", self.fs)
+        self.assertGreaterEqual(self.clock - 1000, 300)   # 等满 300 秒没变大才放弃
+        self.assertLess(self.clock - 1000, 330)
+
+    def test_phone_stops_for_a_minute_then_the_push_finishes(self):
+        # #3175：推到 1 500 000 字节手机停 60 秒，adb 不报错。期望：自己接着推完、一个字节不重送；界面各说一次「在等」「恢复了」
+        self.freeze = (1_500_000, 60)
+        self.push()
+        self.assert_landed()
+        self.assertEqual(len(self.said), 2, self.said)
+        self.assertIn("正在等", self.said[0]); self.assertIn("恢复了", self.said[1])
+        self.assertGreaterEqual(self.clock - 1000, 60)
+        self.assertLess(self.clock - 1000, 80)
+        self.assertEqual(self.sent, 3_700_000)
+
+    def test_phone_still_writing_is_waited_for_not_doubled(self):
+        # vivo 实测的样子：adb 0 秒就收完，手机停 45 秒后自己接着写。期望：等它写完，不另起一条、一个字节不重送；界面说过在等
+        self.slow = (1_500_000, self.clock + 45)
+        self.push()
+        self.assert_landed()
+        self.assertEqual((self.sent, self.stopped), (3_700_000, 0))
+        self.assertEqual(len(self.said), 2, self.said)
+
+    def test_stuck_writer_is_stopped_before_resuming(self):
+        # 同上但停 200 秒。期望：60 秒没变大就停掉手机上那条旧写入再接着推——不停的话它恢复后会把压着的数据插进后面的块
+        self.slow = (1_500_000, self.clock + 200)
+        real = self.fake_popen
+
+        def popen(cmd, **kw):
+            self.assertEqual(self.pending, [], "旧的写入还在，又起了一条")
+            return real(cmd, **kw)
+        self.fake_popen = popen
+        self.push()
+        self.assert_landed()
+        self.assertGreaterEqual(self.stopped, 1)
+
+    def unplug(self, seconds, text="adb: device 'SER1' not found"):
+        """推到 200 万字节时停住，同时手机上的大小读不出来，seconds 秒后一起恢复 → [(从停住算起第几秒, 界面那句)]"""
+        self.freeze = (2_000_000, seconds); self.blind_text = text; t0 = self.clock; shown = []
+        real = self.fake_run
+        def run(cmd, **kw):
+            if self.thaw is not None and not self.blind:
+                self.blind = self.thaw
+            return real(cmd, **kw)
+        with mock.patch.object(self, "fake_run", run), mock.patch.object(self, "said", mock.Mock(append=lambda x: shown.append((self.clock - t0, x)))):
+            self.assertIsNone(self.push())
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/{self.img.name}"]), self.img.read_bytes())
+        return shown
+
+    def test_unplugged_phone_asks_to_replug(self):
+        """adb 一直找不到手机：约 20 秒起改说要重新插线（只说一次），插回来接着推完"""
+        shown = self.unplug(90)
+        asks = [t for t, x in shown if x == "手机断开了，请拔下数据线重新插上"]
+        self.assertEqual(len(asks), 1, shown); self.assertTrue(15 <= asks[0] <= 25, shown)
+        self.assertEqual(shown[-1][1], "手机恢复了，正在接着传")
+
+    def test_replug_hint_only_when_phone_is_missing(self):
+        """十来秒就认回来的、手机还连着只是读不出来的，都不叫人拔线"""
+        for seconds, text in ((10, "adb: device 'SER1' not found"), (90, "stat: Transport endpoint is not connected")):
+            with self.subTest(seconds=seconds, text=text):
+                self.fs, self.thaw, self.blind = {}, None, 0
+                self.assertFalse([x for _, x in self.unplug(seconds, text) if "拔下" in x])
+
+    def test_phone_that_never_recovers_reports_what_the_phone_said(self):
+        self.freeze = (1_500_000, 10 ** 9)
+        self.phone_says = "cat: xwrite: Transport endpoint is not connected\nrc=1"
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertEqual((raised.exception.code, raised.exception.facts["reason"]), ("android_install_failed", "stalled"))
+        for word in ("Transport endpoint is not connected rc=1", "1500000", "没有报错"):
+            self.assertIn(word, raised.exception.internal)
+        self.assertGreaterEqual(self.clock - 1000, 300)
+        self.assertLess(self.clock - 1000, 330)
+        self.assertNotIn("shell:monkey", self.calls)
+
+    def test_cancel_while_waiting_stops_at_once(self):
+        # 停住后玩家点「取消」：作业的取消检查在报进度那一下抛出。期望：一轮之内停下，不等满 300 秒
+        class Cancelled(Exception): pass
+        self.freeze = (1_500_000, 10 ** 9)
+
+        def progress(done, total):
+            if self.frozen():
+                raise Cancelled()
+        with self.assertRaises(Cancelled):
+            self.push(progress=progress)
+        self.assertLess(self.clock - 1000, 10)
+
+    def test_unreadable_size_never_appends_from_the_start(self):
+        # 上次留下 2 500 000 字节，开头 40 秒读不到大小。期望：等读到了从 2 500 000 接，不当成 0 从头往后追加
+        self.fs[self.part_name(self.img)] = bytearray(self.img.read_bytes()[:2_500_000])
+        self.blind = self.clock + 40
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000 - 2_500_000)
+
+    def test_part_deleted_midway_is_sent_again_from_the_start(self):
+        # 停住期间手机上那份被删。期望：整份重来，最后逐字节一致（第一份的 1 500 000 白送）
+        self.freeze = (1_500_000, 12)
+        real = self.fake_sleep
+
+        def sleep(seconds):
+            real(seconds)
+            self.fs.pop(self.part_name(self.img), None) if not getattr(self, "gone", False) else None
+            self.gone = True
+        android_export.time.sleep.side_effect = sleep
+        self.push()
+        self.assert_landed()
+        self.assertTrue(any("重新传" in x for x in self.said), self.said)   # 进度会退回去，界面要说清
+
+
+@unittest.skipIf(os.name == "nt", "替身用 sh 执行手机上那条命令")
+class PushOverRealPipeTests(unittest.TestCase):
+    """推送真起子进程：替身 adb 把手机上那条写入原样交给真 sh（路径换到临时目录），别的几条自己答"""
+    STUB = """#!%s
+import hashlib, os, re, shlex, subprocess, sys, time
+root = os.environ["PHONE"]
+verb, cmd = sys.argv[3], " ".join(sys.argv[4:])
+if verb == "wait-for-device": sys.exit(0)
+here = lambda t: t.replace("/sdcard", root + "/sdcard").replace("/data/local/tmp", root + "/tmp")
+if verb == "exec-in":
+    mark = root + "/stuck"
+    if os.environ.get("STUCK") and not os.path.exists(mark):
+        open(mark, "w").close()
+        time.sleep(120)      # 一个字节都不收
+    sys.exit(subprocess.call(["sh", "-c", here(cmd)], stdout=subprocess.DEVNULL))
+if verb == "push": sys.exit(subprocess.call(["cp", sys.argv[4], here(sys.argv[5])]))
+if cmd.startswith("cat ") and " >> " in cmd: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
+w = [here(x) for x in shlex.split(cmd.replace("2>&1", "").replace("2>/dev/null", ""))]
+if w[0] == "stat":
+    if not os.path.exists(w[-1]): print("stat: No such file or directory"); sys.exit(1)
+    print(os.path.getsize(w[-1]))
+elif w[0] == "dd":
+    with open(w[1][3:], "rb") as f:
+        f.seek(int(w[3][5:]) << 20); print(hashlib.sha256(f.read(int(w[7]))).hexdigest(), "-")
+else: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
+"""
+
+    def setUp(self):
+        import tempfile
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.d = Path(t.name)
+        self.inbox = self.d / "phone/sdcard/in"; self.inbox.mkdir(parents=True); (self.d / "phone/tmp").mkdir()
+        self.adb = self.d / "adb"; self.adb.write_text(self.STUB % sys.executable); self.adb.chmod(0o755)
+        self.src = self.d / "game.img"; self.src.write_bytes(bytes(i * 7 % 251 for i in range(2_500_000)))
+
+    def go(self, **env):
+        import time
+        with mock.patch.dict(os.environ, dict(PHONE=str(self.d / "phone"), **env)), mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20), \
+                mock.patch.object(android_export, "FEED_QUIET", 1.5), mock.patch.object(android_export, "PUSH_RETRY", 0.1), \
+                mock.patch.object(android_export, "QUIET", 6):
+            t0 = time.monotonic()
+            return android_export.push_resumable(self.adb, "S", self.src, "/sdcard/in/game.img"), time.monotonic() - t0
+
+    def test_adb_that_stops_taking_data_is_cut_and_resumed(self):
+        # 第一条 adb 一个字节都不收：写管道会卡住。期望：到时停掉它、重起一条推完，不等它自己醒（120 秒）
+        text, took = self.go(STUCK="1")
+        self.assertIsNone(text)
+        self.assertEqual((self.inbox / "game.img").read_bytes(), self.src.read_bytes())
+        self.assertLess(took, 60)
+
+    def test_error_and_exit_code_come_back_from_the_phone(self):
+        # .part 的位置是个文件夹：手机上的写入必定失败。期望：原文里有 sh 的报错和非 0 的退出码
+        st = self.src.stat()
+        (self.inbox / f".game.img.{st.st_size}-{int(st.st_mtime)}.part").mkdir()
+        with mock.patch.object(android_export, "_remote_size", return_value=(0, "0")):
+            text, _ = self.go()
+        self.assertTrue(text.startswith(android_export.STALLED), text)
+        self.assertRegex(text.lower(), r"directory")
+        self.assertRegex(text, r"rc=[1-9]")
 
 
 class BuildJobTests(unittest.TestCase):
@@ -574,7 +1183,7 @@ class BuildJobTests(unittest.TestCase):
                 result = android_export.build_job(c)
             self.assertEqual(result, dict(made, installedSerial=serial))
             if serial:
-                push.assert_called_once_with("adb", "SER1", made["s2arm"], made["img"], made["folder"])
+                push.assert_called_once_with("adb", "SER1", made["s2arm"], made["img"], made["folder"], progress=mock.ANY, say=mock.ANY)
             else:
                 push.assert_not_called()
 
@@ -664,6 +1273,7 @@ class ReuseTests(unittest.TestCase):
                 mock.patch.object(android_export, "push_to_phone") as push, \
                 mock.patch.object(android_export, "engine_dir", return_value=None), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version=packed[0], packed_by_build=packed[1])), \
+                mock.patch("library.banner_for_export", lambda c, gid: None), \
                 mock.patch.object(android_export.layout, "path", return_value=Path("/nonexistent/banner.jpg")):
             result = android_export.build_job(c)
         return result, push
@@ -674,7 +1284,7 @@ class ReuseTests(unittest.TestCase):
         again, push = self.job()
         self.assertEqual(self.builds, 1, "产物对得上还整单重出了")
         self.assertTrue(again.get("reused"))
-        push.assert_called_once_with("adb", "SER1", first["s2arm"], first["img"], first["folder"])
+        push.assert_called_once_with("adb", "SER1", first["s2arm"], first["img"], first["folder"], progress=mock.ANY, say=mock.ANY)
         self.assertEqual({k: again[k] for k in ("s2arm", "img", "folder", "installedSerial")},
                          {k: first[k] for k in ("s2arm", "img", "folder", "installedSerial")})
 
@@ -859,7 +1469,7 @@ class ProgressTests(unittest.TestCase):
         pushed_at = []
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", side_effect=fake_build), \
                 mock.patch.object(module, "fetch_adb", return_value="adb"), \
-                mock.patch.object(module, "push_to_phone", side_effect=lambda *a: pushed_at.append(c.milestone)), \
+                mock.patch.object(module, "push_to_phone", side_effect=lambda *a, **k: pushed_at.append(c.milestone)), \
                 mock.patch.object(module, "engine_dir", return_value=None), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version="1.0", packed_by_build="abc")), \
                 mock.patch.object(module.layout, "path", return_value=Path("/nonexistent/banner.jpg")), \
@@ -950,3 +1560,106 @@ class AdbShellQuoteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DownstreamRouteTests(unittest.TestCase):
+    """玩家选了深度优化方案、方案登记了安卓：安卓这一单只走下游做包工具（downstream.build_android），不跑 adapter.build；
+    没选方案 / 方案没登记安卓 → 照原版一键出包"""
+    TITLE = "0100726014352000"
+
+    def ctx(self):
+        c = mock.Mock(engine=ROOT, r={"gameId": self.TITLE}, library=Path("/tmp/none"), **job_attrs(self))
+        c.catalog.return_value = dict(games=[dict(id=self.TITLE)])
+        return c
+
+    def scheme(self):
+        return dict(id="demo", name="Demo", repo="o/demo", license="MIT", titleIds=[self.TITLE], needs={}, bundle=dict(tag="v1", commit="c" * 40, sha256="", urls=[]),
+                    targets=dict(android=dict(tool="t.py", hosts=["mac"], package="p", apk=dict(urls=[], sha256="a" * 64, tag="v1"))), copy={})
+
+    def test_selected_scheme_skips_adapter_build(self):
+        import downstream
+        import milestones as ms
+        calls = {}
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: self.scheme()), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
+             mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(build=True, keep=k.get("keep_input")) or dict(outputPath="/o", downstream={})), \
+             mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
+             mock.patch.object(downstream, "release_android_input", lambda rec: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, g: 1.0), \
+             mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", side_effect=AssertionError("不该跑一键出包")):
+            android_export.build_job(self.ctx())
+        self.assertTrue(calls.get("build")); self.assertNotIn("install", calls)   # 没带 installSerial：只出包不装机
+
+    def test_selected_scheme_with_serial_installs_after_build(self):
+        import downstream
+        import milestones as ms
+        calls = {}
+        c = self.ctx(); c.r["installSerial"] = "SERIAL9"
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: self.scheme()), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
+             mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(keep=k.get("keep_input")) or dict(outputPath="/o", downstream={"x": 1})), \
+             mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
+             mock.patch.object(downstream, "release_android_input", lambda rec: calls.update(released=rec)), \
+             mock.patch.object(android_export, "_size_gb", lambda c, g: 1.0), \
+             mock.patch.object(ms, "enter", lambda c, mid: None), \
+             mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", side_effect=AssertionError("不该跑一键出包")):
+            r = android_export.build_job(c)
+        self.assertEqual(calls.get("install"), "SERIAL9")
+        self.assertTrue(calls.get("keep"), "要装机就得留住展开的 RomFS（data 从那里推）")
+        self.assertEqual(r["installedSerial"], "SERIAL9")
+
+    def test_no_scheme_keeps_the_original_route(self):
+        import downstream
+        import milestones as ms
+        built = []
+        c = self.ctx()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: None), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("没选方案不该走下游")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])
+
+    def test_scheme_without_android_target_keeps_the_original_route(self):
+        import downstream
+        import milestones as ms
+        built = []
+        c = self.ctx()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: dict(self.scheme(), targets=dict(ios=dict(tool="t.py")))), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("方案没登记安卓不该走下游")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])
+
+    def test_host_that_cannot_build_it_keeps_the_original_route(self):
+        """玩家选了下游方案、这台电脑出不了它的安卓版：照原版出（原先开工前就报错停下）"""
+        import downstream
+        import milestones as ms
+        built = []
+        c = self.ctx()
+        c.r["scheme"] = "d2r-mobile"
+        s = dict(self.scheme(), id="d2r-mobile")
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "HOST", "windows"), mock.patch.object(downstream, "match", lambda g, schemes=None, c=None: s), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac"]), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("这台电脑出不了")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])

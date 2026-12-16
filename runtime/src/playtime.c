@@ -57,4 +57,10 @@ int s2a_playtime_flush_at(int64_t now_wall) {
     return rc;
 }
 
-int s2a_playtime_flush(void) { return s2a_playtime_flush_at((int64_t)time(NULL)); }
+// 使用平台壳已有的十秒心跳。未攒够一秒游玩时间也要取样，前后台重复调用由线程层去重。
+// 弱链接[host]：s2a_yield_stat_heartbeat（thread.c，独立的游玩时间测试不链线程层）
+void s2a_yield_stat_heartbeat(void) __attribute__((weak));
+int s2a_playtime_flush(void) {
+    if (s2a_yield_stat_heartbeat) s2a_yield_stat_heartbeat();
+    return s2a_playtime_flush_at((int64_t)time(NULL));
+}

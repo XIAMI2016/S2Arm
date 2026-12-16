@@ -1,0 +1,58 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
+index 462c0ca822c28c7382c27afd3ce892a7df521516..6163b8c73cf75b2e74d5e4148fa3682ccb0d582d 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
+@@ -194,13 +194,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             context.TranslatorContext.GpuAccessor.Log("Shader instruction Pexit is not implemented.");
+         }
+ 
+-        public static void Pixld(EmitterContext context)
+-        {
+-            context.GetOp<InstPixld>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
+-        }
+-
+         public static void Plongjmp(EmitterContext context)
+         {
+             context.GetOp<InstPlongjmp>();
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
+index 05dba45c41d64dcd319142ab2a2b65b210e53f79..06fc21e8880b4bcd804bf59b29ddbcf5dc83e379 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
+@@ -9,6 +9,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ {
+     static partial class InstEmit
+     {
++        // PIXLD Rd（Maxwell，#2868）：PixMode 31..33 = 1 COVMASK、2 COVERED、3 OFFSET、4 CENTROID_OFFSET、5 MY_INDEX（Ryujinx 解码器 PixMode；Mesa NAK sm50 同表，MIT）。
++        //   宿主按像素着色、不开逐采样着色，与 Ampere 0x925（InstEmitAmpereAlu.APixelCovered，#2049）同一口径：
++        //   COVMASK / COVERED：覆盖到的像素读 1，辅助调用（helper invocation，IoVariable.ThreadKill）读 0；MY_INDEX：采样号恒 0。
++        //   OFFSET / CENTROID_OFFSET（要采样位置）、带谓词结果（45..47 不是 PT）、带地址操作数（Ra 不是 RZ 或 Imm8 不为 0）、非片元阶段：照旧拒，日志点名形式
++        public static void Pixld(EmitterContext context)
++        {
++            InstPixld op = context.GetOp<InstPixld>();
++
++            PixMode mode = op.PixMode;
++            bool simple = mode is PixMode.Covmask or PixMode.Covered or PixMode.MyIndex;
++
++            if (!simple || op.DestPred != RegisterConsts.PredicateTrueIndex || op.SrcA != RegisterConsts.RegisterZeroIndex || op.Imm8 != 0 ||
++                context.TranslatorContext.Definitions.Stage != ShaderStage.Fragment)
++            {
++                context.TranslatorContext.GpuAccessor.Log($"Shader instruction Pixld is not implemented (mode {(int)mode}, predicate {op.DestPred}, Ra {op.SrcA}, imm {op.Imm8}).");
++                return;
++            }
++
++            if (mode == PixMode.MyIndex)
++            {
++                context.Copy(GetDest(op.Dest), Const(0));
++                return;
++            }
++
++            Operand helper = context.Load(StorageKind.Input, IoVariable.ThreadKill);
++
++            context.Copy(GetDest(op.Dest), context.ConditionalSelect(helper, Const(0), Const(1)));
++        }
++
+         public static void MovR(EmitterContext context)
+         {
+             InstMovR op = context.GetOp<InstMovR>();

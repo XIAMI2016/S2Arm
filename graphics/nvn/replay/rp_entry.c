@@ -63,19 +63,27 @@ static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 线程内备忘（#974 问 3，维护者答「做」）：上面「上次命中的池」全局只有一格，而一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，
 // 那一格几乎总被别的池占着，多数查找仍然抢全局锁 + 二分（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。
 // 每个线程多记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
-// 键 = 地址区间 [a, lim)：池表按起点升序，二分的候选是「起点不超过地址的最后一个池」，区间内任何地址的候选都是这一个池；
+// 单格记最近命中的可答区间 [lo, lim)，同池跨页也能命中；lo、lim 都沿用锁内查找的嵌套池边界。
 // 命中后「装不装得下」用与锁内二分逐字相同的算术判，装不下就不算命中、照旧走锁内——答案与锁内二分逐位一致，不改任何返回值。
 // 代际：与上面同一个 g_pool_epoch（加池 / 删池都会推进）；记录发生在锁内，读到的代际与表同时成立；代际一变整张作废。
-typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // 区间 [a, lim) 内的地址，二分候选都是起点 a、长 n 的这个池
+typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // [lo, lim) 内装得下的请求可由起点 a、长 n 的池回答
 enum { POOL_MEMO_N = 16 };   // 2 的幂
+// 前置直接映射（按地址高位散列）：先 1 次探测，命中就不扫 16 格 MRU。目标设备分时里
+// rp_pool_find 的自耗大头是 16 格线性扫描本身（数万次/帧 × 约 30 ns），慢路只占很小一部分；
+// 把常用的那批地址各记一格，直接把线性扫描绕开。格数取 512：一帧反复查的池 / 地址是
+// 几十个量级，256 格也够，512 给散列碰撞留余量。
+enum { POOL_MEMO_L2 = 512 };   // 2 的幂
+static unsigned pool_l2_slot(uint64_t addr) { return (unsigned)(((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & (POOL_MEMO_L2 - 1); }
 // 一个线程一份、整块放进同一个 _Thread_local 对象：每个 _Thread_local 变量在动态装载的 .so 里（安卓 dlopen 进来的游戏库）每次取址都要
 // 调一次 TLS 描述符的解析函数（linker64 里，约几十条指令、还要查 DTV 代际）。原先 memo 数组 / put / mru / hits / lookups / tick 是六个独立变量，
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
 typedef struct {
-    pool_memo memo[POOL_MEMO_N];
-    unsigned put, mru, tick;
+    pool_memo last;   // 本线程上一次答出的池：最常见的同池连查 1 次比较就答
+    unsigned tick, mru, put;
     uint64_t hits, lookups;
-    uint64_t fast_hits;
+    uint64_t fast_hits, l2_hits;
+    pool_memo l2[POOL_MEMO_L2];   // 第二级：按查询地址散列的直接映射，单格不中时 1 次探测，命中不再扫 16 格 MRU
+    pool_memo memo[POOL_MEMO_N];
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
@@ -83,23 +91,52 @@ int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
-static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
-    int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
-    if (on < 0 || !(++t->tick & 4095)) { on = nvn_plat_flag("nvk_pool_memo", 1) != 0; __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED); }
-    if (!on) return 0;
+uint64_t rp_pool_l2_hits(void) { return pool_tls_cur()->l2_hits; }   // 直接映射命中的累计（用例 / 读数）
+static inline __attribute__((always_inline)) int pool_find_memo_ready(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     t->lookups++;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    const pool_memo *last = &t->last;
+    if (last->epoch == ep && addr >= last->lo && addr < last->lim &&
+        addr - last->a <= last->n && len <= last->n - (addr - last->a)) {
+        t->hits++;
+        if (mem) *mem = (const uint8_t *)(uintptr_t)last->a;
+        if (size) *size = last->n;
+        return 1;
+    }
+    const pool_memo *const d = &t->l2[pool_l2_slot(addr)];
+    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&
+        addr - d->a <= d->n && len <= d->n - (addr - d->a)) {   // 1 次探测就答，绕开 16 格线性扫描
+        t->hits++; t->l2_hits++;
+        if (mem) *mem = (const uint8_t *)(uintptr_t)d->a;
+        if (size) *size = d->n;
+        t->last = *d;
+        return 1;
+    }
     for (unsigned j = 0; j < POOL_MEMO_N; j++) {
         const unsigned i = (t->mru + j) & (POOL_MEMO_N - 1);   // 先看上次命中的那一项：相邻两次查找多半在同一个池
         const pool_memo *m = &t->memo[i];
         if (m->epoch != ep || addr < m->lo || addr >= m->lim) continue;
         if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;   // 区间内但装不下：池可能嵌套，看后面的记录，都不行再落回锁内
         t->mru = i; t->hits++;
+        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回
         if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
         if (size) *size = m->n;
+        t->last = *m;
         return 1;
     }
     return 0;
+}
+// 属性只在首次及每 4096 次读取。常规查找无需为这次调用建栈。
+static __attribute__((noinline, cold)) int pool_find_memo_refresh(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    const int on = nvn_plat_flag("nvk_pool_memo", 1) != 0;
+    __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED);
+    return on ? pool_find_memo_ready(t, addr, len, mem, size) : 0;
+}
+static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    const int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
+    if (on < 0 || !(++t->tick & 4095)) return pool_find_memo_refresh(t, addr, len, mem, size);
+    if (!on) return 0;
+    return pool_find_memo_ready(t, addr, len, mem, size);
 }
 static void pool_maxend_recompute(void) {   // caller holds g_mu; O(n) on add/del (pool count is in the hundreds, adds are rare)
     uint64_t m = 0;
@@ -142,7 +179,9 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
     if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
         pool_tls *const t = pool_tls_cur();
-        t->memo[t->put++ & (POOL_MEMO_N - 1)] = (pool_memo){b, sz, alo, lim, ep};
+        t->last = (pool_memo){b, sz, alo, lim, ep};
+        t->memo[t->put++ & (POOL_MEMO_N - 1)] = t->last;
+        t->l2[pool_l2_slot(addr)] = t->last;   // 直接映射按查询地址的散列格记（不同长度 / 嵌套由 epoch + 区间 + 装得下判据兜住）
     }
     return 1;
 }
@@ -167,7 +206,16 @@ static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const 
     t->fast_hits++;
     return 1;
 }
-void nvn_be_pool_add(const void *mem, uint64_t size) {
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+int nvn_vk_buf_pre_enabled(void) __attribute__((weak));
+void nvn_vk_buf_pre_pool_add(const void *, uint64_t, uint32_t) __attribute__((weak));
+void nvn_vk_buf_pre_pool_invalidate(const void *, uint64_t) __attribute__((weak));
+void nvn_vk_buf_pre_pool_del(const void *) __attribute__((weak));
+#endif
+
+static void pool_add(const void *mem, uint64_t size, uint32_t flags, int typed) {
+    (void)flags;
+    (void)typed;
     if (!mem || !size) return;
     pthread_mutex_lock(&g_mu);
     if (pool_reserve_locked()) {
@@ -178,11 +226,33 @@ void nvn_be_pool_add(const void *mem, uint64_t size) {
         g_pool[at] = (__typeof__(g_pool[0])){mem, size};
         g_npool++;
         pool_maxend_recompute();
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+        if (nvn_vk_buf_pre_enabled && nvn_vk_buf_pre_enabled()) {
+            nvn_vk_buf_pre_pool_invalidate(mem, size);
+            if (typed && size > 4 * 1024 * 1024) {
+                int overlap = 0;
+                for (int i = 0; i < g_npool; ++i) {
+                    if (i == at) continue;
+                    const uint64_t other = (uintptr_t)g_pool[i].mem;
+                    if (other >= b ? other - b < size : b - other < g_pool[i].size) {
+                        overlap = 1;
+                        break;
+                    }
+                }
+                if (!overlap) nvn_vk_buf_pre_pool_add(mem, size, flags);
+            }
+        }
+#endif
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
     }
     else { pthread_mutex_unlock(&g_mu); nvn_unimpl("limit", "pool_table_alloc_failed", mem); return; }
     pthread_mutex_unlock(&g_mu);
 }
+void nvn_be_pool_add(const void *mem, uint64_t size) { pool_add(mem, size, 0, 0); }
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+void nvn_be_pool_add_typed(const void *mem, uint64_t size, uint32_t flags) { pool_add(mem, size, flags, 1); }
+#endif
+
 // 池上伸出池尾的缓冲对象（D-6VG6，同 nvn_mtl.m nvn_be_pool_cover）：把这个池在本后端的登记扩到 [mem, mem + need)，越过池尾的访问落在池存储之后同一处内存（真机语义）。
 //   本表注销只删第一个同起点的条目，所以原地加长那一条，不另登记。池尾之后那段须整段映射着（mincore 每页都认），否则不扩、记一笔（读写会 SIGSEGV）
 void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
@@ -191,7 +261,14 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     for (uintptr_t p = a; p < e; p += pg) { unsigned char v[1]; if (mincore((void *)p, pg, (void *)v)) { nvn_unimpl("limit", "pool_cover_tail_unmapped", mem); return; } }
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
-        if (g_pool[i].size < need) { g_pool[i].size = need; pool_maxend_recompute(); __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE); }
+        if (g_pool[i].size < need) {
+            g_pool[i].size = need;
+            pool_maxend_recompute();
+            __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+            if (nvn_vk_buf_pre_pool_invalidate) nvn_vk_buf_pre_pool_invalidate(mem, need);
+#endif
+        }
         break; }
     pthread_mutex_unlock(&g_mu);
 }
@@ -200,6 +277,9 @@ void nvn_be_pool_del(const void *mem) {
     for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
         memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_npool - i - 1) * sizeof g_pool[0]);
         g_npool--;
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+        if (nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
+#endif
         pool_maxend_recompute();
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
         break; }
@@ -246,9 +326,19 @@ uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
 }
 int rp_pool_count(void) { pthread_mutex_lock(&g_mu); int n = g_npool; pthread_mutex_unlock(&g_mu); return n; }
 uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
-void nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // 原始全局内存表：翻译器的裸地址访问接上时用
+// 前端先登记 CPU 范围再分配 GPU 窗口。取址刷新窗口代际，不改变帧录里 pool_ent 的二进制格式。
+// 冷条目只占表项；地址是否真正用过由着色器写的访问位判定，不能靠线程的上一次取址猜。
+// 返回非 0 = 这段已覆盖（rp_pool_ranges 每次按全部已登记的池现算），前端按线程记住、同池不再重复报，代际只在新池 / 池变大时动。
+static _Atomic uint64_t g_address_epoch = 1;
+int nvn_be_pool_addressed(const void *mem, uint64_t size) {
+    if (!mem || !size) return 0;
+    atomic_fetch_add_explicit(&g_address_epoch, 1, memory_order_release);
+    return 1;
+}
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
+// 弱链接[replay]：rp_tex_pre_reg
+void rp_tex_pre_reg(const tex_t *t) __attribute__((weak));
 static nvn_hmap g_tex_live; static int g_tex_live_inited;
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;
 void nvn_be_tex_init(const tex_t *t) {
@@ -258,6 +348,7 @@ void nvn_be_tex_init(const tex_t *t) {
     if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
     nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
     pthread_mutex_unlock(&g_mu);
+    if (rp_tex_pre_reg) rp_tex_pre_reg(t);
 }
 void nvn_be_tex_release(tex_t *t) {
     if (!t || !t->serial) return;
@@ -266,6 +357,21 @@ void nvn_be_tex_release(tex_t *t) {
     if (g_tex_live_inited) nvn_hm_del(&g_tex_live, &t->serial);
     pthread_mutex_unlock(&g_mu);
     rp_res_tex_gone(t->serial);
+}
+int rp_tex_is_live(uint64_t serial) {
+    if (!serial) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int live = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL;
+    pthread_mutex_unlock(&g_mu);
+    return live;
+}
+int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len) {
+    if (!serial || !len) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int ok = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL &&
+                   pool_find_locked(addr, len, NULL, NULL);
+    pthread_mutex_unlock(&g_mu);
+    return ok;
 }
 int rp_tex_live_n(void) { pthread_mutex_lock(&g_mu); int n = g_tex_live_inited ? (int)g_tex_live.n : 0; pthread_mutex_unlock(&g_mu); return n; }
 void nvn_be_tex_counters(uint64_t *init, uint64_t *rel) { if (init) *init = atomic_load(&g_tex_init_n); if (rel) *rel = atomic_load(&g_tex_rel_n); }
@@ -371,6 +477,8 @@ int nvn_be_xq_fence(void *q, void *s) { (void)q; (void)s; return 0; }
 int nvn_be_xq_owed(const void *s, void **q) { (void)s; (void)q; return 0; }
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) { (void)s; (void)ns; return 1; }
 void nvn_be_xq_wait_queue(void *q, void *owner) { (void)q; (void)owner; }
+uint64_t nvn_be_queue_fence(void *q) { (void)q; return nvn_be_last_fence(); }   // 只有一条队列
+void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence) { (void)q; (void)fence; }
 
 // ---------- 等完成 ----------
 void nvn_be_finish(void) { uint64_t f = nvn_be_last_fence(); if (f) nvn_be_wait(f, 5000000000ull); }
@@ -382,7 +490,7 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void
 void nvn_be_ub_present(double iv_ms) { (void)iv_ms; }
 
 // ---------- 会话 ----------
-void nvn_be_begin_session(void) {}
+void nvn_be_begin_session(void) { (void)rp_draw_prewarm_c1(); }
 int nvn_be_request_stop(void) { return 0; }
 int nvn_be_drain_session(void) { nvn_be_finish(); return 0; }
 void rp_exec_reset(void);
@@ -452,3 +560,52 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 弱链接[replay]：nvn_gpu_ts_total_ns
 // 弱链接[replay]：s2a_maps_overlap
 #include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关
+
+// 窗口表与池表各有一把锁。先拍窗口，再在池锁内取交集；中间有重建则拒绝混用新旧窗口。
+// NVN2 的池地址就是后备地址；NVN1 的虚拟池可能横跨多个已登记的物理区间。
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch) {
+    if (!out || cap < 1 || !epoch) return -1;
+    uint64_t seen = atomic_load_explicit(&g_address_epoch, memory_order_acquire);
+    uint64_t before = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    uint64_t *windows = calloc((size_t)cap + 1, 3 * sizeof *windows);
+    if (!windows) return -1;
+    int nw = nvn_gva_snapshot ? nvn_gva_snapshot(windows, cap + 1) : 0;
+    pthread_mutex_lock(&g_mu);
+    int count = 0;
+    unsigned char *mapped = calloc((size_t)g_npool + 1, 1);
+    if (!mapped || nw < 0 || nw > cap || before != __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE) ||
+        seen != atomic_load_explicit(&g_address_epoch, memory_order_acquire)) goto bad;
+    for (int s = 0; s < nw; s++) {
+        uint64_t g = windows[s*3], a = windows[s*3+1], n = windows[s*3+2];
+        if (!a || !n) continue;
+        if (n > UINT64_MAX-a || n > UINT64_MAX-g) goto bad;
+        int lo = 0, hi = g_npool;
+        while (lo < hi) {
+            int mid = lo + (hi-lo)/2;
+            if (g_pool_maxend[mid] <= a) lo = mid+1; else hi = mid;
+        }
+        for (int i = lo; i < g_npool && (uintptr_t)g_pool[i].mem < a+n; i++) {
+            uint64_t base = (uintptr_t)g_pool[i].mem;
+            if (g_pool[i].size > UINT64_MAX-base) goto bad;
+            uint64_t x = base > a ? base : a, y = base + g_pool[i].size;
+            if (y > a+n) y = a+n;
+            if (x >= y) continue;
+            if (count == cap) goto bad;
+            mapped[i] = 1;
+            out[count++] = (struct rp_pool_range){g+(x-a), x, y-x};
+        }
+    }
+    for (int i = 0; i < g_npool; i++) if (!mapped[i]) {
+        uint64_t a = (uintptr_t)g_pool[i].mem;
+        if (count == cap || g_pool[i].size > UINT64_MAX-a) goto bad;
+        out[count++] = (struct rp_pool_range){a, a, g_pool[i].size};
+    }
+    *epoch = before;
+    goto done;
+bad:
+    count = -1;
+done:
+    pthread_mutex_unlock(&g_mu);
+    free(mapped); free(windows);
+    return count;
+}

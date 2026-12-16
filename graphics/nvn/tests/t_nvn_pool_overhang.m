@@ -6,7 +6,10 @@
 //   改前：尾部不在池的 Metal 缓冲里、Switch 1 的 GPU 地址段也只到池尾——拷贝目标解析不到被跳过，尾部保持 0xA5，① 判红
 //   第三组（#2521 / D-V66Z，12-04）：池 0x24000、缓冲对象 0x40000，池后紧跟着建一个邻居池（它的 GPU 地址段正好从本池起点 + 0x40000 开始）。
 //   缓冲对象扩到恰好贴着邻居、不重叠，尾部（池尾之后 0x30000 处）照样要可读写；改前 gva_extend 用严格小于判，扩不开，① 判红
+//   第四组（D-8Y54）：同第三组的池与缓冲对象，池后那段内存的页已被脏页跟踪设成只读（上传过贴图的存储都这样）。
+//   那段仍是游戏可读写的内存，尾部照样要可读写；改前把自己设的只读当成没映射、不扩，① 判红
 #include "nvn_protos.h"
+#include "nvn_dirty.h"
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,6 +56,9 @@ static void run_sized(NVNmemoryPool *cmd, const char *what, size_t POOL, size_t 
     NVNmemoryPool p = make_pool(mem, POOL);
     void *nraw = NULL; NVNmemoryPool np;   // 邻居池：另一块存储，GPU 地址段紧跟本池（gva_alloc 第一个放得下的空档）
     if (neighbor) { REQUIRE(posix_memalign(&nraw, 65536, 0x10000) == 0); memset(nraw, 0, 0x10000); np = make_pool(nraw, 0x10000); }
+    if (neighbor == 2) {   // 池后那段只登记了跟踪、没有自己的 Metal 缓冲：只有扩池能让 GPU 够到它
+        nvn_dirty_add_range(mem + POOL, 0x18000); nvn_dirty_protect(mem + POOL, 0x18000); REQUIRE(nvn_dirty_protect_armed(mem + POOL, 0x18000));
+    }
     NVNbufferBuilder bb; API(nvnBufferBuilderSetDefaults)(&bb); API(nvnBufferBuilderSetDevice)(&bb, &device);
     API(nvnBufferBuilderSetStorage)(&bb, &p, 0, BUF); NVNbuffer buf; REQUIRE(API(nvnBufferInitialize)(&buf, &bb));
     NVNbufferAddress ba = API(nvnBufferGetAddress)(&buf);
@@ -65,6 +71,7 @@ static void run_sized(NVNmemoryPool *cmd, const char *what, size_t POOL, size_t 
     copy(cmd, ba + TAIL, ba + BACK);
     REQUIRE(memcmp(mem + BACK, mem + TAIL, N) == 0);
     API(nvnBufferFinalize)(&buf); API(nvnMemoryPoolFinalize)(&p);
+    if (neighbor == 2) nvn_dirty_remove_range(mem + POOL);
     if (neighbor) { API(nvnMemoryPoolFinalize)(&np); free(nraw); }
 }
 static void run(NVNmemoryPool *cmd, const char *what) { run_sized(cmd, what, POOL, BUF, BACKING, TAIL, 0); }
@@ -78,6 +85,7 @@ int main(void) {
         NVNmemoryPool cmd = make_pool(cm, CMD_POOL);
         run(&cmd, "Switch 1（池 0x195000、缓冲对象 0x1b0000）");
         run_sized(&cmd, "Switch 1（池 0x24000、缓冲对象 0x40000，后面紧跟邻居池）", 0x24000, 0x40000, 0x80000, 0x30000, 1);
+        run_sized(&cmd, "Switch 1（池 0x24000、缓冲对象 0x40000，池后的页被脏页跟踪设成只读）", 0x24000, 0x40000, 0x80000, 0x30000, 2);
         ounce_on(); phase = "平台位"; REQUIRE(nvn2_on());
         run(&cmd, "Switch 2（池 0x195000、缓冲对象 0x1b0000）");
         printf("✓ t_nvn_pool_overhang：全部通过（%u 项检查）\n", checks);

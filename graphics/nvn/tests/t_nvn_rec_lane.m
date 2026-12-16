@@ -6,7 +6,7 @@
 //   ① 执行顺序 = [m1 m2 a1 a2 b1 b2 m3]（每次派发的标签缓冲地址在派发前写进参数表：各道的表写入跟着本道走，派发看到的是自己那一刻的表）
 //   ② 编码线程上一次只开一个编码器：交错的编码器调用不串道（结果没有错标签、计数 7）
 // 反证：rec_lane 改成空操作（不分道）→ 执行顺序 = 录制顺序 [m1 a1 b1 m2 a2 b2 m3]，① 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

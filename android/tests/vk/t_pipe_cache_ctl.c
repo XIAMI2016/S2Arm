@@ -46,6 +46,23 @@ static unsigned libraries[4], links, monolithic, bad_links, independent_layouts,
 static unsigned gpl_rejections, fallback_attempts, bad_fallback_layout;
 static VkPipelineLayout fallback_layout;
 static int gpl_arm(const char *arm) { return gpl_mode && !strcmp(gpl_mode, arm); }
+// 厂商档：只换驱动报的厂商号与驱动版本，其余能力照 lavapipe（列出 GPL 扩展与特性）。期望值手写。
+static const struct gpl_vendor_case { const char *mode; uint32_t vendor, driver; const char *prop; unsigned enabled; } gpl_vendor_cases[] = {
+    {"gpl-vendor-arm-default", 0x13B5, 0x0D801000, NULL, 0},
+    {"gpl-vendor-arm-on", 0x13B5, 0x0D801000, "1", 1},
+    {"gpl-vendor-qualcomm-default", 0x5143, 0x80336000, NULL, 1},
+};
+static const struct gpl_vendor_case *gpl_vendor(void) {
+    for (size_t i = 0; i < sizeof gpl_vendor_cases / sizeof *gpl_vendor_cases; ++i)
+        if (gpl_arm(gpl_vendor_cases[i].mode)) return &gpl_vendor_cases[i];
+    return NULL;
+}
+extern void __real_vkGetPhysicalDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+void __wrap_vkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDeviceProperties *props) {
+    __real_vkGetPhysicalDeviceProperties(phys, props);
+    const struct gpl_vendor_case *c = gpl_vendor();
+    if (c) { props->vendorID = c->vendor; props->driverVersion = c->driver; }
+}
 static int gpl_fallback_arm(void) {
     return gpl_arm("gpl-library-reject") || gpl_arm("gpl-link-reject") || gpl_arm("gpl-link-device-lost") ||
            gpl_arm("gpl-both-reject");
@@ -410,7 +427,8 @@ static int test_gpl_parallel(nvn_gpu_shader vs, nvn_gpu_shader fs) {
 // Each distinct state must change only the affected library. Count real driver
 // creations around the lookups so render-pass helpers do not enter the totals.
 static int test_gpl(nvn_gpu_shader vs, nvn_gpu_shader fs) {
-    const int active = gpl_arm("gpl-on") || gpl_arm("gpl-default");
+    const struct gpl_vendor_case *vendor = gpl_vendor();
+    const int active = gpl_arm("gpl-on") || gpl_arm("gpl-default") || (vendor && vendor->enabled);
     unsigned created[4] = {0}, reuse[4] = {0}, fast = 0, full = 0;
     int shape_ok = 1;
     for (unsigned arm = 0; arm < 4; ++arm) {
@@ -497,6 +515,7 @@ int main(int argc, char **argv) {
     if (!strncmp(mode, "gpl-", 4)) gpl_mode = mode;
     if (!gpl_mode || gpl_arm("gpl-off")) setenv("debug.s2a.nvk_pipe_gpl", "0", 1);
     else if (gpl_arm("gpl-on")) setenv("debug.s2a.nvk_pipe_gpl", "1", 1);
+    else if (gpl_vendor() && gpl_vendor()->prop) setenv("debug.s2a.nvk_pipe_gpl", gpl_vendor()->prop, 1);
     else unsetenv("debug.s2a.nvk_pipe_gpl");
     const int is_withdraw = !strcmp(mode, "withdraw");
     const int is_serial_busy = !strcmp(mode, "serial-busy");
@@ -535,6 +554,14 @@ int main(int argc, char **argv) {
     REQUIRE(s2a_vk_device_create(&dev1, why, sizeof why) == 0);
     REQUIRE(dev1.host_query_reset_enabled == expect_hqr && (dev1.reset_query_pool != NULL) == expect_hqr);
     REQUIRE(dev1.pipeline_creation_cache_control_enabled == (gpl_mode || expect_probe_active || g_no_plc));
+    if (gpl_vendor()) {
+        const struct gpl_vendor_case *c = gpl_vendor();
+        printf("pipe-gpl case=%s vendor=0x%04x prop=%s expected=%u actual=%d requests=%u\n", c->mode, dev1.properties.vendorID,
+               c->prop ? c->prop : "unset", c->enabled, dev1.graphics_pipeline_library_enabled, device_gpl_requests);
+        fflush(stdout);
+        REQUIRE(dev1.properties.vendorID == c->vendor);
+        REQUIRE((unsigned)dev1.graphics_pipeline_library_enabled == c->enabled && device_gpl_requests == c->enabled);
+    }
     nvn_gpu_open_desc od = {0};
     od.host_device = &dev1;
     od.cache_dir = cdir;

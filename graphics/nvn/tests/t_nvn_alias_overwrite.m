@@ -7,7 +7,7 @@
 //      B 仍在（之后没人写过它的存储）；A 再用时建一张新的（不是原来那张）
 //   ② D 写过 → E 只建不写 → 空提交 → 建 F：D 留着（它的存储没被别人写过，内容在 Switch 上还在）
 //   ③ G 每次提交都写、H 同存储也写过：G 一直在用，建 I 时 G 留着
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

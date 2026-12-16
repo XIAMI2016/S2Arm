@@ -124,6 +124,7 @@ s2armctl state | errors [游戏号] | logs <任务号|游戏号> [--lines N]
 | `disk_full` | confirm | 磁盘不够：`state --json` 看各游戏 `bytes`，征得同意后 `delete <不要的游戏号>`，或请玩家清理磁盘；然后 `retry <任务号>`。磁盘预检偏保守时，玩家同意后可以 `build <游戏号> <平台> --space-override`（同界面「仍然继续」，真写满会停下报错） |
 | `stage_timeout` | ai | `logs` 看卡在哪；`retry <任务号>` 一次 |
 | `configuration_failed` / `shader_extract_failed` / `rewrite_failed` / `compilation_failed` | ai | 不是玩家的问题：`retry` 一次；还失败就 `s2armctl diag export ~/Desktop/S2Arm-诊断.zip` 导出诊断包、帮玩家反馈（见「反馈问题」） |
+| `foreign_files`（警告） | ai | 不用处理；告诉玩家游戏文件夹里混进的快捷方式 / 说明文件没进包，原文件没动 |
 | `aoc_missing`（警告） | ai | 本体照常装；告诉玩家有追加内容没进包，生成诊断包反馈 |
 | `target_unsupported` | human | 手机芯片太老或系统太旧（要 A14 及以上、iOS 18 及以上）：告诉玩家 |
 | 其他 | ai | `logs <任务号>` 看原因；偶发的 `retry` 一次，再失败生成诊断包 |

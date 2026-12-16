@@ -27,10 +27,17 @@ NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程�
 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"        # ⑤ 慢落盘：Stop 必须有界
 NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"   # ⑥ 没有预热线程 + 慢落盘
 NVK_TEST_PROGRESS=1 "$tmp/t"                 # ⑧ 进度读数
+NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
+NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
+NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）
+NVK_TEST_ALIAS_FIRST=legacy "$tmp/t"          # Step 2D10-A：nvk_warm_alias_first=0 回退验证失败与溢出如实上报
+"$cc_bin" "${CFLAGS[@]}" -g -fsanitize=address -o "$tmp/asan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 # Linux 上关地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 为 32）上 TSan 的影子内存映射会撞上，程序起不来；只改本进程，不动系统设置
 tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_PROGRESS_RACE=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"   # ⑨ 读进度与预热并发：有告警就以 66 退出
+TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_ALIAS_FIRST=bg ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
 
 # ---- 负对照：done 漏数失败的程序行（⑧ 第二批含固定失败的 3 号，done 停在 5 等不到 6，必须变红）----
 python3 - "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_done_neg.c" <<'PY'
@@ -43,17 +50,20 @@ dst.write_text(s.replace(needle, "atomic_load(&g_prog_built) + ", 1))
 PY
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/neg_done" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_done_neg.c"
 ulimit -c 0 || true
+echo '【负对照开始】done 漏数失败的程序行'   # 反证按设计红的输出不进门禁红步摘要；真失败的【红】打在段外
 set +e
 ( NVK_TEST_PROGRESS=1 "$tmp/neg_done" > "$tmp/neg_done.out" 2>&1 ) 2>/dev/null
 neg_done_rc=$?
 set -e
 if [ "$neg_done_rc" -eq 0 ]; then
+  echo '【负对照结束】'
   cat "$tmp/neg_done.out"
   echo "【红】负对照没有变红：done 漏数失败行后进度用例仍然通过（用例没有守住 done 的计数）"
   exit 1
 fi
-echo "负对照红（预期），进度用例的断言落在了 done 计数上："
+echo "负对照·预期：负对照红（预期），进度用例的断言落在了 done 计数上："
 grep -E '再发 4 张|Assertion' "$tmp/neg_done.out" | head -3 || true
+echo '【负对照结束】'
 
 # ---- 负对照：持久化挪回 Stop 调用线程（复核报的形态）----
 # 在 nvk_warm_stop 入口直接落盘并置完成标志：落盘就成了交互线程上的同步文件 IO，⑤ 必须变红。
@@ -73,14 +83,57 @@ dst.write_text(s)
 PY
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/neg" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_neg.c"
 ulimit -c 0 || true   # 负对照会 abort（断言失败），不要在门禁机上留 core
+echo '【负对照开始】持久化挪回 Stop 调用线程'
 set +e
 ( NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/neg" > "$tmp/neg.out" 2>&1 ) 2>/dev/null   # 外层 2>/dev/null：吞掉 shell 的 "Aborted" 行
 neg_rc=$?
 set -e
 if [ "$neg_rc" -eq 0 ]; then
+  echo '【负对照结束】'
   cat "$tmp/neg.out"
   echo "【红】负对照没有变红：把持久化挪回 Stop 线程后，慢落盘用例仍然通过（用例没有守住 Stop 预算）"
   exit 1
 fi
-echo "负对照红（预期），慢落盘用例的断言落在了 Stop 预算上："
+echo "负对照·预期：负对照红（预期），慢落盘用例的断言落在了 Stop 预算上："
 grep -E 'Stop 耗时|Assertion' "$tmp/neg.out" | head -3 || true
+echo '【负对照结束】'
+
+# ---- 负对照：Step 2D10-A 撤掉变体先行调序 / 撤掉调度失败如实上报 ----
+echo '【负对照开始】变体先行、失败如实上报、整包配方排在上一局清单之后'
+python3 - "$android/native/nvn/nvn_warm.c" "$tmp" <<'PY'
+import pathlib, sys
+src, out = map(pathlib.Path, sys.argv[1:])
+s = src.read_text()
+edits = {
+    'alias-after-pipe': (
+        'g_alias_first = nvn_plat_flag("nvk_warm_alias_first", 1) != 0;',
+        'g_alias_first = nvn_plat_flag("nvk_warm_alias_first", 0) != 0;',
+    ),
+    'hide-sched-pipe-failed': (
+        'const uint64_t pipe_failed = pipe_sched_failed > qs.failed ? pipe_sched_failed : qs.failed;',
+        'const uint64_t pipe_failed = qs.failed; (void)pipe_sched_failed;',
+    ),
+}
+edits['recipes-first'] = (
+    'int gfx_count = 0, gfx_at = -1;',
+    'int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL), gfx_at = 0;',
+)
+for name, (before, after) in edits.items():
+    assert s.count(before) == 1, name
+    (out / f'{name}.c').write_text(s.replace(before, after, 1))
+PY
+for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first; do
+    "$cc_bin" "${CFLAGS[@]}" -o "$tmp/$mutant" "$android/tests/nvn_warm_test.c" "$tmp/$mutant.c"
+    case "$mutant" in
+        alias-after-pipe) af_mode=bg; assert_name=g_alias_order_violation ;;
+        hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 12' ;;
+        recipes-first) af_mode=; assert_name='recipes run after last session' ;;
+    esac
+    mode=(NVK_TEST_ALIAS_FIRST="$af_mode"); [ -n "$af_mode" ] || mode=(NVK_TEST_LIBPACK_GFX=run)
+    if env "${mode[@]}" "$tmp/$mutant" >"$tmp/$mutant.out" 2>&1; then
+        echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照没有变红：$mutant 后用例仍然通过"; exit 1
+    fi
+    grep -E "[Aa]ssertion.*$assert_name" "$tmp/$mutant.out" || { echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照红错了地方：$mutant 没命中 $assert_name 断言"; exit 1; }
+    echo "负对照·预期：PASS: $mutant 命中 $assert_name 断言"
+done
+echo '【负对照结束】'

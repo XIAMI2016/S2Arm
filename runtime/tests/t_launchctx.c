@@ -430,6 +430,14 @@ int main(int argc, char **argv) {
         s2a_version_lines(pc, "G9", "v1", "b", pk, sizeof pk, rn, sizeof rn);
         ck(eq(pk, "出包版本：读不了（清单里没有 G9）"), "版本两行：清单不是这一款 → 读不了并写原因");
         unlink(pc);
+        // 「更新这款」换过库：库目录里的 updated_by.json 另出一行；没换过 / 不是这一款 → 没有这一行
+        char gd[500]; snprintf(gd, sizeof gd, "%s/libver", dir); snprintf(body, sizeof body, "mkdir -p '%s/shaders/direct'", gd); ck(!system(body), "着色器库版本：建目录");
+        ck(!s2a_lib_version_line(gd, "G1", pk, sizeof pk) && !pk[0] && !s2a_lib_version_line(NULL, "G1", pk, sizeof pk), "着色器库版本：没换过 → 没有这一行");
+        snprintf(body, sizeof body, "%s/shaders/direct/updated_by.json", gd);
+        write_file(body, "{\"title_id\": \"G1\", \"packed_by_version\": \"v0.8.4\", \"packed_by_build\": \"abc123456\"}");
+        ck(s2a_lib_version_line(gd, "G1", pk, sizeof pk) == 1 && eq(pk, "着色器库版本：v0.8.4（构建 abc123456，由「更新这款」换上）"), "着色器库版本：换过 → 写实际更新它的版本");
+        ck(!s2a_lib_version_line(gd, "G9", pk, sizeof pk) && !pk[0], "着色器库版本：不是这一款 → 没有这一行");
+        snprintf(body, sizeof body, "rm -rf '%s'", gd); ck(!system(body), "着色器库版本：清目录");
     }
     { char b[400]; snprintf(b, sizeof b, "rm -rf '%s/App' '%s'", dir, home); if (system(b)) printf("  （清理 %s 失败）\n", dir); }
 

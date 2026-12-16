@@ -24,6 +24,13 @@ namespace S2A.Services
             public nint RumbleSession, SetRumblePair, StopRumble, SetMotionEnabled, ReadMotion;
         }
         public static HostFeedback Feedback;
+        // 平台登记的本地多手柄读取口（同 s2a_vpad_read_pad / pad_count / player_mask / set_cap 的协议），登记原因同上；没登记的照旧按名查导出
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HostPads
+        {
+            public nint ReadPad, PadCount, PlayerMask, SetCap;
+        }
+        public static HostPads RegisteredPads;
         // Optional platform touch consumer, on this same HID owner thread.
         // Absent on Apple and other hosts; no second sampler or HID writer.
         public static Action<Switch> TouchHook;
@@ -65,6 +72,24 @@ namespace S2A.Services
         internal static delegate* unmanaged<int> PlayerMask;
         private static delegate* unmanaged<int, void> _vpadSetCap;   // 宿主分槽按游戏人数上限压缩名次（runtime/src/pad.c s2a_vpad_set_cap；没导出的宿主为空）
         private static void PublishCap() { if (_vpadSetCap != null) _vpadSetCap(_padCap < MaxPads ? _padCap : 0); }
+        // 平台登记的宿主（安卓）：游戏声明收的玩家号也算上限，从 Player1 起连续收几个就是几人；超出的手柄由宿主并回玩家 1
+        private static int _hostCap;
+        private static void PublishHostCap(Switch device)
+        {
+            if (RegisteredPads.SetCap == 0) return;
+            int supported = 0;
+            for (int i = 0; i < MaxPads; i++) if (device.Hid.Npads.IsSupportedPlayer(PlayerIndex.Player1 + i)) supported |= 1 << i;
+            int cap = AcceptedPlayers(_padCap, supported);
+            if (cap == _hostCap) return;
+            _hostCap = cap;
+            ((delegate* unmanaged<int, void>)RegisteredPads.SetCap)(cap < MaxPads ? cap : 0);
+        }
+        internal static int AcceptedPlayers(int cap, int supported)
+        {
+            int n = 1;   // 至少 1 人：只收掌机格的游戏也是一个玩家
+            while (n < cap && n < MaxPads && (supported >> n & 1) != 0) n++;
+            return n;
+        }
         private static volatile int _pads = EnvPads;
         private static volatile PlayerIndex _second = PlayerIndex.Unknown;
         // 手柄设置小程序最近一次给的人数上限（缺省 MaxPads）：真机上多连的手柄不分给游戏，直到下次小程序放宽或这局结束。
@@ -101,6 +126,7 @@ namespace S2A.Services
 
         public static void Start(Switch device)
         {
+            lock (_followSync) _disarmed = false;
             SetPrimary(device, Host.Docked ? PlayerIndex.Player1 : PlayerIndex.Handheld, Host.Docked ? ControllerType.ProController : ControllerType.Handheld);
             // 游戏声明收哪些手柄号 / 样式时，在那次服务调用里就跟随改接（NpadDevices.S2ASupportedChanged）。原先只靠下面采样泵 250 ms 一拍：
             //   11-14 #cef2ab 一款游戏起局只声明 Player1，泵下一拍（0.6–1.2 s，或它后来再声明后的 11 / 22 / 102 s）才把掌机格改接到 Player1 Pro，
@@ -108,8 +134,15 @@ namespace S2A.Services
             Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged = FollowNow;
         }
         private static readonly object _followSync = new();
+        // 已拆（12-12）：Stop 起置位、Start 清零，持 _followSync 读写。服务线程的声明回调（S2ASupportedChanged → FollowNow）可能在 Stop 摘回调前
+        //   已经读到委托、正等这把锁：原先等到 Stop 复位完再进来，SetPrimary 见 _thread 为空就另起一个采样泵（僵尸泵，改的还是已拆掉的手柄）。
+        //   已拆时跟随直接返回（僵尸泵只会从这条路来）；显式调 SetPrimary 仍按原约定「没泵就起泵」并清掉已拆（单测与宿主有 Stop 后 SetPrimary 重启的用法）；
+        //   起泵本身在这把锁里复核，Start 与服务线程并发时不会起出两个泵
+        private static bool _disarmed;
+        internal static bool PumpRunning { get { lock (_followSync) return _thread != null; } }
+        internal static Action TestStopLockedHook;   // 仅单测：Stop 已持 _followSync、复位之前调（用例借它让服务线程的跟随卡在这把锁上）
         // 改接之后立刻把配置写进手柄共享内存（S2AApplyConfiguration，审计 P1-192）：游戏在这次声明的服务调用返回后读到的就是新连接，不等输入泵下一拍
-        internal static void FollowNow(Switch device) { lock (_followSync) { FollowSupportedPlayers(device); FollowSupportedStyles(device); device.Hid.Npads.S2AApplyConfiguration(); } }
+        internal static void FollowNow(Switch device) { lock (_followSync) { if (_disarmed) return; FollowSupportedPlayers(device); FollowSupportedStyles(device); device.Hid.Npads.S2AApplyConfiguration(); } }
 
         // 游戏声明的手柄号不含掌机格、含 Player1 时（11-02 维护者 手测七龙珠电光炸裂ZERO 010035F022078000：SetSupportedNpadIdType 只给 Player1，
         //   掌机格被 Remap 断开、「No matching controllers found」，触屏手柄按什么都没反应；真机掌机模式下这时握着的 Joy-Con 当 Player1 用）：
@@ -140,8 +173,19 @@ namespace S2A.Services
         //   游戏又收回原来的样式就换回去。跟 FollowSupportedPlayers 同一个 250 ms 节拍，只读游戏的声明、不改它
         private static ControllerType _styleBefore = ControllerType.None;
         private static PlayerIndex _playerBefore;
+        // 离开掌机格只因为切到主机档（游戏的声明仍收掌机，D-ZT6J）：切回掌机档就退回掌机格（真机上 Joy-Con 插回主机即回掌机格），不套 D-JQGC「现在的样式还收着就留下」
+        private static bool _leftHandheldForDock;
+        // S2A：主机模式下改用掌机手柄态，出图仍按主机分辨率。只走这一条窄路：游戏收了掌机、却不收 Pro / 双 Joy-Con
+        //   （主机模式本来只有 Pro / 双 Joy-Con 可配；这类只收掌机 / 单只 Joy-Con 的游戏原先只能退成单只 Joy-Con，按键 / 摇杆全不对）。
+        //   真机在主机模式下没有掌机手柄，所以这里只在宿主自己改用掌机档时放开（NpadDevices.S2AAllowHandheldWhenDocked）；
+        //   S2A_HANDHELD_DOCKED=0 关掉（出包 A/B 用）
+        internal static bool HandheldDockedAllowed => Environment.GetEnvironmentVariable("S2A_HANDHELD_DOCKED") != "0";
+        private static bool TakesConsoleStyle(Switch device, ControllerType styles) =>
+            device.Hid.Npads.StyleSupported(ControllerType.ProController, styles) ||
+            device.Hid.Npads.StyleSupported(ControllerType.JoyconPair, styles);
         private static bool Accepts(Switch device, ControllerType styles, ControllerType type) =>
-            type == ControllerType.Handheld ? (styles & type) != 0 && !device.System.State.DockedMode
+            type == ControllerType.Handheld ? (styles & type) != 0
+                && (!device.System.State.DockedMode || (HandheldDockedAllowed && !TakesConsoleStyle(device, styles)))
             : device.Hid.Npads.StyleSupported(type, styles) || (type == ControllerType.ProController && (styles & ControllerType.JoyconPair) != 0)
                                    || (type == ControllerType.JoyconPair && (styles & ControllerType.ProController) != 0);   // 这一对 Remap 自己会换
         // 单只或成对的 Joy-Con，游戏收实体样式时按原样报告。断开或游戏改换允许的样式时恢复原配置。
@@ -167,9 +211,15 @@ namespace S2A.Services
                                                   _slotStyle(0) == (int)ControllerType.JoyconPair;
         // 多手柄时这一格配什么样式（同原机：手柄号的样式由连着的那只手柄定）：实体是单只 Joy-Con（左 / 右只）、游戏收这一侧 → 就用它
         //   （改前一律「一号右只、二号左只」交替或同一种，拆开的左只当 P1 时游戏以为是右只：按 A 确认不了、震动给错侧）；
-        //   别的（Pro / 一对 / 系统手柄 / 游戏不收这一侧）照原来的配法 fallback。纯函数，单测 --joycon-style
+        //   实体是合起来的一对（宿主报 JoyconPair，iOS / Mac 同口径）、游戏收一对 → 也用它（#2244 D-GKAP：拆开两人玩后合回整只，这一格还停在单只右只，
+        //   宿主照单只横握换键、整只按什么都对不上）。别的（Pro / 系统手柄 / 游戏不收这一样式）照原来的配法 fallback。纯函数，单测 --joycon-style
+        internal static bool SlotFollowsPhysical(ControllerType physical) =>
+            physical is ControllerType.JoyconLeft or ControllerType.JoyconRight or ControllerType.JoyconPair;
         internal static ControllerType SlotPick(ControllerType physical, ControllerType fallback, Func<ControllerType, bool> supported) =>
-            physical is ControllerType.JoyconLeft or ControllerType.JoyconRight && supported(physical) ? physical : fallback;
+            SlotFollowsPhysical(physical) && supported(physical) ? physical : fallback;
+        // 已配好的一格要不要照实体重配（SlotStylesChanged 逐格判；supported 由调用方按游戏声明算好传进来，免得每 250 ms 分配闭包）。纯函数，单测 --joycon-style
+        internal static bool SlotNeedsRepick(ControllerType physical, ControllerType configured, bool supported) =>
+            SlotFollowsPhysical(physical) && physical != configured && supported;
         private static delegate* unmanaged<int, int, int, int> _assign;   // 游戏的手柄设置画面交给启动器分配玩家（macos/front_mac.m s2a_vpad_assign，#520 E）
         // 手柄设置画面：Mac 宿主有这个导出就先请启动器面板分配（玩家按 L + R / SL + SR 登记），回登记了几位；没有 / 没人接 / 取消回 0（调用方照旧自动应答）
         public static int AssignViaLauncher(int min, int max, ControllerType styles)
@@ -223,8 +273,8 @@ namespace S2A.Services
             {
                 if (mask >= 0 && (mask & (1 << i)) == 0) continue;
                 ControllerType physical = (ControllerType)_slotStyle(i);
-                if (physical is not (ControllerType.JoyconLeft or ControllerType.JoyconRight)) continue;
-                if (physical != _slotTypes[i] && device.Hid.Npads.StyleSupported(physical, styles)) return true;
+                if (!SlotFollowsPhysical(physical)) continue;
+                if (SlotNeedsRepick(physical, _slotTypes[i], device.Hid.Npads.StyleSupported(physical, styles))) return true;
             }
             return false;
         }
@@ -236,7 +286,7 @@ namespace S2A.Services
             if (FollowJoyconStyle(device, styles)) return;
             if (SlotStylesChanged(device, styles))   // 多手柄：哪一格换了一只（左只 ↔ 右只）就照实体重配
             {
-                Console.Error.WriteLine("S2A 虚拟手柄：有一格换了单只 Joy-Con（左 / 右只），照连着的那只重配");
+                Console.Error.WriteLine("S2A 虚拟手柄：有一格的实体换了（单只左 / 右只 / 合起来的一对），照连着的那只重配");
                 SetPrimary(device, _player, _type);
                 return;
             }
@@ -244,10 +294,10 @@ namespace S2A.Services
             //   「也收掌机」、现在的样式仍收着，就不退回掌机格——退回去游戏看到的是插在主机上的 Joy-Con，体感关掉；真机上拆下来的 Joy-Con 也不会自己插回去。
             //   现在的样式不收了才退回；原来是 Pro 等外接样式的（#359）照旧换回
             if (_styleBefore != ControllerType.None && _type != _styleBefore && Accepts(device, styles, _styleBefore)
-                && (_styleBefore != ControllerType.Handheld || !Accepts(device, styles, _type)))
+                && (_styleBefore != ControllerType.Handheld || _leftHandheldForDock || !Accepts(device, styles, _type)))
             {
                 Console.Error.WriteLine($"S2A 虚拟手柄：游戏又收 {_styleBefore}，换回去");
-                ControllerType back = _styleBefore; _styleBefore = ControllerType.None;
+                ControllerType back = _styleBefore; _styleBefore = ControllerType.None; _leftHandheldForDock = false;
                 SetPrimary(device, _playerBefore, back);
                 return;
             }
@@ -261,8 +311,11 @@ namespace S2A.Services
                 : (styles & ControllerType.JoyconLeft) != 0 ? (PlayerIndex.Player1, ControllerType.JoyconLeft)
                 : (PlayerIndex.Unknown, ControllerType.None);
             if (pick.type == ControllerType.None) return;   // 只收精灵球之类的：没有能扮的，不动
-            if (_styleBefore == ControllerType.None) { _styleBefore = _type; _playerBefore = _player; }
-            Console.Error.WriteLine($"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}");
+            bool dockOnly = _type == ControllerType.Handheld && (styles & ControllerType.Handheld) != 0;   // 游戏收掌机，只是主机档用不了掌机格
+            if (_styleBefore == ControllerType.None) { _styleBefore = _type; _playerBefore = _player; _leftHandheldForDock = dockOnly; }
+            Console.Error.WriteLine(dockOnly ? $"S2A 虚拟手柄：主机档用不了掌机格（游戏收 {styles}），改成 {pick.player} 的 {pick.type}；切回掌机档再退回掌机格"
+                                             : $"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}"
+                + (device.System.State.DockedMode && pick.type == ControllerType.Handheld ? "（主机模式：改用掌机手柄态，出图仍按主机分辨率）" : ""));
             SetPrimary(device, pick.player, pick.type);
         }
 
@@ -309,6 +362,13 @@ namespace S2A.Services
             }
             lock (device.Hid.Npads.RumbleSyncRoot)
             {
+                // S2A：配掌机档时让 Npad 的 Remap 别把它当「真机不可能」去掉（见 NpadDevices.S2AAllowHandheldWhenDocked）。
+                //   不能按「当前是主机模式」判断：运行中从掌机切到主机时，ChangeDockedModeState 当场就 Remap 一次，
+                //   那时这里还没被调过、开关仍是 false，掌机档被删掉后输入泵又认为当前样式已受支持、不再重配 → 整手失灵
+                //   （2026-12-11 真机）；只认配置本身，切模式那一刻就允许保留
+                //   S2A_HANDHELD_DOCKED=0 时恒 false：Remap 与 main 逐字同语义（出包 A/B 的对照臂才干净）
+                Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2AAllowHandheldWhenDocked =
+                    HandheldDockedAllowed && type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
                 PlayerIndex second = _pads > 1 ? (player == PlayerIndex.Player8 ? PlayerIndex.Player1 : player + 1) : PlayerIndex.Unknown;
                 if (_pads > 1)
                 {
@@ -351,7 +411,7 @@ namespace S2A.Services
             }
             ReportStyle(device);   // 宿主按这一格的样式决定单只 Joy-Con 报原始方向还是转横握（#520 A）
 
-            if (_thread != null)
+            if (_thread != null)   // 已在跑：唤醒即可
             {
                 if (_padWake != null) _padWake();
                 return;
@@ -404,6 +464,13 @@ namespace S2A.Services
             if (NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "s2a_kb_read", out nint kb))   // 平台例外：runtime/src/pad.c 只进苹果宿主（安卓不编），同手柄读口按符号查、没有即键盘区同改前
                 _kbRead = (delegate* unmanaged<ulong*, uint*, void>)kb;
 
+            if (RegisteredPads.ReadPad != 0)
+            {
+                _vpadReadPad = (delegate* unmanaged<int, int*, uint>)RegisteredPads.ReadPad;
+                _vpadPadCount = (delegate* unmanaged<int>)RegisteredPads.PadCount;
+                PlayerMask = (delegate* unmanaged<int>)RegisteredPads.PlayerMask;
+            }
+
             // iOS 壳的触屏虚拟手柄（ios/vpad.m）：同样按符号查，有就接到 InputHook（Mac 宿主没有这个导出，保持为空）
             if (InputHook == null && NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "s2a_vpad_read", out nint vp))
             {
@@ -453,15 +520,21 @@ namespace S2A.Services
                 }
             }
 
-            _stop = false;
-            _thread = new Thread(() => Loop(device)) { Name = "S2A.HID", IsBackground = true };
-            _thread.Start();
+            lock (_followSync)   // 复核后起泵：并发的另一次 SetPrimary 已起就不再起
+            {
+                if (_thread != null) { if (_padWake != null) _padWake(); return; }
+                _disarmed = false;   // 显式起泵：这一局重新接受声明跟随
+                _stop = false;
+                _thread = new Thread(() => Loop(device)) { Name = "S2A.HID", IsBackground = true };
+                _thread.Start();
+            }
         }
 
         public static void Stop()
         {
             if (_thread == Thread.CurrentThread)
                 throw new InvalidOperationException("不能在 HID 采样线程上拆除服务会话");
+            lock (_followSync) _disarmed = true;   // 先于摘回调：此后迟到的跟随不再改手柄、不再起泵
             _stop = true;
             if (_padWake != null) _padWake();
             _thread?.Join();
@@ -470,6 +543,7 @@ namespace S2A.Services
             if (Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged == follow) Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged = null;
             Monitor.Enter(_followSync);
             try {
+            TestStopLockedHook?.Invoke();
             if (_device != null) lock (_device.Hid.Npads.RumbleSyncRoot)
             {
                 _feedback?.Stop();
@@ -486,10 +560,11 @@ namespace S2A.Services
             _pads = EnvPads;
             _padCap = MaxPads;   // 上一局小程序给的上限不带进下一局
             PublishCap();
+            _hostCap = 0;
             _second = PlayerIndex.Unknown;
             _lastSticks = default;
             _movedOffHandheld = false;   // 审计 P1-94：上一局「挪出掌机格」不带进下一局（同进程重启）
-            _styleBefore = ControllerType.None;   // 同上：上一局「按样式换过」不带进下一局
+            _styleBefore = ControllerType.None; _leftHandheldForDock = false;   // 同上：上一局「按样式换过」不带进下一局
             _joyconBefore = ControllerType.None;   // 同上：上一局「按单只 Joy-Con 换过」不带进下一局
             } finally { Monitor.Exit(_followSync); }
         }
@@ -610,7 +685,7 @@ namespace S2A.Services
         {
             ulong* bits = stackalloc ulong[4]; uint mods;
             _kbRead(bits, &mods);
-            bool text = TextInput.Open;
+            bool text = TextInput.Open || WebPage.Shown;   // 离线网页显示着同样不进游戏
             for (int i = 0; i < 4; i++) _kbState[i] = text ? 0 : bits[i];
             device.Hid.Keyboard.Update(new KeyboardInput { Modifier = text ? 0 : (int)mods, Keys = _kbState });
         }
@@ -941,7 +1016,7 @@ namespace S2A.Services
                 int effectiveMask = ConfiguredMask(_pads, liveMask, _everLive);
                 if (effectiveMask != _physicalMask) { _physicalMask = effectiveMask; SetPrimary(device, _player, _type); }
                 device.System.S2ASetLocalMultiplayer(neededPads >= 2);   // 实接 ≥ 2 只（或高槽位仍在玩）：游戏看到主机运行模式；变化时同真机插拔底座发通知
-                if (Environment.TickCount64 >= nextFollow) { FollowNow(device); nextFollow = Environment.TickCount64 + 250; }
+                if (Environment.TickCount64 >= nextFollow) { FollowNow(device); PublishHostCap(device); nextFollow = Environment.TickCount64 + 250; }
 
                 GamepadInput input = new() { PlayerId = _player };
                 PadSnapshot snapshot = default;
@@ -1027,7 +1102,10 @@ namespace S2A.Services
                 else while (states.Count > 1) states.RemoveAt(states.Count - 1);
                 // 系统键盘开着（TextInput）：玩家在打字，手柄 / 触屏手柄的输入不进游戏（确定键 A 误触会让游戏把半截名字当确定、摇杆误移光标）；
                 //   按着的键在开框这一帧起按松开报，收框后照常
-                if (TextInput.Open)
+                // 离线网页显示着（WebPage）：一号手柄交给页面（方向键 / 摇杆移焦点、A 确定、B 返回），游戏同样读到全零
+                bool web = WebPage.Shown;
+                if (web && states.Count > 0) WebPage.Pad((ulong)states[0].Buttons, states[0].LStick.Dx, states[0].LStick.Dy, states[0].RStick.Dx, states[0].RStick.Dy);
+                if (TextInput.Open || web)
                     for (int i = 0; i < states.Count; i++) states[i] = new GamepadInput { PlayerId = states[i].PlayerId };
                 if (effectiveMask < 0)
                 {

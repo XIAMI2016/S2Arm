@@ -354,6 +354,9 @@ public struct ShellActions {
     public var onGetSigningCert: (() -> Void)? = nil
     /// S2Arm: "Import .s2arm…" on a game that needs its program (`.needsProgram`, or an older game `.needsLegacyUpdate`): pick the file here.
     public var onImportProgram: ((String) -> Void)? = nil
+    /// S2Arm: settings → "Pack on this iPhone" (0.8.0): the host picks an original game file and packs it into the library on this
+    /// iPhone, showing its own progress page. Nil (the app has no packing tools) hides the group.
+    public var onPackOnPhone: (() -> Void)? = nil
     public var onGlobalPadMapChange: ((String, String) -> Void)?
     public var onGlobalPadMapReset: (() -> Void)?
     /// The button test opened (true) or closed: the host sends `PadSnapshot`s only in between.

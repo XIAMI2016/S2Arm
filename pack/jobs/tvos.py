@@ -362,6 +362,8 @@ def assemble(c, gid, others, shell, sid):
     out = Path(tempfile.mkdtemp(prefix=".tv-container-", dir=c.library))
     app, log = out / "S2Arm.app", c.logs / (c.task + "-container.log")
     (out / "custom.json").write_text(json.dumps(packer.container_custom(c), ensure_ascii=False), encoding="utf-8")
+    import library
+    library.banner_for_export(c, gid)   # 导入后马上出包会赶在后台抓横图前面（#2913，包里永远是方图标）：先等 / 补抓这一款，有上限、抓不到照出
     banners = [x for g in roots for b in [layout.path(c, g, "banner.jpg", create=False)] if b.is_file() for x in ("--banner", f"{g}={b}")]
     try:
         c.run([sys.executable, "-X", "utf8", "-B", c.engine / "pack/ship_ext.py", "container", "--shell", shell, "--out", app, "--bundle-id", packer.CONTAINER_BUNDLE,
@@ -494,19 +496,6 @@ def push(c, dev_id, bid, gid, pack, udid):
 NO_RETRY = ("device_space_low", "ios_install_no_space")
 
 
-def zst_chunks(c, pack):
-    """这份 game.img 这次推送是不是走压缩分块（同 tools/push_pack.py zstd_plan 的判法：index.tsv 有 game.img 那行、推送环境没关压缩、本机有 zstd）
-    → [(资源包根下的块相对路径 .incoming/game.img.<号>.<块>.zst, 压缩字节)]；直推 → None"""
-    sys.path.insert(0, str(Path(c.engine) / "tools"))
-    import push_pack as P
-    row = next((l.split("\t") for l in (Path(pack) / "index.tsv").read_text(encoding="utf-8", errors="replace").splitlines()
-                if l.split("\t")[0] == "game.img" and len(l.split("\t")) >= 3), None) if (Path(pack) / "index.tsv").is_file() else None
-    if not row:
-        return None
-    sizes = P.zstd_plan(Path(pack), row, say=lambda *a, **k: None, env=c.env())
-    return None if sizes is None else [(".incoming/" + P.zname(row[2], k), n) for k, n in enumerate(sizes)]
-
-
 def verify(c, dev_id, bid, gid, pack):
     """推完列电视上这款的资源包根，逐个核对大小（TVPort 推 romfs.img 后核两边大小）：索引、清单、单文件镜像。分批推的小文件在 .incoming 里由 App 打开时解开，不在这里核"""
     from diag import devicectl
@@ -524,23 +513,11 @@ def verify(c, dev_id, bid, gid, pack):
     want = ["index.tsv", "manifest.json"] + sorted(p.relative_to(pack).as_posix() for p in pack.rglob("*") if p.is_file() and not layout.os_junk(p.name) and P.is_direct(p.relative_to(pack).as_posix()))
     if P.is_virtual(pack / "game.img"):   # 虚拟 game.img（只有描述）：电视上那份照样按整长核（长度取描述里的总长）
         want.append("game.img")
-    chunks = zst_chunks(c, pack)
     for rel in want:
         local = pack / rel
         if not local.is_file() and not (rel == "game.img" and P.is_virtual(local)):
             continue
         size = P._img().img_size(str(local)) if rel == "game.img" else local.stat().st_size
-        if rel == "game.img" and chunks is not None and there.get(rel) != size:
-            # 压缩分块推的（tools/push_pack.py send_zst）：电视上的 game.img 先被截空，等 App 打开解包（pack_apply.c img_unzst）才拼回原样（#1460：
-            #   原先照最终大小核，推完必报「电视上是 0 字节」、重装也一样）。核每一块：在 .incoming 里且字节对；App 已在解的块解完即删，game.img 已有内容时允许不在
-            bad = [x for x, n in chunks if there.get(x) not in (n, None)]
-            gone = [x for x, n in chunks if there.get(x) is None]
-            if not bad and (not gone or (there.get(rel) or 0) > 0):
-                continue
-            raise Failure(f"资源包没有完整传到 Apple TV：game.img 的压缩块 {len(bad) + len(gone)}/{len(chunks)} 个缺或不完整。"  # 非玩家句
-                          "再点一次「装到 Apple TV」会补传。", code="resource_transfer_failed",
-                          internal="电视上的压缩块：" + "；".join(f"{x.rsplit('/', 1)[-1]} 电视上 {there.get(x)} / 应为 {n}" for x, n in chunks if x in bad or x in gone)  # 非玩家句
-                          + f"；game.img 电视上 {there.get(rel)} 字节")  # 非玩家句
         if there.get(rel) != size:
             got = there.get(rel)
             raise Failure(f"资源包没有完整传到 Apple TV：{rel} 电视上{'没有' if got is None else f'是 {got} 字节'}，这台 Mac 上是 {size} 字节。"  # 非玩家句

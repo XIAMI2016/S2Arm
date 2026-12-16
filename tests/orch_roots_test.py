@@ -110,6 +110,18 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertEqual(((cur / 'icon.jpg').read_bytes(), (cur / 'ctl/control.nacp').read_bytes()), (b'i2', b'n2'))
 
+    def test_seed_carries_offline_html(self):   # #2833：Windows 播种漏 html/，资源包没有离线网页、游戏开说明书 / 条款页时宿主报「包里没有离线网页」；期望手写：页面原样进现行、资源包源清单带 html
+        from pack.orch import refresh
+        from pack import pkg_srcs
+        src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
+        (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r')
+        (src / 'html/html-document/legalterms.htdocs').mkdir(parents=True)
+        (src / 'html/html-document/legalterms.htdocs/termsofservice.html').write_bytes(b'<html>tos</html>')
+        with patch.dict(os.environ, {'S2A_DUAL': '0'}):
+            cur = refresh.seed(self.store, '原创', src)
+        self.assertEqual((cur / 'html/html-document/legalterms.htdocs/termsofservice.html').read_bytes(), b'<html>tos</html>')
+        self.assertIn(('html', f'{cur}/html'), pkg_srcs.srcs(str(cur)))
+
     def test_reseed_with_dlc_replaces_aoc(self):   # 12-05 D-CHH9：带追加内容的款第二次播种撞「原地改了共用数据 aoc/…」整单红；期望手写：第二次照常提交、aoc/ 是新解包的
         from pack.orch import refresh
         src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
@@ -287,6 +299,87 @@ class RootsTest(unittest.TestCase):
         self.assertFalse(os.path.samefile(src, self.home / 'fallback'))
         self.assertIn('硬链接不可用', out)
 
+    def test_linux_romfs_hardlink_without_reflink(self):
+        # 12-10 Linux（WSL ext4，没有块克隆）：RomFS 镜像在解包 / 两个版本根 / 工作根各实拷一份，一款 26 GB 的游戏出包要 105 GB。
+        #   期望手写：Linux 平台、FICLONE 报不支持 → link_ok 建硬链接（同 inode、链接数 2）、不打「实拷」；不给 link_ok → 独立文件、字节相同、
+        #   打「块克隆不可用：实拷」；建链接失败（跨卷）→ 退回实拷、打「硬链接不可用」
+        import fcntl
+        src = self.home / 'romfs-linux'
+        src.write_bytes(bytes(range(256)) * 13)
+        def run(dst, **kw):
+            err = io.StringIO()
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+                 contextlib.redirect_stderr(err):
+                roots.copy_file(src, dst, **kw)
+            return err.getvalue()
+        out = run(self.home / 'l-linked', link_ok=True)
+        self.assertTrue(os.path.samefile(src, self.home / 'l-linked'))
+        self.assertEqual(os.stat(src).st_nlink, 2)
+        self.assertNotIn('实拷', out)
+        out = run(self.home / 'l-copied')
+        self.assertFalse(os.path.samefile(src, self.home / 'l-copied'))
+        self.assertEqual(src.read_bytes(), (self.home / 'l-copied').read_bytes())
+        self.assertIn('块克隆不可用：实拷', out)
+        with patch.object(roots.os, 'link', side_effect=OSError(errno.EXDEV, 'cross-device')):
+            out = run(self.home / 'l-fallback', link_ok=True)
+        self.assertFalse(os.path.samefile(src, self.home / 'l-fallback'))
+        self.assertEqual(src.read_bytes(), (self.home / 'l-fallback').read_bytes())
+        self.assertIn('硬链接不可用', out)
+
+    def test_owning_stage_gets_private_romfs_image(self):
+        # 12-11 维护者定：拥有 RomFS 的阶段（own_romfs）会改权限 / 原地写拿到的 RomFS，开工时在 Roots._clone 一处断链。期望手写（Linux、FICLONE 报不支持）：
+        #   ① 不拥有的阶段：romfs.std 与现行是同一个文件（硬链接）；② 拥有的阶段：romfs.std 是独立一份、字节相同；对它原地写 + 改权限后，
+        #   现行那份字节与权限位都不变；③ 交给 copy_file 的 link_ok：不拥有 True、拥有 False（Windows #291 硬链接退路走同一个参数）
+        import fcntl
+        data = bytes(range(256)) * 17
+        tx = self.store.begin('原创', 'img0'); (tx.path / 'romfs.std').write_bytes(data); (tx.path / 'romfs.std').chmod(0o644)
+        cur = tx.commit()
+        def begin(tag, own):
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return self.store.begin('原创', tag, own_romfs=own)
+        a = begin('ro', False)
+        self.assertTrue(os.path.samefile(a.path / 'romfs.std', cur / 'romfs.std')); a.abort()
+        b = begin('own', True)
+        self.assertFalse(os.path.samefile(b.path / 'romfs.std', cur / 'romfs.std'))
+        self.assertEqual((b.path / 'romfs.std').read_bytes(), data)
+        mode = stat.S_IMODE(os.stat(cur / 'romfs.std').st_mode)
+        with open(b.path / 'romfs.std', 'r+b') as f: f.write(b'X' * 9)
+        (b.path / 'romfs.std').chmod(0o400)
+        self.assertEqual((cur / 'romfs.std').read_bytes(), data); self.assertEqual(stat.S_IMODE(os.stat(cur / 'romfs.std').st_mode), mode)
+        b.abort()
+        seen = []
+        real = roots.copy_file
+        def spy(src, dst, link_ok=False, refs=None):
+            if Path(dst).name == 'romfs.std': seen.append(link_ok)
+            return real(src, dst, link_ok=link_ok, refs=refs)
+        with patch.object(roots, 'copy_file', spy):
+            self.store.begin('原创', 'spy0').abort(); self.store.begin('原创', 'spy1', own_romfs=True).abort()
+        self.assertEqual(seen, [True, False])
+
+    def test_linked_romfs_survives_consume_copy(self):
+        # 硬链接后三处 romfs.std 是同一个 inode：任何阶段就地改写（截短 / 覆盖）都会连带改坏解包缓存与别的版本根。读码核过，流水线里唯一就地改它的是
+        #   出包收尾 pack/img.py copy_std 的「边写边腾」（从尾往前搬、每搬一块截短镜像），它只在链接数为 1 时截短。
+        #   期望手写：解包 / 版本根 / 工作根三个名字硬链接同一份（链接数 3）→ 对工作根那份跑 copy_std(consume=True)：写进 IMG 的段与原内容逐字节相同、
+        #   工作根这个名字被删，另两份内容与长度都不变（链接数 2）
+        import fcntl
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pack'))
+        import img
+        data = bytes(range(256)) * (3 * 4096 + 7)   # 3 MB 多：跨 copy_std 的 4 MB 搬运块以内，也照样走截短分支（单块）
+        src = self.home / 'extract-romfs.std'; src.write_bytes(data)
+        a, b = self.home / 'rx-romfs.std', self.home / 'product-romfs.std'
+        with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+             contextlib.redirect_stderr(io.StringIO()):
+            roots.copy_file(src, a, link_ok=True); roots.copy_file(a, b, link_ok=True)
+        self.assertEqual(os.stat(src).st_nlink, 3)
+        part = self.home / 'game.img.part'; part.write_bytes(b'\0' * (4096 + len(data)))
+        n = img.copy_std(str(b), str(part), 4096, lambda _: None, True)
+        self.assertEqual(n, len(data))
+        self.assertEqual(part.read_bytes()[4096:], data)
+        self.assertFalse(b.exists())
+        self.assertEqual(src.read_bytes(), data); self.assertEqual(a.read_bytes(), data)
+        self.assertEqual(os.stat(src).st_nlink, 2)
+
     def test_copy_tree_judges_volume_once_per_tree(self):
         # 11-16 出包轻阶段：每个阶段事务克隆现行，追加内容几千个文件原先逐个判「同一 ReFS 卷」（每个文件两次 realpath + 两次查卷）。
         #   期望手写：一棵 3 个文件、2 层子目录的树 → 判卷 1 次，判的是源根与目标根，判出的结果交给每个文件；字节逐个相同；
@@ -463,9 +556,10 @@ class RootsTest(unittest.TestCase):
         self.seed()
         for tag in ('v2', 'v3'):
             self.store.begin('原创', tag).commit()
+        #   #3081 起旧版本先挪进 .s2a-trash/ 再在锁外删：删不掉的留在回收站（不再算版本），下次提交接着删
         real = roots.remove_owned
-        def stuck(p):
-            if Path(p).name == '原创@v2':
+        def stuck(p, *_):
+            if Path(p).name.startswith('原创@v2.'):
                 raise OSError(errno.ENOTEMPTY, '目录不是空的。', str(p))
             return real(p)
         err = io.StringIO()
@@ -473,10 +567,67 @@ class RootsTest(unittest.TestCase):
             final = self.store.begin('原创', 'v4').commit()
         self.assertEqual(final.name, '原创@v4')
         self.assertEqual(self.store.cur('原创', pin=False).name, '原创@v4')
-        self.assertIn('原创@v2', sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), '删不掉的留着')
+        self.assertEqual(sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), ['原创@v3', '原创@v4'])
+        trash = self.store.path / roots.TRASH
+        self.assertEqual([p.name.split('.')[0] for p in trash.iterdir()], ['原创@v2'], '删不掉的留在回收站')
         self.assertIn('【黄】旧版本没删干净', err.getvalue())
-        self.store.begin('原创', 'v5').commit()   # 下次 prune 删得掉了就删
+        self.store.begin('原创', 'v5').commit()   # 下次提交删得掉了就删
         self.assertEqual(sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), ['原创@v4', '原创@v5'])
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_prune_deletes_outside_lock_with_progress(self):
+        # #3081：旧版本 27 GB / 约 25 万个文件原先在提交锁里逐文件删（NTFS 80 多分钟、一行不打、别的作业等锁）。期望（手写）：
+        #   ① 删旧版本时提交锁已放开（另一处能在 0.2 秒内拿到锁）；② 每份打一行「【进度】清理旧版本 i/n」；③ 删完回收站为空
+        self.seed()
+        for tag in ('v2', 'v3'):
+            self.store.begin('原创', tag).commit()
+        real, free = roots.remove_owned, []
+        script = ('from pack.orch.roots import Roots; import sys; r=Roots(sys.argv[1],shared=False); '
+                  'exec("try:\\n with r.locked(\'原创\',timeout=.2): pass\\nexcept TimeoutError:\\n sys.exit(7)")')
+        def probe(p, *_):   # 文件锁按进程算：另起进程拿锁才看得出锁放没放（同 test_kernel_lock_excludes_another_process）
+            if Path(p).parent.name == roots.TRASH:
+                r = subprocess.run([sys.executable, '-X', 'utf8', '-c', script, str(self.store.path)], cwd=roots.REPO, capture_output=True)
+                if r.returncode == 0:
+                    free.append(Path(p).name)
+            return real(p)
+        err = io.StringIO()
+        with patch.object(roots, 'remove_owned', side_effect=probe), contextlib.redirect_stderr(err):
+            self.store.begin('原创', 'v4').commit()
+        self.assertEqual([n.split('.')[0] for n in free], ['原创@v2'], '删的时候锁已放开')
+        self.assertIn('【进度】清理旧版本 1/1：原创@v2.', err.getvalue())
+        self.assertEqual(list((self.store.path / roots.TRASH).iterdir()), [])
+
+    def test_drain_trash_stops_at_budget(self):
+        # 限时到了就停，剩下的留在回收站、说剩几份；下次 drain 接着删完
+        self.seed()
+        for tag in ('v2', 'v3'):
+            self.store.begin('原创', tag).commit()
+        with patch.object(roots.Roots, 'drain_trash', lambda self, budget=60.0: None):
+            self.store.begin('原创', 'v4').commit()
+        trash = self.store.path / roots.TRASH
+        self.assertEqual(len(list(trash.iterdir())), 1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.store.drain_trash(budget=0)
+        self.assertIn('剩 1 份下次出包接着删', err.getvalue())
+        self.assertEqual(len(list(trash.iterdir())), 1)
+        self.store.drain_trash()
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_lock_wait_says_so(self):
+        # 等锁超过 5 秒打一行「【等待】…已等 N 秒」，之后每分钟一行（手写期望：钟走 0 → 6 → 30 → 67 秒，打两行：6 秒、67 秒）
+        ticks = iter([0, 6, 30, 67, 68])
+        tries = iter([BlockingIOError(), BlockingIOError(), BlockingIOError(), None])
+        def try_lock(_):
+            e = next(tries)
+            if e: raise e
+        err = io.StringIO()
+        with patch.object(roots.time, 'monotonic', lambda: next(ticks)), patch.object(roots.time, 'sleep', lambda _: None), \
+                patch.object(roots.filelock, 'try_lock', try_lock), contextlib.redirect_stderr(err):
+            with self.store.locked('原创'):
+                pass
+        lines = [l for l in err.getvalue().splitlines() if l.startswith('【等待】')]
+        self.assertEqual([l.split('已等 ')[1] for l in lines], ['6 秒', '67 秒'])
 
     def test_replay_exclusion_preserves_new_nested_data(self):
         self.seed()
@@ -690,14 +841,17 @@ class PlainRootsTest(unittest.TestCase):
         self.assertEqual(cur, self.store.path / '原创@next'); self.assertEqual((cur / 'exefs/main').read_bytes(), b'm2')
         self.assertFalse(pending.exists()); self.assertEqual((parked / 'exefs/main').read_bytes(), b'm1')
 
-    def test_seed_does_not_move_romfs_away(self):
+    def test_seed_moves_romfs_without_back_link(self):
+        # b09611dd3（11-20，玩家诊断 #0fd185）起 move_romfs 在建不了链接的卷上也整目录挪进产物根、原处不留回指链接，seed.txt 记 romfs_moved=1
+        #   （布局阶段直接读产物根这份）。期望手写：解包目录里 RomFS 没了、也不是链接；产物根读到原内容；seed.txt 有 romfs_moved=1
         from pack.orch import refresh
         src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
         (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r'); (src / 'unpack.tsv').write_text('title_id\t0100aaaa00000000\n')
         with patch.dict(os.environ, {'S2A_DUAL': '0'}):
             cur = refresh.seed(self.store, '原创', src, move_romfs=True)
-        self.assertEqual((src / 'romfs/a').read_bytes(), b'r'); self.assertFalse(roots.is_link(src / 'romfs'))
+        self.assertFalse(os.path.lexists(src / 'romfs'))
         self.assertEqual((cur / 'romfs/a').read_bytes(), b'r')
+        self.assertIn('romfs_moved=1', (cur / 'seed.txt').read_text(encoding='utf-8'))
 
 
 class FailedSymlinkStubTest(unittest.TestCase):

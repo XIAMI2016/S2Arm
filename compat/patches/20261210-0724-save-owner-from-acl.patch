@@ -1,0 +1,61 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Am/AppletOE/ApplicationProxyService/ApplicationProxy/IApplicationFunctions.cs b/src/Ryujinx.HLE/HOS/Services/Am/AppletOE/ApplicationProxyService/ApplicationProxy/IApplicationFunctions.cs
+index 6b2a4893601b6bfcea5533370b3d425ab99cec10..5d4401499566b9852d279014081aeffc36e3675c 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Am/AppletOE/ApplicationProxyService/ApplicationProxy/IApplicationFunctions.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Am/AppletOE/ApplicationProxyService/ApplicationProxy/IApplicationFunctions.cs
+@@ -123,6 +123,8 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.Applicati
+             ApplicationId applicationId = new(process.Identity.ApplicationId);
+ 
+             ApplicationControlProperty nacp = process.ApplicationControlProperties;
++            // S2Arm（D-6BQ7）：同 ProcessLoaderHelper.EnsureSaveData，存档属主按本程序访问控制许可的来（本地副本，游戏读到的控制数据不变）
++            if (S2AHooks.SaveDataOwner != null) nacp.SaveDataOwnerId = S2AHooks.SaveDataOwner(nacp.SaveDataOwnerId);
+ 
+             LibHac.HorizonClient hos = context.Device.System.LibHacHorizonManager.AmClient;
+             LibHac.Result result = hos.Fs.EnsureApplicationSaveData(out long requiredSize, applicationId, in nacp, in userId);
+@@ -341,6 +343,8 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.Applicati
+             ApplicationId applicationId = new(process.Identity.ApplicationId);
+ 
+             ApplicationControlProperty nacp = process.ApplicationControlProperties;
++            // S2Arm（D-6BQ7）：同 ProcessLoaderHelper.EnsureSaveData，存档属主按本程序访问控制许可的来（本地副本，游戏读到的控制数据不变）
++            if (S2AHooks.SaveDataOwner != null) nacp.SaveDataOwnerId = S2AHooks.SaveDataOwner(nacp.SaveDataOwnerId);
+ 
+             LibHac.Result result = _horizon.Fs.CreateApplicationCacheStorage(out long requiredSize,
+                 out CacheStorageTargetMedia storageTarget, applicationId, in nacp, index, saveSize, journalSize);
+diff --git a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
+index f93c3c556be93d953f4b37bb7efc2f504fa327d0..2fe05d07a367f368c8b9d27d5fa6a11745adf4ed 100644
+--- a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
++++ b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
+@@ -97,6 +97,19 @@ namespace Ryujinx.HLE.Loaders.Processes
+         {
+             Logger.Info?.Print(LogClass.Application, "Ensuring required savedata exists.");
+ 
++            // S2Arm（D-6BQ7）：存档属主按本程序访问控制许可的来（S2AHooks.SaveDataOwner）。改的是副本，游戏读到的控制数据不变
++            if (S2AHooks.SaveDataOwner != null && !LibHac.Common.Utilities.IsZeros(applicationControlProperty.ByteSpan))
++            {
++                ulong owner = S2AHooks.SaveDataOwner(applicationControlProperty.Value.SaveDataOwnerId);
++                if (owner != applicationControlProperty.Value.SaveDataOwnerId)
++                {
++                    var owned = new BlitStruct<ApplicationControlProperty>(1);
++                    applicationControlProperty.ByteSpan.CopyTo(owned.ByteSpan);
++                    owned.Value.SaveDataOwnerId = owner;
++                    applicationControlProperty = owned;
++                }
++            }
++
+             ref ApplicationControlProperty control = ref applicationControlProperty.Value;
+ 
+             // S2Arm: 控制数据有标题、却一个存档尺寸都没写（某款 Switch 2 游戏导入后固定段全零：0x3000 起全是 0）也按「没有」补账号存档，
+diff --git a/src/Ryujinx.HLE/S2AHooks.cs b/src/Ryujinx.HLE/S2AHooks.cs
+index 3f9137e607804231e61c35ee80dfd0e632c853da..14339893bcc697e4d20472a17e3a71e229c0f626 100644
+--- a/src/Ryujinx.HLE/S2AHooks.cs
++++ b/src/Ryujinx.HLE/S2AHooks.cs
+@@ -67,6 +67,10 @@ namespace Ryujinx.HLE
+ 
+         // Upstream silently defaulted on missing data in a few places; those now report through here (S2Arm red list)
+         public static System.Action<string> Red;
++        // Owner to create the running application's saves with, given the NACP SaveDataOwnerId (D-6BQ7). fs only lets a program open a save whose owner is
++        //   its own program ID or one listed in its npdm FS access control; a NACP owner outside that set yields a save the game itself can never open
++        //   (2002-6400 at MountSaveData). The host answers from the program's own access control (services SaveOwner). Null = the NACP value as is
++        public static System.Func<ulong, ulong> SaveDataOwner;
+         // 联机自动模式这一局走平台局域网发现（iOS：发现 → RyuLDN 中继）：宿主在 LdnInitializing 里定、置位；置位时 ldn:u 不建双协议自动客户端（LdnAutoClient），
+         //   照旧按 MultiplayerMode（LdnRyu）建中继客户端。没有平台发现（Mac）或发现起不来时为 false，走双协议自动
+         public static bool LdnPlatformDiscovery;

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Mac 上对拍用的控制台：库源码在上一级目录（RomfsImage.cs / UePak.cs / ExtractOrch.cs），这里只多一个 Program.cs（Python 工具适配、宿主工具模式） -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ue_cli</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TieredPGO>true</TieredPGO>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

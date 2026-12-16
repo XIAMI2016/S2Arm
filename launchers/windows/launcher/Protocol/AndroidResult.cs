@@ -16,7 +16,7 @@ public static class AndroidResult
     /// <summary>「打开下载页」：通用 S2Arm 安卓 App（S2Arm-Android.apk）挂在仓库发布页（同 Mac EnvironmentService.releases）</summary>
     public const string DownloadPage = "https://github.com/jhaizhou-ops/S2Arm/releases";
     /// <summary>作业层 facts.reason 的取值（推到手机失败）；认不出的按 other</summary>
-    public static readonly string[] Reasons = ["unauthorized", "offline", "storage", "app_missing", "other"];
+    public static readonly string[] Reasons = ["unauthorized", "offline", "storage", "app_missing", "stalled", "other"];
 
     /// <summary>这一步是不是安卓（编排作业 step.platform）</summary>
     public static bool IsAndroid(string? platform) => platform == "android";

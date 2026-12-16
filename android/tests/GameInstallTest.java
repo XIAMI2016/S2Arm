@@ -963,10 +963,12 @@ public final class GameInstallTest {
      * 删游戏（游戏库长按「删除游戏」）。期望按规则手写：私有根 P，P/games 装一款 0100000000ABCDEF，版本目录里 game.img 是指向共享存储
      * M/games/<程序号>/game.img 的链接（同两件套导入），旁边还有 game.img.prev 和玩家自己放的 notes.txt；存档在 P/user/0/saves/<程序号>/。
      *   ① 这款的锁被别人拿着（在玩 / 在导入）→ 抛 GameStorage.Busy，包、game.img、存档一样不少
-     *   ② 删：P/games/<程序号> 没了、扫描（非点开头目录）看不到它；game.img / .prev 没了，notes.txt 还在；存档逐字节还在；
-     *      同一状态目录下的着色器缓存 direct-cache 没了；返回值 = 删前手算的字节数（含缓存 700 字节）
+     *   ② 删（#2915，对齐 iOS / Mac「删游戏只留存档」）：P/games/<程序号> 没了、扫描（非点开头目录）看不到它；game.img / .prev 没了，notes.txt 还在；
+     *      同一状态目录下的着色器缓存 direct-cache、mods/（1234 字节 + 一个指向包外的软链）、cheats/（56 字节）都没了；存档逐字节还在、游玩时间还在；
+     *      删前确认框的两个数：腾出 = 包 + 3000 + 500 + 700 + 1234 + 56，保留 = 存档 7 + 游玩时间 20（软链不算、不跟随）；返回值 = 腾出
      *   ③ 同一个包重新导入：存档路径只按程序号定，原存档照样在、读得到；版本目录又出现
      *   ④ 删到一半被杀（剩 .<程序号>.deleting）：sweep 收掉
+     *   ⑤ 勾「同时删除存档」（alsoDelete = 整个存档根）：存档根没了；腾出 = 包 + 缓存 700 + 存档 7 + 游玩时间 20（缓存在存档根下，不重复算）
      */
     private static void uninstallKeepsSaves() throws Exception {
         File priv = Files.createTempDirectory("s2a-uninstall").toFile(), media = Files.createTempDirectory("s2a-uninstall-media").toFile();
@@ -995,21 +997,38 @@ public final class GameInstallTest {
 
         try (GameStorage held = GameStorage.acquireIn(games, id)) {
             boolean busy = false;
-            try { GameInstall.uninstall(games, mediaGames, cacheDir, id); } catch (GameStorage.Busy b) { busy = true; }
+            try { GameInstall.uninstall(games, mediaGames, cacheDir, new File[0], id); } catch (GameStorage.Busy b) { busy = true; }
             check(busy, "uninstall while the game is locked: Busy");
         }
         check(game.isDirectory() && new File(imgDir, "game.img").isFile() && save.isFile(), "uninstall refused: nothing removed");
 
-        check(GameInstall.footprint(games, mediaGames, cacheDir, id) == expected, "footprint before delete = " + expected);
-        long freed = GameInstall.uninstall(games, mediaGames, cacheDir, id);
+        File saveRoot = new File(priv, "user/0/saves/" + id), state = new File(saveRoot, "ryujinx-android");
+        File mods = new File(state, "mods"), cheats = new File(state, "cheats");
+        File mod = new File(mods, "zh-hans/romfs/ui/text.bin"), cheat = new File(cheats, "0123456789ABCDEF.txt"), playtime = new File(state, "playtime.json");
+        mod.getParentFile().mkdirs(); cheat.getParentFile().mkdirs();
+        Files.write(mod.toPath(), new byte[1234]);
+        Files.write(cheat.toPath(), new byte[56]);
+        Files.write(playtime.toPath(), new byte[20]);
+        Files.createSymbolicLink(new File(mods, "link-out").toPath(), new File(imgDir, "notes.txt").toPath());
+        File[] modsAndCheats = {mods, cheats};
+        expected += 1234 + 56;
+        long keptExpected = progress.length + 20;
+        long footprint = GameInstall.footprint(games, mediaGames, cacheDir, modsAndCheats, id), kept = GameInstall.keptBytes(saveRoot, cacheDir, mods, cheats);
+        check(footprint == expected, "footprint before delete = package + img + cache + mod + cheat = " + expected + " (got " + footprint + ")");
+        check(kept == keptExpected, "kept before delete = save + playtime = " + keptExpected + " (got " + kept + ")");
+        long freed = GameInstall.uninstall(games, mediaGames, cacheDir, modsAndCheats, id);
         check(!cacheDir.exists(), "uninstall: shader cache under the state directory removed");
+        check(!mods.exists() && !cheats.exists(), "uninstall: mods and cheats removed with the game");
+        check(Arrays.equals(Files.readAllBytes(new File(imgDir, "notes.txt").toPath()), "mine".getBytes(StandardCharsets.UTF_8)), "uninstall: the symlink inside mods/ was removed, its target untouched");
         check(!game.exists(), "uninstall: private game directory removed");
         File[] listed = games.listFiles(f -> f.isDirectory() && !f.getName().startsWith("."));
         check(listed != null && listed.length == 0, "uninstall: library scan no longer finds the game");
         check(!new File(imgDir, "game.img").exists() && !new File(imgDir, "game.img.prev").exists(), "uninstall: shared game.img and .prev removed");
         check(new File(imgDir, "notes.txt").isFile(), "uninstall: other files in the shared folder untouched");
         check(save.isFile() && Arrays.equals(Files.readAllBytes(save.toPath()), progress), "uninstall: save kept byte for byte");
+        check(playtime.isFile() && playtime.length() == 20, "uninstall: play time kept");
         check(freed == expected, "uninstall: freed bytes " + freed + " = " + expected);
+        check(GameInstall.keptBytes(saveRoot, cacheDir, mods, cheats) == keptExpected, "uninstall: what the dialog said is kept is still there, " + keptExpected + " bytes");
 
         GameInstall.install(games, GameInstall.directory(pack), null);
         check(game.isDirectory() && current(game) != null, "reinstall after uninstall: game is back");
@@ -1021,6 +1040,19 @@ public final class GameInstallTest {
         GameInstall.sweep(games);
         check(!leftover.exists(), "sweep: half-deleted game directory removed");
         check(game.isDirectory(), "sweep: the installed game untouched");
+
+        new File(cacheDir, "nvn-vk").mkdirs();
+        Files.write(new File(cacheDir, "nvn-vk/programs.bin").toPath(), new byte[700]);
+        long withSaves = 700 + progress.length + 20;
+        try (java.util.stream.Stream<Path> walk = Files.walk(game.toPath())) {
+            for (Path f : (Iterable<Path>) walk::iterator) if (Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) withSaves += Files.size(f);
+        }
+        File[] everything = {saveRoot};
+        long counted = GameInstall.footprint(games, mediaGames, cacheDir, everything, id);
+        check(counted == withSaves, "footprint with saves = package + cache + save + playtime = " + withSaves + " (got " + counted + ", cache must not count twice)");
+        long freedAll = GameInstall.uninstall(games, mediaGames, cacheDir, everything, id);
+        check(!saveRoot.exists() && !game.exists(), "uninstall with saves: save root and package removed");
+        check(freedAll == withSaves, "uninstall with saves: freed " + freedAll + " = " + withSaves);
     }
 
     public static void main(String[] args) throws Exception {

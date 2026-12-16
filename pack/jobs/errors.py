@@ -103,6 +103,8 @@ RECOVERY = {
     "android_install_failed": "推到手机没成功：按原因处理后点「重新推到手机」（没允许调试 → 在手机上允许这台电脑的 USB 调试；断开或没找到 → 检查数据线、重新连上；"
                               "空间不足 → 在手机上腾出空间，游戏有几 GB；没装 S2Arm → 先在手机上装一次 S2Arm-Android 安装包（.apk）；"
                               "其他 → 也可以手动把两个文件拷进手机的「放这里导入」文件夹，或点「故障报修」发给我们）。",
+    "android_signature_conflict": "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。"
+                                  "同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。",
     "reader_unavailable": "重新安装完整的 S2Arm，然后重新导入游戏。",
     "engine_incomplete": "重新安装完整的 S2Arm，然后点「重新检查」。",
     "engine_toolchain_newer": "把 S2Arm 更新到最新版（新版认得你的 Xcode），然后再点一次。",
@@ -156,11 +158,14 @@ RECOVERY = {
     "devcert_unreadable": "要用自己的开发者证书：检查杀毒软件或 Windows 安全中心的「受控文件夹访问」有没有拦 S2Arm（把 S2Arm 加进允许的应用），然后在设置里重新导入证书。没启用过开发者证书可以不管这条。",   # 开发者证书设置读不了（D-BW75 Windows 拒绝访问）：照常按 Apple ID 签名，只说清楚
     "apple_server_unreachable": "这台电脑连不上苹果的服务器（Impactor 登录和签名都要连），不是 Apple ID 或密码的问题。检查这台电脑的网络：浏览器能打开 appleid.apple.com 就再点一次「推到 iPhone」；打不开就换个 DNS（如 223.5.5.5 或 1.1.1.1）或开 / 关代理后再装。手机、已装的 App 和存档都没动。",   # 连不上 *.apple.com（#edc5f5 拆分：网络问题，不让玩家去重登 Apple ID）
     "crash_restored": "照常玩就行；如果又崩溃，会再自动关掉，也可以在启动设置里自己关。",
+    "foreign_files": "照常玩就行，不用处理。这些多是下载网站放进去的快捷方式和说明文件。",
     "aoc_missing": "本体已出好，照常安装即可；没解出的追加内容不在包里，游戏里用不到那部分内容。请导出诊断反馈，解码支持后重新打包即可带上。",
     "kit_oversized": "游戏照常能玩、能装；只是这款的程序件里混进了不该有的大文件，多占电脑空间、装机多推一些。请导出诊断反馈给我们。",   # 程序件（除改写产物）超过 300 MB：资源镜像混进同层（library.loud_if_kit_oversized），出包不拦、当场看见
     "direct_offline_empty": "游戏照常能玩，但着色器都要在游戏里现编，会明显更费电、更卡（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能提前编好。",
+    "direct_partial": "游戏照常能玩，只是没提前编好的着色器第一次遇到要在游戏里现编，会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 两路抽取有一路作废（milestones.ShaderNotes，12-13）
     "direct_kept_previous": "不用做什么，照常玩；手机上原来那份着色器库没动。想知道这次为什么没更新成，可以导出诊断反馈给我们。",
     "base_pipelines_missing": "游戏照常能玩，只是第一次遇到的画面要手机现编，开头会卡一下、更费电（编过的会记住）。导出时勾上要装的设备，或先把设备连到这台电脑一次，再重新出包就能带上。",   # 随包基础管线一份都没出（ipa.base_pipelines_note，12-02）
+    "base_pipelines_partial": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 随包基础管线出了但没出全（ipa.base_pipelines_note，12-09）
     "base_pipelines_default": "不用做什么。想让你的设备也不卡：导出时勾上它，或先把它连到这台电脑一次，再重新出包。",   # 一台设备都没见过、按常见机型表出的（ipa.base_pipelines_note）
     "sibling_clone_failed": "已改从解包目录准备，本次照常完成，只是多花一些时间；游戏库放在 APFS 格式的磁盘上（Mac 内置盘或格式化为 APFS 的外接盘）时，各平台导出可以共用已准备好的游戏数据。",
     "iml_missing": "按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。",
@@ -455,6 +460,7 @@ PLAYER_REASON = {
     "device_install_failed": "设备安装失败。",
     "package_failed": "出包未完成。",
     "input_missing": "找不到游戏文件：选中的游戏文件已不在原处。",
+    "input_permission": "打不开游戏文件：另一个程序正占着它，或系统没让 S2Arm 读取。",
     "windows_mandatory_aslr": "Windows 的强制 ASLR 开着：出包工具起不了子进程。",
     "build_stalled": "出包卡住了：有一步很久没有任何进展，S2Arm 已把它停下。",
     "app_control_blocked": "被 Windows 拦下：Windows 的应用控制或杀毒软件没让 S2Arm 自带的工具运行。",
@@ -486,6 +492,8 @@ LOG_CAUSES = (
     (r"Metal 编译工具没能运行（[^）\n]{0,80}?退出码 (?:-1073741515|-1073741701|-1073741511|3221225781|3221225595|3221225785)）", "win_metal_missing"),  # 非玩家句
     # 解包读原件时路径不在（pack/nx_unpack 打的分类行；诊断#24fb13：原先按阶段落成 content_invalid「文件没下完整」，原件其实是挪走了 / 盘没连上）
     (r"【原因 source_missing】", "input_missing"),  # 非玩家句
+    # 解包读原件时另一个程序独占着它（诊断#f5eae9：原先落成「文件没下完整」，玩家去重下文件）
+    (r"【原因 source_in_use】", "input_permission"),  # 非玩家句
     # 随包 bash 起子进程刚建就退（#1762：MSYS 原文「dofork: child -1 - forked process … died unexpectedly, retry 0, exit code 0xC0000142」，连试 6 次）：
     #   Windows「强制映像随机化（强制性 ASLR）」开着，MSYS 的 fork 要在子进程同一地址装 DLL，被系统强制换址后起不来。玩家关回系统默认即可出包
     (r"dofork: child -1 - forked process \d+ died unexpectedly, retry \d+, exit code 0xC0000142", "windows_mandatory_aslr"),
@@ -513,6 +521,7 @@ LOG_CAUSES = (
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
     # 直连库 Metal 一份都没出（Build.cs Metal.Tally）：这台机器上的 Metal 编译器用不了
     (r"Metal 库一份都没出", "metal_unavailable"),  # 非玩家句
+    (r"需要先安装 Metal 开发工具|需要先安装离线着色器", "metal_unavailable"),  # 非玩家句：出 iPhone / iPad 包开工前核 Metal 工具没过（oneclick_win.py metal_gate，12-15 #3235）
     # 资源包核对（pack/verify.py）：包里那份读出的 SHA 和 pack.py 记进 index 的不一样——同一个文件（NTFS 硬链接 / 克隆）两次读出不同，
     #   多见于读盘不稳定或有程序在改游戏库里的文件；核对已让这几个文件下次重算（11-13 玩家报错原先落成未归类 package_failed）
     (r"SHA 与 index 不符", "package_verify_mismatch"),  # 非玩家句
@@ -590,7 +599,9 @@ def gather_evidence(log, texts=()):
         if text is None:
             continue
         followed += 1
-        chunks.append((path, text))
+        # 来源只记文件名（同上主日志）：整条路径写进「归因 …：<路径> 里「<原文>」」后，脱敏按路径吞到行尾、把引号里的错误原文一起换成占位
+        #   （玩家机路径都在 /Users 下；12-11 门禁台临时目录在 /private/var 下时同样显形：「No space left on device」「build.log」都没了）
+        chunks.append((Path(path).name, text))
         queue += list(_log_paths(text))
     return chunks
 
@@ -785,7 +796,31 @@ def player_words(code, log=None, texts=()):
             if _SHELL_ONLY.search(text):
                 m = _SHELL_BYTES.search(text)
                 return (BASE_SHELL_REASON.format(m["mb"]) if m else BASE_SHELL_REASON_NOSIZE), BASE_SHELL_ADVICE
-    return player_reason(code), None
+    said = player_reason(code)
+    if code in VAGUE:   # 只说得出「哪一步没成」的码：把这一单自己的失败原因接在后面上屏（12-15 维护者：失败页要显示真实原因，#3235 原先只有「出包未完成。」）
+        why = said_cause(log, texts)
+        if why:
+            said += "原因：" + why
+    return said, None
+
+
+# 话术只说「哪一步没成」、说不出为什么的码：上屏时接上这一单的原因原文（said_cause）
+VAGUE = {"package_failed", "configuration_failed", "shader_extract_failed", "compilation_failed", "rewrite_failed",
+         "resource_preparation_failed", "device_install_failed"}
+SAID_CAUSE_CHARS = 300
+
+
+def said_cause(log=None, texts=()):
+    """上屏用的失败原因原文：调用方给的原因（texts 里第一段不是文件路径的文字）优先，其次日志里这一步自己的红行（cause_line）；
+    去掉红行标记、并成一行、截到 SAID_CAUSE_CHARS 字。都没有 → None"""
+    picks = [t for t in texts if isinstance(t, str) and t.strip() and not os.path.isfile(t.strip())]
+    line = next(iter(picks), None) or cause_line(log)
+    if not line:
+        return None
+    for mark in _RED:
+        line = line.replace(mark, " ")
+    line = " ".join(line.split())
+    return line if len(line) <= SAID_CAUSE_CHARS else line[:SAID_CAUSE_CHARS] + "…"
 
 
 def missing_prebuilt(env=None):

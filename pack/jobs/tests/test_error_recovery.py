@@ -465,7 +465,7 @@ raise SystemExit(main.main())
 
     def test_pack_space_shortfall_warns_and_preserves_old_runtime(self):
         # 11-14 不许堵门：预估不够只记一条 disk_full 警告、不拦；现有运行版本不动
-        game = dict(packages=[])
+        game = dict(id="0100000000010000", packages=[])
         old = self.c.library / "games/working/keep"; old.parent.mkdir(parents=True); old.write_text("working")
         with patch("shutil.disk_usage") as usage:
             usage.return_value.free = 1
@@ -617,7 +617,7 @@ raise SystemExit(main.main())
             return True, "10.0.403"
         self.metal_ok = False; self.metal_error = "license agreement not accepted"
         with patch.object(toolchain, "probe", probe), patch.object(toolchain, "reader", return_value=Path("fixture.dll")), \
-             patch("platform.mac_ver", return_value=("26.0", (), "")):
+             patch("platform.mac_ver", return_value=("26.0", (), "")), patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
             failed = {r["name"]: r for r in toolchain.preflight(self.c)["checks"]}
             self.assertEqual(failed["Metal 编译组件"]["diagnostic"]["code"], "xcode_setup_required")
             self.assertEqual(failed["Metal 编译组件"]["action"], "openXcode")
@@ -659,7 +659,8 @@ raise SystemExit(main.main())
              patch.object(toolchain, "reader", return_value=Path("synthetic-reader.dll")), \
              patch.object(toolchain, "input_interface", return_value=(True, "fixture")), \
              patch.object(self.c, "require_source"), \
-             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)):
+             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)), \
+             patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
             return {row["name"]: row for row in toolchain.preflight(self.c)["checks"]}
 
     def test_t75_content_invalid_recovery(self):
@@ -718,6 +719,14 @@ class SourceMissingCause(unittest.TestCase):
         self.assertEqual(code, "input_missing", why)
         self.assertIn("找不到游戏文件", errors.player_reason(code))
         self.assertEqual(errors.classify_failure("unpack", None, ["🔴 读源文件失败（x）\n【原因 io】\n"])[0], "content_invalid", "别的读盘错照旧按阶段")
+
+    def test_unpack_source_in_use_is_not_damaged_file(self):
+        # 诊断#f5eae9：别的程序占着原件，原先落成 content_invalid 让玩家换文件。期望：input_permission，下一步是关掉占用它的程序
+        import errors
+        code, why = errors.classify_failure("unpack", None, ["🔴 打不开源文件（x）：另一个程序正占着它\n【原因 source_in_use】\n"])
+        self.assertEqual(code, "input_permission", why)
+        self.assertNotEqual(errors.player_reason(code), errors.player_reason("package_failed"), "上屏不能落成笼统的「出包未完成」")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,10 @@ int main(int argc, char **argv) {
     check(line_has(front, "- (void)windowDidResignKey:", "display_focus_publish(NO)") == 0, "windowDidResignKey 不再无条件报失焦");
     check(line_has(front, "- (void)windowDidResignKey:", "reset_input()") == 1, "windowDidResignKey 照旧复位本机输入");
     check(line_has(front, "- (void)windowDidResignKey:", "focused = NO") == 1, "windowDidResignKey 照旧停喂本机键鼠");
-    check(line_has(front, "- (void)applicationDidResignActive:", "display_focus_publish(NO)") == 1, "切出 App 照旧报失焦");
+    // 切出 App：按同一判定报焦点（AppKit 发这条时 NSApp.isActive 已是 NO，结果仍是失焦）；无条件报 NO 时上屏类测试的焦点模拟挡不住系统真实失活（12-15）
+    check(line_has(front, "- (void)applicationDidResignActive:", "display_focus_publish(game_window_focused(self.window))") == 1, "切出 App 按同一判定报焦点");
+    check(line_has(front, "- (void)applicationDidResignActive:", "display_focus_publish(NO)") == 0, "切出 App 不再无条件报失焦");
+    check(line_has(front, "- (void)applicationDidResignActive:", "focused = NO") == 1, "切出 App 照旧停喂本机键鼠");
     check(line_has(front, "- (void)applicationDidBecomeActive:", "game_window_focused(self.window)") == 1, "回到 App（输入框还开着）也按同一判定");
     check(line_has(front, "- (void)applicationDidBecomeActive:", "s2a_pad_set_active(pads_live())") == 1, "回到 App 恢复手柄活跃状态");
     check(line_has(front, "- (void)windowDidBecomeKey:", "game_window_focused(self.window)") == 1, "windowDidBecomeKey 按同一判定");

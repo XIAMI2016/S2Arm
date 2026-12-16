@@ -9,13 +9,14 @@ import sys
 
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src, encoding="utf-8").read()
-block = re.search(r"\n            if \(out->binding_count >= FD_MAX_BINDINGS\) \{.*?\n            \}\n",
+block = re.search(r"\n        if \(\*count >= cap\) \{.*?\n        \}\n",
                   text, re.S)
 if not block:
     raise SystemExit("找不到容量守卫块（源码结构变了？）")
-text = text.replace(block.group(0), "\n", 1)
+text = text.replace(block.group(0), "\n    (void)what; (void)cap_note;\n", 1)
 old_loop = "for (int i = 0; i < n; i++) {"
-if old_loop not in text:
+at = text.rfind("static int parse_binding_list(")   # 只动绑定表那一个循环（阶段表 / 读集的循环写法相同）
+if at < 0 or old_loop not in text[at:]:
     raise SystemExit("找不到绑定解析循环（源码结构变了？）")
-text = text.replace(old_loop, "for (int i = 0; i < n && out->binding_count < FD_MAX_BINDINGS; i++) {", 1)
+text = text[:at] + text[at:].replace(old_loop, "for (int i = 0; i < n && *count < cap; i++) {", 1)
 open(dst, "w", encoding="utf-8").write(text)

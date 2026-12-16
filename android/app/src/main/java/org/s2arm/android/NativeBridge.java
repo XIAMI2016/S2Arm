@@ -51,6 +51,8 @@ final class NativeBridge {
      * getFilesDir()）。native 只拼文件名，不写死包名（#1357）。启动加载库后调用一次。
      */
     static native int configureRedLogDir(String dir);
+    /** 出包版本 / 运行版本两行（RunVersion.lines）：起局前交给原生，会话宿主日志首行后紧跟写入（12-15；原先只进 logcat）。 */
+    static native void configureRunVersion(String packedLine, String runLine);
     /**
      * 直连编译诊断的根目录：当前应用 getExternalFilesDir()（外部私有目录，adb pull
      * 免 run-as）。native 在其下拼 direct-diagnostics，不写死包名。失败不阻断，
@@ -216,6 +218,9 @@ final class NativeBridge {
     /** Debug: the render thread waits this long before its teardown (destroy). */
     static native void setStopStall(long host, int ms);
     static native void input(int buttons, int lx, int ly, int rx, int ry);
+    /** Player 2 and up (slot 1..): one further controller's state, and which of those slots have a controller. */
+    static native void inputPad(int slot, int buttons, int lx, int ly, int rx, int ry);
+    static native void inputPads(int connectedSlots);
     /**
      * Phone six-axis / rumble settings (native/phone_feedback.c, PhoneFeedback): package for the sensor
      * manager, the two in-game menu switches, whether the device has a vibrator, and whether a physical
@@ -225,6 +230,13 @@ final class NativeBridge {
                                               boolean gamepad);
     /** Display.getRotation() of the default display, for the phone six-axis axes. Any thread. */
     static native void setDisplayRotation(int rotation);
+    /** 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」；超范围截到两头）：手机马达和手柄马达同一档，下一次下发起生效。 */
+    static native void setRumbleLevel(int level);
+    /** 换档试震（同 iOS s2a_rumble_preview）：走游戏震动同一条出口、按当前档位乘；没有能震的出口回 false。0.3 秒后调 {@link #stopRumblePreview}。 */
+    static native boolean previewRumble();
+    static native void stopRumblePreview();
+    /** 眼下谁来震：0 都不震 / 1 手机马达 / 2 手柄马达（phone_feedback_policy.h S2A_ANDROID_RUMBLE_OUT_*，与游戏震动选出口同一份规则）。四指菜单「震动强度」那一行据此亮暗。 */
+    static native int rumbleOutlet();
     /**
      * Player 1's physical controller (native/phone_feedback.c, PadFeedback): whether its motor rumbles (it has one
      * and controller rumble is on), whether it has a motor at all (the phone motor takes over when it has none),
@@ -288,5 +300,12 @@ final class NativeBridge {
      *  路径按标准 UTF-8 字节传（文件名可能带补充平面字符，JNI modified UTF-8 不行）；img 为 null = 还没找到 .img。
      *  返回标准 UTF-8「码\t游戏号\t原因」，码见 TwoFileImport.Code；不带游戏运行时的诊断库返回 format_unsupported。 */
     static native byte[] stageS2arm(byte[] s2arm, byte[] img, byte[] stageDir, String hostAbi, String rewriterId);
+    /** HUD read-back for a touch layout that declares behavior.hud (TouchPadView): enabled = false turns it off, and off
+     *  is the state for every game that does not declare it (present path unchanged). uvRects4 = count (1..10) rects
+     *  [u0, v0, u1, v1] in the game image; each is scaled to a tilePx (16..128) square every strideFrames presents. */
+    static native void configureHudCapture(boolean enabled, float[] uvRects4, int count, int tilePx, int strideFrames);
+    /** Latest tiles as one RGBA8 strip (count * tilePx wide, tilePx high) into a direct buffer; returns lastSeq when
+     *  there is nothing newer (or capture is off), else the new sequence number. */
+    static native long pollHudIcons(long lastSeq, java.nio.ByteBuffer dstRgba);
 }
 

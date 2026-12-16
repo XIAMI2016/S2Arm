@@ -3,6 +3,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
+. "$ROOT/tests/lib/verdict.sh"   # 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（0 用例 / Main 前退出原先判绿）
 OUT=${1:-"$ROOT/build/tests/drain-readflush"}
 mkdir -p "$OUT"
 cat > "$OUT/NuGet.Config" <<'XML'
@@ -18,7 +19,7 @@ for c in android apple; do
   DLL="$ART/bin/DrainReadflush/release/DrainReadflush.dll"
   cp "$OUT/libs2a_native.dylib" "$(dirname "$DLL")/"
   for mode in "" clobber; do
-    rc=0; (cd "$(dirname "$DLL")" && dotnet "$DLL" $mode) || rc=$?
+    rc=0; (cd "$(dirname "$DLL")" && need_verdict '^PASS actual (Android|Apple) NxTrack\.Drain precise events=[1-9]' dotnet "$DLL" $mode) || rc=$?
     if [ $rc != 0 ]; then echo "✗ drain_readflush $c ${mode:-plain}：退出 ${rc}（134 / 5 = 直接读了不可读客人页（.NET 报 AccessViolation / 夹具信号处理）；4 = 读时回写保护被放松）"; exit 1; fi
   done
 done

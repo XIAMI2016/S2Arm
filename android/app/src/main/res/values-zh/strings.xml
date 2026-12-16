@@ -78,13 +78,31 @@
     <string name="ldn_test_failed">未能在 3 秒内连上 %1$s:30456，或连接被拒绝。请先启动中继端游戏并保持前台，再检查 VPN／网络和防火墙；也可以先保存，稍后再试。</string>
     <string name="ldn_saved">已保存；完整退出 App 后重新打开生效。</string>
     <string name="ldn_help">所有人必须使用同一个中继，中继 App 请保持前台。填写公网、局域网或外部已配置 VPN 中可达的 IPv4；App 不内置 VPN。固定 TCP 30456 端口需可达。托管时本机会在所有网卡监听、对同一网络开放 30456 端口；只在信任的网络里使用。手动模式不自动发现或选举中继。修改后请完整退出 App 重开；返回正在运行的游戏仍使用原设置。</string>
-    <string name="fps_overlay_show">显示 FPS 和内存（FPS 为成功提交速率）</string>
+    <string name="fps_overlay_show">显示 FPS、内存和温度（FPS 为成功提交速率）</string>
     <string name="quality_high">高画质</string>
     <string name="quality_saver">更省电</string>
     <string name="quality_note">选择高画质模式会打开边缘自适应空间放大等功能，画面更清晰</string>
-    <string name="fps_overlay_description">游戏帧成功提交速率，每秒更新，不是屏幕刷新率；以及本 App 内存占用，每 5 秒更新</string>
+    <string name="fps_overlay_description">游戏帧成功提交速率，每秒更新，不是屏幕刷新率；本 App 内存占用，每 5 秒更新；电池温度与系统发热档，每秒更新</string>
     <!-- 局内浮层那一行：逐字同 s2a_ui_text.h 的 S2A_UI_HUD_BRIEF，%llu / %s 写成 %1$s / %2$s（#528 第 15 项） -->
     <string name="fps_overlay_brief">%1$s 帧 · %2$s</string>
+    <string name="fps_overlay_thermal">电池 %1$s · 发热 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>轻微</item>
+        <item>中等</item>
+        <item>严重</item>
+        <item>危急</item>
+        <item>紧急</item>
+        <item>即将关机</item>
+    </string-array>
+    <string name="fps_overlay_position">浮层位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上方居中</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
 
     <!-- 触屏菜单（四指长按）与编辑条；术语对齐 iOS 的 zh-Hans 文案 -->
     <string name="touch_menu_title">触屏布局</string>
@@ -217,10 +235,12 @@
     <string name="library_delete">删除游戏</string>
     <string name="library_delete_cancel">取消</string>
     <string name="library_delete_title">删除「%1$s」？</string>
-    <string name="library_delete_message">会删掉这款游戏的包，腾出约 %1$s。\n\n存档会保留：以后重新导入同一款游戏，可以接着玩。\n\n删除后不能恢复。</string>
+    <string name="library_delete_message">会删掉这款游戏的包和它的 mod、金手指，腾出约 %1$s。\n\n保留存档（约 %2$s）：以后重新导入同一款游戏，可以接着玩。勾上「同时删除存档」会连存档一起删。\n\n删除后不能恢复。</string>
     <string name="library_delete_busy_playing">这款游戏正在运行，先退出游戏再删除。</string>
     <string name="library_delete_busy_import">正在导入游戏，导入完成后再删除。</string>
     <string name="library_deleted">已删除「%1$s」，腾出 %2$s，存档已保留。</string>
+    <string name="library_deleted_with_saves">已删除「%1$s」和它的存档，腾出 %2$s。</string>
+    <string name="library_delete_saves">同时删除存档</string>
     <string name="library_delete_failed">没删成「%1$s」。重新打开 S2Arm 再试一次；还不行请在设置里报告问题。</string>
     <string name="library_your_games">你的游戏</string>
     <string name="library_position">第 %1$d 个，共 %2$d</string>
@@ -263,9 +283,18 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，没收</string>
     <string name="mods_note">mod 下次起局生效，按文件夹名顺序叠，后面的覆盖前面的；取消勾选即关闭。改 mod 前先结束游戏。</string>
     <string name="touch_appearance_opacity">按键不透明度</string>
+    <string name="touch_menu_page_auto">触屏键位页：自动（当前 %1$s）</string>
+    <string name="touch_menu_page_locked">触屏键位页：%1$s（点一下换下一页）</string>
     <string name="touch_appearance_smaller">缩小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 键</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隐藏这个键</string>
+    <string name="touch_key_reset">复位这个键</string>
+    <string name="touch_key_hint">拖动调位置；点一个按键单独调大小 / 不透明度（只对这款游戏生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">社区补丁</string>
     <string name="cpatch_notice">满屏和高帧率会增加负载和耗电，换取更好的游玩体验；低配设备请按需开关。</string>
@@ -310,11 +339,33 @@
     <string name="game_language_restart">下次打开这款游戏时生效。</string>
     <string name="game_language_fallback">这款不支持%1$s，起局用%2$s。</string>
     <string name="game_language_got_it">知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">界面语言</string>
+    <string name="ui_language_item">界面语言：%1$s</string>
+    <string name="ui_language_system">跟随系统</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">关掉 S2Arm 再重新打开后生效。</string>
+    <string name="ui_language_save_failed">界面语言没存下来。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">声音</string>
     <string name="game_volume_item">声音：%1$s</string>
     <string name="game_volume_mute">静音</string>
     <string name="game_volume_save_failed">这款的声音设置没存下来。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">震动强度</string>
+    <string name="rumble_strength_item">震动强度：%1$s</string>
+    <string name="rumble_level_0">弱</string>
+    <string name="rumble_level_1">较弱</string>
+    <string name="rumble_level_2">标准</string>
+    <string name="rumble_level_3">较强</string>
+    <string name="rumble_level_4">强</string>
+    <string name="rumble_level_5">震爆我</string>
+    <string name="rumble_strength_save_failed">这款的震动强度没存下来。</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
@@ -400,15 +451,16 @@
     <string name="guide_art_code_hint">把这个码贴到群里或 GitHub 帖子</string>
     <string name="odpack_entry">在手机上出包（Beta）</string>
     <string name="odpack_beta_note">Beta：建议开发者先试，欢迎反馈一起完善</string>
-    <string name="odpack_how">选你手机上放游戏原件（NSP / XCI：本体、更新、DLC）和 prod.keys 的目录。原件原地读，不用挪动。出包要几十分钟，期间屏幕保持常亮；有的手机（如 vivo）切到后台会被系统暂停，回到这页接着跑，想切后台照常跑就在系统设置里允许 S2Arm 后台运行。出好后自动导入游戏库。</string>
+    <string name="odpack_how">选你手机上放游戏原件（NSP / XCI：本体、更新、DLC；或一个 .nup 容器，不需要 prod.keys）和 prod.keys 的目录。原件原地读，不用挪动。出包要几十分钟，期间屏幕保持常亮；有的手机（如 vivo）切到后台会被系统暂停，回到这页接着跑，想切后台照常跑就在系统设置里允许 S2Arm 后台运行。出好后自动导入游戏库。</string>
     <string name="odpack_bg_settings">允许后台运行（去系统设置）</string>
     <string name="odpack_folder">游戏目录：%1$s</string>
     <string name="odpack_folder_none">还没选游戏目录</string>
     <string name="odpack_pick_folder">选择游戏目录</string>
     <string name="odpack_change_folder">换目录</string>
     <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
+    <string name="odpack_wrong_keys_note">你选的不是 prod.keys，请重新选你的 prod.keys 文件。</string>
     <string name="odpack_scanning">正在读游戏目录…</string>
-    <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz 文件</string>
+    <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz / .nup 文件</string>
     <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>
     <string name="odpack_no_folder">请先选放游戏原件的目录。</string>
     <string name="odpack_start">开始出包</string>
@@ -427,4 +479,32 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">游戏会话</string>
     <string name="game_session_active">游戏运行中，切到后台保持运行</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">满屏</string>
+    <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
+    <string name="settings_fps_title">帧率</string>
+    <string name="settings_fps_patch_note">社区补丁接管 · 最高 %1$d 帧</string>
+    <string name="settings_patch_note">社区补丁接管</string>
+    <string name="game_back_confirm">再按一次返回键退出游戏</string>
+    <string name="gpu_driver_import">导入第三方驱动…</string>
+    <string name="gpu_driver_zip">从 zip 包导入</string>
+    <string name="gpu_driver_folder">从文件夹导入</string>
+    <string name="gpu_driver_clear">恢复系统驱动</string>
+    <string name="gpu_driver_none">当前驱动：系统驱动</string>
+    <string name="gpu_driver_current">当前驱动：%1$s（下次启动游戏生效）</string>
+    <string name="gpu_driver_ok">已导入驱动 %1$s，下次启动游戏生效</string>
+    <string name="gpu_driver_cleared">已恢复系统驱动，下次启动游戏生效</string>
+    <string name="gpu_driver_not_archive">这个文件不是 zip 包</string>
+    <string name="gpu_driver_too_big">驱动包太大（最多 256 个文件、512 MB）</string>
+    <string name="gpu_driver_bad">这个不像驱动包（需要 meta.json 的 libraryName 和对应的库文件）</string>
+    <string name="gpu_driver_no_external">App 没有可用的外部存储目录来记录选择</string>
+    <string name="gpu_driver_io">导入失败，请重试</string>
+    <string name="gpu_driver_io_detail">导入失败：%1$s</string>
+    <string name="gpu_readiness_open">GPU 就绪检查…</string>
+    <string name="gpu_readiness_title">GPU 就绪检查</string>
+    <string name="gpu_readiness_copy">复制</string>
+    <string name="gpu_readiness_copied">报告已复制</string>
+    <string name="gpu_readiness_system">系统驱动</string>
+    <string name="gpu_readiness_empty">还没有设备档案：先启动一局游戏，再看这里。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s 是已知有问题的版本（部分 Adreno 机型会花屏、菜单破损）。仍然导入了；游戏画错就换一个驱动。</string>
 </resources>

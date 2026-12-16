@@ -522,6 +522,7 @@ namespace S2A.Services
             // 金手指 / FPSLocker 线程读写游戏内存：在停 Horizon、关设备之前停；下一局 Start 重新加载、把编进包的开关重新交原生层（审计 P1-185）
             ShutdownStep(mode, "停止金手指与帧率写入", () => { Cheats.Stop(); FpsLocker.Stop(); });
             ShutdownStep(mode, "收起系统键盘", TextInput.CancelAll);   // 还开着的输入框按取消交回并收框，不留迟到的回复给下一局
+            ShutdownStep(mode, "收起离线网页", WebPage.CloseAll);   // 还开着的网页按游戏要求结束交回并收起
             // 输入泵停止后不会再次复位音频事件；先唤醒 DSP，再等待服务/设备关停。
             ShutdownStep(mode, "唤醒音频处理", Host.ResumeAudioForShutdown);
             ShutdownStep(mode, "停止联机发现", Host.StopLanDiscovery);
@@ -640,6 +641,7 @@ namespace S2A.Services
                 Ryujinx.Common.S2AShutdown.Request();
                 InputPump.Stop();
                 TextInput.CancelAll();
+                WebPage.CloseAll();
                 NativeTickSource.StopCatchUp();
                 MemDiag.Stop();
                 owner.StopHorizon(rethrowFailure: false);

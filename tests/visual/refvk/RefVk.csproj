@@ -1,3 +1,4 @@
+<!-- 门禁手动：要真 GPU：参照渲染器跑在本机 MoltenVK 上（由 tessref 等对拍工具引用） -->
 <!-- 参照渲染器：Ryujinx 自带 Vulkan 后端（仓内锁版本 compat/tree，原样）无窗口跑在本机 MoltenVK 上，作双后端对拍的尺子。只作测试工具，不进产品。
      自旧库 S2A 497552d sw/gfx/gal/replay/RefVk 迁入。MoltenVK 路径：环境变量 REFVK_MOLTENVK，缺省 /opt/homebrew/lib/libMoltenVK.dylib。 -->
 <Project Sdk="Microsoft.NET.Sdk">

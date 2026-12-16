@@ -215,6 +215,34 @@ class MakePackRewriterTest(unittest.TestCase):
         self.assertEqual(json.loads(Path(wrapper + '.fps.json').read_text()), str(table))
         self.assertEqual((out / 'fps.tsv').read_bytes(), table.read_bytes())
 
+    def test_game_tables_pick_fix_and_step_table_together(self):
+        # 12-11：修补表让游戏改读步长表写的槽（#2248）；原先修补表从仓库取、步长表只认产物根，产物根早于步长表出的款修补空转（槽一直 0）。
+        #   两张表从同一仓库、同一规则挑（同桌面出包 pack/orch/stages.py）：仓库的实时步长表优先于产物根旧表；带改指令的我方表缺省不收、退回产物根
+        spec = importlib.util.spec_from_file_location('make_pack_tables', REPO / 'android/tools/make_pack.py')
+        mp = importlib.util.module_from_spec(spec); spec.loader.exec_module(mp)
+        bid = (self.root / 'exefs/main').read_bytes()[0x40:0x48].hex()
+        repo = self.directory / 'tables-repo'
+        (repo / 'runtime/fix').mkdir(parents=True); (repo / 'runtime/fps').mkdir(parents=True)
+        fix, fps = repo / f'runtime/fix/{bid}.tsv', repo / f'runtime/fps/{bid}.tsv'
+        fix.write_text(f'# main {bid}\n')
+        fps.write_text(f'build {bid}\nspeed 2040 0.5 2.0 2041   # 实测步长\n')
+        root_fps = self.root / 'fps.tsv'
+        root_fps.write_text('build 0000000000000000\nslot 2041 f32 2 1\n')
+        work = self.directory / 'tables-work'
+        self.assertEqual(mp.game_tables(self.root, work / 'a', repo), (fix, fps))   # 仓库步长表顶替产物根旧表，修补表同处取
+        fps.write_text(f'build {bid}\nspeed 2040 0.5 2.0 2041\nc main 0x100 word d503201f d503201f\n')
+        old = os.environ.pop('S2A_CAPS_OWN', None)
+        try:
+            self.assertEqual(mp.game_tables(self.root, work / 'b', repo), (fix, root_fps))   # 带 c 行：缺省口径不收，退回产物根
+            os.environ['S2A_CAPS_OWN'] = '1'
+            self.assertEqual(mp.game_tables(self.root, work / 'c', repo), (fix, fps))        # 内部对照口径收
+        finally:
+            os.environ.pop('S2A_CAPS_OWN', None)
+            if old is not None: os.environ['S2A_CAPS_OWN'] = old
+        fps.unlink(); fix.unlink(); root_fps.unlink()
+        self.assertEqual(mp.game_tables(self.root, work / 'd', repo), (None, None))         # 都没有：两张都不给
+        self.assertEqual(mp.game_tables(self.directory / 'no-root', work / 'e', repo), (None, None))   # 没有主程序
+
     def community(self, *names):
         """合成社区补丁索引（#48 D2）：对合成 main（构建号 5332412D…，代码见 android/tools/selftest_nso.py）的三份 pchtxt：
         good = 0x200 填充字 → nop（常写 w 行）+ 0x104 ret → mov w0,#2（双路 p 行）；bad = 0x11c ret → mrs x0,tpidr_el0（补丁指令要翻译：改写器记 cpatch 缺口）；
@@ -477,6 +505,24 @@ class MakePackRewriterTest(unittest.TestCase):
         before=snapshot(self.root)
         result=self.command([sys.executable,str(MAKE),str(self.root),'--root',str(self.root),'--force'],self.env)
         self.assertNotEqual(result.returncode,0);self.assertEqual(snapshot(self.root),before)
+
+    def test_fixups_header_allows_repeated_table_rows(self):
+        # rewriter.c 每个兜底点一行 # TRAP、每条远跳一行 # FAR：两条以上照样出包，它们后面的表头照读；单值表头重复仍拒
+        head='# TARGET\tandroid\n# TRAP_SITES\t2\n'
+        trap='# TRAP\t0x100\tw1\t3\t0xd503201f\n# TRAP\t0x104\tw1\t4\t0xd503201f\n'
+        far='# FAR_JUMPS\t2\n# FAR\t0x200\t-0x20000\tE\n# FAR\t-0x20004\t0x204\tX\n'
+        tail='# KEY_K18_IDX\t0\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'main.fixups.tsv'
+            for name,rows,extra in (('TRAP',trap,{}),('FAR',far,{'FAR_JUMPS':'2'}),('both',trap+far,{'FAR_JUMPS':'2'})):
+                with self.subTest(rows=name):
+                    path.write_text(head+rows+tail,encoding='utf-8')
+                    self.assertEqual(pack.fixups_header(str(path)),
+                                     {'TARGET':'android','TRAP_SITES':'2','KEY_K18_IDX':'0',**extra})
+            for name,text in (('TARGET',head+'# TARGET\tandroid\n'),('no tab',head+'# TRAP 0x100\n')):
+                with self.subTest(rejected=name):
+                    path.write_text(text,encoding='utf-8')
+                    with self.assertRaises(SystemExit):pack.fixups_header(str(path))
 
     def check_shared_page_contract(self, backend):
         (self.root/'exefs/main').write_bytes(self.original_nso)

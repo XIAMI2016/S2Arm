@@ -6,6 +6,8 @@ import os, subprocess, sys, tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(root / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 out = Path(tempfile.mkdtemp(prefix='tex-bl-dirty-'))
 base = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'nvn_unimpl.c')),
@@ -19,7 +21,7 @@ def run(name, res, dsw):
     args = [os.environ.get('CC', 'cc'), '-O2', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=c11', '-D_DEFAULT_SOURCE', '-Werror',
             '-iquote', str(root / 'graphics/nvn/replay'), '-iquote', str(root / 'graphics/nvn/gfx/tex'),
             *('-I' + str(root / p) for p in inc), *(str(root / p) for p in base), str(res), str(dsw), *weak, '-lm', '-o', str(exe)]
-    subprocess.run(args, check=True, cwd=root)
+    cc_cache.run(args, check=True, cwd=root)
     return subprocess.run([str(exe), str(root / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=root)
 
 def mutate(src, old, new, name):

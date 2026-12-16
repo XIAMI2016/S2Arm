@@ -131,7 +131,10 @@ public struct StateHelpView: View {
 
 /// No game in the app yet: an empty shelf, said plainly.
 public struct EmptyLibraryView: View {
-    public init() {}
+    /// S2Arm: "Pack on this iPhone" when this App has the on-phone packer (#3115: a phone-only player with an empty library was only told to use a computer,
+    /// the entry sat at the bottom of Settings). nil = no packer in this App (tvOS, Mac, an App built without it): the text stays computer-only.
+    let packOnPhone: (() -> Void)?
+    public init(packOnPhone: (() -> Void)? = nil) { self.packOnPhone = packOnPhone }
     public var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
@@ -146,6 +149,13 @@ public struct EmptyLibraryView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text(ShellStrings.text("Install a game from S2Arm on your computer and it will appear here."))
                 .shellText(15).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+            if let packOnPhone {
+                Text(ShellStrings.text("No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone."))
+                    .shellText(15).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                Button(ShellStrings.text("Pack on this iPhone"), action: packOnPhone)
+                    .buttonStyle(ShellButtonStyle(fills: true)).accessibilityIdentifier("library.empty.packOnPhone")
+                    .shellTarget("lib.empty.packOnPhone", action: packOnPhone)
+            }
         }
         .padding(28).frame(maxWidth: 460, alignment: .leading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

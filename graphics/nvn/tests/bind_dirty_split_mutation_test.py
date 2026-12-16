@@ -13,6 +13,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/bind-dirty-split-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -43,7 +45,7 @@ objs = {}
 
 def obj(x):
     o = OUT / ('obj_%s.o' % Path(x).stem)
-    subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
     return str(o)
 
 
@@ -52,9 +54,9 @@ def run(name, target, code):
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     src = d / Path(target).name; src.write_text(code, encoding='utf-8')
     o = d / (Path(target).stem + '.o')
-    subprocess.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
-    subprocess.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     # 本仓的常量缓冲「只换地址」用例在单独进程 --bind-only（按 nvk_ubo_dirty_split=0）跑：主流程 + 它两个都过才算过
     a = subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
     b = subprocess.run([str(exe), '--bind-only'], capture_output=True, text=True, cwd=ROOT, timeout=180)

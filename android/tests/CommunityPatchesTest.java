@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
  */
 public final class CommunityPatchesTest {
     private static int checks;
-    private static void eq(Object got, Object want, String what) { checks++; if (!want.equals(got)) throw new AssertionError(what + ": got " + got + " want " + want); }
+    private static void eq(Object got, Object want, String what) { checks++; if (!java.util.Objects.equals(want, got)) throw new AssertionError(what + ": got " + got + " want " + want); }
     private static void demand(boolean ok, String what) { checks++; if (!ok) throw new AssertionError(what); }
 
     private static final String HEAD = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向\n";
@@ -236,6 +236,68 @@ public final class CommunityPatchesTest {
         demand(!runtimeOn("widescreen:a", "wsauto:fam1:w\tmain\t0\tultrawide\tAdaptive\t\tw.pchtxt\t\t1".split("\t", -1)),
             "⑩ 负对照：列表里不带族编号，运行时就把自适应满屏关了（所以要带）");
 
+        // ⑩d 游戏库「帧率」开关（#3176）。手算：有 fps: 行才出；目标取最高；没选过照清单，清单口径同 caps.c s2a_caps_fps60_verified
+        String fh = "id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\tfps\n", f60 = "fps:a\tmain\t0\tf\tA\t\ta\t\t1\t60\n";
+        CommunityPatches.Table ft = CommunityPatches.parse(fh + f60 + "fps:b\tmain\t1\tf\tB\t\tb\t\t1\t120\n");
+        demand(CommunityPatches.hasFps(ft) && ft.fpsTarget == 120 && ft.isEmpty(), "⑩d 两档取最高 120，补丁页不列");
+        CommunityPatches.Table fn = CommunityPatches.parse(fh + "fps:a\tmain\t0\tf\tA\t\ta\t\t1\n");
+        demand(CommunityPatches.hasFps(fn) && fn.fpsTarget == 0, "⑩d 没写目标：照样出，目标 0");
+        demand(!CommunityPatches.hasFps(CommunityPatches.parse(fh + "gfx:a\tmain\t0\tg\tA\t\ta\t\t1\t60\n")) && !CommunityPatches.hasFps(null), "⑩d 没有帧率补丁：不出");
+        String ok = "fps60\t1\t# 社区帧率补丁；逻辑速度同局 A/B 绿\n", only = "fps60\t1\t# 社区帧率补丁\n", nat = "plat\tandroid\nfps60\t1\t# 游戏原生 60 帧\n", zero = "fps60\t0\t# 社区帧率补丁；逻辑速度同局 A/B 绿\n";
+        demand(CommunityPatches.fpsVerified(ok) && CommunityPatches.fpsVerified(nat), "⑩d 速度已验证 / 原生 60 = 已验证");
+        demand(!CommunityPatches.fpsVerified(only) && !CommunityPatches.fpsVerified(zero) && !CommunityPatches.fpsVerified("fps60_display\t1\t# 游戏原生 60 帧\n") && !CommunityPatches.fpsVerified(null), "⑩d 只写补丁 / 写 0 / 别的键 / 没清单 = 没验证");
+        demand(CommunityPatches.fpsOn(null, false, ok) && !CommunityPatches.fpsOn(null, false, only), "⑩d 没选过照清单");
+        demand(CommunityPatches.fpsOn(true, false, null) && !CommunityPatches.fpsOn(false, false, ok), "⑩d 明确选过照选的");
+        demand(!CommunityPatches.fpsOn(true, true, ok) && !CommunityPatches.fpsOn(null, true, ok), "⑩d 被停帧救场关着 = 关");
+        // ⑩b 游戏库「满屏」开关（#2921，同 iOS settings.m s2a_ios_fullscreen_state / s2a_ios_set_fullscreen）。手算：
+        //   缺省开：带自适应满屏补丁的款没选过 = 开、运行时两档都加载；没补丁的款没选过 = 关（我方通用满屏缺省不开），起局都不设 S2A_WIDESCREEN；
+        //   关：族编号拿掉 → 运行时这族不加载，起局 S2A_WIDESCREEN=0（原比例加黑边）；别的补丁项不动；满屏关着时拨别的项不把族带回来；
+        //   没补丁的款明确开 → 起局 "1"（我方通用满屏）；能力清单强信号判坏 → 显示关、起局不设
+        String[] wsW = "wsauto:fam1:w\tmain\t0\tultrawide\tAdaptive\t\tw.pchtxt\t\t1".split("\t", -1), wsN = "wsauto:fam1:n\tmain\t1\tultrawide\tAdaptive\t\tn.pchtxt\t\t1".split("\t", -1);
+        CommunityPatches.Table plain = CommunityPatches.parse(HEAD + "gfx:a\tmain\t2\tgraphics\tBloom off\t\ta.pchtxt\t\t0\n");
+        demand(CommunityPatches.fullscreenOn(null, false, t, null), "⑩b 缺省开：带补丁的款没选过 = 开");
+        demand(CommunityPatches.familiesOn(t, null) && runtimeOn(null, wsW) && runtimeOn(null, wsN), "⑩b 缺省开：没选过运行时两档都加载");
+        eq(CommunityPatches.fullscreenLaunch(null, false, t), null, "⑩b 没选过：起局不设 S2A_WIDESCREEN");
+        demand(!CommunityPatches.fullscreenOn(null, false, plain, null) && !CommunityPatches.fullscreenOn(null, false, null, null), "⑩b 没补丁的款没选过 = 关（同 iOS）");
+        String fsOff = CommunityPatches.setFullscreen(t, null, false);
+        eq(fsOff, "none", "⑩b 关满屏：族编号和宽屏补丁一起拿掉");
+        demand(!CommunityPatches.familiesOn(t, fsOff) && !CommunityPatches.fullscreenOn(false, false, t, fsOff), "⑩b 关了读回关");
+        demand(!runtimeOn(fsOff, wsW) && !runtimeOn(fsOff, wsN), "⑩b 关满屏：运行时这族补丁不加载");
+        eq(CommunityPatches.fullscreenLaunch(false, false, t), "0", "⑩b 关满屏：起局 S2A_WIDESCREEN=0");
+        eq(CommunityPatches.fullscreenLaunch(false, false, plain), "0", "⑩b 没补丁的款关：起局 S2A_WIDESCREEN=0");
+        eq(CommunityPatches.setFullscreen(t, "none", false), "none", "⑩b 全关时关满屏：仍是 none");
+        String fsOffOther = CommunityPatches.set(t, fsOff, "widescreen:a", false);
+        eq(fsOffOther, "none", "⑩b 满屏关着再关别的：不把族编号带回来");
+        demand(!runtimeOn(fsOffOther, wsW), "⑩b 满屏关着再关别的：运行时仍不加载");
+        String fsOn = CommunityPatches.setFullscreen(t, fsOffOther, true);
+        eq(fsOn, "wsauto:fam1", "⑩b 再开满屏：带回族编号");
+        demand(CommunityPatches.familiesOn(t, fsOn) && runtimeOn(fsOn, wsW), "⑩b 再开满屏：运行时加载");
+        eq(CommunityPatches.fullscreenLaunch(true, false, t), null, "⑩b 带补丁的款明确开：补丁铺满，不设");
+        eq(CommunityPatches.fullscreenLaunch(true, false, plain), "1", "⑩b 没补丁的款明确开：走我方通用满屏");
+        eq(CommunityPatches.fullscreenLaunch(true, false, null), "1", "⑩b 没有补丁表的款明确开：走我方通用满屏");
+        String strong = "plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n", weak = "plat\tandroid\nwiden\t0\t# 发布缺省关\n";
+        demand(CommunityPatches.fullscreenBlocked(strong) && !CommunityPatches.fullscreenBlocked(weak) && !CommunityPatches.fullscreenBlocked(null), "⑩b 改不动只认强信号");
+        demand(!CommunityPatches.fullscreenOn(true, true, plain, null), "⑩b 改不动：明确开也显示关");
+        eq(CommunityPatches.fullscreenLaunch(true, true, plain), null, "⑩b 改不动：明确开也不设（不拿 S2A_WIDEN_VERIFIED 盖过清单）");
+
+        // ⑩c 只有普通宽屏补丁、没有自适应族的款（#3151：旧包没选过时补丁缺省开、画面铺满，开关却显示关，拨关也关不掉）。手算：
+        //   没选过 = 开关显示开；关 → 宽屏补丁不加载、画面补丁照旧，读回关；再开 → 宽屏补丁带回、起局不叠我方满屏；
+        //   旧版留下的「关过、补丁没选过」→ 起局按关算；关了满屏又在补丁页单独打开宽屏补丁 → 开关如实显示开
+        CommunityPatches.Table w = CommunityPatches.parse(HEAD + "widescreen:a\tmain\t2\tultrawide\tUltrawide\t\ta.pchtxt\t\t0\ngfx:b\tmain\t3\tgraphics\tBloom off\t\tb.pchtxt\t\t0\n");
+        String[] wA = "widescreen:a\tmain\t2\tultrawide\tUltrawide\t\ta.pchtxt\t\t0".split("\t", -1), wB = "gfx:b\tmain\t3\tgraphics\tBloom off\t\tb.pchtxt\t\t0".split("\t", -1);
+        demand(runtimeOn(null, wA) && CommunityPatches.fullscreenOn(null, false, w, null), "⑩c 没选过：补丁开着，开关显示开");
+        String wOff = CommunityPatches.setFullscreen(w, null, false);
+        eq(wOff, "gfx:b", "⑩c 关满屏：只剩画面补丁");
+        demand(!runtimeOn(wOff, wA) && runtimeOn(wOff, wB) && !CommunityPatches.fullscreenOn(false, false, w, wOff), "⑩c 关满屏：运行时宽屏补丁不加载，读回关");
+        String wOn = CommunityPatches.setFullscreen(w, wOff, true);
+        eq(wOn, "widescreen:a,gfx:b", "⑩c 再开：宽屏补丁带回");
+        eq(CommunityPatches.fullscreenLaunch(true, false, w), null, "⑩c 明确开：补丁铺满，不叠我方满屏");
+        eq(CommunityPatches.launchPatches(w, null, false), "gfx:b", "⑩c 旧版关过、补丁没选过：起局按关满屏算");
+        demand(!CommunityPatches.fullscreenOn(false, false, w, null), "⑩c 旧版关过、补丁没选过：显示关");
+        eq(CommunityPatches.launchPatches(w, null, null), null, "⑩c 什么都没选过：不带，照运行时缺省");
+        eq(CommunityPatches.launchPatches(w, "widescreen:a", false), "widescreen:a", "⑩c 补丁页单独开过：照玩家选的");
+        demand(CommunityPatches.fullscreenOn(false, false, w, "widescreen:a"), "⑩c 补丁页单独开着宽屏补丁：开关如实显示开");
+
         // ⑪ 行尾 \r（Windows 换行的表）照样读：最后一列「缺省开」不带上 \r
         CommunityPatches.Table crlf = CommunityPatches.parse(mk8d.replace("\n", "\r\n"));
         eq(idents(crlf), page, "⑪ \\r\\n 换行的表");
@@ -261,6 +323,15 @@ public final class CommunityPatchesTest {
             eq(xml(res, "values", resName(key)), numbered(ios(l10n, "en.lproj", key)), "⑫ en " + key + " = iOS");
         }
         for (String own : new String[]{"cpatch_open", "cpatch_load_failed"}) { xml(res, "values-zh", own); xml(res, "values", own); checks++; }
+        // #2921 满屏开关文案：六种语言逐字同 iOS（settings.toggle.fullscreen / settings.fullscreen.patchNote）
+        String[][] langs = {{"values", "en"}, {"values-zh", "zh-Hans"}, {"values-b+zh+Hant", "zh-Hant"}, {"values-es", "es"}, {"values-fr", "fr"}, {"values-ja", "ja"}};
+        for (String[] l : langs) {
+            eq(xml(res, l[0], "settings_toggle_fullscreen"), ios(l10n, l[1] + ".lproj", "settings.toggle.fullscreen"), "满屏 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_fullscreen_patch_note"), ios(l10n, l[1] + ".lproj", "settings.fullscreen.patchNote"), "满屏说明 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_fps_title"), ios(l10n, l[1] + ".lproj", "settings.fps.patchTitle"), "帧率 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_fps_patch_note"), ios(l10n, l[1] + ".lproj", "settings.fps.patchNote").replace("%ld", "%1$d"), "帧率说明 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_patch_note"), ios(l10n, l[1] + ".lproj", "settings.patchNote"), "补丁说明 " + l[1] + " = iOS");
+        }
         System.out.println("PASS CommunityPatchesTest: " + checks + " checks");
     }
 }

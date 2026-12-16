@@ -8,7 +8,7 @@
 //   （旧实现只核宽：1280 × 1 装得下就按可加高登记，核心给 900，存储只有 720）；1920×1080 线性目标只画 720 → 900 ≤ 1080 装得下 → 核心给 1080 × 1.25 = 1350。
 //   稀疏池（虚拟池）里的 1280×720 渲染目标（随包贴图、没有层级视图）可以换存储：开遍登记拿到 1280×900，tex_widen 后存储 1280×900、带渲染目标用途
 //   （旧实现 tex_widen_why 对稀疏池一律回「放不宽」：开遍不登记、高仍 720，tex_widen 返回 0）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <stdint.h>
 #include <stdio.h>

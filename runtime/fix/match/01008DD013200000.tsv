@@ -1,0 +1,21 @@
+# 01008DD013200000 签名 B 加锁（精确表 runtime/fix/5fe46b8ce469468e.tsv 的跨版本规则；依据、修法见那张表的表头）
+# 1.2.0 / 1.2.1 共用 main 11c33c7c2dbd3c54（12-10 玩家诊断 18 份 56 局，0.7.0–0.7.3 全部崩在 main+0x3e580 读 0x1c）。没有这一版原件，核的是：
+#   崩点前后 11 字（bl 掩偏移后）在 1.1.0 里只对上一处 = 0x3df30，正是签名 B 的崩点、同一函数（1.1.0 0x3de40）；两版那条 bl 字不同（94001762 / 94001872），
+#   所以原字写成 bl:@f2d1c0+0x0（pack/fn_match.py 按这一版里定位到的 0x2d1c0 对应函数算出应有的字再逐字核）。
+#   展开时仍要 6 个函数指纹各自唯一命中、5 处原字逐字全对，一处不符整组不打。
+#   锁是可重入的（12-10）：同线程重入只加层数、不自锁，所以全组按锁类命中即打、不再靠 checked 列出人核过的构建号（pack/fn_match.py LOCK_BODY）。
+# 由 5fe46b8ce469468e.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位
+group 5fe46b8ce469468e
+# 全组都是可重入锁包原调用：命中即打，不写 checked（见本文件 LOCK_BODY）
+match	f240d0	main	0x540	7a1f455ed2c176737a01b07bcb468a96974c4e16b2ade7159542de1b2ca1f6e0
+c	main	+0x340	veneer	bl:@f2d1c0+0x0	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:@f2d1c0+0x0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方一
+match	f24960	main	0x32c	e5d0decbcbe42aa62177bb3a36358ac06a9fd002153cbe319c57bba8afe7e2d1
+c	main	+0x250	veneer	bl:@f2d1c0+0x0	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:@f2d1c0+0x0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：渲染线程命令流（nx-94）
+match	f2cd80	main	0x43c	7113e7502e1cbcb127f656bdee7f0aa2e24e320f89f94bcc59cbf477c70c66d6
+c	main	+0x13c	veneer	bl:@f2d1c0+0x0	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:@f2d1c0+0x0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方三
+match	f2d1c0	main	0xa00	24d94874e08dc977874f86df5140dabc77d7a9c44a53e2efdf0d07ce6c215c1c
+match	f34b20	main	0x434	1bac15c0f4cc318ee1743041e12f558c4eb22f0bcc819a06580aa52b746eaca1
+c	main	+0x41c	veneer	bl:@f2d1c0+0x0	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:@f2d1c0+0x0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：主线程加载（nx-81）
+match	f350b0	main	0x248	bce005a4b96db3f904ed740d321ac35037257f702b1fed48095d39d5c78f42c3
+c	main	+0x234	veneer	bl:@f2d1c0+0x0	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:@f2d1c0+0x0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方五
+end

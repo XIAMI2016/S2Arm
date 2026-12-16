@@ -13,7 +13,7 @@
 //   DM_NVN_RT_RECYCLE=0：一律不进堆（rh_texture nil，tex_mtl 的贴图没有堆）
 //   反证：rh_on 恢复「Metal 3 不进堆」→ Metal 3 遍 ① 红；rs_rescale_to 不经 rh_place → ⑧ 红
 //   反证：新堆不留 1/8 余量（hd.size = size）→ ③ 红（长大一档放不进旧堆）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

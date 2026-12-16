@@ -9,20 +9,22 @@
 struct allocation_case {
     VkImage image, dedicated_image;
     VkDeviceMemory memory;
-    VkDeviceSize required_size, allocated_size;
+    VkDeviceSize required_size, allocated_size, bind_offset;
     int active, prefers, requires, queried, allocations;
 };
 static struct allocation_case probe;
 static _Atomic(VkDeviceMemory) expect_free;
 static _Atomic int freed;
-static int prefer_rt, force_off, hide_requirements2, deny_dedicated;
+static int prefer_rt, force_off, hide_requirements2, deny_dedicated, min_kb_zero, suballoc_mode;
 static PFN_vkGetImageMemoryRequirements2 real_requirements2;
 
 int __real_nvn_plat_flag(const char *, int);
 int __wrap_nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_texmem")) return 1;
-    if (!strcmp(name, "nvk_tex_suballoc")) return 0;
+    if (!strcmp(name, "nvk_tex_suballoc")) return suballoc_mode ? 1 : 0;
+    if (!strcmp(name, "nvk_teximg_pre")) return 0;   // 本夹具直接观测专用显存退休时是否调用 vkFreeMemory，不进 teximg_pre 局内池
     if (!strcmp(name, "nvk_dedicated_rt_alloc") && force_off) return 0;
+    if (!strcmp(name, "nvk_dedicated_rt_min_kb") && min_kb_zero) return 0;
     return __real_nvn_plat_flag(name, fallback);
 }
 
@@ -83,8 +85,9 @@ extern __typeof__(vkBindImageMemory) __real_vkBindImageMemory;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkBindImageMemory(VkDevice device, VkImage image,
     VkDeviceMemory memory, VkDeviceSize offset) {
     if (probe.active && image == probe.image) {
-        REQUIRE(!offset);
+        if (!suballoc_mode || probe.dedicated_image) REQUIRE(!offset);
         probe.memory = memory;
+        probe.bind_offset = offset;
     }
     return __real_vkBindImageMemory(device, image, memory, offset);
 }
@@ -96,10 +99,11 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkFreeMemory(VkDevice device, VkDeviceMemory m
     __real_vkFreeMemory(device, memory, allocator);
 }
 
-static nvn_gpu_tex make_image(unsigned format, unsigned usage, int prefers, int requires,
-    int dedicated, const char *label) {
+static nvn_gpu_tex make_image_sz(unsigned w, unsigned h, unsigned format, unsigned usage,
+    int prefers, int requires, int dedicated, const char *label) {
     nvn_gpu_tex_desc desc = {0};
-    desc.d.width = desc.d.height = 4;
+    desc.d.width = w;
+    desc.d.height = h;
     desc.d.depth = desc.d.levels = 1;
     desc.d.target = NVN_TEXTURE_TARGET_2D;
     desc.d.format = format;
@@ -108,9 +112,10 @@ static nvn_gpu_tex make_image(unsigned format, unsigned usage, int prefers, int 
     nvn_gpu_tex result = NULL;
     GPU(nvn_gpu_tex_create(&desc, &result, &err));
     probe.active = 0;
-    printf("%s query=%d alloc=%d dedicated=%d expected=%d bytes=%llu/%llu\n",
+    printf("%s query=%d alloc=%d dedicated=%d expected=%d bytes=%llu/%llu off=%llu\n",
            label, probe.queried, probe.allocations, !!probe.dedicated_image, dedicated,
-           (unsigned long long)probe.allocated_size, (unsigned long long)probe.required_size);
+           (unsigned long long)probe.allocated_size, (unsigned long long)probe.required_size,
+           (unsigned long long)probe.bind_offset);
     REQUIRE(probe.image && probe.memory);
     REQUIRE(probe.dedicated_image == (dedicated ? probe.image : VK_NULL_HANDLE));
     REQUIRE(probe.queried == !hide_requirements2);
@@ -118,11 +123,19 @@ static nvn_gpu_tex make_image(unsigned format, unsigned usage, int prefers, int 
     return result;
 }
 
+static nvn_gpu_tex make_image(unsigned format, unsigned usage, int prefers, int requires,
+    int dedicated, const char *label) {
+    // 128x128 RGBA8/D32F/D24S8 均 >= 64 KiB，跨过默认 nvk_dedicated_rt_min_kb=64 门槛。
+    return make_image_sz(128, 128, format, usage, prefers, requires, dedicated, label);
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc == 2);
     force_off = !strcmp(argv[1], "off");
     hide_requirements2 = !strcmp(argv[1], "missing-entry");
-    REQUIRE(force_off || hide_requirements2 || !strcmp(argv[1], "default"));
+    min_kb_zero = !strcmp(argv[1], "min-kb-0");
+    suballoc_mode = !strcmp(argv[1], "suballoc");
+    REQUIRE(force_off || hide_requirements2 || min_kb_zero || suballoc_mode || !strcmp(argv[1], "default"));
     prefer_rt = !force_off && !hide_requirements2;
     struct s2a_vk_device device;
     char why[256];
@@ -130,6 +143,40 @@ int main(int argc, char **argv) {
     const nvn_gpu_open_desc open = {.host_device = &device, .app_label = "dedicated-rt"};
     GPU(nvn_gpu_open(&open, &err));
     const unsigned rt = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+
+    if (suballoc_mode) {
+        // 默认 nvk_dedicated_rt_min_kb=64 下，<64 KiB 的小 RT 走 texsub 共享大块，不发独立 vkAllocateMemory。
+        nvn_gpu_tex small_a = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 1, 0, 0, "small rt suballoc a");
+        REQUIRE(probe.required_size < (64ull << 10));
+        const VkDeviceMemory slab_mem = probe.memory;
+        nvn_gpu_tex small_b = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 1, 0, 0, "small rt suballoc b");
+        REQUIRE(probe.allocations == 0 && probe.memory == slab_mem);
+        // requiresDedicatedAllocation=1 绝不受 min_kb 门槛跳过。
+        nvn_gpu_tex small_req = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 0, 1, 1, "small rt required");
+        REQUIRE(probe.bind_offset == 0 && probe.memory != slab_mem);
+        // >=64 KiB 的 RT 仍按 prefersDedicatedAllocation 走独占分配。
+        nvn_gpu_tex big_pref = make_image_sz(128, 128, NVN_FORMAT_RGBA8, rt, 1, 0, 1, "large rt preferred");
+        REQUIRE(probe.required_size >= (64ull << 10) && probe.bind_offset == 0 && probe.memory != slab_mem);
+        nvn_gpu_tex_release(big_pref);
+        nvn_gpu_tex_release(small_req);
+        nvn_gpu_tex_release(small_b);
+        nvn_gpu_tex_release(small_a);
+        GPU(nvn_gpu_close(5000000000ull, &err));
+        REQUIRE(!s2a_vk_device_destroy(&device, 1));
+        printf("dedicated RT: mode=suballoc min_kb=64 small_suballoc=ok required_kept=ok\n");
+        return 0;
+    }
+
+    if (min_kb_zero) {
+        // nvk_dedicated_rt_min_kb=0 退回旧行为：连 4x4 小 RT 也走独占分配。
+        nvn_gpu_tex small_old = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 1, 0, 1, "small rt min_kb=0");
+        REQUIRE(probe.required_size < (64ull << 10));
+        nvn_gpu_tex_release(small_old);
+        GPU(nvn_gpu_close(5000000000ull, &err));
+        REQUIRE(!s2a_vk_device_destroy(&device, 1));
+        printf("dedicated RT: mode=min-kb-0 small_dedicated=ok\n");
+        return 0;
+    }
 
     nvn_gpu_tex plain = make_image(NVN_FORMAT_RGBA8, rt, 0, 0, 0, "color no preference");
     if (!hide_requirements2) REQUIRE(probe.required_size && probe.allocated_size == probe.required_size);
@@ -155,6 +202,11 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(stencil);
     nvn_gpu_tex preferred_sample = make_image(NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED, 1, 0, 0, "sample preference");
     nvn_gpu_tex_release(preferred_sample);
+    if (prefer_rt) {
+        nvn_gpu_tex small_pref = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 1, 0, 0, "small color preferred skipped");
+        REQUIRE(probe.required_size < (64ull << 10));
+        nvn_gpu_tex_release(small_pref);
+    }
     if (!hide_requirements2) {
         nvn_gpu_tex required_sample = make_image(NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED, 0, 1, 1, "sample required");
         expect_free = probe.memory;
@@ -191,8 +243,9 @@ int main(int argc, char **argv) {
     nvn_gpu_pass_end(cmd);
     const float depth_clear[4] = {0.5f, 0, 0, 0};
     nvn_gpu_clear_view(cmd, dv, depth_clear, NULL, 0);
-    nvn_gpu_copy_tex_buf(cmd, color, 0, 0, NULL, buffer, 0, 16, 64);
-    nvn_gpu_copy_tex_buf(cmd, depth, 0, 0, NULL, buffer, 64, 16, 64);
+    const NVNcopyRegion copy4x4 = {0, 0, 0, 4, 4, 1};
+    nvn_gpu_copy_tex_buf(cmd, color, 0, 0, &copy4x4, buffer, 0, 16, 64);
+    nvn_gpu_copy_tex_buf(cmd, depth, 0, 0, &copy4x4, buffer, 64, 16, 64);
     GPU(nvn_gpu_cmd_commit(cmd, 1, done, NULL, &err));
     GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
     const unsigned char *bytes = nvn_gpu_buf_cpu(buffer);

@@ -44,7 +44,8 @@ export S2A_RYU_DATA=${S2A_RYU_DATA:-$D/ryu} NXGAL_SHADER_CACHE_DIR=${NXGAL_SHADE
 # 存档：没显式给 S2A_SAVE_DIR 就用和真机局同一份正式局存档的副本（tools/mac_save.sh，10-24 维护者）
 source "$ROOT/tools/mac_save.sh"; mac_save_prep "$G" "$IN" "$D" > "$D/save.txt" || exit 1
 mac_slot_acquire() { :; }; mac_slot_release() { :; }; [ -z "${S2A_PRIVATE_TOOLS:-}" ] || source "$S2A_PRIVATE_TOOLS/mac_slot_frozen.sh" || exit 1; [ -n "${S2A_MAC_SLOT_HELD:-}" ] || { mac_slot_acquire "$G $D" || exit 1; export S2A_MAC_SLOT_HELD=1; }; trap mac_slot_release EXIT   # Mac 局全机并发上限（维护方设施：设了 S2A_PRIVATE_TOOLS 才排队，没设单机直接起）
-"$ROOT/build/s2arm-host" "$MODS" > "$D/host.log" 2>&1 & PID=$!
+# 宿主内存看门狗（graphics/nvn/gfx/nvn/mem_cap.h）：玩家包不设上限，开发 / 测试局在这里显式给 24 GB 防宿主失控拖垮整机（调用方已设的照用）
+DM_MEM_CAP_GB=${DM_MEM_CAP_GB:-24} "$ROOT/build/s2arm-host" "$MODS" > "$D/host.log" 2>&1 & PID=$!
 LIM=$(( ${S2A_MEM_MB:-16384} * 1024 )); T0=$SECONDS; why=
 # 测试成本账本（维护方设施 维护方工具，没设不记）：每局收局记一行，线 / 为什么来自调用方的 COST_LINE / COST_WHY；mac_health.sh 自己记，设 S2A_COST_BY_CALLER=1 免重记
 cost_log() { :; }; [ -z "${S2A_PRIVATE_TOOLS:-}" ] || source "$S2A_PRIVATE_TOOLS/cost_log.sh"; trap 'mac_slot_release; [ -n "${S2A_COST_BY_CALLER:-}" ] || cost_log mac "$G" $((SECONDS - T0)) "rc=${rc:-?}${why:+ $why}" "$D"' EXIT   # 退出时放 Mac 局槽

@@ -1,0 +1,18 @@
+<!-- tests/onphone_split_mem_test.sh 用：直接编 split 源码（SplitDir 可指到负对照副本）+ common 类库。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable>
+    <StartupObject>T</StartupObject><InvariantGlobalization>true</InvariantGlobalization><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>disable</ImplicitUsings><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <ServerGarbageCollector>false</ServerGarbageCollector><ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- CS0675 同类库工程口径；CS0162 是负对照副本插进去的提前 return 留下的不可达代码 -->
+    <NoWarn>$(NoWarn);CS0675;CS0162</NoWarn>
+    <SplitDir Condition="'$(SplitDir)' == ''">$(MSBuildThisFileDirectory)../../pack/onphone/native_extract/split</SplitDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(SplitDir)/*.cs" />
+    <Compile Include="Program.cs" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+    <ProjectReference Include="../../pack/onphone/native_extract/S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

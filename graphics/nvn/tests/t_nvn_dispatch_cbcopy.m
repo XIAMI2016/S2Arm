@@ -8,7 +8,7 @@
 //   ② Metal 4 共用编码器：派发前因绑定期间的拷贝补了 1 道屏障（g_disp_copy_bar 1），且这次派发前后的屏障数比只有 dispatch_enc 那道多一道
 //   ③ Metal 3：拷贝结束共用编码器、派发重来，不走 ② 的屏障（g_disp_copy_bar 0），结果同样对
 //   负对照：去掉 nvn_mtl.m dispatch 里「绑定期间编了拷贝就补屏障」那段 → Metal 4 ① ② 都不过（11-29 M1 Pro 实测：派发读到暂存块旧数据）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { POOL_SIZE = 65536, CB_OFFSET = 4096, OUT_OFFSET = 8192, ROUNDS = 16 };

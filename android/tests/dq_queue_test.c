@@ -7,7 +7,7 @@
 // 录制线程（或开关关着时的直调）的桩累计「收到的序列」的哈希；清空队列之后两边必须逐 cb 相等（条数、次序、每个参数、数组内容）。
 //
 //   C1 多生产者序列：4 个生产者各占一个 cb，混合五种调用（含大小不一的数组，以及带不认识的 pNext、必须直调的屏障），
-//      总量超过队列容量 2 倍（环回绕），同时另一条线程不停地清空（vkEndCommandBuffer）。
+//      总量超过队列容量 2 倍（环回绕），同时另一条线程不停地清空（vkDeviceWaitIdle；#2678 起 vkEndCommandBuffer 也交给录制线程，不再先清空）。
 //   C2 跨线程清空：线程 P 发 K 条调用后用 release 通知线程 W，W 在 acquire 到通知后清空队列；
 //      清空返回时 P 通知之前发的每一条都必须已被录制线程做完。
 //   C3 背压：录制线程每条慢 1.5 微秒，单生产者发的总量超过队列容量，生产者必须等环里有地方；全部按序做完、不死锁。
@@ -24,6 +24,7 @@
 //   C8 暂存填充的代拷：a 代拷新票号时水位不越过还没拷完的旧票号、录制线程跳过被代拷的；b 与正在拷的录制线程抢同一笔只拷一次、等它拷完才返回；
 //      c 旁挂表复用前先代拷槽里没开始的；d 按票号等的老路径；e 两级回放关着就地拷；f 并发抢的压力（每笔恰好拷一次、返回时内容对）。
 //   C1b / C1c 同 C1，但录制线程用定时醒 + 按批叫（C1b 无清空噪声：积压只靠定时醒 / 过线 / 末尾清空取走）。
+//   C12 热字段分行与诊断计数：四组各占独立的缓存行，关诊断无计数、开诊断逐条计。
 // 任何一处卡住由看门狗在 TEST_TIMEOUT_S 秒后以退出码 3 收场（队列死锁不会让 CI 挂着）。
 // 带一个参数时只跑那一组（如 `dq_queue_test C6`），变异负控用它直奔被测的阶段。
 #ifndef _GNU_SOURCE
@@ -193,7 +194,7 @@ static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)wr
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
-static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+static __attribute__((unused)) int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
     if (observe_drain && first_wait_yields < 0) {
         first_wait_yields = drain_yields;
         atomic_store(&g_c8_block, 0);
@@ -203,6 +204,19 @@ static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct 
     return pthread_cond_timedwait(cond, mu, dl);
 }
 #define pthread_cond_timedwait c5_timedwait
+// 清空等录制线程的那一处按单调钟等（mono_wait.h）：同一套观察接到 s2a_cond_wait_mono 上，观察完照旧走真实的单调钟等待。
+//   先包含头文件（有防重复包含保护，被测代码里那次包含是空操作），再用宏把被测代码里的调用换成这里
+#include "../../runtime/include/s2a_mono_wait.h"
+static int c5_wait_mono(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+    if (observe_drain && first_wait_yields < 0) {
+        first_wait_yields = drain_yields;
+        atomic_store(&g_c8_block, 0);
+    }
+    if (g_c5_role) atomic_fetch_or(&g_c5_waiters, g_c5_role);
+    if (g_drain_untimed) return pthread_cond_wait(cond, mu);
+    return s2a_cond_wait_mono(cond, mu, dl);
+}
+#define s2a_cond_wait_mono c5_wait_mono
 // C8 的钩子：录制线程认领一笔填充（状态 0 → 1）之后、开拷之前。记下它拷了哪一笔（按票号计数）；票号等于 g_c8_pause 时停在这里，
 // 直到用例放行——这时这一笔的状态是「录制线程正在拷」，录制线程后面的记录也都没做
 enum { C8_MAXT = 1 << 16 };
@@ -220,6 +234,7 @@ static void c8_rec_hook(uint64_t seq) {
 #undef pthread_cond_wait
 #undef sched_yield
 #undef pthread_cond_timedwait
+#undef s2a_cond_wait_mono
 static int c5_drainer_count(void) { return atomic_load(&g_dq_draining); }
 
 // ---- 检查计数 ----
@@ -289,7 +304,7 @@ static void phase(const char *name) { printf("阶段开始：%s\n", name); fflus
 static _Atomic int g_noise_run;
 static void *noise_main(void *arg) {   // 另一条线程不停地清空：清空与生产者的写入互相穿插
     (void)arg; unsigned k = 0;
-    while (atomic_load(&g_noise_run)) { vkEndCommandBuffer(cb_of(MAXCB - 1)); if (!(++k & 7)) sched_yield(); }
+    while (atomic_load(&g_noise_run)) { vkDeviceWaitIdle(NULL); if (!(++k & 7)) sched_yield(); }
     return NULL;
 }
 static _Atomic int g_toggle_run;
@@ -345,7 +360,7 @@ static void run_drain_phase(int rounds) {
     for (int r = 1; r <= rounds; r++) {
         while (atomic_load_explicit(&g_round_flag, memory_order_acquire) != r) sched_yield();
         uint64_t issued = atomic_load_explicit(&g_issued0, memory_order_acquire);
-        vkEndCommandBuffer(cb_of(1));   // 别的线程清空：P 通知之前发的调用都得做完
+        vkDeviceWaitIdle(NULL);   // 别的线程清空：P 通知之前发的调用都得做完
         uint64_t ex = atomic_load_explicit(&g_executed[0], memory_order_acquire);
         if (ex < issued) viol++;
         atomic_store_explicit(&g_round_ack, r, memory_order_release);
@@ -362,7 +377,7 @@ static void run_drain_phase(int rounds) {
 // R1等A/B都进入真实等待再完成；R2等A实际返回再完成，确保撤改标志位时漏掉B的唤醒。
 // 所有握手受整局看门狗保护。A、B 的清空等待不限时（g_drain_untimed）：撤改标志位漏掉 B 的唤醒时 B 一直等、看门狗收场而红，不靠墙钟判据。
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-static void *c5_a_main(void *arg) { (void)arg; g_c5_role = 1; g_drain_untimed = 1; vkEndCommandBuffer(cb_of(1)); atomic_store(&g_c5_a_done, 1); return NULL; }
+static void *c5_a_main(void *arg) { (void)arg; g_c5_role = 1; g_drain_untimed = 1; vkDeviceWaitIdle(NULL); atomic_store(&g_c5_a_done, 1); return NULL; }
 static void run_two_drainers_phase(void) {
     phase("C5 两条线程同时清空");
     set_dq(1); reset_sinks();
@@ -374,7 +389,7 @@ static void run_two_drainers_phase(void) {
     vkCmdDispatch(cb_of(0), 2, 2, 0x5102);   // R2，排在 R1 后面
     uint64_t t0 = now_ns();
     g_c5_role = 2; g_drain_untimed = 1;
-    vkEndCommandBuffer(cb_of(1));   // B：快照在 R2 之后；等待不限时，「在等」标记被先走的那条抹掉 = 没人叫醒它 = 一直等到看门狗
+    vkDeviceWaitIdle(NULL);   // B：快照在 R2 之后；等待不限时，「在等」标记被先走的那条抹掉 = 没人叫醒它 = 一直等到看门狗
     g_c5_role = 0; g_drain_untimed = 0;
     double b_ms = (double)(now_ns() - t0) / 1e6;
     pthread_join(ta, NULL);
@@ -415,10 +430,10 @@ static uint64_t trickle_cpu_ns(int ms) {   // 稀疏的单生产者（每约 20 
     reset_sinks();
     uint64_t c0 = rec_cpu_ns(), t0 = now_ns();
     while (now_ns() - t0 < (uint64_t)ms * 1000000ull) { vkCmdDraw(cb_of(0), 3, 1, 0, 0); spin_ns(20000); }
-    vkEndCommandBuffer(cb_of(1));
+    vkDeviceWaitIdle(NULL);
     return rec_cpu_ns() - c0;
 }
-static void *drainer_main(void *arg) { const uint64_t t0 = now_ns(); vkEndCommandBuffer(cb_of(1)); *(uint64_t *)arg = now_ns() - t0; return NULL; }   // 清空一次，量它等了多久
+static void *drainer_main(void *arg) { const uint64_t t0 = now_ns(); vkDeviceWaitIdle(NULL); *(uint64_t *)arg = now_ns() - t0; return NULL; }   // 清空一次，量它等了多久
 static void run_idle_window(void) {
     const int budgets[] = {200, 7, 0};
     CHECK(atomic_load(&g_dq_opt) == 1, "C9: optimized recorder enabled");
@@ -477,7 +492,7 @@ static void run_default_wake(void) {
         unsigned long long threshold = atomic_load(&g_dq_wake_bytes);
         CHECK(consumed == missing && (nvn_vk_dbg_dq_stat(DQS_WAKE) > wakes) == missing,
               "C11: missing=%d threshold=%llu bytes consumed before drain=%d", missing, threshold, consumed);
-        vkEndCommandBuffer(cb_of(1));
+        vkDeviceWaitIdle(NULL);
         CHECK(g_cnt[0] == 1, "C11: single draw executed exactly once");
         printf("C11 missing=%d threshold=%llu consumed before drain=%d\n", missing, threshold, consumed);
     }
@@ -491,7 +506,7 @@ static void run_wait_phase(void) {
     set_wait(0, 0, 64); reset_sinks(); usleep(20000);
     issue_draws(0, 3);
     // 清空等待不限时（g_drain_untimed）：清空没把睡着的录制线程叫醒 = 一直等到看门狗而红（原判「< 300 毫秒」，停顿一秒就假红）
-    g_drain_untimed = 1; vkEndCommandBuffer(cb_of(1)); g_drain_untimed = 0;
+    g_drain_untimed = 1; vkDeviceWaitIdle(NULL); g_drain_untimed = 0;
     CHECK(g_cnt[0] == 3, "C6a：条数不符：发 3 → 收 %llu", (unsigned long long)g_cnt[0]);
     // b 不过线不叫、过线就叫（只按批叫：poll_us = 0，睡着的录制线程只有生产者能叫）
     set_wait(0, 0, 4); reset_sinks(); usleep(20000);
@@ -506,7 +521,7 @@ static void run_wait_phase(void) {
     ex = atomic_load_explicit(&g_executed[0], memory_order_acquire);
     CHECK(wms >= 0, "C6b：共写了 200 条（9.6 KB，阈值 4 KB），不清空，500 毫秒内录制线程只做了 %llu 条——过线没人叫醒", (unsigned long long)ex);
     CHECK(nvn_vk_dbg_dq_stat(DQS_WAKE) > wk0, "C6b：过了线，生产者却没有去叫醒");
-    vkEndCommandBuffer(cb_of(1));
+    vkDeviceWaitIdle(NULL);
     CHECK(g_cnt[0] == 200, "C6b：清空后条数不符：发 200 → 收 %llu", (unsigned long long)g_cnt[0]);
     // c 定时醒：谁也不叫（阈值 1 MB），积压靠定时醒取走
     set_wait(0, 500, 1024); reset_sinks(); usleep(20000);
@@ -540,7 +555,7 @@ static void run_wait_phase(void) {
     CHECK(nvn_vk_dbg_dq_stat(DQS_WAKE) == wk_f, "C6f：积压不到阈值也不是环满，生产者却去叫醒了 %llu 次", (unsigned long long)(nvn_vk_dbg_dq_stat(DQS_WAKE) - wk_f));
     issue_draws(0, n_full - n_half);   // 环写满：这里要靠环满的叫醒才能继续（没有它，生产者永远等不到位置）
     CHECK(nvn_vk_dbg_dq_stat(DQS_WAKE) > wk_f, "C6f：环写满了，生产者却没有叫醒录制线程");
-    vkEndCommandBuffer(cb_of(1));
+    vkDeviceWaitIdle(NULL);
     CHECK(g_cnt[0] == (uint64_t)n_full, "C6f：清空后条数不符：发 %d → 收 %llu", n_full, (unsigned long long)g_cnt[0]);
     CHECK(g_dq_w - w_f > (uint64_t)dq_RING + (uint64_t)dq_RING / 4, "C6f：写入量 %.1f MB 没超过队列容量，没有真正写满环", (double)(g_dq_w - w_f) / 1048576.0);
     // g 三条线程同时清空、录制线程睡着、阈值够不着：三条都要被叫醒，不能等满 1 秒的超时
@@ -644,7 +659,7 @@ static void run_latency_phase(void) {
     uint64_t hd0 = hist_total(g_dq_hd); __atomic_exchange_n(&g_dq_hd_max, 0, __ATOMIC_RELAXED);
     g_slow_ns = 100000;
     issue_draws(0, 30);
-    vkEndCommandBuffer(cb_of(1));
+    vkDeviceWaitIdle(NULL);
     g_slow_ns = 0;
     const uint64_t dmax = __atomic_load_n(&g_dq_hd_max, __ATOMIC_RELAXED);
     CHECK(hist_total(g_dq_hd) - hd0 == 1, "C7b：做了 1 次要等的清空，清空等待直方图却多了 %llu 个样本", (unsigned long long)(hist_total(g_dq_hd) - hd0));
@@ -785,6 +800,42 @@ static void run_fill_steal_phase(void) {
     printf("  %-38s 代拷 %d 笔、撞上录制线程正在拷 %d 次、录制线程已拷完 %d 次（共 %d 笔，每笔恰好拷一次）\n", "C8 暂存填充代拷", n1, n2, n0, C8F_N);
 }
 
+static void run_hotpath_checks(void) {
+    phase("C12 热字段分行与诊断计数");
+#define LINE(field) ((uintptr_t)&(field) / 64u)
+    const uintptr_t config = LINE(g_dq_ring), producer = LINE(g_dq_pl);
+    const uintptr_t recorder = LINE(g_dq_rd), waiters = LINE(g_dq_sleeping);
+    CHECK(config != producer && config != recorder && config != waiters &&
+          producer != recorder && producer != waiters && recorder != waiters,
+          "C12a：配置、生产者、录制线程、等待者必须各占一行");
+    CHECK(LINE(g_dq_on) == config && LINE(g_dq_opt) == config && LINE(g_dq_stat) == config &&
+          LINE(g_dq_spin) == config && LINE(g_dq_poll_us) == config && LINE(g_dq_wake_bytes) == config,
+          "C12a：配置字段分散");
+    CHECK(LINE(g_dq_w) == producer && LINE(g_dq_rd_cached) == producer &&
+          LINE(g_dq_pub) == producer && LINE(g_dq_recs) == producer,
+          "C12a：生产者字段分散");
+    CHECK(LINE(g_dq_cur_op) == recorder && LINE(g_dq_draining) == waiters && LINE(g_dq_t0) == waiters,
+          "C12a：录制线程或等待者字段分散");
+#undef LINE
+
+    enum { DRAWS = 8 };
+    const int saved = atomic_load_explicit(&g_dq_stat, memory_order_relaxed);
+    uint64_t deltas[2];
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        atomic_store_explicit(&g_dq_stat, enabled, memory_order_relaxed);
+        const uint64_t calls = __atomic_load_n(&g_dq_cnt[OP_vkCmdDraw], __ATOMIC_RELAXED);
+        const uint64_t records = nvn_vk_dbg_dq_recs();
+        for (int i = 0; i < DRAWS; i++) vkCmdDraw(cb_of(0), 3, 1, 0, 0);
+        vk_dq_drain();
+        deltas[enabled] = __atomic_load_n(&g_dq_cnt[OP_vkCmdDraw], __ATOMIC_RELAXED) - calls;
+        CHECK(nvn_vk_dbg_dq_recs() - records == DRAWS, "C12b：诊断档 %d 的入队条数不符", enabled);
+    }
+    atomic_store_explicit(&g_dq_stat, saved, memory_order_relaxed);
+    printf("  C12 诊断关/开调用计数：%llu/%llu（期望 0/%d）\n",
+           (unsigned long long)deltas[0], (unsigned long long)deltas[1], DRAWS);
+    CHECK(deltas[0] == 0 && deltas[1] == DRAWS, "C12b：诊断开关未按预期控制调用计数");
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
@@ -811,6 +862,7 @@ int main(int argc, char **argv) {
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
     if (WANT("C1c")) { set_wait(0, 0, 16); run_seq_phase("C1c 多生产者序列（只按批叫 + 清空噪声）", 4, 160000, 1, 0); set_wait(200, 0, 0); }
+    if (WANT("C12")) run_hotpath_checks();
     CHECK(atomic_load(&g_red_logs) == 0, "队列自己报过 %d 次红", atomic_load(&g_red_logs));
     printf("dq_queue_test：%d 项检查，%d 项红（交给录制线程 %llu 条，直调 %llu 次；清空等超过 1 秒的自报 %d 次，只计数）\n", g_checks, g_bad, (unsigned long long)nvn_vk_dbg_dq_recs(), (unsigned long long)g_dq_direct, atomic_load(&g_drain_slow));
     return g_bad ? 1 : 0;

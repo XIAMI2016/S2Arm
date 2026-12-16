@@ -57,6 +57,12 @@ int main(void) {
         int a = s2a_pad_single_joycon(L, NO), b = s2a_pad_single_joycon(R, NO), c = s2a_pad_single_joycon(@"Nintendo Switch Joy-Con (L/R)", NO),
             d = s2a_pad_single_joycon(L, YES), e = s2a_pad_single_joycon(@"Siri Remote", NO), f = s2a_pad_single_joycon(nil, NO);
         CHECK(a == 8 && b == 16 && !c && !d && !e && !f, "① 认单只：左 %d（应 8）、右 %d（应 16）、一对 %d、带扩展档 %d、Siri Remote %d、没有类别 %d（都应 0）", a, b, c, d, e, f);
+        // ①b 每格实体样式（s2a_pad_slot_phys，#2244 D-GKAP）：单只照旧 8 / 16；iOS 合起来的一对（L/R、带扩展档）报一对 4（同 Mac s2a_vpad_slot_style）；
+        //   一对没扩展档、单只带扩展档、Pro、Siri Remote、没有类别都报 0。期望按 Ryujinx ControllerType 位手写
+        int pa = s2a_pad_slot_phys(L, NO), pb = s2a_pad_slot_phys(R, NO), pc = s2a_pad_slot_phys(@"Nintendo Switch Joy-Con (L/R)", YES), pd = s2a_pad_slot_phys(@"Nintendo Switch Joy-Con (L/R)", NO),
+            pe = s2a_pad_slot_phys(L, YES), pf = s2a_pad_slot_phys(@"Nintendo Switch Pro Controller", YES), pg = s2a_pad_slot_phys(@"Siri Remote", NO), ph = s2a_pad_slot_phys(nil, YES);
+        CHECK(pa == 8 && pb == 16 && pc == 4 && !pd && !pe && !pf && !pg && !ph,
+              "①b 每格实体样式：左 %d（应 8）、右 %d（应 16）、合起来的一对 %d（应 4）、一对没扩展档 %d、单只带扩展档 %d、Pro %d、Siri Remote %d、没有类别 %d（都应 0）", pa, pb, pc, pd, pe, pf, pg, ph);
         uint32_t k; int32_t ax[4];
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[GCInputButtonA, GCInputButtonY], @{GCInputDirectionPad: [TDpad x:0 y:0]}), L, &k, ax);
         CHECK(k == (1u << 0 | 1u << 3), "② Button A + Button Y：期望 0x9 → 真结果 0x%x", k);

@@ -7,7 +7,7 @@
 //   ② 16 × 32768（11-03 起折行，nvn_red.h nvn_fold_k）：k = ⌈32768 / 16384⌉ = 2，行距 256 = P 256 纹素，建在池缓冲上的 (2 − 1)·256 + 16 = 272 × 16384（行距 2 × 256 = 512），进程活着；
 //      往池缓冲写逻辑纹素 (3, 20001) = 0xAB（贴图起点 + 20001 × 256 + 3）→ 折行贴图 (3 + (20001 % 2) × 256, 20001 / 2) = (259, 10000) 读到 0xAB，(3, 10000) 读到 0（零拷贝、落点手算）
 //   反证（11-02 手工核过，旧口径）：撤掉 tex_linear 的上限检查，② 在本机拿到 16 × 32768 的越界贴图（宽高对不上 32 × 16384，判不通）；在会断言的系统上死于 SIGABRT 同样不通
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <spawn.h>
 #include <sys/wait.h>

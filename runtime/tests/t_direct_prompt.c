@@ -18,6 +18,8 @@ __attribute__((visibility("default"), used)) unsigned long long s2a_direct_draws
 __attribute__((visibility("default"), used)) unsigned long long mtl_present_count(void) { return g_presents; }
 int s2a_gfx_mode(void) { return g_gfx; }
 int s2a_gfx_mode_settled(void) { return g_settled; }
+static int g_packaged;
+int s2a_direct_packaged(void) { return g_packaged; }
 void s2a_dguard_evidence(const char *why, int stall) { (void)stall; g_evidence++; snprintf(g_why, sizeof g_why, "%s", why ? why : ""); }
 
 static int fails;
@@ -45,7 +47,15 @@ int main(void) {
         g_gfx = 0; WANT(s2a_no_picture_poll_at(0) == 0 && s2a_no_picture_poll_at(60) == 0); g_gfx = 1; g_settled = 0; WANT(s2a_no_picture_poll_at(60) == 0);
         g_settled = 1; g_session = S2A_SESSION_STARTING; WANT(s2a_no_picture_poll_at(60) == 0); WANT(g_evidence == 0); });
 
+    // 包里没带直连库（#3030，期望手写）：会话跑起来、模式落定、是直连、没带库 → 提示一次，之后恒 0；带库 / 不是直连 / 没落定 / 会话没跑 / S2A_GFX=direct 都不提示
+    CASE("缺直连库：没带库提示一次、之后恒 0", { g_packaged = 0; WANT(s2a_no_direct_lib_poll() == 1); WANT(s2a_no_direct_lib_poll() == 0); WANT(s2a_no_direct_lib_poll() == 0); });
+    CASE("缺直连库：带了库不提示", { g_packaged = 1; WANT(s2a_no_direct_lib_poll() == 0); g_packaged = 0; WANT(s2a_no_direct_lib_poll() == 0); });
+    CASE("缺直连库：模式没落定 / 不是直连 / 会话没跑先不判，条件齐了再提示", { g_packaged = 0;
+        g_settled = 0; WANT(s2a_no_direct_lib_poll() == 0); g_settled = 1; g_gfx = 0; WANT(s2a_no_direct_lib_poll() == 0); g_gfx = 1;
+        g_session = S2A_SESSION_STARTING; WANT(s2a_no_direct_lib_poll() == 0); g_session = S2A_SESSION_RUNNING; WANT(s2a_no_direct_lib_poll() == 1); });
+    CASE("缺直连库：开发强制直连（S2A_GFX=direct）不提示", { g_packaged = 0; setenv("S2A_GFX", "direct", 1); WANT(s2a_no_direct_lib_poll() == 0); });
+
     if (fails) { printf("✗ t_direct_prompt：%d 例不符\n", fails); return 1; }
-    printf("✓ t_direct_prompt：8 例全符\n");
+    printf("✓ t_direct_prompt：12 例全符\n");
     return 0;
 }

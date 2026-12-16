@@ -33,3 +33,7 @@ void s2a_kbd_store_restore(NSUserDefaults *game);
 //   返回撤销用的快照（覆盖前的 App 级与本款原值，没有记 NSNull）；交 s2a_kbd_store_undo 原样写回
 NSDictionary *s2a_kbd_store_set_default(NSUserDefaults *game, NSUserDefaults *app, const s2a_input_config *map, int mouse_off);
 void s2a_kbd_store_undo(NSUserDefaults *game, NSUserDefaults *app, NSDictionary *snapshot);
+// 「把键盘原样交给游戏」（#3168，维护方定：每款单独存、缺省关）：单独一个键 S2AKeyboardRaw（BOOL，没有 = 关；不进 schema 1），
+//   只在本款那一层（单款壳就是 App 级本身）；不进上面的两层规则：设为所有游戏的默认 / 撤销 / 恢复默认都不动它，也不算进「自定义 / 默认」标记
+int s2a_kbd_store_raw(NSUserDefaults *game);
+void s2a_kbd_store_set_raw(NSUserDefaults *game, int on);   // 关掉就删记录

@@ -95,6 +95,14 @@ class DisplayName(unittest.TestCase):
                 self.put(nacp(names))
                 self.assertEqual(dn.localized_names(self.base, suf), want)
 
+    def test_title_names(self):
+        """#2560：各语言标题进游戏库（选名在作业层）。期望按夹具手写：13 繁、14 简、0 英、4 德"""
+        hant, hans, en = '甲遊戲（繁）', '甲游戏（简）', 'Game A'
+        self.assertEqual(dn.title_names(nacp({13: hant, 14: hans, 0: en, 4: 'Spiel A'})),
+                         {'en': en, 'de': 'Spiel A', 'zh-Hant': hant, 'zh-Hans': hans})
+        self.assertEqual(dn.title_names(nacp({13: hant}, compressed=True)), {'zh-Hant': hant})   # 新格式（固件 19 起压缩）同样读
+        self.assertEqual(dn.title_names(nacp({})), {})
+
     def test_language_priority(self):
         cases = [  # (夹具各语言名字, 手写期望)
             ({14: '集合啦！动物森友会', 13: '集合啦！動物森友會', 0: 'Animal Crossing: New Horizons'}, '集合啦！动物森友会 S2Arm'),

@@ -98,6 +98,23 @@ class T(unittest.TestCase):
 
     def tearDown(self): self.t.cleanup()
 
+    def test_preserves_v3_late_depth_recipe(self):
+        programs, name = prog_file([1])
+        src = os.path.join(self.d, 'src-v3')
+        put(src, name, programs)
+        late = bytearray(pipe_entry(1))
+        late[32 + DESC - 1] = 2
+        records = pipe_entry(1) + late
+        v3 = b'S2APW1\0\0' + struct.pack('<IIIIQ', 3, DESC, ENTRY, 2, fnv(records)) + records
+        put(src, 'pipes-v2-352.bin', pipe_file([1]))
+        put(src, 'pipes-v3-352.bin', v3)
+        out = os.path.join(self.d, 'out-v3')
+        code, log = run(out, src)
+        self.assertEqual(code, 0, log)
+        result = tree(out)
+        self.assertEqual(result[f'{self.dir_a}/pipes-v3-352.bin'], v3)
+        self.assertNotIn(f'{self.dir_a}/pipes-v2-352.bin', result)
+
     def test_1_pair_and_filter(self):
         pb, pn = prog_file([1, 2]); src = os.path.join(self.d, 'src')
         put(src, pn, pb); put(src, 'pipes-v2-352.bin', pipe_file([1, 2, 9]))

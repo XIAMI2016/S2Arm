@@ -20,6 +20,13 @@ import android.widget.TextView;
  * TwoFileImport 接手装库并转到这款。出包本身在 {@link PackService}（前台服务），离开本页照常跑，回来接着看。
  */
 public final class PackActivity extends Activity {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
+
     private static final int SAVE_DIAGNOSTICS = 41, ASK_NOTIFICATIONS = 42, PICK_FOLDER = 43, PICK_KEYS = 44;
     private TextView folderText, stepText, lineText, resultText;
     private ProgressBar bar;
@@ -169,12 +176,39 @@ public final class PackActivity extends Activity {
         startActivityForResult(i, PICK_FOLDER);
     }
 
-    private void pickKeys() {
+    private void pickKeys(int note) {
         startAfterPick = true;
-        resultText.setText(R.string.odpack_pick_keys_note);
+        resultText.setText(note);
+        android.widget.Toast.makeText(this, note, android.widget.Toast.LENGTH_LONG).show();   // 选择器盖住本页时也看得见原因
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(i, PICK_KEYS);
+    }
+
+    /** 选好的密钥文件先认内容（后台线程读）：不是 prod.keys 就不记、当场让玩家重选；是就记住并继续出包。 */
+    private void keysPicked(android.net.Uri uri) {
+        boolean go = startAfterPick;
+        startAfterPick = false;
+        start.setEnabled(false);
+        new Thread(() -> {
+            boolean good = PackSource.isKeys(getApplicationContext(), uri);
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                start.setEnabled(true);
+                if (!good) { pickKeys(R.string.odpack_wrong_keys_note); return; }
+                if (remember(PackSource.KEYS_DOC, uri) && go) ask.startClicked();
+            });
+        }, "pack-keys").start();
+    }
+
+    private boolean remember(String key, android.net.Uri uri) {
+        try {
+            PackSource.remember(this, key, uri);
+            return true;
+        } catch (SecurityException notPersistable) {
+            resultText.setText(getString(R.string.odpack_failed, String.valueOf(notPersistable.getMessage())));
+            return false;
+        }
     }
 
     /**
@@ -194,8 +228,8 @@ public final class PackActivity extends Activity {
                 PackSource.Scan scan = PackSource.scan(app.getContentResolver(), tree);
                 if (scan.games.isEmpty()) problem = getString(R.string.odpack_no_games, PackSource.shown(tree));
                 else {
-                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null;
-                    space = spaceNote(app, scan.gameBytes());
+                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null && !scan.onlyNup();
+                    space = spaceNote(app, scan.gameBytes(), scan.nupBytes());
                 }
             } catch (java.io.IOException e) {
                 problem = e.getMessage();
@@ -206,7 +240,7 @@ public final class PackActivity extends Activity {
                 if (isDestroyed()) return;
                 start.setEnabled(true);
                 resultText.setText(p != null ? p : sp);
-                if (p == null && k) pickKeys();
+                if (p == null && k) pickKeys(R.string.odpack_pick_keys_note);
                 else if (p == null) ask.startClicked();
             });
         }, "pack-scan").start();
@@ -215,13 +249,14 @@ public final class PackActivity extends Activity {
     /**
      * 开工前的空间提示（#2656，只提示、不拦）：原件多大、出包期间还要多少空闲（峰值 − 原件，OnDevicePack.peakBytes）、手机现在剩多少。
      * 剩余按 App 媒体目录所在的盘量（导入目录、出包工作目录、原件都在这块内部存储上）。
+     * copyBytes：.nup 出包前要整份复制进应用私有目录（PackSource.stageNup），峰值另加这么多。
      */
-    static String spaceNote(android.content.Context c, long sourceBytes) {
+    static String spaceNote(android.content.Context c, long sourceBytes, long copyBytes) {
         java.io.File[] media = c.getExternalMediaDirs();
         java.io.File where = media.length > 0 && media[0] != null ? media[0] : c.getFilesDir();
         long free = new android.os.StatFs(where.getPath()).getAvailableBytes();
         return c.getString(R.string.odpack_space, android.text.format.Formatter.formatShortFileSize(c, sourceBytes),
-            android.text.format.Formatter.formatShortFileSize(c, OnDevicePack.peakBytes(sourceBytes) - sourceBytes),
+            android.text.format.Formatter.formatShortFileSize(c, OnDevicePack.peakBytes(sourceBytes) - sourceBytes + copyBytes),
             android.text.format.Formatter.formatShortFileSize(c, free));
     }
 
@@ -297,18 +332,16 @@ public final class PackActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if ((request == PICK_FOLDER || request == PICK_KEYS) && result == RESULT_OK && data != null && data.getData() != null) {
-            try {
-                PackSource.remember(this, request == PICK_FOLDER ? PackSource.TREE : PackSource.KEYS_DOC, data.getData());
-            } catch (SecurityException notPersistable) {
-                resultText.setText(getString(R.string.odpack_failed, String.valueOf(notPersistable.getMessage())));
-                startAfterPick = false;
-                return;
-            }
-            showFolder();
+        if (request == PICK_KEYS && result == RESULT_OK && data != null && data.getData() != null) {
+            keysPicked(data.getData());
+            return;
+        }
+        if (request == PICK_FOLDER && result == RESULT_OK && data != null && data.getData() != null) {
             boolean go = startAfterPick;
             startAfterPick = false;
-            if (go) { if (request == PICK_FOLDER) startClicked(); else ask.startClicked(); }
+            if (!remember(PackSource.TREE, data.getData())) return;
+            showFolder();
+            if (go) startClicked();
             return;
         }
         if (request == PICK_FOLDER || request == PICK_KEYS) { startAfterPick = false; return; }

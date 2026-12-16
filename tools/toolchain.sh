@@ -30,8 +30,11 @@ s2a_tc_sweep() { local f=$1 d; shift; s2a_tc_same "$f" && return 0
   for d in "$@"; do [ -e "$d" ] || continue; mv "$d" "$d.stale.$$" && rm -rf "${d:?}.stale.$$" || return 1; done
   mkdir -p "$(dirname "$f")" && s2a_tc_fp > "$f"; }
 if [ "${S2A_TC_RESOLVED:-}" = 1 ] && [ -d "${DEVELOPER_DIR:-}" ] && [ -n "${S2A_TC_METAL:-}" ]; then unset _tcd; return 0 2> /dev/null || exit 0; fi   # 上游已解析：沿用
-[ -n "${S2A_DEVELOPER_DIR:-}" ] || . "$_tcd/machine.sh" 2> /dev/null   # 本机私有的选择（machine.local 里的 S2A_DEVELOPER_DIR）
-if [ -n "${S2A_DEVELOPER_DIR:-}" ]; then _tcv=$S2A_DEVELOPER_DIR; _tcw="指定（S2A_DEVELOPER_DIR：前端启动器 / 本机配置）"
+# 12-11 先认标准的 DEVELOPER_DIR，再认 S2A_DEVELOPER_DIR：原先只认后者，没设就挑「装着的最新 Xcode」——门禁台 env 只钉了 DEVELOPER_DIR（xcrun 认它），
+#   经本文件的步却挑到了同机更新的另一套 Xcode，同一件事两个变量各认一半、静默用错版本编了一整晚。Makefile 同一顺序（_S2A_ENV_DD 先于 S2A_DEVELOPER_DIR）
+[ -n "${DEVELOPER_DIR:-}" ] || [ -n "${S2A_DEVELOPER_DIR:-}" ] || . "$_tcd/machine.sh" 2> /dev/null   # 本机私有的选择（machine.local 里的 S2A_DEVELOPER_DIR）
+if [ -n "${DEVELOPER_DIR:-}" ]; then _tcv=$DEVELOPER_DIR; _tcw="指定（DEVELOPER_DIR：标准环境变量，xcrun 同样认它）"
+elif [ -n "${S2A_DEVELOPER_DIR:-}" ]; then _tcv=$S2A_DEVELOPER_DIR; _tcw="指定（S2A_DEVELOPER_DIR：前端启动器 / 本机配置）"
 # 没指定 → 装着的 Xcode 里版本最新的一个（含 xcode-select 指的那个），与启动器缺省同一条规则、同一份实现（pack/jobs/toolchain.py detect_xcode）。
 #   11-07 Duo 定因：原先退到 xcode-select（本机指 Xcode 26.5），会话里没设 S2A_DEVELOPER_DIR 就用 26.5 SDK 出壳，iOS 27 新机型（iPhone Duo）
 #   上整个 App 按旧 iPhone 尺寸 667×375 缩小居中；新 SDK 链接才认得新机型。缺省取最新，不靠各线记得设环境变量
@@ -62,5 +65,11 @@ rm -f "$_tcm_errf"
 [ "${_tcs%%.*}" -ge "${IPHONEOS_DEPLOYMENT_TARGET%%.*}" ] 2> /dev/null || { _tcr "iOS SDK ${_tcs} 低于产物下限 iOS ${IPHONEOS_DEPLOYMENT_TARGET}" "把 Xcode 更新到能出 iOS ${IPHONEOS_DEPLOYMENT_TARGET} 以上的版本。"; return 1 2> /dev/null || exit 1; }
 DEVELOPER_DIR=$_tcv; S2A_DEVELOPER_DIR=$_tcv; S2A_TC_SDK=$_tcs; S2A_TC_METAL=$_tcm; S2A_PSO_OS=${S2A_PSO_OS:-${_tcs%%.*}}; S2A_TC_RESOLVED=1
 export DEVELOPER_DIR S2A_DEVELOPER_DIR S2A_TC_SDK S2A_TC_METAL S2A_PSO_OS S2A_TC_RESOLVED
+# 12-11 维护者：自动挑「装着的最新 Xcode」时，把选中的 Metal 版本和翻译链锁（translator/dmsh_chain.lock 的 metal_iphoneos 行）都打出来，
+#   不符打黄、不拦（直连库那边按锁核编译器兜底）；显式指定（DEVELOPER_DIR / S2A_DEVELOPER_DIR）时不比。S2A_TC_LOCK 可改锁路径（单测用）
+case $_tcw in *最新*)
+  _tcl=$(awk -F'\t' '$1 == "metal_iphoneos" {print $2; exit}' "${S2A_TC_LOCK:-$_tcd/../translator/dmsh_chain.lock}" 2> /dev/null)
+  [ -z "$_tcl" ] || [ "$_tcl" = "$_tcm" ] || echo "【黄】S2Arm 工具链：自动挑了最新的 Xcode ${_tcv}，它的 ${_tcm} 和翻译链锁的「${_tcl}」不同——要和锁同一套，用 DEVELOPER_DIR 指定那套 Xcode" >&2;;
+esac
 [ -n "${S2A_TC_QUIET:-}" ] || echo "S2Arm 工具链：${_tcv}（${_tcw}）；iOS SDK ${_tcs}、${_tcm}；目标 iOS ${S2A_PSO_OS}" >&2
 unset _tcd _tcv _tcw _tcs _tcm _tcm_out _tcm_rc _tcm_errf _tcm_bad _tcl

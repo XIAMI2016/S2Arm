@@ -11,6 +11,7 @@
 
 void s2a_front_run(void (*guest_main)(void));
 void *s2a_mac_front_layer(void);
+#include "test_window_top.h"   // 被测窗口提到屏保层（桌面有人在用时照样上屏）
 void *front_metal_layer(void);
 double nvn_be_presented_time(uint64_t ticket);
 uint64_t mtl_present_count(void);
@@ -100,9 +101,11 @@ int main(void) {
         if (!s2a_mac_front_layer()) exit(1);
         if (front_metal_layer() != s2a_mac_front_layer()) exit(1);
         [CATransaction flush];
+        test_window_top();
         // 原先 500 ms 后只看一次窗口可见：负载高时窗口还没上屏就判红。现在 500 ms 起每 50 ms 看一次，等到可见为止（兜底 30 秒，等不到判红）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ await_window(600); });
     });
+    test_focus_sim_install();   // S2A_FRONT_NO_ACTIVATE=1：不抢前台（s2a_front_run 之前装）
     s2a_front_run(NULL);
     return 1;
 }

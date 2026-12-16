@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Linux 启动器发版预编件（同 launchers/windows/bundle_prepare_win.py 的口径与目录名，去掉 .exe）。Linux 只出安卓包：
-只收安卓出包（pack/targets/android/adapter.py → pack/orch/oneclick_win.py --target android）实际调用的工具，iOS / Apple TV 专用件不带。
-在 x86_64 Linux 出包机上（要 clang / clang++ / make / cmake / ninja，.NET SDK 由 android/cs/build.sh --prepare-sdk 按钉版引导，
-改写器另要 S2A_REWRITER_DEPS 或本树 build/rewriter-deps）：
+"""Linux 启动器发版预编件（同 launchers/windows/bundle_prepare_win.py 的口径与目录名，去掉 .exe）：一份同时供出 iPhone 包和安卓包。
+在 x86_64 Linux 出包机上（要 clang / clang++ / make / cmake / ninja / cargo，.NET SDK 由 android/cs/build.sh --prepare-sdk 按钉版引导，
+改写器另要 S2A_REWRITER_DEPS 或本树 build/rewriter-deps）；发版走 launchers/linux/build_portable.sh，在低 glibc 容器里跑本脚本：
   python3 launchers/linux/bundle_prepare_linux.py <目标>     → <目标>/Binaries/Prepare/（不许已存在：不混旧件）
 出包作业设 S2A_PREBUILT_TOOLS=<目标>/Binaries/Prepare 后各使用方直接用预编件、不现编：
+  两种包都用：
   romfs/romfs_index                     RomFS 索引（pack/orch/stages.py、services/romfs_index.sh）
-  dsh_vklib/dsh_vklib + .src_digest + .vkfpv  安卓直连库的 Vulkan 库工具（graphics/tools/direct/vklib/dsh_vklib.py）
   nx_unpack/nx_unpack + .src_digest     解包（oneclick_win.nx_unpack，身份 = nx_unpack_id）
   gamedec/gamedec + .src_digest         游戏自带解码器工具模式（oneclick_win.gamedec，身份 = gamedec_id）
-  dsx/libdsx.so                         直连翻译库（dsh_vklib --dsx；graphics/dsx/Makefile 的 linux/libdsx.so）
+  dsx/libdsx.so                         直连翻译库（graphics/dsx/Makefile 的 linux/libdsx.so）
   codecs/yaz0enc-<哈希>、libyaz0dec_<摘要>、libcrilayla_<摘要>  Yaz0 编 / 解、CRI 解压小库（名字即源码身份，同现编缓存名）
   rewriter/s2a-rewrite + .source        C 改写器（pack/rewriter.py prebuilt_path，.source = 源码指纹）
+  安卓包：
+  dsh_vklib/dsh_vklib + .src_digest + .vkfpv  安卓直连库的 Vulkan 库工具（graphics/tools/direct/vklib/dsh_vklib.py）
+  iPhone 包：
+  dsh_batch/dsh_batch + .src_digest + .xfp    Metal 出库
+  spvc/…                                spirv-cross 库与命令行（Runtime/s2arm_env.sh 把 cli/bin 放进 PATH）
+  astc/、codecs/<glsl_es>、glslang/glslangValidator   Apple TV 贴图与 OpenGL 款离线库
+  devpush/s2a-devpush                   把资源包推进手机上的 App 容器
   prepare.json                          逐文件大小 + sha256（同 Windows / Mac 格式）
-不带（安卓路径用不到）：dsh_batch（Metal 出库）、spvc（Metal 出库的 spirv-cross）、astc（Apple TV）、glslang / glsl_es（OpenGL 款苹果离线库；
-  安卓 GL 款运行时由系统驱动编，direct_lib.py 安卓分流不出库）、devpush / selfsign / rcodesign（iPhone 推包与签名）。
 C# 件是 NativeAOT linux-x64 单文件：玩家机直接执行，不带 .NET 运行时。日志在 <仓库>/build/linux/prepare-logs/。
 """
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +66,38 @@ def dotnet_publish(dn, project, out, log, aot=True):
          *(["-p:PublishAot=true"] if aot else []), "-o", out], log)
 
 
+def build_glslang(work):
+    """OpenGL 款直连库离线翻译要的 glslangValidator（translator/gl_shaders.py 认 GLSLANG）：同 Windows build_cli_win.sh，
+    版本与 sha256 只从 graphics/third_party/glslang/build.sh 读，官方 tag 源码包经 android/tools/fetch_source.sh 取（按 sha256 校验），只编命令行目标。"""
+    text = (ROOT / "graphics/third_party/glslang/build.sh").read_text(encoding="utf-8")
+    m = re.search(r"^VER=([^;\s]+); *SHA=([0-9a-f]{64})", text, re.M)
+    if not m:
+        raise SystemExit("【红】graphics/third_party/glslang/build.sh 里读不出 VER / SHA")
+    ver, sha = m.groups()
+    url = f"https://github.com/KhronosGroup/glslang/archive/refs/tags/{ver}.tar.gz"
+    fetch = subprocess.run(["bash", "-c", 'source "$1" && s2a_source_fetch "$2" "$3" "$4"', "_",
+                            str(ROOT / "android/tools/fetch_source.sh"), f"glslang-{ver}.tar.gz", url, sha],
+                           capture_output=True, text=True, cwd=ROOT)
+    if fetch.returncode:
+        raise SystemExit("【红】取不到 glslang 源码包：" + (fetch.stdout + fetch.stderr).strip()[-500:])
+    tgz = fetch.stdout.strip().splitlines()[-1]
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "src").mkdir(parents=True)
+    subprocess.run(["tar", "-xzf", tgz, "-C", str(work / "src"), "--strip-components", "1"], check=True)
+    run(["cmake", "-S", work / "src", "-B", work / "build", "-G", "Ninja" if shutil.which("ninja") else "Unix Makefiles",
+         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DBUILD_SHARED_LIBS=OFF",
+         "-DENABLE_HLSL=OFF", "-DENABLE_OPT=OFF", "-DENABLE_GLSLANG_BINARIES=ON", "-DGLSLANG_TESTS=OFF", "-DBUILD_EXTERNAL=OFF",
+         "-DENABLE_PCH=OFF", "-DGLSLANG_ENABLE_INSTALL=OFF"], "glslang-cmake.log")
+    run(["cmake", "--build", work / "build", "--target", "glslang-standalone", "-j", str(env_jobs("J", "S2A_JOBS"))], "glslang-build.log")
+    exe = next((p for p in (work / "build").rglob("glslangValidator") if p.is_file()), None)
+    if exe is None:
+        raise SystemExit("【红】glslang 构建完没找到 glslangValidator")
+    have = subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.splitlines()[:1]
+    if not have or not re.fullmatch(rf"Glslang Version: \d+:{re.escape(ver)}", have[0].strip()):
+        raise SystemExit(f"【红】编出的 glslangValidator 版本不对：{have}")
+    return exe
+
+
 def bundle(target):
     tools = Path(target).resolve() / "Binaries/Prepare"
     if tools.exists():
@@ -84,7 +121,7 @@ def bundle(target):
     import dmsh_chain
     dotnet_publish(dn, "graphics/tools/direct/vklib/S2A.DshVkLib.csproj", stage / "dsh_vklib", "dsh_vklib.log")
     win.copy_exe(stage / "dsh_vklib", tools / "dsh_vklib", "dsh_vklib")
-    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp())
+    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp(), dotnet_exe=dn)
 
     dotnet_publish(dn, "pack/nx_unpack/nx_unpack.csproj", stage / "nx_unpack", "nx_unpack.log")
     win.copy_exe(stage / "nx_unpack", tools / "nx_unpack", "nx_unpack")
@@ -118,6 +155,37 @@ def bundle(target):
     (tools / "rewriter").mkdir()
     shutil.copy2(exe, tools / "rewriter/s2a-rewrite")
     (tools / "rewriter/s2a-rewrite.source").write_text(rewriter.source_digest() + "\n", encoding="utf-8")
+
+    # ---- iPhone 包专用 ----
+    dotnet_publish(dn, "graphics/tools/direct/dsh/batch/dsh_batch.csproj", stage / "dsh_batch", "dsh_batch.log")
+    win.copy_exe(stage / "dsh_batch", tools / "dsh_batch", "dsh_batch")
+    import dsh_batch
+    win.stamp(tools / "dsh_batch", dsh_batch.src_digest(str(ROOT / "graphics/tools/direct/dsh/batch/dsh_batch.csproj")))
+    xfp = subprocess.run([str(tools / "dsh_batch/dsh_batch"), "--xfp"], capture_output=True, text=True, check=True).stdout.strip()
+    if xfp != dmsh_chain.xlate_fp():
+        raise SystemExit(f"【红】预编 dsh_batch 自报翻译器指纹 {xfp}，本仓库源码合算 {dmsh_chain.xlate_fp()}")
+    (tools / "dsh_batch/.xfp").write_text(xfp + "\n", encoding="utf-8")
+
+    import spvc_inproc
+    spvc = tools / "spvc"
+    (spvc / "cli/bin").mkdir(parents=True)
+    shutil.copy2(spvc_inproc.lib_path(), spvc / spvc_inproc.LIB)
+    cli = Path(spvc_inproc.cli_path())
+    shutil.copy2(cli, spvc / "cli/bin" / spvc_inproc.CLI)
+    shutil.copy2(cli.parent.parent / "versions.json", spvc / "cli/versions.json")
+    win.stamp(spvc, spvc_inproc.prebuilt_id())
+
+    # 与 Windows 的 Binaries/Prepare/devpush/s2a-devpush.exe 同一个名字（tools/push_pack.py devpush_path 按平台取）
+    run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml"], "devpush.log")
+    win.copy_exe(ROOT / "pack/devpush/target/release", tools / "devpush", "s2a-devpush")
+
+    from pack import astc_pack
+    import gl_shaders
+    (tools / "astc").mkdir()
+    shutil.copy2(astc_pack.build_tool(str(stage / "astc")), tools / "astc" / astc_pack.lib_name())
+    shutil.copy2(gl_shaders.es_tool(), tools / "codecs" / gl_shaders.es_name())
+    (tools / "glslang").mkdir()
+    shutil.copy2(build_glslang(stage / "glslang"), tools / "glslang/glslangValidator")
 
     files = win.write_manifest(tools)
     shutil.rmtree(stage, ignore_errors=True)

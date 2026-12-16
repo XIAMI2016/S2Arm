@@ -5,7 +5,7 @@
 只改 anisette 服务器的选择（默认服务器被 Apple 以 -23782 拒绝的账号才换备用服务器，见 patches/README.md）。
 这一层：找到 / 核对 Impactor、出包后在资源管理器里选中 ipa、分步引导、把 Impactor 报错翻成共用错误码。
 Linux 不打开 Impactor 的窗口：Apple ID 登录、签名、装机全走随包 plumesign 的命令行（apple_login.py 的 appleLogin 作业 +
-  install_win.install_app），启动器只留自己那一个窗口。随包因此只要 plumesign（BUNDLED_LINUX），AppImage 可带可不带。
+  install_win.install_app），启动器只留自己那一个窗口。随包因此只要 plumesign（PLUMESIGN_LINUX），AppImage 可带可不带。
 
   python -m pack.jobs.impactor status [--online]   装没装、版本对不对（--online 再问 GitHub 最新版）；一行 JSON
   python -m pack.jobs.impactor download             用缺省浏览器打开实测版本的官方发布页
@@ -31,20 +31,19 @@ PRODUCT = 'plumeimpactor'
 BUNDLE_DIR = 'ThirdParty/Impactor'
 IMPACTOR_EXE = 'Impactor-windows-x86_64-portable.exe'
 PLUMESIGN_EXE = 'plumesign-windows-x86_64.exe'
-BUNDLED = {IMPACTOR_EXE: '68a38f0f313bf51835cd685369f1285b86d744ddc4c9d237317385565ebbd2c4',   # 自编 v2.7.3-s2a8（Windows 实机，rustc 1.99.1；补丁 0001～0007；s2a8：0007 多个团队时不弹选单，D-QH77）
-           PLUMESIGN_EXE: '1e10acc7bd78473bf9db62488b9c96a9c49c0d426c495c4a0cd4cde58e950c8b'}   # s2a8 重编（0007 挑团队 + sign --team + 版本标记 +s2a-team）
+BUNDLED = {IMPACTOR_EXE: 'a3b4294693533ba5c90cd68a0574174b337faf8997dcf256e26bacfcacb7d98d',   # 自编 v2.7.3-s2a9（Windows 实机，rustc 1.99.1；补丁 0001～0009；s2a9：0009 开通各步苹果回错误页时记原文、重试，#3024）
+           PLUMESIGN_EXE: 'b2a5cd93cbad2f37e5f453653a907fa9ad171158537e7fc9087bfa2c12cdb544'}   # s2a9 重编（0009 开通重试；0008 只改设备查找，Windows 照编）
 # Linux 启动器不打开 Impactor 的窗口：Apple ID 登录、签名、装机全走 plumesign 命令行（apple_login.py 的 appleLogin 作业 +
 #   install_win.install_app），窗口只留启动器自己那一个。随包因此只要 plumesign；Impactor 的 AppImage 可带可不带（带 = 诊断页的兜底出口）。
-#   自带产物同一套自编 v2.7.3-s2a8 的 Linux 目标（tools/plumesign_build.py），哈希随发版钉在这里，打了不一样的内核就拒打（同 Windows）
+#   自带产物同一套自编 v2.7.3-s2a9 的 Linux 目标：AppImage 构建在低 glibc 容器里从钉住的源码现编（launchers/linux/build_portable.sh），不钉二进制摘要
 IMPACTOR_LINUX = 'Impactor-linux-x86_64.AppImage'
 PLUMESIGN_LINUX = 'plumesign-linux-x86_64'
-BUNDLED_LINUX = {PLUMESIGN_LINUX: '38e06bed3a4522d598dc5a7b6913bc9e45ca866b64e7c2597ac59f9d7b0e3b0b'}   # s2a8 通用壳（补丁 0001～0008；0008 让 --udid 查设备也认 USBMUXD_SOCKET_ADDRESS），Linux x86_64
 # Mac 启动器随包同版 plumesign（0.6.0 通用壳：Mac 的 Apple ID 改用它登录、签名，自管私钥，免费团队也能签程序库）。
-#   自编 v2.7.3-s2a8 通用版（补丁 0001～0007；0006 按公钥复用证书，导入的 SideStore 证书也认，#2015；0007 多个团队时不弹选单）（Mac 实机，rustc 1.94.0，固定目标目录）；Mac 发版要公证，随包时由 sign_release.sh 用我们的开发者身份重签外层签名，内容不改
+#   自编 v2.7.3-s2a9 通用版（补丁 0001～0009；0006 按公钥复用证书，导入的 SideStore 证书也认，#2015；0007 多个团队时不弹选单）（Mac 实机，rustc 1.94.0，固定目标目录）；Mac 发版要公证，随包时由 sign_release.sh 用我们的开发者身份重签外层签名，内容不改
 PLUMESIGN_MAC = 'plumesign-macos-universal'
-BUNDLED_MAC = {PLUMESIGN_MAC: '31b7aec61a5fa51c95393a901952dca2e8f015c20fe94d19af34ecfac3014780'}
+BUNDLED_MAC = {PLUMESIGN_MAC: 'aca1d1fb1b9176a50c0847c6a222fa8d7b3c2caa4684825cb7f5df4440c6b637'}
 PLUME_HOME_ENV = 'S2A_PLUME_HOME'   # 设了就是 plumesign 的数据目录（XDG_CONFIG_HOME，下面 PlumeImpactor/）：Mac 通用壳放启动器私有目录，不碰玩家 ~/.config
-OWN_BUILD = 's2a8'   # 自编版号（补丁或 Rust 版本变了加一，产物缓存目录 v{TESTED}-{OWN_BUILD}）
+OWN_BUILD = 's2a9'   # 自编版号（补丁或 Rust 版本变了加一，产物缓存目录 v{TESTED}-{OWN_BUILD}）
 SOURCE_TREE = f'https://github.com/claration/impactor/tree/v{TESTED}'
 # 自编产物的固定来源：我们公开仓的一个 Release（标签 impactor-v{TESTED}-{OWN_BUILD}，预发布、不进「最新版」，附补丁原文与许可）。
 #   打包时本机缓存没有（或哈希不对）就从这里下，按 BUNDLED / BUNDLED_MAC 钉的 SHA-256 校验，不符直接失败；缓存只是加速，任何一台机器都能打包

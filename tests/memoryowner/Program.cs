@@ -20,6 +20,7 @@ if (args.Length != 0)
         case "skip-accounting": CheckSkipAccounting(); break;
         default: throw new ArgumentException($"未知测试：{args[0]}");
     }
+    Console.WriteLine($"memoryowner {args[0]}：做完");   // 收尾行：tests/memoryowner/test.sh 凭它判用例真跑到了
     return;
 }
 MemoryOwner<byte>[] owners = new MemoryOwner<byte>[Count];
@@ -158,6 +159,7 @@ if (repeatsAllocated >= Size || heapAfter - heapBefore >= Size || retainedAfter 
 }
 CheckAllocation("多次 Gen2 后复用", equal);
 CheckCrossSizeReuse();
+Console.WriteLine("memoryowner 缺省：做完");
 
 [MethodImpl(MethodImplOptions.NoInlining)]
 static void CheckCrossSizeReuse()

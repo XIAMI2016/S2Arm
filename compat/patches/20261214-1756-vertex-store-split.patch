@@ -1,0 +1,420 @@
+diff --git a/src/Ryujinx.Graphics.GAL/Capabilities.cs b/src/Ryujinx.Graphics.GAL/Capabilities.cs
+index b9086b9a7d3140d7d54ae8bf06f6a628d22411da..5d342474924e8d4cc06620c437f3390ec6d70d64 100644
+--- a/src/Ryujinx.Graphics.GAL/Capabilities.cs
++++ b/src/Ryujinx.Graphics.GAL/Capabilities.cs
+@@ -30,6 +30,8 @@ namespace Ryujinx.Graphics.GAL
+         public readonly bool RequiresLinkedVaryingInterface;
+         public readonly int MaximumVertexOutputComponents;
+         public readonly int MaximumFragmentInputComponents;
++        // S2A：一个计算工作组的线程上限，只在小于 1024 时填（IGpuAccessor.QueryHostMaximumComputeWorkGroupInvocations），0 = 够用
++        public readonly int S2AMaximumComputeWorkGroupInvocations;
+         public readonly bool SupportsSnormBufferTextureFormat;
+         public readonly bool SupportsSparseBuffer;
+         public readonly bool Supports5BitComponentFormat;
+@@ -186,8 +188,10 @@ namespace Ryujinx.Graphics.GAL
+             bool supportsImageStoreFormatted = false,
+             bool s2aSpirv15 = false,
+             bool s2aSpirvLayerExt = false,
+-            bool s2aSpirvLayerNv = false)
++            bool s2aSpirvLayerNv = false,
++            int s2aMaximumComputeWorkGroupInvocations = 0)
+         {
++            S2AMaximumComputeWorkGroupInvocations = s2aMaximumComputeWorkGroupInvocations;
+             S2ASpirv15 = s2aSpirv15;
+             S2ASpirvLayerExt = s2aSpirvLayerExt;
+             S2ASpirvLayerNv = s2aSpirvLayerNv;
+diff --git a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+index bf0d282184bab2214c228aa9b21d1eea84402803..fb117464f6e976b00c9c2a0fba0812a9b27a064a 100644
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -58,6 +58,12 @@ namespace Ryujinx.Graphics.Shader
+         /// <summary>linked 接口的真实片元输入上限；未采用该合同的宿主返回 0。</summary>
+         int QueryHostMaximumFragmentInputComponents() => 0;
+ 
++        /// <summary>
++        /// S2A：宿主一个计算工作组最多几个线程（Vulkan maxComputeWorkGroupInvocations），只在不够顶点转计算的 32×32 时报；
++        /// 缺省 0 = 够用，按上游 32×32 翻（Ryujinx 自己的派发按 32 定死工作组数，只有按 SPIR-V LocalSize 派发的宿主才能报）。
++        /// </summary>
++        int QueryHostMaximumComputeWorkGroupInvocations() => 0;
++
+         /// <summary>
+         /// Reads data from the constant buffer 1.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+index 9865836cd3a0dc951d7407e3a8aa53baf14b00b4..6e449df2d7d0ca4772c6550615461a62104fa6f1 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+@@ -51,6 +51,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             _storageBuffers[binding] = definition.WithFlags(definition.Flags | BufferUsageFlags.Write);
+         }
+ 
++        // S2A：顶点存储拆分的去写版删掉了对这个绑定的全部写之后，撤回「写过」，SPIR-V 照常按只读打 NonWritable
++        public void S2AClearStorageBufferWritten(int binding)
++        {
++            BufferDefinition definition = _storageBuffers[binding];
++            _storageBuffers[binding] = definition.WithFlags(definition.Flags & ~BufferUsageFlags.Write);
++        }
++
+         public void AddOrUpdateTexture(TextureDefinition definition)
+         {
+             _textures[new(definition.Set, definition.Binding)] = definition;
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/S2AVertexStoreSplitException.cs b/src/Ryujinx.Graphics.Shader/Translation/S2AVertexStoreSplitException.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..85b29e0706b45f57d2c0864cc8d5ece27e9a2cff
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Shader/Translation/S2AVertexStoreSplitException.cs
+@@ -0,0 +1,14 @@
++using System;
++
++namespace Ryujinx.Graphics.Shader.Translation
++{
++    /// <summary>
++    /// S2A：顶点存储拆分（TranslatorContext.S2ADropStorageStores）的等价前提不满足。调用方具名记未接，不拆、不跳过地交出原样程序。
++    /// </summary>
++    public sealed class S2AVertexStoreSplitException : Exception
++    {
++        public S2AVertexStoreSplitException(string reason) : base("S2A vertex store split: " + reason)
++        {
++        }
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index 392378edd410c041c2ffc3b5dde2d709f422304a..c2d266b5a12f5fcf105ffc6aa9a37fd07acf108b 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -489,6 +489,14 @@ namespace Ryujinx.Graphics.Shader.Translation
+         /// 输出图元就是输入图元、顶点值就是上一阶段的输出，主遍改读抓顶点输出（S2AGeneratePassthroughCaptureReader），不读记录、不压缩下标</summary>
+         public bool S2APassthroughSideEffectsOnly { get; set; }
+ 
++        /// <summary>S2A：顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics）的「去写版顶点」：删掉对存储缓冲的全部写，被删写的绑定撤回「写过」（只读、打 NonWritable）。
++        /// 写由同一份顶点代码按转计算翻出的计算版在这笔绘制之前做（Translate(asCompute: true)），两份合起来与原着色器等价。等价前提在这里核，不满足抛
++        /// S2AVertexStoreSplitException（调用方具名记未接、不拆）：存储原子的结果没人用（有人用就拒）、没有图像写 / 图像原子、没有还没转成存储缓冲的全局内存写、
++        /// 不读回自己写过的绑定（去写版读到的是计算版写之前还是之后的内容，与原着色器不一定相同）。
++        /// 写也可能在辅助函数里：GlobalToStorage 把 8 / 16 位写翻成比较交换循环的辅助函数，主函数里只剩一条调用（#506 MateBook 5ffc67a3 / 7dd3a282 就是漏了这类）。
++        /// 调用一个（传递地）写存储的辅助函数按一次写算：结果没人用才删调用、被调函数里的读一并核读回，这些辅助函数整体换成空返回（S2AStubStorageHelpers）</summary>
++        public bool S2ADropStorageStores { get; set; }
++
+         /// <summary>S2A：S2APassthroughSideEffectsOnly 翻译后：几何本体自己写了输出或自己发射 / 结束图元（直通模拟之外）。
+         /// 这时记录里有本体算出的值或多出的图元，抓顶点读取器给不出，不能走快路（不出 _bgs / _bgc）</summary>
+         public bool S2APassthroughBodyOutputs { get; private set; }
+@@ -753,6 +761,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+             }
+ 
+             HelperFunctionManager hfm = new(funcs, Definitions.Stage, Options.Flags.HasFlag(TranslationFlags.OrderedHmma));
++            HashSet<int> s2aStoreHelpers = new();   // 去写版顶点：会写存储的辅助函数（下标 ≥ functions.Length，hfm 加的），全部函数翻完后换成空返回
+             // S2A（F1）：钳位不生效（Metal、NVIDIA）时不算哈希、不收集，GlobalToStorage 走改前原样代码
+             StorageRangeContext storageRange = GpuAccessor.QueryHostStorageWindowClamp() ? S2ACreateStorageRangeContext() : null;
+ 
+@@ -796,9 +805,19 @@ namespace Ryujinx.Graphics.Shader.Translation
+                     TransformPasses.RunPass(context);
+                 }
+ 
++                if (S2ADropStorageStores)
++                {
++                    S2AStripStorageStores(cfg.Blocks, resourceManager, funcs, functions.Length, s2aStoreHelpers);
++                }
++
+                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+             }
+ 
++            if (S2ADropStorageStores)
++            {
++                S2AStubStorageHelpers(funcs, s2aStoreHelpers);
++            }
++
+             // S2A（#2918）：宿主子组窄于 32 道时计算着色器按 32 道 warp 模拟；放在所有函数（含 hfm 生成的辅助函数）都建好之后
+             S2ANarrowWarp.Run(funcs, Definitions, resourceManager, GpuAccessor);
+ 
+@@ -815,6 +834,279 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 clipDistancesWritten);
+         }
+ 
++        // S2A：op 的结果（目标是局部变量）没有任何真用处：没有用者，或用者只是拷给同样没用处的局部变量。是的话把这些拷贝收进 copies（先收深的，删起来不用管次序）
++        private static bool S2ACollectDeadResult(Operation op, Dictionary<Operation, LinkedListNode<INode>> nodes, List<(LinkedListNode<INode> node, Operation op)> copies, int depth = 0)
++        {
++            if (op.DestsCount == 0)
++            {
++                return true;
++            }
++
++            if (op.DestsCount != 1 || depth > 8)
++            {
++                return false;
++            }
++
++            Operand dest = op.Dest;
++
++            if (dest == null)
++            {
++                return true;
++            }
++
++            if (dest.Type != OperandType.LocalVariable)
++            {
++                return false;
++            }
++
++            foreach (INode use in dest.UseOps)
++            {
++                if (use is not Operation user || user.Inst != Instruction.Copy || !nodes.TryGetValue(user, out LinkedListNode<INode> userNode) ||
++                    !S2ACollectDeadResult(user, nodes, copies, depth + 1))
++                {
++                    return false;
++                }
++
++                if (!copies.Any(c => c.op == user))
++                {
++                    copies.Add((userNode, user));
++                }
++            }
++
++            return true;
++        }
++
++        // S2A：去写版顶点（见 S2ADropStorageStores）。先核前提再删：任何一条不满足整份不动、抛异常
++        // S2A：辅助函数（下标 ≥ firstHelper，hfm 加的）对存储缓冲的读写，沿调用传递地收。写 / 原子的绑定进 written，读的进 loads；
++        //   绑定不是常量、还有没转成存储缓冲的全局访存、图像写，同主函数一样拒。原游戏子函数（下标 < firstHelper）各自在自己那一轮去写，这里不进
++        private static void S2AHelperStorageAccess(IReadOnlyList<Function> funcs, int id, int firstHelper, HashSet<int> visited, HashSet<int> written, List<(int binding, bool constant)> loads)
++        {
++            if (id < firstHelper || !visited.Add(id))
++            {
++                return;
++            }
++
++            Function f = funcs[id] ?? throw new S2AVertexStoreSplitException($"helper function {id} is not generated yet");
++
++            foreach (BasicBlock block in f.Blocks)
++            {
++                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
++                {
++                    if (node.Value is not Operation op)
++                    {
++                        continue;
++                    }
++
++                    if (op.Inst == Instruction.Call)
++                    {
++                        S2AHelperStorageAccess(funcs, op.GetSource(0).Value, firstHelper, visited, written, loads);
++                        continue;
++                    }
++
++                    if (op.Inst.IsImageStore())
++                    {
++                        throw new S2AVertexStoreSplitException("image store or image atomic in a helper function");
++                    }
++
++                    if (op.StorageKind == StorageKind.GlobalMemory && (op.Inst.IsAtomic() || op.Inst == Instruction.Store))
++                    {
++                        throw new S2AVertexStoreSplitException("global memory write in a helper function not converted to a storage buffer");
++                    }
++
++                    if (op.StorageKind != StorageKind.StorageBuffer || !(op.Inst.IsAtomic() || op.Inst is Instruction.Store or Instruction.Load))
++                    {
++                        continue;
++                    }
++
++                    Operand binding = op.GetSource(0);
++                    bool constant = binding.Type == OperandType.Constant;
++
++                    if (op.Inst == Instruction.Load)
++                    {
++                        loads.Add((constant ? binding.Value : -1, constant));
++                    }
++                    else if (!constant)
++                    {
++                        throw new S2AVertexStoreSplitException("storage write with a non-constant binding in a helper function");
++                    }
++                    else
++                    {
++                        written.Add(binding.Value);
++                    }
++                }
++            }
++        }
++
++        // S2A：去写版里写存储的辅助函数已经没有调用（主函数里的调用被 S2AStripStorageStores 删了，辅助函数之间的调用随调用方一起没了），
++        //   换成同签名的空返回：不留一份没人调、却还写着已撤回「写过」（NonWritable）绑定的函数在模块里
++        private static void S2AStubStorageHelpers(List<Function> funcs, HashSet<int> helpers)
++        {
++            foreach (int id in helpers)
++            {
++                Function f = funcs[id];
++                EmitterContext context = new();
++
++                if (f.ReturnsValue)
++                {
++                    context.Return(Const(0));
++                }
++                else
++                {
++                    context.Return();
++                }
++
++                funcs[id] = new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, f.Name, f.ReturnsValue, f.InArgumentsCount, f.OutArgumentsCount);
++            }
++        }
++
++        private static void S2AStripStorageStores(BasicBlock[] blocks, ResourceManager resourceManager, List<Function> funcs, int firstHelper, HashSet<int> storeHelpers)
++        {
++            HashSet<int> written = new();
++            List<(LinkedListNode<INode> node, Operation op)> stores = new();
++            List<(int binding, bool constant)> loads = new();
++            List<(LinkedListNode<INode> node, Operation op)> atomics = new();
++            Dictionary<Operation, LinkedListNode<INode>> nodes = new();
++
++            foreach (BasicBlock block in blocks)
++            {
++                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
++                {
++                    if (node.Value is not Operation op)
++                    {
++                        continue;
++                    }
++
++                    nodes[op] = node;
++
++                    if (op.Inst == Instruction.Call && op.GetSource(0).Value >= firstHelper)
++                    {
++                        // 调辅助函数：它（传递地）写存储就按一次写算（同原子：结果没人用才删），只读的话它的读照样进读回检查
++                        HashSet<int> calleeWritten = new();
++                        HashSet<int> visited = new();
++                        List<(int binding, bool constant)> calleeLoads = new();
++                        S2AHelperStorageAccess(funcs, op.GetSource(0).Value, firstHelper, visited, calleeWritten, calleeLoads);
++
++                        // 窄写的比较交换循环先读出旧字再比较交换：辅助函数读它自己写的绑定是这次读改写的一部分，不算读回；读别的绑定照常进读回检查
++                        foreach ((int binding, bool constant) in calleeLoads)
++                        {
++                            if (!constant || !calleeWritten.Contains(binding))
++                            {
++                                loads.Add((binding, constant));
++                            }
++                        }
++
++                        if (calleeWritten.Count != 0)
++                        {
++                            written.UnionWith(calleeWritten);
++                            atomics.Add((node, op));
++
++                            foreach (int id in visited)
++                            {
++                                HashSet<int> w = new();
++                                S2AHelperStorageAccess(funcs, id, firstHelper, new HashSet<int>(), w, new List<(int, bool)>());
++
++                                if (w.Count != 0)
++                                {
++                                    storeHelpers.Add(id);
++                                }
++                            }
++                        }
++
++                        continue;
++                    }
++
++                    if (op.Inst.IsAtomic() && op.StorageKind == StorageKind.GlobalMemory)
++                    {
++                        throw new S2AVertexStoreSplitException("global memory atomic not converted to a storage buffer");
++                    }
++
++                    if (op.Inst.IsAtomic() && op.StorageKind == StorageKind.StorageBuffer)
++                    {
++                        Operand atomicBinding = op.GetSource(0);
++
++                        if (atomicBinding.Type != OperandType.Constant)
++                        {
++                            throw new S2AVertexStoreSplitException("storage atomic with a non-constant binding");
++                        }
++
++                        written.Add(atomicBinding.Value);
++                        atomics.Add((node, op));
++                        continue;
++                    }
++
++                    if (op.Inst.IsImageStore())
++                    {
++                        throw new S2AVertexStoreSplitException("image store or image atomic in vertex stage");
++                    }
++
++                    if (op.Inst == Instruction.Store && op.StorageKind == StorageKind.GlobalMemory)
++                    {
++                        throw new S2AVertexStoreSplitException("global memory store not converted to a storage buffer");
++                    }
++
++                    if (op.StorageKind == StorageKind.StorageBuffer && op.Inst is Instruction.Store or Instruction.Load)
++                    {
++                        Operand binding = op.GetSource(0);
++                        bool constant = binding.Type == OperandType.Constant;
++
++                        if (op.Inst == Instruction.Store)
++                        {
++                            if (!constant)
++                            {
++                                throw new S2AVertexStoreSplitException("storage store with a non-constant binding");
++                            }
++
++                            written.Add(binding.Value);
++                            stores.Add((node, op));
++                        }
++                        else
++                        {
++                            loads.Add((constant ? binding.Value : -1, constant));
++                        }
++                    }
++                }
++            }
++
++            foreach ((int binding, bool constant) in loads)
++            {
++                if (!constant || written.Contains(binding))
++                {
++                    throw new S2AVertexStoreSplitException($"vertex stage reads back storage binding {binding} it writes");
++                }
++            }
++
++            // 原子的结果没人用才拆：去写版里没有原子，用到结果（分支、地址、输出）就算不出原值。结果只被拷给另一个没人用的局部变量，那些拷贝一并删
++            List<(LinkedListNode<INode> node, Operation op)> deadCopies = new();
++
++            foreach ((LinkedListNode<INode> _, Operation op) in atomics)
++            {
++                if (!S2ACollectDeadResult(op, nodes, deadCopies))
++                {
++                    throw new S2AVertexStoreSplitException("storage atomic in vertex stage whose result is used");
++                }
++            }
++
++            foreach ((LinkedListNode<INode> node, Operation op) in deadCopies)
++            {
++                Utils.DeleteNode(node, op);
++            }
++
++            foreach ((LinkedListNode<INode> node, Operation op) in atomics)
++            {
++                Utils.DeleteNode(node, op);
++            }
++
++            foreach ((LinkedListNode<INode> node, Operation op) in stores)
++            {
++                Utils.DeleteNode(node, op);
++            }
++
++            foreach (int binding in written)
++            {
++                resourceManager.Properties.S2AClearStorageBufferWritten(binding);
++            }
++        }
++
+         private ShaderProgram Generate(
+             IReadOnlyList<Function> funcs,
+             AttributeUsage attributeUsage,
+@@ -996,7 +1288,11 @@ namespace Ryujinx.Graphics.Shader.Translation
+         {
+             if (vertexAsCompute)
+             {
+-                return new ShaderDefinitions(ShaderStage.Compute, 32, GpuAccessor.QueryGeometryInputFixed() ? 1 : 32, 1);
++                // S2A：x 按顶点、y 按实例，着色器只读全局线程号，工作组形状只影响分组。宿主一组放不下 32×32 = 1024 个线程时
++                //   （Vulkan 只保证 128，Maleoon 是 512），y 收到上限 / 32，否则建管线失败、整笔不画
++                int limit = GpuAccessor.QueryHostMaximumComputeWorkGroupInvocations();
++                int localY = limit > 0 && limit < 32 * 32 ? Math.Max(1, limit / 32) : 32;
++                return new ShaderDefinitions(ShaderStage.Compute, 32, GpuAccessor.QueryGeometryInputFixed() ? 1 : localY, 1);
+             }
+             else
+             {

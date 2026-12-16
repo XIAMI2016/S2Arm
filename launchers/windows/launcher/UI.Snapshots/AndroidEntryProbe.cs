@@ -2,6 +2,8 @@
 // Copyright 2026 S2Arm contributors
 // 安卓入口（0.7.0 开放安卓 Beta）：全新窗口按真实按钮点，期望手写（中文界面）：
 //   ① 游戏库「导出…」：没做过 iPhone 版的款 → 出包页（build，平台卡有安卓）；做过 iPhone 版的款 → 导出确认页（exportgame，同 Mac homePrimary）
+//     游戏卡上只有「更新」「导出…」，没有第二个出包按钮；两页最上面都是同一排平台卡，排在这款的其它选项前面
+//   ⑥ 导出确认页默认选 iPhone / iPad（签名、出法、装到哪台），没有安卓那一组；点安卓卡 → 只剩安卓那一组；点回来照旧；点 Apple TV → 出包页、只勾 Apple TV
 //   ② 欢迎页「下一步」→ 出包页（build），不是只有 iPhone 设备的导出确认页
 //   ③ 批量出包清单：每款有「安卓（Beta）」勾选、表头有「全选 安卓（Beta）」；全选后批次条目每款带 android；勾了安卓有选手机行和
 //      「这批每一款都会推到这台手机 / 推送卡住时两个文件已出好」的说明；选了手机，编排计划顶层带 androidSerial
@@ -60,10 +62,17 @@ static class AndroidEntryProbe
             Case($"游戏库「导出…」·{(game.IphoneReady ? "做过" : "没做过")} iPhone 版 → {want}", w =>
             {
                 Set(w, "selectedGame", game.Id); Set(w, "page", "library"); Render(w);
+                if (Buttons(w).Any(b => Text(b) == "出包…")) throw new InvalidOperationException("游戏卡上还有「出包…」");
                 Click(w, "library.hero.export");
                 var page = (string)Get(w, "page")!;
                 if (page != want) throw new InvalidOperationException($"进了 {page}，应进 {want}");
-                if (want == "build" && !Ids(w).Contains("export.platform.android")) throw new InvalidOperationException("出包页没有安卓卡");
+                if (!Ids(w).Contains("export.platform.android")) throw new InvalidOperationException("没有安卓卡");
+                // 平台卡在最上面：它的上沿高于这一页别的选项（出包页 = 存放位置下面的开始按钮，导出确认页 = 签名那一组）
+                double Top(string id) => Avalonia.VisualExtensions.TranslatePoint(w.GetVisualDescendants().OfType<Control>().First(c => Id(c) == id), new Avalonia.Point(0, 0), w)!.Value.Y;
+                Dispatcher.UIThread.RunJobs();
+                var below = want == "build" ? "export.start" : "exportgame.sign";
+                if (Top("export.platform.ios") >= Top(below)) throw new InvalidOperationException($"平台卡不在 {below} 上面");
+                Shot(w, "export_platform_first_" + want);
             });
 
         Case("欢迎页「下一步」→ 出包页", w =>
@@ -142,12 +151,28 @@ static class AndroidEntryProbe
             Shot(w, "android_entry_settings_locations");
         });
 
+        Case("导出确认页：最上面选平台，选哪个只出哪个的选项", w =>
+        {
+            w.GetType().GetMethod("OpenExport", F)!.Invoke(w, [ready, null, null]); Dispatcher.UIThread.RunJobs(); Render(w);
+            string[] Seen() => new[] { "exportgame.sign", "exportgame.layout", "exportgame.devices", "exportgame.start", "exportgame.android" }.Where(Ids(w).Contains).ToArray();
+            string[] iphone = ["exportgame.sign", "exportgame.layout", "exportgame.devices", "exportgame.start"];
+            if (!Seen().SequenceEqual(iphone)) throw new InvalidOperationException("刚打开：" + string.Join("、", Seen()));
+            Click(w, "export.platform.android"); Render(w);
+            if (!Seen().SequenceEqual(["exportgame.android"])) throw new InvalidOperationException("选安卓：" + string.Join("、", Seen()));
+            Click(w, "export.platform.ios"); Render(w);
+            if (!Seen().SequenceEqual(iphone)) throw new InvalidOperationException("选回 iPhone：" + string.Join("、", Seen()));
+            Click(w, "export.platform.tvos");
+            if ((string)Get(w, "page")! != "build" || !(bool)Get(w, "exportTv")! || (bool)Get(w, "exportIos")! || (bool)Get(w, "exportAndroid")!)
+                throw new InvalidOperationException($"选 Apple TV：页 {Get(w, "page")}，TV {Get(w, "exportTv")} / iPhone {Get(w, "exportIos")} / 安卓 {Get(w, "exportAndroid")}");
+        });
+
         Case("导出确认页·安卓（Beta）一组：出安卓包只出安卓、带选的手机", w =>
         {
             Set(w, "androidPhones", new List<(string Serial, string State, string Model)> { ("R5CT00PROBE", "device", "Pixel Probe") });
             w.GetType().GetMethod("OpenExport", F)!.Invoke(w, [ready, null, null]); Dispatcher.UIThread.RunJobs(); Render(w);
             if ((string)Get(w, "page")! != "exportgame") throw new InvalidOperationException("没进导出确认页");
-            if (!Ids(w).Contains("exportgame.android") || !Texts(w).Contains(T(w, "exportgame.android.note"))) throw new InvalidOperationException("导出确认页没有安卓一组 / 说明");
+            Click(w, "export.platform.android"); Render(w);
+            if (!Ids(w).Contains("exportgame.android") || !Texts(w).Contains(T(w, "exportgame.android.only_note"))) throw new InvalidOperationException("导出确认页没有安卓一组 / 说明");
             Shot(w, "exportgame_android");
             var only = (System.Collections.IDictionary)Get(w, "androidOnly")!;
             only[ready.Id] = "R5CT00PROBE";
@@ -166,6 +191,7 @@ static class AndroidEntryProbe
         {
             Set(w, "androidPhones", new List<(string Serial, string State, string Model)>());   // 还没读出来
             w.GetType().GetMethod("OpenExport", F)!.Invoke(w, [ready, null, null]); Dispatcher.UIThread.RunJobs(); Render(w);
+            Click(w, "export.platform.android"); Render(w);
             Set(w, "androidPhones", new List<(string Serial, string State, string Model)>());   // 进页那次读取也还没回来
             var reads = 0;
             Set(w, "readAndroidPhonesOverride", (Func<Task>)(() =>

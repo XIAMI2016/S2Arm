@@ -40,7 +40,17 @@ namespace S2A.Services.Tests
         }
 
         [SoloTest("--apple-audio-enqueue-stuck")]
-        private static int Check()
+        private static int Check() => Run("1:600", null);
+
+        // 退避期里的交设备卡死不丢（12-11 门禁满载红在 ②「没重启」：设备回调晚，「150 ms 没回调」兜底先重启一次，2 秒退避正好盖住随后 600 ms 的卡死；
+        //   原先看门狗每拍先把卡死读数取走清零，退避那一拍不能动手，读数就丢了）。确定性复现：开播后第 1 秒外部暂停队列（S2A_AUDIO_TEST_STALL_AT=1，
+        //   只能靠「没回调」兜底接住 → 一次重启、开始 2 秒退避），第 2 秒一次交设备卡 600 ms（落在退避期里）。期望手算：
+        //   ① 钩子到点；①b 卡死之前已有一次别的兜底重启（证明卡死落在退避期里，不是空过）；② 退避一过照样按交设备卡死重启；③ 重启后照常播
+        //   负对照：修前（读数每拍清零）② 红「没重启」
+        [SoloTest("--apple-audio-enqueue-stuck-backoff")]
+        private static int CheckBackoff() => Run("2:600", "1");
+
+        private static int Run(string enqStall, string externalStall)
         {
             if (!AppleHardwareDeviceDriver.IsSupported)   // 平台例外：苹果音频后端单测，只在 macOS 跑
             {
@@ -48,7 +58,8 @@ namespace S2A.Services.Tests
                 return 1;
             }
 
-            Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_ENQ_STALL_AT", "1:600");   // 会话类首次用到前设好（钩子是静态只读字段）
+            Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_ENQ_STALL_AT", enqStall);   // 会话类首次用到前设好（钩子是静态只读字段）
+            if (externalStall != null) Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_STALL_AT", externalStall);
             var log = new StringWriter(); TextWriter err = Console.Error;
             Console.SetError(TextWriter.Synchronized(log));
 
@@ -84,8 +95,16 @@ namespace S2A.Services.Tests
             var feeder = new Thread(() => { while (Volatile.Read(ref feeding)) { while ((ulong)queued * 4800 < session.GetPlayedSampleCount() + 144000) Feed(); Thread.Sleep(50); } }) { IsBackground = true };
             feeder.Start();
 
-            bool hook = WaitLog("测试钩子", 10000);
-            Row("① 钩子到点生效", "10 秒内一行「交设备卡 600 ms」", hook ? Line("测试钩子") : "没生效", hook && Line("测试钩子").Contains("卡 600 ms"));
+            bool hook = WaitLog("一次交设备卡", 10000);
+            string hookLine = Line("一次交设备卡");
+            Row("① 钩子到点生效", "10 秒内一行「交设备卡 600 ms」", hook ? hookLine : "没生效", hook && hookLine.Contains("卡 600 ms"));
+            if (externalStall != null)
+            {
+                // 交设备卡死那行之前，日志里已有一行别的「兜底」重启（外部停队列 → 设备没回调）
+                string all = log.ToString(); int at = all.IndexOf("一次交设备卡", StringComparison.Ordinal), heal = all.IndexOf("兜底", StringComparison.Ordinal);
+                bool before = WaitLog("一次交设备卡", 10000) && heal >= 0 && heal < at;
+                Row("①b 卡死之前已有一次别的兜底重启", "日志里「兜底」先于「交设备卡」", before ? Line("兜底") : "没有（卡死没落在退避期里，这一项测不到要测的）", before);
+            }
 
             bool healed = WaitLog("一次交设备（AudioQueueEnqueueBuffer）卡了", 10000);
             string hl = Line("一次交设备（AudioQueueEnqueueBuffer）卡了");
@@ -99,6 +118,10 @@ namespace S2A.Services.Tests
             Volatile.Write(ref feeding, false); feeder.Join(2000);
             session.Dispose(); driver.Dispose();
             Console.SetError(err);
+            if (bad != 0)   // 红时整段「[声]」日志打出来：先后（别的兜底先重启了没有、退避、卡死读数）一眼看清，不靠猜（12-11 门禁满载红只留了 ① 一行）
+            {
+                foreach (string l in log.ToString().Split('\n')) if (l.Contains("[声]")) Console.WriteLine("  | " + l.Trim());
+            }
             return bad == 0 ? 0 : 1;
         }
     }

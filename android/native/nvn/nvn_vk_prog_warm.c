@@ -136,9 +136,15 @@ static uint32_t pad4(uint32_t n) { return (n + 3u) & ~3u; }
 struct slot {
     struct nvk_prog_rec rec;
     uint64_t last_use_rank;
+    uint64_t note_version;
     uint8_t *blank;
+    struct nvk_prog_canon_input *canon;
     uint32_t blank_len;
 };
+static void slot_payload_free(struct slot *s) {
+    free(s->blank);
+    free(s->canon);
+}
 // 载入时身份改算的映射（旧 → 新，只存不同的；按旧身份排序，二分查）。管线清单据此把引用换成本局身份。
 struct idmap { uint8_t old_id[32], new_id[32]; };
 
@@ -164,6 +170,7 @@ static struct {
     uint32_t map_n;
     int map_ready;                // 1 = 本局 load 已定（映射可查）；与 seed_state >= 0 同时置位
     uint64_t max_rank;
+    uint64_t note_gen, note_version;
     uint64_t reset_seq;           // 只由会话 reset 推进；锁外读盘不能跨会话提交
     // 随包种子（首局预热，nvn_vk_prog_warm.h「随包种子」）：-1 = 本局还没定（load 没走到能定的那一步）；
     // 0 = 本局没用随包种子（有本机清单 / 包里没带 / 坏了）；1 = 用了，seed_dir 是那一对种子所在目录（管线种子同目录）
@@ -204,7 +211,8 @@ static void ix_clear_locked(void);   // 身份索引（见 find_locked 上方）
 static void stats_reset(void) { memset(&g.st, 0, sizeof g.st); }
 static void reset_locked(void) {
     g.reset_seq++;
-    for (uint32_t i = 0; i < g.n; i++) free(g.v[i].blank);
+    g.note_gen++;
+    for (uint32_t i = 0; i < g.n; i++) slot_payload_free(&g.v[i]);
     free(g.v); g.v = NULL;
     free(g.map); g.map = NULL; g.map_n = 0; g.map_ready = 0;
     free(g.plan); g.plan = NULL;
@@ -264,7 +272,7 @@ static void device_key_of(const char *json, size_t n, uint8_t out[32]) {
 // 本局有效性事实：provider 还没就绪（activate 之前）返回 -1，由调用方决定重试还是先不写。
 //   closure（可为 NULL）：本局闭包原文的拷贝，载入时重算身份用。
 static int fetch_facts(uint8_t profile_sha[32], uint8_t closure_sha[32], uint8_t device_key[32], int32_t *abi,
-                       char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX]) {
+                       char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX], struct s2a_direct_compile_context *context) {
     struct s2a_direct_compile_context pc;
     memset(&pc, 0, sizeof pc);
     if (s2a_direct_provider_compile_context(&pc) || !pc.profile_json || !pc.profile_bytes ||
@@ -273,6 +281,7 @@ static int fetch_facts(uint8_t profile_sha[32], uint8_t closure_sha[32], uint8_t
     warm_sha256(pc.translator_closure, strlen(pc.translator_closure), closure_sha);
     device_key_of(pc.profile_json, pc.profile_bytes, device_key);
     if (closure) snprintf(closure, S2A_INPUT_IDENTITY_CLOSURE_MAX, "%s", pc.translator_closure);
+    if (context) *context = pc;
     *abi = pc.direct_abi;
     return 0;
 }
@@ -475,19 +484,42 @@ static int blank_of(const struct nvk_prog_rec *r, uint8_t **out, uint32_t *out_l
 // 存盘形式 → 本局身份：填回本局闭包、本机 profile 摘要与 directABI 重新编码、算 SHA-256。核：解得开、确是存盘形式、阶段掩码与记录一致。
 // 0 = 好；-1 = 对不上（这条丢掉）
 static int reident(struct s2a_input_identity_decoded *d, uint8_t enc[S2A_INPUT_IDENTITY_MAX], const uint8_t *blank, uint32_t len,
-                   uint32_t stage_mask, int32_t abi, const char *closure, const uint8_t profile_sha[32], uint8_t out[32]) {
+                   uint32_t stage_mask, int32_t abi, const char *closure, const uint8_t profile_sha[32], uint8_t out[32], size_t *n) {
     if (s2a_input_identity_decode(blank, len, d, NULL, 0) || !blank_check(&d->id) ||
         d->id.stage_mask != stage_mask) return -1;
     d->id.translator_closure = closure;
     d->id.direct_abi = abi;
     memcpy(d->id.profile_sha, profile_sha, 32);
-    size_t n = 0;
-    if (s2a_input_identity_encode(&d->id, enc, S2A_INPUT_IDENTITY_MAX, &n)) return -1;
-    warm_sha256(enc, n, out);
+    if (s2a_input_identity_encode(&d->id, enc, S2A_INPUT_IDENTITY_MAX, n)) return -1;
+    warm_sha256(enc, *n, out);
     return 0;
 }
 static int idmap_cmp(const void *a, const void *b) { return memcmp(((const struct idmap *)a)->old_id, ((const struct idmap *)b)->old_id, 32); }
-static void free_slots(struct slot *v, uint32_t n) { for (uint32_t i = 0; i < n; i++) free(v[i].blank); }
+static void free_slots(struct slot *v, uint32_t n) { for (uint32_t i = 0; i < n; i++) slot_payload_free(&v[i]); }
+// 本局身份 → 本局规范输入原文（存盘形式填回本局闭包 / profile / directABI 重编码，并核 SHA-256 = 身份）。给事实复用登记预热发布的程序用：
+//   提交线程要按「基键 + 编译器探查过的事实」把预热那份程序登记成可复用的变体（nvk_shader.c fact_warm_note），得有这份程序的完整输入。
+//   1 = 写进 out（*out_len 字节）；0 = 清单里没有这个身份 / 存盘形式对不上本局身份 / 本局事实还没就绪。
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len) {
+    if (!identity || !out || !out_len || cap < S2A_INPUT_IDENTITY_MAX) return 0;
+    uint8_t *blank = NULL; uint32_t blen = 0, sm = 0;
+    pthread_mutex_lock(&g.mu);
+    uint32_t at;
+    if (find_locked(identity, &at) && g.v[at].blank && g.v[at].blank_len && (blank = malloc(g.v[at].blank_len))) {
+        memcpy(blank, g.v[at].blank, g.v[at].blank_len); blen = g.v[at].blank_len; sm = g.v[at].rec.stage_mask;
+    }
+    pthread_mutex_unlock(&g.mu);
+    if (!blank) return 0;
+    uint8_t psha[32], csha[32], dkey[32], now[32]; int32_t abi = 0;
+    char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX];
+    struct s2a_input_identity_decoded *d = malloc(sizeof *d);
+    size_t n = 0;
+    int ok = d && !fetch_facts(psha, csha, dkey, &abi, closure, NULL) &&
+             !reident(d, out, blank, blen, sm, abi, closure, psha, now, &n) && !memcmp(now, identity, 32);
+    if (ok) *out_len = n;   // reident 写进 out 的编码长度
+    free(d); free(blank);
+    return ok;
+}
+
 
 int nvk_prog_warm_load(void) {
     pthread_mutex_lock(&g.mu);
@@ -499,7 +531,9 @@ int nvk_prog_warm_load(void) {
     uint8_t profile_sha[32], closure_sha[32], device_key[32];
     char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX];
     int32_t direct_abi = 0;
-    if (fetch_facts(profile_sha, closure_sha, device_key, &direct_abi, closure)) return -1;
+    struct s2a_direct_compile_context pc;
+    if (fetch_facts(profile_sha, closure_sha, device_key, &direct_abi, closure, &pc)) return -1;
+    const int canon = nvn_plat_flag("nvk_prog_canon_key", 1) != 0;
     const int32_t pc_abi = direct_abi;
 
     char path[NVK_PROG_WARM_MAX_PATH];
@@ -625,8 +659,9 @@ int nvk_prog_warm_load(void) {
         eoff += 4 + pad4(il);
         if ((flags & ~REC_FLAGS_KNOWN) || !rec_well_formed(&s.rec)) { filtered++; continue; }
         uint8_t now_id[32];
+        size_t encoded_len = 0;
         reident_n++;
-        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id)) { input_bad++; continue; }
+        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id, &encoded_len)) { input_bad++; continue; }
         s.rec.depth_neg1 = dec->id.gfx && dec->id.gfx->has_depth_mode && dec->id.gfx->depth_mode;
         // v6 深度重映射只能来自没有 Xfb 的 near=-w 程序。
         if (s.rec.lp_zremap && (dec->id.transform_feedback_enabled || !s.rec.depth_neg1)) { input_bad++; continue; }
@@ -636,6 +671,8 @@ int nvk_prog_warm_load(void) {
             remapped++;
         }
         if (s.rec.stage_mask != 32u) {
+            s.rec.texture_array_length = dec->id.texture_array_length;
+            s.rec.sampler_array_length = dec->id.sampler_array_length;
             s.rec.draw.topology = nvk_topology_from_name(dec->gfx.topology);
             for (unsigned j = 0; j < 8; j++)
                 nvk_warm_output_type(&s.rec.draw, j, dec->gfx.fragment_output_types[j]);
@@ -645,6 +682,15 @@ int nvk_prog_warm_load(void) {
         rec_intern_c1(&s.rec);   // 指针换成本模块的副本（buf 马上释放）
         if (s.rec.c1_ok != c1_had || !(s.blank = (uint8_t *)malloc(il))) { filtered++; continue; }   // 内存不足拷不下：这条不收，不发布缺 c1 的程序
         memcpy(s.blank, blank, il); s.blank_len = il;
+        if (canon && encoded_len && s.rec.stage_mask != 32u) {
+            s.canon = malloc(sizeof *s.canon + encoded_len);
+            if (s.canon) {
+                *s.canon = (struct nvk_prog_canon_input){.session = pc.session, .generation = pc.generation,
+                                                        .len = (uint32_t)encoded_len};
+                memcpy(s.canon->identity, now_id, 32);
+                memcpy(s.canon->bytes, enc, encoded_len);
+            }
+        }
         disk[usable++] = s;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -696,16 +742,23 @@ int nvk_prog_warm_load(void) {
         // writer 的磁盘条目身份唯一（改算是单射：存盘形式不同 → 编码不同）；只需与 load 前的本局记录查重，
         // 不再扫描刚合入的磁盘项，空本局的常见启动路径保持线性。
         if (!find_locked(disk[i].rec.identity, &at)) {
-            if (n >= limit) { filtered++; free(disk[i].blank); continue; }
+            if (n >= limit) { filtered++; slot_payload_free(&disk[i]); continue; }
             at = n;
+            disk[i].note_version = ++g.note_version;
             merged[n++] = disk[i];
         } else {
             if (merged[at].rec.uses < disk[i].rec.uses) merged[at].rec.uses = disk[i].rec.uses;
-            free(disk[i].blank);   // 本局记录已带自己的存盘形式（同身份即同输入）
+            // 本局记录已带自己的存盘形式；发布材料仍来自这次按本局参数改算过的磁盘记录。
+            free(disk[i].blank);
+            free(merged[at].canon);
+            merged[at].canon = disk[i].canon;
         }
         // 冻结集仅来自本次接纳的磁盘条目，不把本局新 note 送去额外编译。
         if (cs || merged[at].rec.stage_mask != 32u) {
             plan[plan_n] = merged[at].rec;
+            // 本局 note 可能先到；准备参数仍以本次解码、核对过身份的磁盘输入为准。
+            plan[plan_n].texture_array_length = disk[i].rec.texture_array_length;
+            plan[plan_n].sampler_array_length = disk[i].rec.sampler_array_length;
             plan[plan_n].draw = disk[i].rec.draw;
             plan[plan_n++].depth_neg1 = disk[i].rec.depth_neg1;
         }
@@ -733,6 +786,7 @@ int nvk_prog_warm_load(void) {
     max_rank = rebase_ranks(merged, g.n, refs, max_rank);
     free(refs);
     free(disk);
+    g.note_gen++;
     free(g.v); g.v = merged; g.n = n; g.cap = cap;
     ix_rebuild_locked();
     free(g.plan); g.plan = plan; g.plan_n = plan_n; g.plan_i = 0; g.plan_a0 = g.plan_ai = plan_a0;
@@ -821,6 +875,19 @@ int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) {
     return r;
 }
 
+struct nvk_prog_canon_input *nvk_prog_warm_take_input(const uint8_t identity[32], struct nvk_prog_rec *rec) {
+    pthread_mutex_lock(&g.mu);
+    uint32_t at;
+    struct nvk_prog_canon_input *input = NULL;
+    if (find_locked(identity, &at)) {
+        input = g.v[at].canon;
+        g.v[at].canon = NULL;
+        if (input && rec) *rec = g.v[at].rec;
+    }
+    pthread_mutex_unlock(&g.mu);
+    return input;
+}
+
 int nvk_prog_warm_contains(const uint8_t identity[32]) {
     if (!identity) return 0;
     pthread_mutex_lock(&g.mu);
@@ -830,16 +897,70 @@ int nvk_prog_warm_contains(const uint8_t identity[32]) {
 }
 
 // ---------------- 记 ----------------
+static void touch_locked(struct slot *s) {
+    if (s->rec.uses != UINT32_MAX) s->rec.uses++;
+    s->last_use_rank = ++g.max_rank;
+    g.st.recorded++;
+    g.heat_dirty = 1;
+}
 int nvk_prog_warm_touch(const uint8_t identity[32]) {
     uint32_t at = 0;
     pthread_mutex_lock(&g.mu);
     const int have = g.n && g.max_rank != UINT64_MAX && find_locked(identity, &at);
+    if (have) touch_locked(&g.v[at]);
+    pthread_mutex_unlock(&g.mu);
+    return have;
+}
+
+static int note_meta_equal(const struct nvk_prog_rec *a, const struct nvk_prog_rec *b) {
+    return a->stage_mask == b->stage_mask && a->lp_ok == b->lp_ok &&
+           a->lp_ssbo_window == b->lp_ssbo_window && a->alias == b->alias &&
+           a->lp_zremap == b->lp_zremap && !memcmp(a->keys, b->keys, sizeof a->keys);
+}
+static int note_c1_resident(const struct nvk_prog_rec *a, const struct nvk_prog_rec *b) {
+    const uint32_t stages = a->stage_mask == 32u ? 1u : a->stage_mask;
+    if ((a->c1_ok & stages) != stages || a->c1_ok != b->c1_ok) return 0;
+    for (unsigned st = 0; st < NVK_PROG_REC_STAGES; st++)
+        if ((a->c1_ok & (1u << st)) &&
+            (a->c1_len[st] != b->c1_len[st] || !a->c1[st] || !b->c1[st] ||
+             (a->c1[st] != b->c1[st] && memcmp(a->c1[st], b->c1[st], a->c1_len[st]))))
+            return 0;
+    return 1;
+}
+
+int nvk_prog_warm_prove(struct nvk_prog_note_proof *out, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    *out = (struct nvk_prog_note_proof){0};
+    uint32_t at = 0, rat = 0;
+    const int alias = memcmp(rec->identity, rep, 32) != 0;
+    pthread_mutex_lock(&g.mu);
+    const int have = rec->alias == alias && find_locked(rec->identity, &at) &&
+                     (!alias || find_locked(rep, &rat)) &&
+                     note_meta_equal(&g.v[at].rec, rec) && note_c1_resident(&g.v[at].rec, rec);
     if (have) {
-        struct slot *s = &g.v[at];
-        if (s->rec.uses != 0xFFFFFFFFu) s->rec.uses++;
-        s->last_use_rank = ++g.max_rank;
-        g.st.recorded++;
-        g.heat_dirty = 1;
+        *out = (struct nvk_prog_note_proof){
+            .generation = g.note_gen, .version = g.v[at].note_version, .slot = at,
+            .rep_version = alias ? g.v[rat].note_version : 0, .rep_slot = rat,
+        };
+    }
+    pthread_mutex_unlock(&g.mu);
+    return have;
+}
+
+int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    if (!proof->version) return 0;
+    const int alias = memcmp(rec->identity, rep, 32) != 0;
+    pthread_mutex_lock(&g.mu);
+    const uint32_t at = proof->slot, rat = proof->rep_slot;
+    const int have = g.note_gen == proof->generation && at < g.n &&
+                     g.v[at].note_version == proof->version &&
+                     !memcmp(g.v[at].rec.identity, rec->identity, 32) &&
+                     rec->alias == alias && note_meta_equal(&g.v[at].rec, rec) &&
+                     g.max_rank < UINT64_MAX - alias &&
+                     (!alias || (rat < g.n && g.v[rat].note_version == proof->rep_version &&
+                                 !memcmp(g.v[rat].rec.identity, rep, 32)));
+    if (have) {
+        if (alias) touch_locked(&g.v[rat]);
+        touch_locked(&g.v[at]);
     }
     pthread_mutex_unlock(&g.mu);
     return have;
@@ -882,10 +1003,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         struct slot *s = &g.v[at];
         if (s->rec.uses != 0xFFFFFFFFu) s->rec.uses++;
         s->last_use_rank = rank;
-        if (s->rec.stage_mask != rec->stage_mask || s->rec.lp_ok != rec->lp_ok ||
-            s->rec.lp_ssbo_window != rec->lp_ssbo_window || s->rec.alias != rec->alias || s->rec.lp_zremap != rec->lp_zremap ||
-            memcmp(s->rec.keys, rec->keys, sizeof s->rec.keys))
-            g.payload_dirty = 1;
+        int payload_changed = !note_meta_equal(&s->rec, rec);
         s->rec.stage_mask = rec->stage_mask; s->rec.lp_ok = rec->lp_ok;   // 同身份即同状态：旧清单读来的 0 在这里刷新
         s->rec.lp_ssbo_window = rec->lp_ssbo_window;
         s->rec.alias = rec->alias;   // 按本局谁先发布定代表（预热先发布代表，一般不变）
@@ -896,8 +1014,12 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
             if ((rec->c1_ok & (1u << st)) && s->rec.c1[st] != rec->c1[st]) {
                 s->rec.c1[st] = rec->c1[st]; s->rec.c1_len[st] = rec->c1_len[st];
                 s->rec.c1_ok |= (uint8_t)(1u << st);
-                g.payload_dirty = 1;
+                payload_changed = 1;
             }
+        if (payload_changed) {
+            s->note_version = ++g.note_version;
+            g.payload_dirty = 1;
+        }
         g.st.recorded++;
         g.heat_dirty = 1;
         pthread_mutex_unlock(&g.mu);
@@ -925,8 +1047,8 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
                     cold = i;
             }
         ix_del_locked(cold);
-        free(g.v[cold].blank);
-        g.v[cold] = (struct slot){ .rec = *rec, .last_use_rank = rank, .blank = blank, .blank_len = blank_len };
+        slot_payload_free(&g.v[cold]);
+        g.v[cold] = (struct slot){ .rec = *rec, .last_use_rank = rank, .note_version = ++g.note_version, .blank = blank, .blank_len = blank_len };
         ix_add_locked(cold);
         g.v[cold].rec.uses = rec->uses ? rec->uses : 1;
         g.st.recorded++;
@@ -935,7 +1057,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         return;
     }
     if (ensure_cap_locked(g.n + 1)) { pthread_mutex_unlock(&g.mu); free(blank); return; }
-    g.v[g.n] = (struct slot){ .rec = *rec, .last_use_rank = rank, .blank = blank, .blank_len = blank_len };
+    g.v[g.n] = (struct slot){ .rec = *rec, .last_use_rank = rank, .note_version = ++g.note_version, .blank = blank, .blank_len = blank_len };
     if (!g.v[g.n].rec.uses) g.v[g.n].rec.uses = 1;
     g.n++;
     ix_add_locked(g.n - 1);
@@ -1022,7 +1144,7 @@ static int prog_warm_save(int periodic) {
         if (!g.have_facts) {   // note 可能早于 load（提交线程先记一笔）：落盘时再取一次会话事实
             uint8_t ps[32], cs[32], dk[32];
             int32_t abi = 0;
-            if (!fetch_facts(ps, cs, dk, &abi, NULL)) {
+            if (!fetch_facts(ps, cs, dk, &abi, NULL, NULL)) {
                 memcpy(g.profile_sha, ps, 32); memcpy(g.closure_sha, cs, 32); memcpy(g.device_key, dk, 32); g.direct_abi = abi; g.have_facts = 1;
             }
         }

@@ -150,17 +150,30 @@ namespace S2Arm.Gfx.Widen
         }
 
         [UnmanagedCallersOnly(EntryPoint = "s2a_widen_draw")]
-        public static int Draw(DrawIn* i, DrawOut* o)
+        public static int Draw(DrawIn* i, DrawOut* o) => DrawCore(i, o, null);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct EmitInfo { public long Gen; public float FragScaleY; public fixed uint NoHit[5]; }
+        [UnmanagedCallersOnly(EntryPoint = "s2a_widen_draw_info")]
+        public static int DrawInfo(DrawIn* i, DrawOut* o, EmitInfo* info) => DrawCore(i, o, info);
+
+        static int DrawCore(DrawIn* i, DrawOut* o, EmitInfo* info)
         {
             long a0 = T0();
             try
             {
                 if (o != null) { o->Mode = 0; o->Push[0] = o->Push[1] = o->Push[2] = o->Push[3] = 0; o->FragScaleX = 1; o->Flags = 0; o->WantFlat = 0; }
+                if (info != null) { *info = default; info->FragScaleY = 1; }
                 if (s_s == null || i == null) return 0;
                 var tex = i->Tex != null && i->NTex > 0 ? new ReadOnlySpan<WidenSession.Tex>(i->Tex, i->NTex) : default;
                 Span<float> push = stackalloc float[4];
                 ViewportMode m = s_s.Draw(i->VpX, i->VpW, i->VpH, i->TargetScale, new ReadOnlySpan<int>(i->Shader, 6), i->Flags, tex, push, out float fs);
                 if (o != null) { o->Mode = (int)m; for (int k = 0; k < 4; k++) o->Push[k] = push[k]; o->FragScaleX = fs; o->Flags = (s_s.EmitsNone ? 1u : 0u) | (s_s.PageSides(out _, out _, out _, out _) ? 2u : 0u) | (s_s.UvExtend ? 4u : 0u); o->WantFlat = s_s.WantFlat; }
+                if (info != null)
+                {
+                    info->Gen = s_s.StateGen; info->FragScaleY = s_s.FragScaleY;
+                    s_s.CopyNoHit(new Span<uint>(info->NoHit, 5));
+                }
                 return (int)m;
             }
             catch (Exception e) { Err(e); return 0; }

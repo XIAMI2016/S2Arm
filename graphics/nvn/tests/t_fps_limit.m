@@ -31,6 +31,7 @@ void *dm_vk_lookup(const char *name);
 void *gl_entry(const char *name);
 void s2a_front_run(void (*guest_main)(void));
 void *s2a_mac_front_layer(void);
+#include "test_window_top.h"   // 被测窗口提到屏保层（桌面有人在用时照样上屏）
 void *front_metal_layer(void);
 double nvn_be_presented_time(uint64_t ticket);
 uint64_t mtl_present_count(void);
@@ -47,6 +48,12 @@ static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period;   // �
 static int checked, failed, interval, windowed, check_hud, dynamic, return_one, deactivate, samples = 60;
 static int focus_probe, focus_lost, focus_restored, stall_probe, flap;
 static double flap_t[360]; static int flap_itv[360];
+static int cmp_ms(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double median_ms(double *v, int n) {   // 原地排序取中位数；n = 0 → 0（判据按 0 报红）
+    if (n <= 0) return 0;
+    qsort(v, (size_t)n, sizeof *v, cmp_ms);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
 static NSWindow *focus_window;
 static uint64_t focus_loss_ns;
 static const char *frontend;
@@ -64,8 +71,27 @@ static void *entry(void *(*lookup)(const char *), const char *name) {
 #define GL(name, ret, ...) ret (*name)(__VA_ARGS__) = (ret (*)(__VA_ARGS__))entry(gl_entry, #name)
 static void window_state(int phase, int frame) {
     dispatch_sync(dispatch_get_main_queue(), ^{
-        for (NSWindow *w in NSApp.windows) printf("窗口状态 phase%d frame%d：active=%d visible=%d occluded=%d minimized=%d key=%d\n",
-            phase, frame, NSApp.isActive, w.isVisible, !(w.occlusionState & NSWindowOcclusionStateVisible), w.isMiniaturized, w.isKeyWindow);
+        // render=1 是被测窗口（内容层即生产上屏层）；NSApp.windows 里可能还有别的窗口，摘要只看 render=1 那行才能判被测窗口被不被遮
+        for (NSWindow *w in NSApp.windows) printf("窗口状态 phase%d frame%d：render=%d active=%d visible=%d occluded=%d minimized=%d key=%d title=%s\n",
+            phase, frame, (__bridge void *)w.contentView.layer == s2a_mac_front_layer(), NSApp.isActive, w.isVisible,
+            !(w.occlusionState & NSWindowOcclusionStateVisible), w.isMiniaturized, w.isKeyWindow, w.title.UTF8String ?: "");
+        // 被测窗口被遮 / 本进程失焦时：谁在最前台、压在被测窗口上面的屏上窗口（所属 App / 进程号 / 层级 / 位置；同 t_present_settings stallReport，不取标题、不要录屏授权）。
+        //   12-12 门禁机 present_residency 一天 9 次红都是 occluded=1，要定「谁开的窗口」（另一门禁槽的测试窗口 / 系统弹框 / 桌面上的交互 App），不放宽判据
+        for (NSWindow *w in NSApp.windows) {
+            if ((__bridge void *)w.contentView.layer != s2a_mac_front_layer()) continue;
+            if ((w.occlusionState & NSWindowOcclusionStateVisible) && NSApp.isActive) break;
+            NSRunningApplication *fa = NSWorkspace.sharedWorkspace.frontmostApplication;
+            NSMutableString *above = [NSMutableString string]; int system = 0;
+            CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements, (CGWindowID)w.windowNumber);
+            for (NSDictionary *x in (__bridge NSArray *)list) {
+                if ([x[(id)kCGWindowLayer] intValue] >= 20) { system++; continue; }   // 菜单栏 / 程序坞 / 通知中心一直在上面，只计数
+                CGRect r = CGRectZero; CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)x[(id)kCGWindowBounds], &r);
+                [above appendFormat:@" [%@ pid%@ 层%@ %.0fx%.0f@%.0f,%.0f]", x[(id)kCGWindowOwnerName], x[(id)kCGWindowOwnerPID], x[(id)kCGWindowLayer], r.size.width, r.size.height, r.origin.x, r.origin.y];
+            }
+            if (list) CFRelease(list);
+            printf("窗口遮挡 phase%d frame%d：最前台 %s pid%d；压在被测窗口上面的屏上窗口%s（另有系统层 %d 个）；主屏睡眠=%d\n", phase, frame,
+                fa.localizedName.UTF8String ?: "无", fa ? fa.processIdentifier : 0, above.length ? above.UTF8String : " 无", system, CGDisplayIsAsleep(CGMainDisplayID()));
+        }
         fflush(stdout);
     });
 }
@@ -185,10 +211,42 @@ static void nvn_frames(void) {
             if (local == 108) { uint64_t n, ns; nvn_be_link_sample(&n, &ns); phase_hz[phase] = ns > phase_ns ? (n - phase_n) * 1e9 / (ns - phase_ns) : 0; }
         }
         if (dynamic && (local == 47 || local == 108)) window_state(phase, local);
+        // FPS_TEST_PRESLOW_MS=<毫秒>：焦点格失焦之前每帧游戏多花这么久（开局慢 / 高负载的确定性替身）：20 Hz 那一批按墙钟约 1.5 秒凑满，
+        //   前 10 帧每帧多 200 ms 时一定先于失焦凑满（12-14 门禁机满载下焦点格时红时绿的那种先后），判据按事件先后照样要绿
+        { static int preslow = -1; if (preslow < 0) { const char *e = getenv("FPS_TEST_PRESLOW_MS"); preslow = e ? atoi(e) : 0; }
+          if (focus_probe && preslow > 0 && frame < 10) { struct timespec s_ = {0, (long)preslow * 1000000L}; nanosleep(&s_, NULL); } }
+        // FPS_TEST_FOCUS_SYSTEM_RESIGN=1：模拟恢复后第 70 帧（约 0.75 秒）来一条「系统真实」失活通知（不经模拟器投递）——12-15 门禁机桌面有人切 App
+        //   时的确定性替身。生产失活处理按焦点读数判（模拟下读到 1）、本格照绿；生产无条件发布「没焦点」时恢复后那批凑不满，本格判红
+        if (focus_probe && frame == 70 && getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN") && !strcmp(getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN"), "1"))
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                printf("外来系统失活通知（模拟桌面有人切 App）\n"); fflush(stdout);
+                [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+            });
         if (focus_probe && (frame == 10 || frame == 55)) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSWindow *window = nil;
                 for (NSWindow *w in NSApp.windows) if ((__bridge void *)w.contentView.layer == s2a_mac_front_layer()) { window = w; break; }
+                if (test_focus_sim()) {   // 不碰系统真实焦点：改模拟 key 值并投递 AppKit 同一条通知，生产 windowDidResignKey / windowDidBecomeKey 照常处理
+                    if (frame == 10) {
+                        const char *brk = getenv("FPS_TEST_FOCUS_BREAK");   // 负对照：生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉），本格必须红
+                        if (brk && !strcmp(brk, "1") && window.delegate) {
+                            Class dc = object_getClass(window.delegate); IMP nop = imp_implementationWithBlock(^(id self_, NSNotification *n) { (void)self_; (void)n; });
+                            Method a = class_getInstanceMethod(dc, @selector(windowDidResignKey:)), b = class_getInstanceMethod(dc, @selector(windowDidBecomeKey:));
+                            if (a) method_setImplementation(a, nop); if (b) method_setImplementation(b, nop);
+                            printf("负对照：生产窗口委托的 windowDidResignKey / windowDidBecomeKey 已换成空实现\n");
+                        }
+                        int was_focused = dm_focus_now();
+                        focus_loss_ns = now_ns(); test_focus_set_key(window, 0);
+                        focus_lost = window && was_focused == 1 && dm_focus_now() == 0;
+                        printf("FOCUS_LOST at %llu ns active=%d key=%d getter=%d since=%llu hit=%d（投递；之前 getter=%d）\n", (unsigned long long)now_ns(), NSApp.isActive, window.isKeyWindow, dm_focus_now(), (unsigned long long)dm_focus_in_since(), focus_lost, was_focused);
+                    } else {
+                        test_focus_set_key(window, 1);
+                        uint64_t t = now_ns(), since = dm_focus_in_since();
+                        focus_restored = focus_lost && dm_focus_now() == 1 && since > focus_loss_ns && since <= t;
+                        printf("FOCUS_RESTORED at %llu ns active=%d key=%d getter=%d since=%llu hit=%d（投递）\n", (unsigned long long)t, NSApp.isActive, window.isKeyWindow, dm_focus_now(), (unsigned long long)since, focus_restored);
+                    }
+                    fflush(stdout); return;
+                }
                 if (frame == 10) {
                     BOOL was_key = window.isKeyWindow;
                     int was_focused = dm_focus_now();
@@ -219,8 +277,8 @@ static void nvn_frames(void) {
         if (deactivate && frame == 75) {
             nvn_be_link_sample(&inactive_n, &inactive_ns);
             dispatch_sync(dispatch_get_main_queue(), ^{
-                printf("受控失活：本测试进程 deactivate，之前active=%d\n", NSApp.isActive);
-                [NSApp deactivate];
+                printf("受控失活：本测试进程%s，之前active=%d\n", test_focus_sim() ? "投递失活通知（不碰系统焦点）" : " deactivate", NSApp.isActive);
+                if (test_focus_sim()) test_focus_set_active(0); else [NSApp deactivate];
             });
             window_state(0, frame);
         }
@@ -364,18 +422,21 @@ static void run(void) {
         else if (!strcmp(frontend, "vk")) vk_frames();
         else exit(2);
         if (flap) {
-            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的均值（避开开头换档）；
-            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%
-            double sum[4] = {0}; int cnt[4] = {0};
-            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; sum[i] += (flap_t[f + 1] - flap_t[f]) * 1000; cnt[i]++; }
-            double m3 = cnt[3] ? sum[3] / cnt[3] : 0, m2 = cnt[2] ? sum[2] / cnt[2] : 0;
+            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的中位数（避开开头换档）；
+            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%。
+            //   取中位数不取均值：间隔 2 的帧只有约 9 个，宿主忙时其中两帧各错过一个刻度（+16.7 ms）均值就到 37 ms 假红
+            //   （12-09 main 976d64b53 红 36.974 ms、复跑绿）；中位数量的是节拍器选的周期，旧实现的 50 / 66.7 ms 照样判红
+            static double d[4][360]; int cnt[4] = {0};
+            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; d[i][cnt[i]++] = (flap_t[f + 1] - flap_t[f]) * 1000; }
+            double m3 = median_ms(d[3], cnt[3]), m2 = median_ms(d[2], cnt[2]);
             CHECK(m3 >= 50 * .90 && m3 <= 50 * 1.10, "来回切间隔3帧周期 %.3f ms（%d 帧），期望 50 ms", m3, cnt[3]);
             CHECK(m2 >= (1000.0 / 30) * .90 && m2 <= (1000.0 / 30) * 1.10, "来回切间隔2帧周期 %.3f ms（%d 帧），期望 33.333 ms", m2, cnt[2]);
         }
         if (dynamic || deactivate || focus_probe || stall_probe || flap) {
-            if (focus_probe && !focus_restored) puts("UNTESTED 真实失焦/恢复未完整命中，不激活App补造条件");
+            if (focus_probe && test_focus_sim()) CHECK(focus_lost && focus_restored, "焦点模拟：投递失 key 后生产焦点 1→0、投递得 key 后 0→1 且时刻更新（失 %d 恢复 %d）", focus_lost, focus_restored);
+            else if (focus_probe && !focus_restored) puts("UNTESTED 真实失焦/恢复未完整命中，不激活App补造条件");
             printf("fps limit: %d/%d passed\n", checked - failed, checked); printf("%s t_fps_limit\n", failed ? "✗" : "✓"); fflush(stdout);
-            exit(failed ? 1 : focus_probe && !focus_restored ? 2 : 0);
+            exit(failed ? 1 : focus_probe && !focus_restored && !test_focus_sim() ? 2 : 0);
         }
         double link_hz = link_end_ns > link_start_ns ? (link_end_n - link_start_n) * 1e9 / (link_end_ns - link_start_ns) : 0;
         if (windowed) printf("实际显示链接计数频率 %.3f Hz（%llu 拍 / %.3f ms）\n", link_hz,
@@ -487,9 +548,11 @@ int main(int argc, char **argv) {
     if (dynamic && (!windowed || strcmp(frontend, "nvn"))) { fputs("动态节拍只支持真实窗口NVN\n", stderr); return 2; }
     if (windowed && !strcmp(frontend, "gl") && !interval && !atoi(getenv("S2A_FPS"))) samples = 240;
     if (!windowed) { run(); return 1; }
+    test_focus_sim_install();   // S2A_FRONT_NO_ACTIVATE=1：不抢前台，焦点用模拟值（s2a_front_run 之前装）
     dispatch_async(dispatch_get_main_queue(), ^{
         CHECK(s2a_mac_front_layer() && front_metal_layer() == s2a_mac_front_layer(), "生产 Mac 前端出图层");
         [CATransaction flush];
+        test_window_top();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             NSWindow *window = nil;
             for (NSWindow *candidate in NSApp.windows)

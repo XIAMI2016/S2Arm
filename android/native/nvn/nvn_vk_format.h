@@ -51,14 +51,23 @@ uint32_t nvn_vk_format_p16_fallback(void);
 // 本设备上这个 NVN 格式的分量位置：map[c] = NVN 第 c 个分量（r,g,b,a）在映射出的 Vulkan 格式里是第几个
 // 分量（0 = R … 3 = A）。返回 1 = 非恒等（走了退回格式，只能采样）；0 = 恒等（map 写 0,1,2,3）。
 int nvn_vk_format_chanmap(uint32_t nvn_format, uint8_t map[4]);
-// CPU 顶点解码：设备不支持顶点获取（bufferFeatures 无 VERTEX_BUFFER_BIT）的格式，
+// CPU 顶点解码：设备不支持顶点获取（bufferFeatures 无 VERTEX_BUFFER_BIT）或启动行为探针未通过的格式，
 // 把一个顶点的属性字节解成 float4，经 R32G32B32A32_SFLOAT 顶点缓冲进 shader。
 // 返回该格式的存储字节数；0 = 无解码路径（调用方按不支持报红）。out 恒写满 4 分量，
 // 缺失分量按 NVN 顶点取数缺省补 (0,0,0,1)。
 int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]);
-// 与设备能力无关、必须走 CPU 解码的顶点格式：nvn_vk_format 映射出的整数存储格式
-// 表达不了它的取数语义（32 位 UI2F/I2F，无 scaled 等价物）。返回 1 = 顶点路径必须解码；
-// 这些格式在 nvn_vattr_cpu_decode 里都有实现，配套出现。
+// 8/16 位 UI2F/I2F（R8..RGBA16 × USCALED/SSCALED，共 16 种）启动行为探针掩码：
+// 32 位 R32..RGBA32_UI2F/I2F 无 Vulkan scaled 格式，永远不在掩码内（恒走 CPU 解码）。
+enum { NVN_VK_VATTR_SCALED_N = 16 };
+int nvn_vk_vattr_scaled_index(uint32_t nvn_format);
+int nvn_vk_vattr_scaled_entry(int idx, uint32_t *nvn_format, VkFormat *vk_format,
+                              int *comps, int *bits, int *is_signed);
+void nvn_vk_vattr_set_scaled_ok_mask(uint32_t mask);
+uint32_t nvn_vk_vattr_scaled_ok_mask(void);
+// 顶点路径是否必须走 CPU 解码的唯一判定来源：
+// - 32 位 UI2F/I2F 恒返回 1；
+// - 8/16 位 UI2F/I2F 仅当启动行为探针验证通过（对应掩码位置 1）时返回 0（放行原生 USCALED/SSCALED），
+//   未探针 / 探针失败 / 开关关闭时返回 1（保守回退 CPU 解码）。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format);
 // NVNtextureView::SetFormat 的附件/采样覆盖合法性：只允许同兼容类的 8 位颜色格式互换。
 // 输出 bpp/class；不合法返回 -1 并写 why（不回退 base 格式）。

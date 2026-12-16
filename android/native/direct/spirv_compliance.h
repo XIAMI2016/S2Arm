@@ -139,6 +139,9 @@ static inline int s2a_spv_cap_req(uint32_t cap) {
     case SpvCapabilityFragmentShadingRateKHR: return SPV_REQ_SHADING_RATE;
     case SpvCapabilityStencilExportEXT: return SPV_REQ_STENCIL_EXPORT;
     case SpvCapabilityTransformFeedback: return SPV_REQ_TRANSFORM_FEEDBACK;
+    // NonUniform 所需的基础能力也受设备描述符索引开关约束。只登记具体数组能力会导致
+    // 同一段 SPIR-V 在现编时告警、从预编库加载时却被当成未知声明拒绝。
+    case SpvCapabilityShaderNonUniform:
     case SpvCapabilityUniformBufferArrayNonUniformIndexing:
     case SpvCapabilitySampledImageArrayNonUniformIndexing:
     case SpvCapabilityStorageBufferArrayNonUniformIndexing:

@@ -117,6 +117,9 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
         // RequestExit()
         public ResultCode RequestExit(ServiceCtx context)
         {
+            // S2Arm：显示中的离线网页按退出原因 2 收起、推回值后自己发状态变了
+            if (_applet.S2ARequestExit()) return ResultCode.Success;
+
             // TODO: Since we don't support software Applet for now, we can just signals the changed state of the applet.
             _stateChangedEvent.ReadableEvent.Signal();
 
@@ -302,6 +305,7 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
         protected override void Dispose(bool isDisposing)
         {
             S2AOpenEnd();   // S2Arm：游戏没等结束就关了会话
+            _applet.S2ARequestExit();   // S2Arm：还开着的离线网页一并收起
 
             if (isDisposing)
             {

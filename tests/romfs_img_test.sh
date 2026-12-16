@@ -8,10 +8,10 @@ export DOTNET_ROOT=${DOTNET_ROOT:-$HOME/.dotnet}; export PATH=$DOTNET_ROOT:$PATH
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
 command -v dotnet > /dev/null && dotnet build "$H/services/romfs_index" -c Release -o "$B/ri" > "$B/build.log" 2>&1 && [ -f "$B/ri/romfs_index.dll" ] \
   && export S2A_ROMFS_INDEX_DLL=$B/ri/romfs_index.dll
-python3 "$H/tests/romfs_img_test.py" || exit 1
+python3 "$H/tests/romfs_img_test.py" || exit $?
 # 目录不在、旁边有 <目录>.std 时 romfs_list.py 从镜像盘点（11-16），与目录盘点对拍
-python3 "$H/tests/romfs_list_img_test.py" || exit 1
+python3 "$H/tests/romfs_list_img_test.py" || exit $?
 # 读内容的读取方（按路径读经 romfs_list.open_file 等）目录形态 vs 镜像形态对拍
-python3 "$H/tests/romfs_readers_img_test.py" || exit 1
+python3 "$H/tests/romfs_readers_img_test.py" || exit $?
 # 直连抽取（shader_split）与 GL 着色器源（gl_shaders / mvgl）读 RomFS：目录形态 vs 镜像形态对拍
-python3 "$H/tests/romfs_split_gl_img_test.py" || exit 1
+python3 "$H/tests/romfs_split_gl_img_test.py" || exit $?

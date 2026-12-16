@@ -14,7 +14,7 @@
 //   ④ 推常量不成立（输出区域越出图）→ 不按区域；① 的输入宽高比对不上，照改前不写（放大计数不加、报红）
 // 每种情形顶替两次、读第二次的输出：新建的 MetalFX 空间放大器（Metal 4）头一次编码约 1/10 写出全 0（docs/坑记录.md，t_nvn_tensor_sq 同样做法）
 // 负对照（手工，写进报告）：tensor_standin 里不调 tensor_rect_io（= 改前）→ ① ② ⑤ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

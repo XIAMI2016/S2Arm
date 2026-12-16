@@ -1,7 +1,7 @@
 // #819：按稀疏规则排布（SPARSE 标志、整页对齐）的贴图放进比它小的普通池，算出的存储越过池尾；上传时逐页哈希 / 写保护 / 去混排源按全长读，读进池后没映射的内存，iPad 上 SIGBUS。
 //   tex_rd_size 把宿主读的长度截到池尾。期望手写：① 64 KB 的贴图在 8 KB 池头 → 可读 8192、页数 = 8192 跨的宿主页数、逐页哈希不碰池后的不可访问页；
 //   ② 池内、没越界 → L.size；③ 没有池 → L.size；④ 贴图起点不在这个池里 → L.size。不起 GPU，只测纯函数
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 static unsigned checks, failures;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

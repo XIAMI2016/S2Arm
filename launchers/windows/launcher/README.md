@@ -2,7 +2,8 @@
 
 Windows 和 Linux 共用这一个 Avalonia 工程（不另起副本）：逻辑在共用后端，宿主差异只在平台层按 `OperatingSystem.IsWindows()` / `IsLinux()` 分支
 （作业命令行 `EnvironmentProbe.Arguments`：cmd.exe + `s2arm_env.cmd` / `/bin/sh` + `s2arm_env.sh`；私有目录 `%LOCALAPPDATA%` / XDG；打开文件夹 `LauncherReveal`）。
-发 Linux 版：`dotnet publish App/S2Arm.csproj -c Release -r linux-x64`。Linux 只出安卓包：iPhone / iPad / Apple TV 卡锁住（Apple 的 Metal 编译工具只许在 Apple 电脑上用），环境检查走 `pack/jobs/linuxenv.py`。
+发 Linux 版：`dotnet publish App/S2Arm.csproj -c Release -r linux-x64`。Linux 同样出 iPhone / iPad / Apple TV 包和安卓包：着色器库在本机用 Darling + Apple Metal Toolchain 编，
+没装好时点出 iPhone 包就提示先装、装好接着出（`AskInstallMetalAsync`，Windows 缺 Metal 同一个窗）；Apple ID 在启动器自己的登录面板里登（`AppleLoginDialog`）；环境检查走 `pack/jobs/linuxenv.py`。
 
 首片：Avalonia 12.1.5 / .NET 10 工程骨架与环境自检页。仅调用 `pack/jobs/winenv.py --json --request <临时请求>`，
 显示检查项、后端状态/处理建议与诊断。选游戏、任务/事件/取消页面留后续独立 PR。
@@ -111,7 +112,7 @@ Windows 请求文件建在启动器自己的数据目录（%LOCALAPPDATA%\S2Arm\
 的 `ipa / installCheck / install` 三个操作（`Protocol/PackJobClient.cs` 白名单），私有请求、固定命令行、取消路径与游戏库页相同；
 事件逐行到达逐行校验（`JobEventReader`：schema、jobId / operation、seq 递增、唯一终态、终态与退出码一致）。
 
-- 平台卡：Windows 只出 iPhone / iPad；macOS「仅 Mac 可出」、安卓 / 鸿蒙「即将上线」置灰。
+- 平台卡：iPhone / iPad、Apple TV、安卓（Beta）；macOS「仅 Mac 可出」、鸿蒙「即将上线」置灰。
 - 没有游戏选项（维护者 11-07 拍板）：语言跟设备、移动端掌机、60 帧缺省开起不来自动降级、满屏缺省通用 + 补丁，出包页不给开关。
 - 进度：只用作业层 plan / milestone / progress 事件；预计还需与 Mac 适配层 MilestoneEstimate 同一规则（本机历史 + 已完成步校准，缺记录不给）。
 - 装机：installCheck 清单全齐才可 install；缺件的官方下载页只用后端 `items[].url`（install.readiness_windows），不从说明文字抠链接。

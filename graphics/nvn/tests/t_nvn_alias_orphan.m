@@ -9,7 +9,7 @@
 //   ④ E 写过、对象一直活着 → CPU 改写整段存储、账本要地址 → 都留着（活对象由覆写规则管，不归这里）
 //   ⑤ #427：同一存储上两个对象，一个采样数 0 + IMAGE（计算阶段写）、一个采样数 1（渲染采样读），其余描述相同 → 同一张 Metal 贴图（0 / 1 都是单采样）；
 //      反证：同存储、格式不同的第三个对象 → 另一张贴图（键照旧分开真不同的描述）。修前采样数在键里原样比，两个对象是两张贴图
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

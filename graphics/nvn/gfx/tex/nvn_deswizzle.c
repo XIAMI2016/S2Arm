@@ -10,10 +10,12 @@
 // Switch 2 (NVN2) orders a GOB's 16-byte pieces otherwise: (x%64/32)·256 + (y%8/4)·128 + (x%32/16)·64 + (y%4/2)·32 + (y%2)·16 + x%16 (nvn_gob_switch2; the reference port fdb3710d, MIT)
 int nvn_gob_switch2;   // see nvn_deswizzle.h
 
-static uint32_t gob_off(uint32_t x, uint32_t y) {
-    if (nvn_gob_switch2) return (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x % 16;
+static uint32_t gob_piece(uint32_t x, uint32_t y, int v2) {
+    if (v2) return (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x % 16;
     return (x % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x % 32 / 16) * 32 + (y % 2) * 16 + x % 16;
 }
+
+static uint32_t gob_off(uint32_t x, uint32_t y) { return gob_piece(x, y, nvn_gob_switch2); }
 
 uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td) {
     uint32_t bh = 1u << th, bd = 1u << td;
@@ -59,6 +61,44 @@ static int move_linear(const nvn_texdesc *d, unsigned level, unsigned layer, uin
     for (uint32_t y = 0; y < rows; y++) { if (to_linear) memcpy(lin + (size_t)y * pitch, mem + y * sp, row_bytes); else memcpy(mem + y * sp, lin + (size_t)y * pitch, row_bytes); }
     return 0;
 }
+
+// A full GOB holds eight rows. Visit it once, keeping the 16-byte pieces
+// of each row pair adjacent in block-linear memory. The two GOB orders
+// differ only in the order of the 32-byte row pairs within each 128 bytes.
+static inline void move_gob(uint8_t *p, uint8_t *row, size_t pitch, int to_linear, int v2) {
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+    for (unsigned pair = 0; pair < 4; pair++) {
+        uint8_t *a = row + pair * 2 * pitch, *b = a + pitch;
+        for (unsigned part = 0; part < 4; part++) {
+            uint8_t *q = p + gob_piece(part * 16, pair * 2, v2);
+            if (to_linear) {
+                memcpy(a + 16 * part, q, 16);
+                memcpy(b + 16 * part, q + 16, 16);
+            } else {
+                memcpy(q, a + 16 * part, 16);
+                memcpy(q + 16, b + 16 * part, 16);
+            }
+        }
+    }
+}
+
+static void move_whole_rows(uint8_t *bl, uint8_t *lin, size_t pitch, unsigned th,
+                            uint32_t lb, uint32_t row_bytes, uint32_t rows, int to_linear) {
+    const uint64_t stride = 512ull << th;
+    const int v2 = nvn_gob_switch2;
+    for (uint32_t y = 0; y < (rows & ~7u); y += 8) {
+        uint8_t *row = lin + (size_t)y * pitch;
+        uint8_t *start = bl + nvn_bl_offset(0, y, 0, lb, rows, th, 0);
+        for (uint32_t x = 0; x < row_bytes; x += 64) {
+            uint8_t *gob = start + (x / 64) * stride;
+            if (v2) move_gob(gob, row + x, pitch, to_linear, 1);
+            else move_gob(gob, row + x, pitch, to_linear, 0);
+        }
+    }
+}
+
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint8_t *lin, size_t pitch, int to_linear) {
     if ((d->flags & (0x10 | 0x40)) && d->target != 10) return move_linear(d, level, layer, bl, lin, pitch, to_linear);
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
@@ -66,12 +106,22 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     if (pitch < row_bytes) return -1;
     bl += base; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in a sparse texture's tiled levels)
     if (lb < row_bytes) lb = row_bytes;
+    uint32_t first = 0;
+    // Only visit whole columns here. On decode, alternating eight linear
+    // destinations is slower for short rows or narrow strips. Use at least
+    // 32 GOBs on each axis and a pitch divisible by the 16-byte piece size.
+    int bulk = !to_linear || (!(pitch & 15u) && row_bytes >= 32 * 64 && rows >= 32 * 8);
+    if (bulk && slices == 1 && !td && row_bytes && !(row_bytes & 63u) && rows >= 8) {
+        move_whole_rows(bl, lin, pitch, th, lb, row_bytes, rows, to_linear);
+        first = rows & ~7u;
+        if (first == rows) return 0;
+    }
     // A whole GOB column's four 16-byte pieces (x%64 = 0/16/32/48) lie inside one GOB, at the x terms of the layout formula only:
     //   the y terms of gob_off are common to all four, so from the column's start (gob_off(0, y)) they sit at gob_off(16, 0) / gob_off(32, 0) / gob_off(48, 0)
     //   — taken from the same formula, not hand-derived (the GPU kernel k_nvn_deswz does the same addressing per 16-byte piece). Computed once per call
     uint32_t o1 = gob_off(16, 0), o2 = gob_off(32, 0), o3 = gob_off(48, 0);
     for (uint32_t z = 0; z < slices; z++)
-        for (uint32_t y = 0; y < rows; y++) {
+        for (uint32_t y = first; y < rows; y++) {
             uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
             uint32_t x = 0;
             for (; x + 64 <= row_bytes; x += 64) {                    // whole GOB columns: the four 16-byte pieces straight to their addresses, one offset computation per column

@@ -47,7 +47,7 @@ static int cold_guard_open(void) {
                       .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
             .layout = g.cold_layout,
         };
-        made = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pipeline, NULL, &g.cold_pipe);
+        made = plc_create_aux_compute(&pipeline, &g.cold_pipe);
         vkDestroyShaderModule(g.d, module, NULL);
     }
     if (made == VK_SUCCESS) return 1;
@@ -65,7 +65,9 @@ static int cold_guard_direct(const nvn_gpu_draw_args *a) {
 static int cold_guard_pipes(const struct nvn_gpu_pipe_s *a, const struct nvn_gpu_pipe_s *b,
                             uint32_t ent) {
     const nvn_gpu_stage fs = NVN_GPU_SH_FS;
-    if (!a || !b || a == b || !a->pass || !b->pass || a->actual_samples != b->actual_samples ||
+    // 这条路径把直绘改成两笔间接绘制；受 firstInstance 限制时走原始直绘。
+    if (!a || !b || a == b || !a->is_gfx || !b->is_gfx || a->actual_samples != b->actual_samples ||
+        a->first_instance_zero || b->first_instance_zero ||
         !a->key.st[NVN_GPU_SH_VS].sh || !a->key.st[fs].sh || !b->key.st[fs].sh ||
         a->key.st[NVN_GPU_SH_GS].sh || a->key.st[NVN_GPU_SH_TCS].sh || a->key.st[NVN_GPU_SH_TES].sh ||
         ent >= a->stage_nent[fs] || a->stage_nent[fs] != b->stage_nent[fs] ||
@@ -225,7 +227,7 @@ static int cold_guard_scan(nvn_gpu_cmd c, nvn_gpu_pipe a, nvn_gpu_pipe b, const 
     vkCmdPipelineBarrier(c->cb, producer_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &read, 0, NULL);
     const struct cold_push push = {(uint32_t)((first - read_off) / 4), d->stride_words, d->count, draw->count, draw->first};
     es_reset(c);
-    if (c->desc_point == 2) c->desc_layout = VK_NULL_HANDLE;
+    cmd_desc_invalidate(c, 2);
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cold_layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, g.cold_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
@@ -320,6 +322,8 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipe);
     c->es.gpipe = b->pipe;
     c->es_count[ES_PIPE]++;
+    c->es.eds_last_pipe = NULL;
+    if (b->eds_active) eds_emit(c, b);
     vkCmdDrawIndirect(c->cb, act.ind->buffer, act.ind_off + act.stride, 1, act.stride);
     loss_note_program(c, b);
     atomic_fetch_add_explicit(&g.cold_pairs, 1, memory_order_relaxed);

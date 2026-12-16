@@ -10,7 +10,7 @@ enum AndroidResult {
     /// 「打开下载页」：通用 S2Arm 安卓 App（S2Arm-Android.apk）挂在仓库发布页
     static let downloadPage = EnvironmentService.releases
     /// 作业层 facts.reason 的取值（推到手机失败）；认不出的按 other
-    static let reasons = ["unauthorized", "offline", "storage", "app_missing", "other"]
+    static let reasons = ["unauthorized", "offline", "storage", "app_missing", "stalled", "other"]
 
     /// 成功页副标题：推到手机了 →「已推到你的安卓手机」（打开 S2Arm 自动导入那句在正文）；没推 →「安卓包出好了」
     static func subtitle(installedSerial: String?) -> String {

@@ -46,6 +46,8 @@ struct s2a_libpack;   // 不透明句柄（lp_pack 本体在 .c 里，句柄由 
 // 成功时 *out 为 malloc 的句柄，调用方 s2a_libpack_close 释放。
 int s2a_libpack_open(struct s2a_libpack **out, const char *dir);
 void s2a_libpack_close(struct s2a_libpack *lp);
+// 这份库里有多少：记录条数、分片数（与 iOS「direct library container」行同口径）、着色器支数（SPIR-V 段数，含几何的各输入图元版）
+void s2a_libpack_counts(const struct s2a_libpack *lp, uint32_t *records, uint32_t *shards, uint32_t *shaders);
 
 // 资源根（<revision>）下的出包预编库和本版合不合：引擎开库（nvk_shader.c libpack_for_locked）与 App 扫库
 //   （NativeBridge.libraryState → GameLibrary 标「需更新」）共用这一处判据，不各写一份。
@@ -71,6 +73,9 @@ int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint
 // 返回 0 hit / 1 miss（键或种类不在）/ -1 reject（容器/分片/越界坏）。
 int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
                     uint8_t **bytes, size_t *len, char *why, size_t why_size);
+
+// Ordinary _b.spv section, with the same ownership as s2a_libpack_get.
+int s2a_libpack_get_base_spirv(const struct s2a_libpack *lp, const uint8_t key[8], uint8_t **bytes, size_t *len);
 
 // 程序命中：keys[6][8] + stages 位图（只有 vs 0x1、vs+fs 0x3 或 vs+fs+gs 0x7）→ 合成的 s2a-direct-program-v1/v2 字节（malloc，调用方 free）。
 //   每阶段取 _b.json + _b.spv：绑定号 = arg_id×6+阶段号（与 .spv 内烘焙的一致），kind 桶照
@@ -103,10 +108,18 @@ struct s2a_libpack_gfx {
     int zremap;                  // 只改最后一级 VS 的 Position.z，片元库件原样
     int require_ssbo_window;      // 本次绑定需要经验证的窗口合同
     const struct s2a_libpack_color_outputs *color_outputs; // NULL：预热等尚无实绑附件事实的调用方
+    int speculative;             // Canon-only reads do not enter draw-time LibPack counters.
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
+    int reflect_only;             // 只要绑定表、模块不执行（张量核网络顶替，nvk_shader.c rp_shader_reflect_compute）：不核「能不能在本设备上跑」的三道闸——
+                                  //   存储窗口变体（require_ssbo_window 也不看）、SPIR-V 能力核、计算共享内存上限；绑定表的合成与核对照旧
+    // 编译请求里已冻结的两种池长。预热时若没有来源，整池程序留给首次绘制解析。
+    uint32_t texture_array_length, sampler_array_length;
+    int *uses_pool_arrays;         // 可选输出，仅在图形库件命中时使用，供缓存核对池长
 };
 uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
+int s2a_libpack_profile_vertex_stores(const char *profile_json, size_t profile_bytes);   // 档案 supportsVertexStoreAndAtomics；没有 = 1
+uint64_t s2a_libpack_vertex_stores_refused(void);   // 顶点段写存储、设备不支持而拒收（改由现编拆分）的库件段数
 /* 能力核（见 .c）：删掉模块用不上的 Float64 / Int64 能力声明（本后端设备从不启用 shaderFloat64 / shaderInt64），
  * 真用到 64 位浮点 / 整型或声明 Int64Atomics 就拒。0 = 可用（*n 可能变小）；-1 = 拒，why 以具名原因开头
  * （fp64_type_used / int64_type_used / int64_atomics_used）。 */

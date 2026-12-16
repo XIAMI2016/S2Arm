@@ -40,6 +40,7 @@ void nvn_plat_log(int l, const char *c, const char *s) { (void)l; fprintf(stderr
 // Inspect driver calls: a permissive implementation may return exact values even
 // if the command did not request them. Include continuation slots and both queues.
 static unsigned clear_passes, non_general;
+static _Atomic int observe_renderpass;
 static _Atomic unsigned queries, wrong_flags;
 static _Atomic unsigned physical_passes, copies, first_copy_passes, first_copy_queries;
 static PFN_vkCmdBeginRenderPass real_begin_pass;
@@ -87,7 +88,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
 extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice dev, const VkRenderPassCreateInfo *ci,
                                                           const VkAllocationCallbacks *alloc, VkRenderPass *out) {
-    if (ci->attachmentCount == 1 && ci->subpassCount && ci->pSubpasses[0].colorAttachmentCount == 1 &&
+    if (atomic_load(&observe_renderpass) &&
+        ci->attachmentCount == 1 && ci->subpassCount && ci->pSubpasses[0].colorAttachmentCount == 1 &&
         ci->pAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
         const VkAttachmentDescription *a = ci->pAttachments;
         clear_passes++;
@@ -158,6 +160,7 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     nvn_gpu_open_desc od = {0};
     od.host_device = device; od.app_label = "feedback-occlusion";
     GPU(nvn_gpu_open(&od, &err));
+    atomic_store(&observe_renderpass, 1);
     nvn_gpu_layout_ent ent[2] = {{0}};
     ent[0].cls = NVN_GPU_RES_TEX; ent[1].cls = NVN_GPU_RES_SAMP; ent[1].binding = 1;
     for (unsigned i = 0; i < 2; i++) { ent[i].access = NVN_GPU_ACC_R; ent[i].count = 1; ent[i].stages = 1u << NVN_GPU_SH_FS; }
@@ -302,6 +305,7 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     printf("feedback-occlusion case=%s dq=%d stale=%d draws=%u samples(期望→真结果)=%s lost=%u miss=%u red=%u pixel-bad=%u bad=%u\n", k->name, dq_mode, stale_properties, total, got[0] ? got : "-", lost, miss, red, pixels_bad, bad);
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs);
+    atomic_store(&observe_renderpass, 0);
     GPU(nvn_gpu_close(5000000000ull, &err));
 }
 
@@ -339,7 +343,8 @@ int main(int argc, char **argv) {
     const struct occ_case masked = {"全 LOAD，空查询结束后首笔为遮罩清屏", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
     run_case(&device, argv[1], &masked, LAZY_MASKED_CLEAR);
     const struct occ_case timestamp = {"全 LOAD，零绘制查询内发客体戳", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
-    run_case(&device, argv[1], &timestamp, LAZY_TIMESTAMP);
+    if (device.calibrated_timestamps) run_case(&device, argv[1], &timestamp, LAZY_TIMESTAMP);
+    else puts("feedback-occlusion：设备没有校准时间戳，客体戳那一例不适用");
     EXPECT(clear_passes && !non_general, "clear passes=%u non-GENERAL=%u", clear_passes, non_general);
     EXPECT(atomic_load(&queries) && !atomic_load(&wrong_flags), "query begins=%u expected flags=%u wrong=%u",
            atomic_load(&queries), expected_flags, atomic_load(&wrong_flags));

@@ -102,11 +102,28 @@ class Tail(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red):
             ipa_tail.check_pack_inputs(half, "t010062b01525c000")
 
+        # 12-10（59753d38d）：产物根一点直连库都没有（没 keys.tsv、没 gl、不是空库）→ 出包失败，不再打黄照出一个起局缺库、全靠现编的包
+        none = self.mk("none", {"exefs/main.npdm": b"npdm", "ctl/control.nacp": b"nacp", "systemdata/fonts/x.ttf": b"font"})
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red) as got:
+            ipa_tail.check_pack_inputs(none, "t010062b01525c000")
+        self.assertIn("没带直连库", str(got.exception))
+
     @staticmethod
     def libidx(chain, n, shards=1, pad=0):
         """手写 lib.idx（格式见 graphics/nvn/lib_pack_core.inc 头注）：48 字节头 + 分片表 16 × shards + 记录 24 × n（pad 多写几字节造长度不对）"""
         h = b"S2ALIB\0\0" + (1).to_bytes(4, "little") + n.to_bytes(4, "little") + shards.to_bytes(4, "little") + bytes(4) + chain.encode().ljust(12, b"\0") + bytes(12)
         return h + bytes(16 * shards) + bytes(24 * n) + bytes(pad)
+
+    def test_check_pack_inputs_accepts_header_only_vk_and_gl(self):
+        # D-82RV：Vulkan 款着色器运行时生成，离线 0 支、只出表头 → 照常出包；表文件是空的（连表头都没有）→ 照旧判红
+        base = {"exefs/main.npdm": b"npdm", "ctl/control.nacp": b"nacp", "systemdata/fonts/a.ttf": b"f"}
+        for api in ("vk", "gl"):
+            w = self.mk(api + "_head", {**base, f"shaders/direct/{api}/{api}_shaders.tsv": b"# s2arm-%s-lib 2\n" % api.encode()})
+            with contextlib.redirect_stdout(io.StringIO()) as out: ipa_tail.check_pack_inputs(str(w), "0100000000000000")
+            self.assertNotIn("没带直连库", out.getvalue())
+            w = self.mk(api + "_none", {**base, f"shaders/direct/{api}/{api}_shaders.tsv": b""})
+            with self.assertRaises(ipa_tail.Red) as got, contextlib.redirect_stdout(io.StringIO()): ipa_tail.check_pack_inputs(str(w), "0100000000000000")
+            self.assertIn("没带直连库", str(got.exception))
 
     def test_empty_lib_keeps_valid_previous(self):
         import pkg_srcs

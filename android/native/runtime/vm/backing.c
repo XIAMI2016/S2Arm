@@ -1,10 +1,10 @@
-// Android 背板核心：单一 memfd、pgoff 等于 guest 地址、按宿主页打洞。
-// 本文件没有生产调用方（P1）；调用方负责把任何非 0 返回当终止条件。
+// Android 背板：默认 memfd，可选私有无名文件。pgoff 等于 guest 地址、按宿主页打洞。
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
 #include "backing.h"
+#include "s2a_native.h"
 #include "../../../../platform/plat.h"
 
 #include <errno.h>
@@ -16,6 +16,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <stdio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -44,6 +46,77 @@ typedef struct {
 
 static pthread_mutex_t g_bk_mu = PTHREAD_MUTEX_INITIALIZER;   // 叶子锁：持有时不取其它锁
 static int g_bk_fd = -1;
+// 仅文件背板启用时，普通堆头部另用有界的共享内存。范围在首次 open 时确定，此后不迁移。
+// 按需分配，不锁页；保护窗口内反复改写的页不进入文件写回。实际热度由设备与工作负载决定。
+static int g_ram_fd = -1;
+static uint64_t g_ram_lo, g_ram_hi;
+static int backing_memfd(void) {
+    int fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+    if (fd < 0 && errno == EINVAL)
+        fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC);
+    return fd;
+}
+
+static size_t backing_part(uint64_t off, size_t size, int *fd) {
+    *fd = g_bk_fd;
+    if (g_ram_fd < 0 || off >= g_ram_hi) return size;
+    if (off >= g_ram_lo) *fd = g_ram_fd;
+    uint64_t rest = (off < g_ram_lo ? g_ram_lo : g_ram_hi) - off;
+    return rest < size ? (size_t)rest : size;
+}
+
+// Linux 的 mremap(old_size=0) 会从起始 VMA 所在文件继续取页，跨 fd 也可能成功却取错页。
+// 记下别名中的分界，再次从别名建映射时同样切开。陈旧边界只会多切一次，不用它判断归属。
+// 表满则改为逐宿主页复制映射，仍由外层负责失败时还原整个目标区间。
+enum { MAX_BOUNDARIES = 256 };
+static uintptr_t boundaries[MAX_BOUNDARIES];
+static unsigned nboundaries;
+static _Atomic int split_active;
+static size_t split_page;
+static void note_boundary_locked(uintptr_t addr) {
+    if (nboundaries == MAX_BOUNDARIES) return;
+    for (unsigned i = 0; i < nboundaries; ++i)
+        if (boundaries[i] == addr) return;
+    boundaries[nboundaries++] = addr;
+}
+static size_t backing_alias_span(uintptr_t dst, uintptr_t src, size_t size) {
+    pthread_mutex_lock(&g_bk_mu);
+    if (nboundaries == MAX_BOUNDARIES) {
+        if (size > split_page) size = split_page;
+    } else {
+        int begin = 0, end = 0;
+        for (unsigned i = 0; i < nboundaries; ++i) {
+            uintptr_t b = boundaries[i];
+            if (b == src) begin = 1;
+            if (b > src && b - src <= size) { size = b - src; end = 1; }
+        }
+        // 两半也可能分两次单独映射，须传播恰好落在首尾的分界。
+        if (begin) note_boundary_locked(dst);
+        if (end) note_boundary_locked(dst + size);
+    }
+    pthread_mutex_unlock(&g_bk_mu);
+    return size;
+}
+void *s2a_backing_alias_remap(void *dst, const void *src, size_t size) {
+    if (!atomic_load_explicit(&split_active, memory_order_acquire))
+        return mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+    uintptr_t from = (uintptr_t)src, to = (uintptr_t)dst;
+    if (!size || size > UINTPTR_MAX - from || size > UINTPTR_MAX - to ||
+        (from < to + size && to < from + size)) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    while (size) {
+        size_t n = backing_alias_span(to, from, size);
+        void *r = mremap((void *)from, 0, n, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to);
+        if (r == MAP_FAILED) return MAP_FAILED;
+        from += n;
+        to += n;
+        size -= n;
+    }
+    return dst;
+}
+
 static uint64_t g_bk_limit;
 static backing_ref_range *g_bk_refs;
 static size_t g_bk_ref_count, g_bk_ref_cap;
@@ -193,12 +266,17 @@ static int backing_punch_locked(uint64_t pgoff, size_t size, int *deferred) {
     }
     *deferred = 0;
     atomic_fetch_add_explicit(&g_bk_sequence, 1, memory_order_acq_rel);
-    int rc;
-    do {
-        rc = fallocate(g_bk_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                       (off_t)pgoff, (off_t)size);
-    } while (rc && errno == EINTR);
-    error = rc ? errno : 0;
+    while (size) {
+        int fd, rc;
+        size_t part = backing_part(pgoff, size, &fd);
+        do {
+            rc = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                           (off_t)pgoff, (off_t)part);
+        } while (rc && errno == EINTR);
+        if (rc) { error = errno; break; }
+        pgoff += part;
+        size -= part;
+    }
     atomic_fetch_add_explicit(&g_bk_sequence, 1, memory_order_acq_rel);
     return error;
 }
@@ -213,7 +291,7 @@ static int backing_native_prot(uint32_t prot, int *out) {
     return 0;
 }
 
-// open 自检：同一 memfd 上映射、写入、打洞、读回零。任何一步失败都回 errno，
+// open 自检：同一背板上映射、写入、打洞、读回零。任何一步失败都回 errno，
 // 不退回共享匿名映射。
 static int backing_selfcheck_locked(void) {
     uint64_t page;
@@ -231,6 +309,89 @@ static int backing_selfcheck_locked(void) {
     return error;
 }
 
+// bridge.cpp 提供应用私有 files 目录。独立 VM 工具不链接外壳，保持默认路径。
+extern const char *s2a_android_gpu_driver_files_dir(void) __attribute__((weak));
+
+// 仅启动时选一次。按固定偏移选择文件，确保别名指向同一页。
+// O_TMPFILE 没有可见的文件名，进程被杀时最后一个引用释放后由内核回收。
+static int backing_disk_fd(void) {
+    if (!s2a_android_gpu_driver_files_dir) return -1;
+    const char *dir = s2a_android_gpu_driver_files_dir();
+    if (!dir || *dir != '/') return -1;
+    int root = open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (root < 0) return -1;
+    struct stat marker;
+    int fd = -1;
+    if (!fstatat(root, "guest-disk.enabled", &marker, AT_SYMLINK_NOFOLLOW) &&
+        S_ISREG(marker.st_mode)) {
+        // mmap 的实际写入晚于稀疏文件扩展。留出空间余量，避免在已接近满盘时启用。
+        // 退回时写明是哪一条：#3232 玩家诊断只有一句「unavailable」，分不出是空间不够还是建不了临时文件。
+        struct statvfs fs;
+        if (fstatvfs(root, &fs)) {
+            fprintf(stderr, "s2a: guest disk unavailable (statvfs errno=%d), using memfd\n", errno);
+        } else {
+            const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_frsize;
+            if (avail < (24ull << 30))
+                fprintf(stderr, "s2a: guest disk unavailable (free %llu MB < 24576 MB), using memfd\n",
+                        (unsigned long long)(avail >> 20));
+            else if ((fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)) < 0)
+                fprintf(stderr, "s2a: guest disk unavailable (O_TMPFILE errno=%d, free %llu MB), using memfd\n",
+                        errno, (unsigned long long)(avail >> 20));
+        }
+    }
+    close(root);
+    return fd;
+}
+
+// 候选背板必须先通过稀疏扩展、共享写和打洞读零；失败时不留下可用的半初始化状态。
+static int backing_install_locked(int fd, uint64_t rounded) {
+    int error;
+    if (ftruncate(fd, (off_t)rounded)) {
+        error = errno;
+    } else {
+        g_bk_fd = fd;
+        g_bk_limit = rounded;
+        error = backing_selfcheck_locked();
+        if (!error) return 0;
+        g_bk_fd = -1;
+        g_bk_limit = 0;
+    }
+    close(fd);
+    return error;
+}
+
+// 独立复制 / 追踪夹具不链接 svc_mem.c，没有客体布局。
+extern const s2a_layout *s2a_layout_get(void) __attribute__((weak));
+static void backing_reserve_heap_locked(void) {
+    if (!s2a_layout_get) return;
+    const s2a_layout *l = s2a_layout_get();
+    const uint64_t cap = 256ull << 20;
+    uint64_t page;
+    if (!l || !l->heap_base || l->heap_size < cap || backing_page(&page) ||
+        l->heap_base % page || cap % page || l->heap_base > g_bk_limit ||
+        cap > g_bk_limit - l->heap_base) return;
+    int fd = backing_memfd();
+    if (fd < 0) return;
+    uint64_t hi = l->heap_base + cap;
+    if (ftruncate(fd, (off_t)hi)) { close(fd); return; }
+    // 验证内存段同样支持共享写与打洞；启用前失败就沿用单文件。
+    int disk = g_bk_fd;
+    g_bk_fd = fd;
+    int error = backing_selfcheck_locked();
+    g_bk_fd = disk;
+    if (error) { close(fd); return; }
+    g_ram_fd = fd;
+    g_ram_lo = l->heap_base;
+    g_ram_hi = hi;
+    boundaries[0] = g_ram_lo;
+    boundaries[1] = hi;
+    nboundaries = 2;
+    split_page = (size_t)page;
+    atomic_store_explicit(&split_active, 1, memory_order_release);
+    fprintf(stderr, "s2a: guest heap head in memfd, offset=0x%llx size=%llu MiB\n",
+            (unsigned long long)g_ram_lo, (unsigned long long)(cap >> 20));
+}
+
 int plat_backing_open(uint64_t limit) {
     uint64_t rounded;
     int error = backing_round(limit, &rounded);
@@ -246,28 +407,18 @@ int plat_backing_open(uint64_t limit) {
         pthread_mutex_unlock(&g_bk_mu);
         return error;
     }
-    int fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
-    if (fd < 0 && errno == EINVAL)
-        fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC);
-    if (fd < 0) {
-        error = errno;
-        pthread_mutex_unlock(&g_bk_mu);
-        return error;
+    int disk = backing_disk_fd();
+    if (disk >= 0) {
+        error = backing_install_locked(disk, rounded);
+        if (!error) {
+            backing_reserve_heap_locked();
+            pthread_mutex_unlock(&g_bk_mu);
+            return 0;
+        }
+        fprintf(stderr, "s2a: guest disk selfcheck errno=%d, using memfd\n", error);
     }
-    if (ftruncate(fd, (off_t)rounded)) {
-        error = errno;
-        close(fd);
-        pthread_mutex_unlock(&g_bk_mu);
-        return error;
-    }
-    g_bk_fd = fd;
-    g_bk_limit = rounded;
-    error = backing_selfcheck_locked();
-    if (error) {
-        close(fd);
-        g_bk_fd = -1;
-        g_bk_limit = 0;
-    }
+    int fd = backing_memfd();
+    error = fd < 0 ? errno : backing_install_locked(fd, rounded);
     pthread_mutex_unlock(&g_bk_mu);
     return error;
 }
@@ -280,10 +431,15 @@ int plat_backing_map(void *addr, size_t size, uint32_t plat_prot, uint64_t pgoff
     pthread_mutex_lock(&g_bk_mu);
     if (g_bk_fd < 0) error = EINVAL;
     else error = backing_range_locked(pgoff, size);
-    if (!error) {
-        void *mapped = mmap(addr, size, native, MAP_SHARED | MAP_FIXED, g_bk_fd, (off_t)pgoff);
+    while (!error && size) {
+        int fd;
+        size_t part = backing_part(pgoff, size, &fd);
+        void *mapped = mmap(addr, part, native, MAP_SHARED | MAP_FIXED, fd, (off_t)pgoff);
         if (mapped == MAP_FAILED) error = errno;
         else if (mapped != addr) error = EIO;
+        addr = (uint8_t *)addr + part;
+        pgoff += part;
+        size -= part;
     }
     pthread_mutex_unlock(&g_bk_mu);
     return error;
@@ -384,13 +540,15 @@ int64_t plat_backing_allocated_bytes(void) {
     // query outside the VM lock so other threads can map, punch or reset it.
     pthread_mutex_lock(&g_bk_mu);
     int fd = g_bk_fd < 0 ? -1 : fcntl(g_bk_fd, F_DUPFD_CLOEXEC, 0);
+    int have_ram = g_ram_fd >= 0;
+    int ram = have_ram ? fcntl(g_ram_fd, F_DUPFD_CLOEXEC, 0) : -1;
     pthread_mutex_unlock(&g_bk_mu);
-    if (fd < 0) return -1;
-    struct stat st;
-    int rc = fstat(fd, &st);
-    close(fd);
-    if (rc || (uint64_t)st.st_blocks > INT64_MAX / 512) return -1;
-    return (int64_t)st.st_blocks * 512;
+    struct stat st, rs = {0};
+    int bad = fd < 0 || fstat(fd, &st) || (have_ram && (ram < 0 || fstat(ram, &rs)));
+    if (fd >= 0) close(fd);
+    if (ram >= 0) close(ram);
+    if (bad || (uint64_t)st.st_blocks + (uint64_t)rs.st_blocks > INT64_MAX / 512) return -1;
+    return (int64_t)(st.st_blocks + rs.st_blocks) * 512;
 }
 
 uint64_t plat_backing_limit(void) {

@@ -24,6 +24,8 @@
 外	graphics/tools/shbake/xc_key.sh	着色器阶段键脚本（哈希渲染器与翻译段的编译结果，不改直连产物；11-08 起编 graphics/dsx 的 C 源）
 外	tests/dsx_ab_test.sh	直连翻译库拆分对拍（只读库产物，不改直连出库）
 外	tests/dsx_ab_test.py	对拍的逐字节比较（ctypes 调两边库）
+外	pack/onphone/nx_unpack_lib/DshApi.cs	手机出包的 dsh C 入口（编进 App 的 nx_unpack 库）：dsh_batch.csproj 只在注释里提它，Mac 直连出库不编它
+外	pack/onphone/shader_build.py	手机出包编排（App 内嵌 Python 跑）：translator/dsh_batch.py、dmsh_chain.py 只在手机支的报错里提它的名字，Mac 直连出库不经它
 外	tests/dsx_ab_dump.c	对拍的取样垫片（截 nxgal_spv_harden 的输入）
 入	graphics/nvn/games/game.py
 外	graphics/nvn/games/profile_guess.py	推导规则：只经推导档进产物，推导档内容键（direct_profile_stage.py --selected 的 profile_key，只算出库读的档文件）已进键；规则改了而推导结果没变的款不重出
@@ -59,6 +61,8 @@
 外	graphics/tools/direct/vklib/dsh_vklib.py	安卓目标（S2A_DIRECT_TARGETS=android，#783）出 Vulkan 库的入口：它与 vklib/ 下全部文件、dsh/DshVk.cs 一起算进 Vulkan 侧指纹 VkFp（vklib/VkFp.targets），stage_direct.sh 只在安卓目标把 VkFp 写进键（vk-<VkFp>）；记「外」：改它不让苹果款重出，安卓照样重出
 外	graphics/tools/direct/vklib/S2A.DshVkLib.csproj	同上：dsh_vklib.py 编的工程，进 VkFp、只经安卓键
 入	graphics/nvn/tools/lz4blk.py
+入	graphics/nvn/tools/nso_image.py
+入	tools/nso_plain.py	graphics/nvn/tools/nso_image.py（读 NSO 的共用加载器）遇 ZBIC 段经它规整：改了会改读出的映像
 入	graphics/nvn/tools/nso_syms.py
 入	graphics/nvn/tools/romfs_list.py	仓库里唯一的 RomFS 遍历与文件头清单（11-03）：抽取 / 直连读哪些 RomFS 文件、文件头由它给（glslc_offline / nxsh_extract / ue_pak / spirv_msl / resource_input_key / direct_lib.py 经它）
 入	pack/romfs_img.py	标准 RomFS 镜像读取（11-16）：RomFS 目录不在、旁边有 <目录>.std 时 romfs_list.py 从镜像盘点 / 读头经它
@@ -72,7 +76,13 @@
 入	graphics/tools/direct/dsh/Py.cs	同上
 入	graphics/tools/direct/dsh/Tables.cs	同上
 入	graphics/tools/direct/dsh/Vin.cs	同上
+入	graphics/tools/direct/dsh/MeshStage.cs	S2A.Dsh 源码：任务 / 网格着色器改写成 Metal 对象 / 网格函数
+入	graphics/tools/direct/dsh/Outline.cs	S2A.Dsh 源码：大函数拆出
+入	graphics/tools/direct/dsh/Taint.cs	S2A.Dsh 源码：反射 tex_color_only
+入	graphics/tools/direct/dsh/Tensor.cs	S2A.Dsh 源码：半精度矩阵乘的改写
+外	graphics/tools/direct/dsh/DshVk.cs	Vulkan 导出，Metal 出库路径不引用；安卓目标由 VkFp 进键（见 dsh_vklib.py 那行）
 入	graphics/tools/direct/dsh/pull/Pull.cs	拉取式顶点输入变体 _bp 的生成（DshPull）：独立程序集，出库层 Build.cs PullBuild 从 _b.metal 现生成；主翻译器编译上引用不了它、不进翻译器指纹 Xfp，只经本阶段键失效
+入	graphics/tools/direct/dsh/pull/WideLine.cs	同上：宽线入口（Pull.cs 的 partial）
 入	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj	同上的工程文件
 入	graphics/tools/direct/dsh/Nvn2.cs	S2A.Dsh 源码：Switch 2 控制段（同上，*.cs 全编）
 入	graphics/tools/direct/dsh/S2A.Dsh.csproj	S2A.Dsh 工程（编哪些源码、翻译器指纹 Xfp 怎么算）
@@ -84,6 +94,10 @@
 入	graphics/tools/direct/dsh/batch/PkgRead.cs	读着色器包 / shader_map.tsv（Build 与出包 Vulkan 库工具 vklib 共用一份，#1419 审 2）
 入	graphics/tools/direct/dsh/batch/Store.cs	内容寻址缓存仓与出库工具原生库的功能身份（11-24 从 Build.cs 挪出，苹果出库与出包 Vulkan 库共用）
 入	graphics/tools/direct/dsh/batch/Unity.cs	编批库源码、切批与共享入口改写（原 dmsh_build.py unity_flush / dmsh_ushare.py）
+入	graphics/tools/direct/dsh/batch/MetalBackend.cs	一份 MSL 怎么编成库字节（编译后端）
+外	graphics/tools/direct/dsh/batch/Admit.cs	内存准入：只管几个键同时做，不改每个键的产物
+外	graphics/tools/direct/dsh/batch/Stall.cs	编译子进程卡死判定：只决定停不停，不改产物
+外	graphics/tools/direct/dsh/batch/DshActivity.cs	进度文件里的活动行
 入	graphics/tools/direct/dsh/batch/dsh_batch.csproj	同上的工程文件
 入	graphics/tools/direct/compiler/Sha256.cs	S2A.Dsh.csproj 编进来的源码
 入	translator/dmsh_xlate/Program.cs	S2A.Dsh.csproj 原样编进来的翻译器（写成 $(Nx)… 静态扫描扫不出）：11-01 起出包直接从源码编，不再只经 dmsh_xlate_bin

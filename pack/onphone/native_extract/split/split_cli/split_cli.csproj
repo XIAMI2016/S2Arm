@@ -1,0 +1,31 @@
+<!-- 直连抽取（translator/shader_split.py 的 C# 移植，库源码在上一级目录）的控制台形态：Mac 上与 Python 版对拍用，参数与环境变量同 Python 版。
+     编法：dotnet build；NativeAOT：dotnet publish -r osx-arm64 -p:PublishAot=true。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>split_cli</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <TieredPGO>true</TieredPGO>
+    <!-- Codecs.cs:159 的 CS0675（符号扩展后按位或）是原移植代码的写法，与类库工程同一口径压掉 -->
+    <NoWarn>$(NoWarn);CS0675</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../*.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

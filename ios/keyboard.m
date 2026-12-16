@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // iPad 外接键盘（妙控键盘等，#1869）：GCKeyboard 采键 → ios/keyboard_map.h（规则同 Mac macos/front_mac.m）→ ios/controller.m 照 Mac 选源发布；
-//   原始键态同时喂 HID 键盘区（s2a_kb_update，同 Mac R5）。鼠标键（ios/mouse.m）并进同一份（s2a_mouse_map，同 Mac sample_input）。
+//   键盘交给游戏二选一（#3168，维护方定）：缺省只按改键配置出手柄、HID 键盘区恒为空；改键页「把键盘原样交给游戏」（按款存、缺省关）打开时
+//   原始键态只进键盘区（s2a_kb_update，同 Mac R5 的写法）、改键配置不生效。鼠标键（ios/mouse.m）照常并进手柄这一份（s2a_mouse_map，同 Mac sample_input）。
 //   每次按键事件都把键码表里的键全部重查一遍（buttonForKeyCode:），不自己记增减：切后台、⌘ 组合吞掉抬起事件时，下一次事件就对齐。
 //   ⌘ 按着时新按下的键交给系统、不进游戏，松开前一直不算（同 Mac：⌘ 组合的 keyDown 交系统）。CapsLock 只记锁定状态，不进按键（同 Mac）。
 //   键位：起局点名的 S2A_INPUT_CONFIG（开发 / 自动化）> 这款在改键页存的 > iPad 缺省（s2a_kbd_default）。
@@ -23,10 +24,13 @@ static s2a_kbd_keys g_swallowed;                // ⌘ 按着时按下的键：�
 static int g_caps, g_caps_down, g_muted;        // CapsLock 锁定 / CapsLock 正按着（只认按下沿翻转）/ 改键页开着
 static s2a_input_config g_map;
 static int g_map_loaded;
+static int g_raw;                               // 这一款「把键盘原样交给游戏」打开了（#3168）
 static void (^g_record)(int code, unsigned modifiers);   // 改键页在录键：下一次按下的键交给它
 static _Atomic int g_connected;
 
 static void load_map(void) {
+    NSUserDefaults *game = nil, *app = nil; s2a_ios_settings_layers(&game, &app); (void)app;
+    g_raw = [game boolForKey:S2AKeyboardRawKey];   // 只看本款那一层（不进所有游戏的默认；同 keyboard_store.m s2a_kbd_store_raw，store 不进 tvOS 所以这里直接读）
     const char *env = getenv("S2A_INPUT_CONFIG");
     const s2a_input_config *named = s2a_ios_input_config_current();
     if (env && *env && named) { g_map = *named; g_map_loaded = 1; return; }   // 起局点名的键位优先（开发 / 自动化，同 Mac 起局）
@@ -62,9 +66,8 @@ static void publish(int pressed) {
     uint32_t buttons = 0; int32_t sticks[4] = {0}; uint64_t bits[4] = {0}; uint32_t mods = 0;
     if (!g_muted) {
         if (!g_map_loaded) load_map();
-        s2a_kbd_map(&g_map, &g_held, &buttons, sticks);
+        s2a_kbd_route(&g_map, &g_held, g_caps, g_raw, &buttons, sticks, bits, &mods);   // 手柄 / 键盘区二选一（#3168）
         s2a_mouse_map(&g_map, s2a_ios_mouse_buttons(), &buttons, sticks);   // 鼠标键与键盘一起算（同 Mac sample_input）
-        s2a_kbd_hid(&g_held, g_caps, bits, &mods);
     }
     s2a_kb_update(bits, mods);
     s2a_ios_keyboard_publish(buttons, sticks, pressed && !g_muted);
@@ -148,10 +151,20 @@ void s2a_ios_keyboard_foreground(void) {
     LOG("外接键盘：回前台时已不在");
     dispatch_async(queue, ^{ g_caps = 0; release_all(); });
 }
+// 按键模式下手指碰屏幕（controller.m screenTouched，已结束接管）：按着的键两边都放开、松开前不算——两种交法表现一致（#3168）
+void s2a_ios_keyboard_screen_touched(void) {
+    dispatch_queue_t queue = g_queue;
+    if (queue) dispatch_async(queue, ^{ s2a_kbd_swallow_held(&g_held, &g_swallowed); publish(0); });
+}
 int s2a_ios_keyboard_connected(void) { return atomic_load(&g_connected); }
 void s2a_ios_keyboard_reload(void) {
     dispatch_queue_t queue = g_queue;
-    if (queue) dispatch_async(queue, ^{ load_map(); publish(0); });
+    if (queue) dispatch_async(queue, ^{
+        int was = g_raw;
+        load_map();
+        if (g_raw != was) s2a_kbd_swallow_held(&g_held, &g_swallowed);   // 换了交法：按着的键两边都放开、松开前不算（#3168），不卡键
+        publish(0);
+    });
 }
 void s2a_ios_keyboard_set_muted(int muted) {
     if (muted) s2a_ios_mouse_background();   // 改键页开着：鼠标也释放、放开

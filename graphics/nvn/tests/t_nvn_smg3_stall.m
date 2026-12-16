@@ -1,12 +1,13 @@
 // 斯普拉遁3 停帧两件（10-26）：直接包含生产 nvn_mtl.m。期望按规则手写，不由被测实现推出：
 //   ① tex_fit：着色器声明立方体数组、贴图是单个立方体 → 一个立方体的立方体数组视图（类型 CubeArray、arrayLength 1），同 Ryujinx GetTargetTexture；
 //      3D 贴图进立方体槽 → nil（调用方绑声明类型的零贴图，不再照原样绑）
-//   ② pso_pend_take 有界等待：后台没编完的管线，DM_NVN_PSO_WAIT_MS=150 → 约 150 ms 返回、标超时；同一管线再取立即返回（不再等）；编完后取到那份管线
-//   ⑤ 不能跳的绘制（may_skip = 0）不受单条上限与帧预算约束，等到编完；⑥ 但有自己的上限兜底（DM_NVN_PSO_UNSAFE_WAIT_MS），超了照超时跳过；⑥b 等满过一次的管线之后不再等
+//   ② 首遇一律不跳（12-12）：pso_pend_take 只等这一条，不论目标状态（原先可丢的绘制单条 150 ms / 每帧 100 ms 截断即跳）；后台 400 ms 后才编完 → 等到编完、拿到那份管线、不标超时
+//   ⑤ 已删的首遇跳过不复活：没有颜色 / 深度目标、着色器不写存储（原先最该跳的那种）也等到编完
+//   ⑥ 唯一上限是卡死阀（DM_NVN_PSO_UNSAFE_WAIT_MS）：上限 300 ms、管线一直不编完 → 约 300 ms 返回、标超时、卡死阀计数 +1、记 stuck；⑥b 等满过一次的管线之后立即返回，编完后照常取到
 //   「立即返回」按生产计数判，不按墙钟（原判 < 20 ms：负载高时被抢占就假红）：g_pp_wait_n = pso_pend_take 进入等编完的次数，立即返回的不涨。
-//     「约 150 / 100 / 300 ms」那几条是产品承诺的时限，照旧量墙钟
-//   反证：改前的 nvn_mtl.m 立方体→立方体数组返回 nil、pso_pend_take 无上限（且只有一个参数，本单测编不过）；pso_pend_take 没有 may_skip（两个参数）同样编不过
-#include "../gfx/nvn/nvn_mtl.m"
+//     「约 300 ms」「≥ 350 ms」是产品承诺的时限，照旧量墙钟
+//   反证：改前的 nvn_mtl.m pso_pend_take 有第三个参数 may_skip（本单测编不过）；把 may_skip = 1 那条路（150 ms 截断）接回 → ② 红（约 150 ms 返回、没拿到）
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
@@ -14,7 +15,6 @@ static unsigned failures, checks;
 
 int main(void) {
     @autoreleasepool {
-        setenv("DM_NVN_PSO_WAIT_MS", "150", 1); setenv("DM_NVN_PSO_FRAME_MS", "0", 1);   // ② 先单看每条管线的上限；④ 再开每帧预算
         mtl_init();
         g_treg = calloc(4, sizeof *g_treg); g_ntreg = 4;
         MTLTextureDescriptor *cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm size:16 mipmapped:YES];
@@ -40,74 +40,54 @@ int main(void) {
         id<MTLTexture> zc = tex_fit(1, [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]], MTLTextureTypeCube, NVN_DPF_UINT, &rid);
         VERIFY(zc && zc.textureType == MTLTextureTypeCube && zc.pixelFormat == MTLPixelFormatRGBA32Uint, "③ 2D 进 uint 立方体槽：零立方体按声明的 uint 类（PR #490，原先恒 float）");
 
-        pso_key k; memset(&k, 0x5a, sizeof k);
-        pthread_mutex_lock(&g_pp_mu); g_pp[0].k = k; g_pp[0].ps = nil; g_pp[0].done = 0; g_pp[0].late = 0; g_pp[0].used = 1; pthread_mutex_unlock(&g_pp_mu);
-        int late = 0; uint64_t t0 = bp_now(); id ps = pso_pend_take(&k, &late, 1); double ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late && ms >= 140 && ms < 1000, "② 没编完：约 150 ms 返回并标超时（实得 %.0f ms、超时 %d）", ms, late);
-        uint64_t pw0 = g_pp_wait_n; late = 0; t0 = bp_now(); ps = pso_pend_take(&k, &late, 1); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late && g_pp_wait_n == pw0, "② 同一管线再取：立即返回（进入等待 %llu 次，期望 0；用时 %.1f ms 仅供参考）、仍标超时", (unsigned long long)(g_pp_wait_n - pw0), ms);
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }\n" options:nil error:nil]; REQUIRE(lib);
         pd.vertexFunction = [lib newFunctionWithName:@"v"]; pd.fragmentFunction = [lib newFunctionWithName:@"f"]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         id<MTLRenderPipelineState> real = [g_dev newRenderPipelineStateWithDescriptor:pd error:nil]; REQUIRE(real);
-        pthread_mutex_lock(&g_pp_mu); g_pp[0].ps = real; g_pp[0].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu);
-        late = 0; ps = pso_pend_take(&k, &late, 1);
-        VERIFY(ps == real && !late && !g_pp[0].used, "② 编完后取到那份管线、表项释放");
 
-        // ④ 每帧等待预算（斯普拉遁3 第二局：一帧里几十条各等 1–2 秒、都没过单条上限，整帧 66.9 秒）：预算 100 ms、单条上限 2000 ms，两条都没编完
-        setenv("DM_NVN_PSO_FRAME_MS", "100", 1); g_pso_frame_ms = -1;
-        pso_key k2, k3; memset(&k2, 0x21, sizeof k2); memset(&k3, 0x33, sizeof k3);
-        pthread_mutex_lock(&g_pp_mu); g_pp[1].k = k2; g_pp[1].ps = nil; g_pp[1].done = 0; g_pp[1].late = 0; g_pp[1].used = 1; g_pp[2].k = k3; g_pp[2].ps = nil; g_pp[2].done = 0; g_pp[2].late = 0; g_pp[2].used = 1; pthread_mutex_unlock(&g_pp_mu);
-        atomic_fetch_add(&g_cur_frame, 1);
-        late = 0; t0 = bp_now(); ps = pso_pend_take(&k2, &late, 1); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 2 && ms >= 90 && ms < 600 && !g_pp[1].late, "④ 本帧第一条：等满预算约 100 ms 返回、记「预算跳过」不记超时（实得 %.0f ms、类 %d）", ms, late);
-        pw0 = g_pp_wait_n; late = 0; t0 = bp_now(); ps = pso_pend_take(&k3, &late, 1); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 2 && g_pp_wait_n == pw0, "④ 本帧第二条：预算已尽，立即返回（进入等待 %llu 次，期望 0；用时 %.1f ms 仅供参考）", (unsigned long long)(g_pp_wait_n - pw0), ms);
-        atomic_fetch_add(&g_cur_frame, 1);
-        late = 0; t0 = bp_now(); ps = pso_pend_take(&k3, &late, 1); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 2 && ms >= 90, "④ 下一帧：预算重置，又能等约 100 ms（实得 %.0f ms）", ms);
-
-        // ⑤ 不能跳的绘制（may_skip = 0：目标跨帧保留内容，如时间抗锯齿历史 / 曝光；奥德赛 Mac 冷启动 10-27 被预算跳过后 3D 全程黑）：本帧预算已尽、该管线也已标超时，
-        //    仍等到编完拿到管线；后台 400 ms 后才编完（> 单条上限 150 ms、> 帧预算 100 ms）→ 等待 ≥ 350 ms、拿到 real、不标超时
-        setenv("DM_NVN_PSO_WAIT_MS", "150", 1);
-        pso_key k4; memset(&k4, 0x44, sizeof k4);
-        pthread_mutex_lock(&g_pp_mu); g_pp[3].k = k4; g_pp[3].ps = nil; g_pp[3].done = 0; g_pp[3].late = 1; g_pp[3].used = 1; pthread_mutex_unlock(&g_pp_mu);
-        late = 0; ps = pso_pend_take(&k3, &late, 1);   // 先把本帧预算用尽
+        // ② 首遇只等这一条：后台 400 ms 后才编完（> 原单条上限 150 ms、> 原每帧预算 100 ms）→ 等待 ≥ 350 ms、拿到 real、不标超时、表项释放
+        pso_key k; memset(&k, 0x5a, sizeof k);
+        pthread_mutex_lock(&g_pp_mu); g_pp[0].k = k; g_pp[0].ps = nil; g_pp[0].done = 0; g_pp[0].stuck = 0; g_pp[0].used = 1; pthread_mutex_unlock(&g_pp_mu);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            pthread_mutex_lock(&g_pp_mu); g_pp[3].ps = real; g_pp[3].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu); });
-        late = 0; t0 = bp_now(); ps = pso_pend_take(&k4, &late, 0); ms = (bp_now() - t0) / 1e6;
-        VERIFY(ps == real && !late && ms >= 350, "⑤ 不能跳的绘制：预算已尽、已标超时，仍等到编完拿到管线（实得 %.0f ms、超时 %d、拿到 %d）", ms, late, ps == real);
-        // ⑥ 不能跳的绘制也有上限兜底（DM_NVN_PSO_UNSAFE_WAIT_MS，缺省 10000）：上限 300 ms、管线一直不编完 → 约 300 ms 返回、标超时（类 1）并记该管线 late（之后照超时处理），调用方跳过并报红
+            pthread_mutex_lock(&g_pp_mu); g_pp[0].ps = real; g_pp[0].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu); });
+        int late = 0; uint64_t t0 = bp_now(); id ps = pso_pend_take(&k, &late); double ms = (bp_now() - t0) / 1e6;
+        VERIFY(ps == real && !late && ms >= 350 && !g_pp[0].used, "② 首遇等到编完拿到管线、不跳（实得 %.0f ms、超时 %d、拿到 %d）", ms, late, ps == real);
+
+        // ⑤ 原先最该跳的那种（没有颜色 / 深度目标、着色器不写存储：skip_safe 为真）走生产取管线 pso_get_：后台每条编译先睡 400 ms（g_pp_test_delay_us，
+        //    > 原每帧预算 100 ms）→ pso_get_ 等到编完拿到管线、不置跳过标记（改前：first_skip_ok 等满本帧 100 ms 预算后返回 nil 跳过）
+        atomic_fetch_add(&g_cur_frame, 1);
+        REQUIRE(R.rt.n == 0 && !R.rt.depth && skip_safe(NULL, NULL));
+        {
+            NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct VO { float4 p [[position]]; float4 a [[user(locn0)]]; };\n"
+                "vertex VO v5(uint i [[vertex_id]]) { VO o; o.p = float4(float(i & 1), float(i >> 1), 0, 1); o.a = float4(1); return o; }\n"
+                "struct F0 { float4 a [[user(locn0)]]; };\nfragment float4 f5(F0 i [[stage_in]]) { return i.a * 0.25; }\n";
+            id<MTLLibrary> l5 = [g_dev newLibraryWithSource:src options:nil error:nil]; REQUIRE(l5);
+            NvShader *vs = [NvShader new]; vs->stage = 0; vs->fn = [l5 newFunctionWithName:@"v5"]; strlcpy(vs->key, "5555aaaa5555aaaa_b", sizeof vs->key); vs->rf.has_user = 1; vs->rf.user_out = 1u;
+            NvShader *fs = [NvShader new]; fs->stage = 1; fs->fn = [l5 newFunctionWithName:@"f5"]; strlcpy(fs->key, "5555bbbb5555bbbb_b", sizeof fs->key); fs->rf.has_user = 2; fs->rf.user_in = 1u;
+            REQUIRE(vs->fn && fs->fn);
+            NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
+            memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;
+            S.prog = NULL; g_exec_next = NULL; g_sub_serial++;
+            g_pp_test_delay_us = 400000; g_first_skipped = 0; uint64_t to0 = g_pp_timeouts;
+            t0 = bp_now(); id got = pso_get_(pr, nil); ms = (bp_now() - t0) / 1e6;
+            g_pp_test_delay_us = 0;
+            VERIFY(got && !g_first_skipped && g_pp_timeouts == to0 && ms >= 350, "⑤ 可丢目标上的首遇（生产 pso_get_）：等到编完拿到管线、不跳（实得 %.0f ms、拿到 %d、跳过标记 %d）", ms, got != nil, g_first_skipped);
+        }
+
+        // ⑥ 卡死阀（DM_NVN_PSO_UNSAFE_WAIT_MS，缺省 10000）：上限 300 ms、管线一直不编完 → 约 300 ms 返回、标超时、卡死阀计数 +1、记 stuck，调用方跳过并报红
         setenv("DM_NVN_PSO_UNSAFE_WAIT_MS", "300", 1); g_pso_unsafe_ms = -1; atomic_fetch_add(&g_cur_frame, 1);
         pso_key k5; memset(&k5, 0x55, sizeof k5);
-        pthread_mutex_lock(&g_pp_mu); g_pp[4].k = k5; g_pp[4].ps = nil; g_pp[4].done = 0; g_pp[4].late = 0; g_pp[4].used = 1; pthread_mutex_unlock(&g_pp_mu);
-        late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late, 0); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 1 && g_pp[4].late && ms >= 280 && ms < 1500, "⑥ 不能跳的绘制等满上限 300 ms 仍没编完：返回、标超时并记 late（实得 %.0f ms、类 %d）", ms, late);
-        // ⑥b 同一管线等满过不安全上限（编译服务卡在它上面）：之后不能跳的绘制也立即跳过、不再各等 300 ms（斯普拉遁3 10-27 PSB：同一管线连等 3 次 10 秒 = 31 秒停帧）；编完后照常取到
-        pw0 = g_pp_wait_n; late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late, 0); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 1 && g_pp_wait_n == pw0, "⑥b 等满过不安全上限的管线：再来不能跳的绘制立即返回（进入等待 %llu 次，期望 0；用时 %.1f ms 仅供参考）、标超时（类 %d）", (unsigned long long)(g_pp_wait_n - pw0), ms, late);
+        pthread_mutex_lock(&g_pp_mu); g_pp[4].k = k5; g_pp[4].ps = nil; g_pp[4].done = 0; g_pp[4].stuck = 0; g_pp[4].used = 1; pthread_mutex_unlock(&g_pp_mu);
+        uint64_t to0 = g_pp_timeouts; late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late); ms = (bp_now() - t0) / 1e6;
+        VERIFY(!ps && late == 1 && g_pp[4].stuck && g_pp_timeouts == to0 + 1 && ms >= 280 && ms < 1500, "⑥ 等满卡死阀 300 ms 仍没编完：返回、标超时、记 stuck、计数 +%llu（实得 %.0f ms）", (unsigned long long)(g_pp_timeouts - to0), ms);
+        // ⑥b 同一管线等满过卡死阀（编译服务卡在它上面）：之后立即返回、不再各等 300 ms（10-27：同一管线连等 3 次 10 秒 = 31 秒停帧）；编完后照常取到
+        uint64_t pw0 = g_pp_wait_n; late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late); ms = (bp_now() - t0) / 1e6;
+        VERIFY(!ps && late == 1 && g_pp_wait_n == pw0 && g_pp_timeouts == to0 + 1, "⑥b 等满过卡死阀的管线：再来立即返回（进入等待 %llu 次，期望 0；用时 %.1f ms 仅供参考）、标超时（类 %d）、计数不再涨", (unsigned long long)(g_pp_wait_n - pw0), ms, late);
         pthread_mutex_lock(&g_pp_mu); g_pp[4].ps = real; g_pp[4].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu);
-        late = 0; ps = pso_pend_take(&k5, &late, 0);
-        VERIFY(ps == real && !late, "⑥b 编完后不能跳的绘制取到那份管线");
-
-        // ⑦ 首遇跳过先看本帧等待预算（11-25 入水闪白：一上来就跳，画在每帧重画的中间目标上，物体闪白一两帧）：管线在后台编、本帧预算还有 → 不跳（交给 pso_pend_take 有界等）；
-        //    预算用完 → 跳；下一帧预算重置 → 又不跳。没有颜色 / 深度目标、着色器不写存储，所以前面几条「能不能跳」的规则都放行，只剩预算这一条在判
-        //    反证：改前预算还有时也返回 1（一上来就跳）
-        setenv("DM_NVN_PSO_FRAME_MS", "100", 1); g_pso_frame_ms = -1; atomic_fetch_add(&g_cur_frame, 1);
-        REQUIRE(R.rt.n == 0 && !R.rt.depth && first_skip_on());
-        pso_key k6; memset(&k6, 0x66, sizeof k6);
-        pthread_mutex_lock(&g_pp_mu); g_pp[5].k = k6; g_pp[5].ps = nil; g_pp[5].done = 0; g_pp[5].late = 0; g_pp[5].used = 1; pthread_mutex_unlock(&g_pp_mu);
-        g_first_skipped = 0;
-        VERIFY(first_skip_ok(&k6, NULL, NULL) == 0 && !g_first_skipped, "⑦ 后台在编、本帧预算还有：不跳，先等");
-        late = 0; ps = pso_pend_take(&k6, &late, 1);   // 等满本帧预算（约 100 ms）
-        VERIFY(!ps && late == 2, "⑦ 等满本帧预算仍没编完：预算跳过（类 %d）", late);
-        VERIFY(first_skip_ok(&k6, NULL, NULL) == 1 && g_first_skipped, "⑦ 本帧预算已尽：跳过");
-        atomic_fetch_add(&g_cur_frame, 1); g_first_skipped = 0;
-        VERIFY(first_skip_ok(&k6, NULL, NULL) == 0 && !g_first_skipped, "⑦ 下一帧预算重置：又先等、不跳");
-        pthread_mutex_lock(&g_pp_mu); g_pp[5].ps = real; g_pp[5].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu);
-        VERIFY(first_skip_ok(&k6, NULL, NULL) == 0, "⑦ 后台已编完：不跳（直接取）");
+        late = 0; ps = pso_pend_take(&k5, &late);
+        VERIFY(ps == real && !late, "⑥b 编完后取到那份管线");
     }
     if (failures) { printf("✗ t_nvn_smg3_stall：%u / %u 项不过\n", failures, checks); return 1; }
-    printf("✓ t_nvn_smg3_stall：%u 项全过（立方体→立方体数组视图、后台管线有界等待、首遇跳过先用本帧预算等）\n", checks);
+    printf("✓ t_nvn_smg3_stall：%u 项全过（立方体→立方体数组视图、首遇只等这一条不跳、卡死阀封顶）\n", checks);
     return 0;
 }

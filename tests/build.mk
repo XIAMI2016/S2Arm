@@ -11,6 +11,11 @@ TEST_TARGETS += services-build-ios-test
 codec-autodetect-test:
 	bash tests/codec_autodetect_test.sh
 TEST_TARGETS += codec-autodetect-test
+# 顶层 CFLAGS 次序（12-12）：override 的路径修正须在 */build.mk 之后，否则 Mac 片段的 -fobjc-arc / -DS2A_MAC_FRONTEND=1 被吃掉
+.PHONY: mac-cflags-order-test
+mac-cflags-order-test:
+	bash tests/mac_cflags_order_test.sh
+TEST_TARGETS += mac-cflags-order-test
 .PHONY: ios-layer-test
 ios-layer-test:
 	bash tests/ios_layer_test.sh

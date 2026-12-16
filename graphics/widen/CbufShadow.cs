@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -65,6 +66,17 @@ namespace S2Arm.Gfx.Widen
                 int a = 0, b = hs.Length;
                 while (a < b) { int m = (a + b) >> 1; if (hs[m].Lo + hs[m].Len > lo) b = m; else a = m + 1; }
                 return a;
+            }
+            // 同一绑定在判画法、恢复原值、出数时反复查同一位置。只复用下标，逐次按当前表核对左右边界：
+            // 前一项末端 ≤ lo，本项末端 > lo。表被移动、增删甚至替换都不会拿旧命中当成新内容。
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal int FirstHitEndingAfter(int lo, int hint)
+            {
+                Span<Hit> hs = CollectionsMarshal.AsSpan(Hits);
+                if (hs.Length == 1) return hs[0].Lo + hs[0].Len > lo ? 0 : 1;
+                if ((uint)hint <= (uint)hs.Length && (hint == 0 || hs[hint - 1].Lo + hs[hint - 1].Len <= lo)
+                    && (hint == hs.Length || hs[hint].Lo + hs[hint].Len > lo)) return hint;
+                return FirstHitEndingAfter(lo);
             }
             // 最近几次上传的末尾 48 字节（环形 8 条，按缓冲建一次、零分配）：没绑过常量的区间没有影子页，矩阵被分两次传时靠它判跨界窗口（WidenFrame.ScanStraddle）
             internal const int TailN = 8, TailB = 48;
@@ -126,6 +138,13 @@ namespace S2Arm.Gfx.Widen
             {
                 int i = FirstHitEndingAfter(lo);
                 return i < Hits.Count && Hits[i].Lo < hi;
+            }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal bool OverlapsHit(int lo, int hi, ref int hint)
+            {
+                if (Hits.Count == 0) return false;
+                hint = FirstHitEndingAfter(lo, hint);
+                return hint < Hits.Count && Hits[hint].Lo < hi;
             }
             /// <summary>同 OverlapsHit，给按 lo 单调不减连续查询的扫描循环用：k 是上次查到的「第一个末端 &gt; lo」下标，往前挪即可（摊下来 O(1)）；
             /// k &lt; 0 时二分定位。命中表改过（插入 / 删除）后调用方把 k 置 −1（10-26 八方2 真机：扫描循环里每个候选重新二分占游戏渲染线程 3.8%）。</summary>
@@ -401,54 +420,57 @@ namespace S2Arm.Gfx.Widen
         public static void EdgeRuns(Buf b, int offset, int end, List<(int Lo, int Hi)> runs)
         {
             runs.Clear();
-            for (int g = offset & ~15; g < end; g += 16)
+            if (offset >= end) return;
+            // 一字管 1 KB。截掉两端后，每次只走一串连续的 1；跨字、跨页时接上前一串。
+            int a = offset >> 4, z = (end - 1) >> 4;
+            for (int w = a >> 6; w <= z >> 6; w++)
             {
-                Page p = b.PageAt(g);
-                if (p == null) { g = ((g >> PageBits) + 1 << PageBits) - 16; continue; }
-                int gi = (g & (PageSize - 1)) >> 4;
-                if (p.Edge[gi >> 6] == 0) { g = (g & ~(64 * 16 - 1)) + 63 * 16; continue; }
-                if ((p.Edge[gi >> 6] >> (gi & 63) & 1) == 0) continue;
-                int lo = Math.Max(g, offset), hi = Math.Min(g + 16, end);
-                if (runs.Count > 0 && runs[^1].Hi >= lo) runs[^1] = (runs[^1].Lo, hi); else runs.Add((lo, hi));
+                Page p = b.P(w >> 2);
+                if (p == null) { w |= 3; continue; }
+                ulong bits = p.Edge[w & 3];
+                if (bits == 0) continue;
+                int first = w << 6;
+                bits &= WordMask(first, a, z);
+                while (bits != 0)
+                {
+                    int start = BitOperations.TrailingZeroCount(bits);
+                    int stop = first + start + BitOperations.TrailingZeroCount(~(bits >> start));
+                    int lo = Math.Max(offset, (first + start) << 4), hi = stop > z ? end : stop << 4;
+                    if (runs.Count > 0 && runs[^1].Hi == lo) runs[^1] = (runs[^1].Lo, hi); else runs.Add((lo, hi));
+                    bits &= unchecked(bits + (1UL << start));   // 满字的进位也只清掉这一串
+                }
             }
         }
+
+        // [a, z] 和本字必有交集。取交集两头的粒号，避免满字时移位 64。
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static ulong WordMask(int first, int a, int z)
+            => (~0UL << (Math.Max(first, a) & 63)) & (~0UL >> (63 - (Math.Min(first + 63, z) & 63)));
 
         /// <summary>这次上传判完：上传里的粒清「边缘」位，再给头 / 尾 48 字节的粒置位（跨这次上传边界的窗口、浮点对没判过）。</summary>
         public static void MarkEdges(Buf b, int offset, int end)
         {
-            for (int g = offset & ~15; g < end;)
+            if (offset >= end) return;
+            int a = offset >> 4, z = (end - 1) >> 4;
+            // 边界外侧已知才需重判；非对齐时 48 字节占四粒。头尾相交也只更新这个字一次。
+            int head = (offset & 15) != 0 ? a + 4 : IsKnown(b, offset - 16) ? a + 3 : a;
+            int tail = (end & 15) != 0 ? z - 3 : IsKnown(b, end) ? z - 2 : z + 1;
+            for (int w = a >> 6; w <= z >> 6; w++)
             {
-                int pe = ((g >> PageBits) + 1) << PageBits;
-                Page p = b.PageAt(g);
-                if (p != null)
-                {
-                    // 按 64 位一字清 [g, min(end, 页末)) 的位
-                    int a = (g & (PageSize - 1)) >> 4, z = ((Math.Min(end, pe) - 1) & (PageSize - 1)) >> 4;
-                    for (int w = a >> 6; w <= z >> 6; w++)
-                    {
-                        int lo = Math.Max(a, w << 6) & 63, hi = Math.Min(z, (w << 6) + 63) & 63;
-                        p.Edge[w] &= ~((~0UL >> (63 - hi)) & (~0UL << lo));
-                    }
-                }
-                g = pe;
+                Page p = b.P(w >> 2);
+                if (p == null) { w |= 3; continue; }
+                int first = w << 6;
+                ulong mask = WordMask(first, a, z), edges = 0;
+                if (first < head) edges |= ~0UL >> (63 - (Math.Min(first + 63, head - 1) & 63));
+                if (first + 63 >= tail) edges |= ~0UL << (Math.Max(first, tail) & 63);
+                p.Edge[w & 3] = (p.Edge[w & 3] & ~mask) | (edges & mask);
             }
-            // 只在边界外侧那粒已知（之前传过、跨界窗口以后可能被一次上传整个盖住）时置位；外侧未知的，等它上传时由那次在它的边界上置位
-            if ((offset & 15) != 0 || IsKnown(b, offset - 16))
-                for (int g = offset & ~15; g < Math.Min(end, offset + 48); g += 16) SetEdge(b, g);
-            if ((end & 15) != 0 || IsKnown(b, end))
-                for (int g = Math.Max(offset & ~15, (end - 48) & ~15); g < end; g += 16) SetEdge(b, g);
         }
         static bool IsKnown(Buf b, int g)
         {
             Page p = b.PageAt(g);
             int gi = (g & (PageSize - 1)) >> 4;
             return p != null && (p.Known[gi >> 6] >> (gi & 63) & 1) != 0;
-        }
-        static void SetEdge(Buf b, int g)
-        {
-            Page p = b.PageAt(g);
-            int gi = (g & (PageSize - 1)) >> 4;
-            if (p != null) p.Edge[gi >> 6] |= 1UL << (gi & 63);
         }
 
         /// <summary>页内从粒 g 起连续已知粒的末端（粒号，≤ GranPerPage）。</summary>
@@ -606,14 +628,12 @@ namespace S2Arm.Gfx.Widen
             }
         }
 
-        /// <summary>相机签名表变了：全部影子作废（下次上传整段重扫，之前在没变的数据里判过没中的系数对按新签名重判）。九款整局只变 1–6 次。</summary>
+        /// <summary>相机签名表变了：全部影子作废（下次上传整段重扫，之前在没变的数据里判过没中的系数对按新签名重判）。连续变化的视野角可能每帧刷新多次。</summary>
         public void InvalidateAll()
         {
-            foreach (Buf b in _bufs.Values)
-            {
-                foreach (Page p in b.Pages) if (p != null) p.Known = default;
-                b.Version = NextVer();
-            }
+            // 稀疏缓冲的页号可以很大，实际有数据的页已由 Cover / FreePage 登记。
+            foreach (Page p in _live) p.Known = default;
+            foreach (Buf b in _bufs.Values) b.Version = NextVer();
         }
 
         public void Delete(ulong key)

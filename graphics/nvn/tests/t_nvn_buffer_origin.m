@@ -1,6 +1,6 @@
 // #329 Metal 3 buffer-origin regression: production vconv_bind and tf_draw on a real GPU.
 // The test owns the MSL source, its B reflection, and the bytes/indices; no host stubs or mirrored implementation.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { INPUT_N = 256, POOL_BYTES = 16384, TF_PREFIX = 64, TF_BYTES = 256, SECOND_PREFIX = 8192, SECOND_BYTES = 224,

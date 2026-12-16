@@ -4,7 +4,7 @@
 //   地址推在 NVN2 推常量槽里的存储缓冲（SBUFQ，绑定 = 槽 1 + 0x10；Switch 2 计算着色器推常量块 1 的 {地址, 大小} 项）：
 //   ⑥ 计算推常量槽 1 + 0x10 = 池里地址 → 红 169 计数 0；⑦ 改成池外地址 → 计数 1（读的确是槽 1 + 0x10：读成 0 不报红）；
 //   ⑧ 池外地址只放在槽 1 + 0、槽 0 + 0x10、图形组槽 1 + 0x10，槽 1 + 0x10 放回池里 → 计数仍 1（偏移、槽号、计算组都按绑定取）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

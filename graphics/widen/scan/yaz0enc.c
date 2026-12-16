@@ -56,13 +56,12 @@ static size_t encode_opt(uint8_t *out, size_t o) {
     return o;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "用法：yaz0enc <解压数据> <输出> <原包头 16 字节十六进制>\n"); return 2; }
-    FILE *f = fopen(argv[1], "rb"); if (!f) return 1; fseek(f, 0, SEEK_END); N = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *src = malloc(N + 3); if (fread(src, 1, N, f) != N) return 1; fclose(f); S = src;
-    prev = malloc(sizeof(int32_t) * (N + 1)); memset(head, 0xff, sizeof head);
-    uint8_t *out = malloc(16 + N + N / 8 + 16); size_t o = 16;
-    for (int k = 0; k < 16; k++) { unsigned v; sscanf(argv[3] + 2 * k, "%2x", &v); out[k] = (uint8_t)v; }
+// 压 src[0..n) 到 out（调用方给够 n + n / 8 + 32 字节），hdr = 原包前 16 字节；回压缩后长度，内存不够回 0。
+//   用文件级状态，同一进程里一次只许一个调用。手机出包没有子进程，runtime/rewriter/capi.c 把本文件编进改写器库后直接调它（YAZ0ENC_NO_MAIN）
+size_t s2a_yaz0_encode(const uint8_t *src, size_t n, const uint8_t *hdr, uint8_t *out) {
+    S = src; N = n; ins = 0; size_t o = 16;
+    prev = malloc(sizeof(int32_t) * (N + 1)); if (!prev) return 0;
+    memset(head, 0xff, sizeof head); memcpy(out, hdr, 16);
     out[4] = N >> 24; out[5] = N >> 16; out[6] = N >> 8; out[7] = N;
     if (N <= (8u << 20)) { o = encode_opt(out, o); goto done; }
     size_t i = 0;
@@ -81,8 +80,20 @@ int main(int argc, char **argv) {
         }
         out[fp] = flags;
     }
-done:;
+done:
+    free(prev); prev = NULL;
+    return o;
+}
+
+#ifndef YAZ0ENC_NO_MAIN
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "用法：yaz0enc <解压数据> <输出> <原包头 16 字节十六进制>\n"); return 2; }
+    FILE *f = fopen(argv[1], "rb"); if (!f) return 1; fseek(f, 0, SEEK_END); size_t n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *src = malloc(n + 3), *out = malloc(n + n / 8 + 32), hdr[16]; if (!src || !out || fread(src, 1, n, f) != n) return 1; fclose(f);
+    for (int k = 0; k < 16; k++) { unsigned v; sscanf(argv[3] + 2 * k, "%2x", &v); hdr[k] = (uint8_t)v; }
+    size_t o = s2a_yaz0_encode(src, n, hdr, out); if (!o) return 1;
     FILE *g = fopen(argv[2], "wb"); fwrite(out, 1, o, g); fclose(g);
     printf("%zu\n", o);
     return 0;
 }
+#endif

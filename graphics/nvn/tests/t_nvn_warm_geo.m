@@ -4,7 +4,7 @@
 //   ① K_b / K_bgv / K_bg3 都不算过期（同一个 16 位键）  ② Z_bgv（Z 不在表里）算过期；K_bx（认不出的后缀）算过期
 //   ③ warm_parse 一份清单：R(K_bgv, 无片元) + S K_bgv 0 + S K_bg3 2 + S Z_bgv 0 → 3 个任务（渲染 1 个、顶点键 K_bgv；着色器 2 个），跳过 1 行
 // 反证（修前）：同一单测编改前的 nvn_mtl.m → ① 的 K_bgv / K_bg3 算过期、③ 只剩 0 个任务
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

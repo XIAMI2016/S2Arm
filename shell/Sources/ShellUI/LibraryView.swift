@@ -142,7 +142,7 @@ public struct LibraryView: View {
             ZStack(alignment: .topLeading) {
                 if layout.isCoverFlow, let selected { CoverFlowBackdrop(game: selected.game) } else { ShellPalette.background.ignoresSafeArea() }
                 if games.isEmpty {
-                    EmptyLibraryView()
+                    EmptyLibraryView(packOnPhone: guardedActions.onPackOnPhone)
                         .overlay(alignment: .top) {   // S2Arm: the version for screenshots and the player (#623), level with the chips
                             HStack(spacing: 10) {
                                 LibraryVersionBadge().layoutPriority(-1)
@@ -540,6 +540,7 @@ public struct LibraryView: View {
         a.onAddGameSource = o.onAddGameSource.map { act in { if !echo() { act() } } }
         a.onRemoveGameSource = o.onRemoveGameSource.map { act in { if !echo() { act($0) } } }
         a.onReportProblem = o.onReportProblem.map { act in { if !echo() { act() } } }
+        a.onPackOnPhone = o.onPackOnPhone.map { act in { if !echo() { act() } } }
         a.signingCertStatus = o.signingCertStatus
         a.onImportSigningCert = o.onImportSigningCert.map { act in { if !echo() { act() } } }
         a.onSideStoreSigningCert = o.onSideStoreSigningCert.map { act in { if !echo() { act() } } }

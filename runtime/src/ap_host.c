@@ -97,10 +97,10 @@ void s2a_nominal_fps_set(int fps) {
 int s2a_ap_nominal_fps(void) { return atomic_load_explicit(&g_nominal_fps, memory_order_relaxed); }
 void s2a_host_shutdown(const char *why);
 void s2a_ap_shutdown(const char *why) { s2a_host_shutdown(why); }
-// 出图停住看门（正式包缺省开；S2A_STALL_DUMP_S=<秒>，缺省 10，0 = 关）：首帧上屏后起一条线程，每 250 ms 读一次上屏帧数，平时只读这一个计数。
+// 出图停住看门（正式包缺省开；S2A_STALL_DUMP_S=<秒>，缺省 5（12-10 起，原 10），0 = 关）：首帧上屏后起一条线程，每 250 ms 读一次上屏帧数，平时只读这一个计数。
 //   帧数 ≥ 阈值秒没动、且游戏线程不在挂起冻结中（iOS 进后台）时打一次游戏线程表（含已等多久、条件键最近被谁发信号）+ 宿主线程调用栈，
 //   帧数前进后才重新武装，每局至多 3 次。玩家手里的包停住时，host.log 里就带着现场（10-24 维护者：xc3 第 1300 帧偶发停住要正式局现场）
-static int stall_s(void) { static int v = -1; if (v < 0) { const char *e = getenv("S2A_STALL_DUMP_S"); v = e && *e ? atoi(e) : 10; } return v; }
+static int stall_s(void) { static int v = -1; if (v < 0) { const char *e = getenv("S2A_STALL_DUMP_S"); v = e && *e ? atoi(e) : 5; } return v; }   // 12-10 #2988：卡死后日志 5 秒内就断了，10 秒的阈值等不到
 // 停住后的降级动作（S2A_STALL_EXIT_S=<秒>，缺省 0 = 只打现场、不退出）：打完第一份现场后又继续停住这么多秒，这局不会自己回来了
 //   （现场里等的是游戏自己的 SDK 事件，信号方那一路根本没跑），此时主动 _exit(86)——与执行器 / gfx 的 GPU 挂死看门狗同一个退出码口径，
 //   跑局方据此记 fail、玩家看到的是「重开」而不是永远黑屏。缺省关：有局 60–90 秒后自己活，翻缺省要真机 A/B
@@ -154,6 +154,18 @@ int s2a_ap_stall_external(int frozen, int focused, int sleeping, int applet) { r
 static _Atomic uint64_t g_stall_ticks;
 uint64_t s2a_ap_stall_ticks(void);
 uint64_t s2a_ap_stall_ticks(void) { return atomic_load(&g_stall_ticks); }
+// 现场标题：停在第几帧、停了几秒，加进程实占 / 离上限、热状态、宿主焦点（前后台）、客机冻结（12-10 #2988：判是系统压着还是引擎自己卡，要同一刻的这几项）。
+//   都按 dlsym 取，缺符号记 -1（同外因四态）
+static void stall_tag(char *w, size_t n, uint64_t f, int sec, int foc, int frz) {
+    long long fp = -1, av = -1;
+    uint64_t (*foot)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_footprint");   // hostmem_apple.c（平台件；读不到回 0）
+    if (foot) { uint64_t b = foot(); if (b) fp = (long long)(b >> 20); }
+    uint64_t (*avail)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_mem_avail");   // hostmem_apple.c
+    int (*thermal)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "dm_thermal_now");               // ios/app.m、Mac host_main.c
+    if (avail) av = (long long)(avail() >> 20);
+    snprintf(w, n, "出图停住看门：停在第 %llu 帧已 %d 秒；进程实占 %lld MB、离上限 %lld MB、热状态 %d（0 正常 1 一般 2 严重 3 危急）、宿主焦点 %d（1 前台）、客机冻结 %d（-1 = 取不到）",
+             (unsigned long long)f, sec, fp, av, thermal ? thermal() : -1, foc, frz);
+}
 static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
     (void)a; int (*frozen)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_guest_frozen");   // 两者都在 thread.c；只链 ap_host 的单测由桩提供
     // 停帧「外因」四态：宿主焦点 / 失焦暂停（游戏 SetOutOfFocusSuspendingEnabled 要的值）/ 宿主睡眠 / 客机冻结。11-11 诊断包（Mac 局 9 次停帧
@@ -210,7 +222,10 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
             if (g_notice_hook) g_notice_hook(shown); else if (msg) msg(shown);
         }
         if (idle >= lim && armed && n < 3) {
-            armed = 0; n++; s2a_dguard_evidence("画面停住", 1);   // 直连安全网：前台停住满 S2A_STALL_DUMP_S 秒算失败证据，帧又走了撤回
+            armed = 0; n++;
+            // 宿主线程栈最先打（tdump.c 先整份写 threads.txt、不经日志锁）：卡点在日志层时，下面这些 LOG 会跟着卡住，栈必须已经落下（12-10 #2988）
+            if (hd) { char w[400]; stall_tag(w, sizeof w, f, idle / 4, focused ? focused() : -1, frozen ? frozen() : -1); hd(w); }
+            s2a_dguard_evidence("画面停住", 1);   // 直连安全网：前台停住满 S2A_STALL_DUMP_S 秒算失败证据，帧又走了撤回
             LOG("出图停住看门：上屏帧数停在 %llu 已 %d 秒（第 %d 次，每局至多 3 次；S2A_STALL_DUMP_S=0 关），游戏线程表 + 宿主线程栈：", (unsigned long long)f, stall_s(), n);
             // 每份现场现读（不缓存）：一轮里失焦、冻结状态会变，缓存就永远是起线程那一刻的值（单测用同一进程停两次、改桩验它跟着变）
             LOG("出图停住看门：外因状态 宿主焦点=%d 失焦暂停=%d 宿主睡眠=%d 客机冻结=%d（1=是 / 0=否 / -1=取不到符号；焦点=0、睡眠=1、冻结=1 任一成立，"
@@ -218,7 +233,6 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
                 focused ? focused() : -1, suspend ? suspend() : -1, sleeping ? sleeping() : -1, frozen ? frozen() : -1);
             if (td) td();
             { void (*wd)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_direct_wait_dump"); if (wd) wd(); }   // 直连：图形层各等待点（已提交 / 已完成栅栏、队列在等的别家事件；direct_host.c）——停帧多半是队列在等一个不来的事件；只链本文件的单测取不到就不打
-            if (hd) { char w[96]; snprintf(w, sizeof w, "出图停住看门：停在第 %llu 帧已 %d 秒", (unsigned long long)f, stall_s()); hd(w); }
             continue;
         }
         if (s2a_ap_stall_exit_due(idle, n, lim)) {   // 降级：现场已留 ≥1 份、又停了 S2A_STALL_EXIT_S 秒 → 主动退出，不再无限等

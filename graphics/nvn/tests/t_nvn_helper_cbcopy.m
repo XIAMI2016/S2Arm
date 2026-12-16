@@ -7,7 +7,7 @@
 // 夹具同 t_nvn_dispatch_cbcopy：绑定只给 16 字节、反射说读 256 字节（cb_ext）→ 补零副本；gw_put 把那段记成「还有 GPU 写没落地」→ 副本走 GPU 拷贝。
 // 期望手写：sx / sxi / tv / xf 顶点把常量缓冲头 16 字节原样写进存储缓冲 → 读回等于写进去的；tf 片元取常量缓冲当颜色（全 1）、th hull 取它当曲面因子（1）→ 8×8 上 28 个白像素（同 t_nvn_tess_dom ⑦）。每例各在子进程里跑，编码线程关 / 开两路
 // 负对照：改前代码，编码线程开的 sx / sxi / tv / tf / xf 进程崩（上面那种异常）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 enum { POOL = 65536, CB = 4096, OUT = 8192, IX = 16384 };
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(3); } } while (0)

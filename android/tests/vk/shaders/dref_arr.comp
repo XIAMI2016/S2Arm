@@ -1,0 +1,12 @@
+#version 450
+// 显式 LOD 的 2D 阵列深度比较（t_dref_arr.c 的对拍着色器）：编出 OpImageSampleDrefExplicitLod … Lod 0.0
+#extension GL_EXT_texture_shadow_lod : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2DArrayShadow s;
+layout(set = 0, binding = 1, std430) readonly buffer In { vec4 q[]; };   // u, v, 层, 参考值
+layout(set = 0, binding = 2, std430) writeonly buffer Out { float r[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 a = q[i];
+    r[i] = textureLod(s, vec4(a.xy, a.z, a.w), 0.0);
+}

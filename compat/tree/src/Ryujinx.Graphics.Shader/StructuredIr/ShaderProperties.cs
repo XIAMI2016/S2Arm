@@ -51,6 +51,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             _storageBuffers[binding] = definition.WithFlags(definition.Flags | BufferUsageFlags.Write);
         }
 
+        // S2A：顶点存储拆分的去写版删掉了对这个绑定的全部写之后，撤回「写过」，SPIR-V 照常按只读打 NonWritable
+        public void S2AClearStorageBufferWritten(int binding)
+        {
+            BufferDefinition definition = _storageBuffers[binding];
+            _storageBuffers[binding] = definition.WithFlags(definition.Flags & ~BufferUsageFlags.Write);
+        }
+
         public void AddOrUpdateTexture(TextureDefinition definition)
         {
             _textures[new(definition.Set, definition.Binding)] = definition;

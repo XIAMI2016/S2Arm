@@ -139,6 +139,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--old", required=True); ap.add_argument("--new"); ap.add_argument("--work", required=True)
     ap.add_argument("-j", type=int, default=4); ap.add_argument("--append", action="store_true"); ap.add_argument("--note", default="")
+    ap.add_argument("--platform", choices=("apple", "android"), help="--append 时给每个键标上只算哪个平台：本工具比的是 Metal 产物，只扫了这一端、另一端没证过变不变时标 apple")
     ap.add_argument("--self-check", action="store_true", help="改前那棵翻两遍，比出的变了应为 0")
     ap.add_argument("packs", nargs="+")
     a = ap.parse_args()
@@ -170,7 +171,7 @@ def main():
         lst = Path(a.new) / "translator/xlate_affected.tsv"
         with lst.open("a", encoding="utf-8") as f:
             f.write(f"step\t{old_x}\t{new_x}\t{games}\t{a.note}\n")
-            f.write("".join(f"key\t{new_x}\t{k}\n" for k in sorted(affected)))
+            f.write("".join(f"key\t{new_x}\t{k}{chr(9) + a.platform if a.platform else ''}\n" for k in sorted(affected)))
         print(f"已追加进 {lst}")
 
 

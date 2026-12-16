@@ -9,6 +9,7 @@ final class FakeDevice: @unchecked Sendable {
     var save: [String: String]?
     var base: String?
     var restores = 0
+    var chosen: [Bool] = []   // 每次恢复是不是玩家亲手选的（#3126）
     let work: URL
     init(_ id: String, save: [String: String]?, work: URL) { self.id = id; self.save = save; self.work = work }
 
@@ -22,8 +23,8 @@ final class FakeDevice: @unchecked Sendable {
                 let files = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))
                 return files.map { SaveFile(path: $0.key, sha256: $0.value) }
             },
-            restore: { [self] url in
-                save = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)); restores += 1
+            restore: { [self] url, picked in
+                save = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)); restores += 1; chosen.append(picked)
             })
     }
 
@@ -84,6 +85,7 @@ private func files(_ root: URL) -> [String] { ((try? FileManager.default.content
     _ = try await mac.engine(root, clock: 3).sync { _ in nil }
     #expect(try await phone.engine(root, clock: 4).sync { c in c.first { !$0.isLocal } } == .tookRemote(from: "mac"))
     #expect(phone.save == ["a": "M"])
+    #expect(phone.chosen == [false, true])   // 第一次自动下载，第二次玩家在冲突里亲手选的
     // 手机落选的 P 记进了历史：Mac 不会再被问，两边都无事
     #expect(try await mac.engine(root, clock: 5).sync { _ in nil } == .upToDate)
     #expect(try await phone.engine(root, clock: 6).sync { _ in nil } == .upToDate)

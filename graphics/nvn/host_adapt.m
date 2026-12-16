@@ -524,14 +524,16 @@ void *h_nvnBootstrapLoader(const char *name);   // graphics/nvn/gfx/nvn/hle_nvn.
 // 着色器库 / 表 / 管线清单的位置：游戏第一次调 nvnBootstrapLoader 时定（不是重定位时：iOS 上 S2A_GAME_DATA 由 host_main.c 在装载之后才设缺省，
 //   重定位时读到的是空，直连层退回自己的缺省路径找不到映射表直接 FATAL——10-24 真机首局）。直连层读这些变量在 Metal 初始化时，晚于这里
 static char g_dp_gd[1100]; static int g_dp_from_gd;   // 首局着色器库路径是不是由游戏数据目录推出来的、推的根（多程序合集切换按它换到 programs/<n>）
-static void direct_paths(void) {
+// pid = 这一款的程序号（wire/<程序号>/）：开局按 main.npdm（s2a_npdm_program_id）；出包末尾预建（s2a_direct_paths_ahead）按出包认出的号，
+//   那时游戏还没装载、NPDM 没读，按名同一份路径逻辑，开局再走一遍时 setenv(…, 0) 不覆盖、得同一组值
+static void direct_paths_for(uint64_t pid) {
     char p[1300]; const char *gd = getenv("S2A_GAME_DATA");
 #if !TARGET_OS_IPHONE
     headless_edr_note();   // PR1/G1 屏能力探针（见上）：Mac 无头局直连开局按主屏读一行；有前端窗口的启动器局让位给 front_mac.m 窗口版
 #endif
     // 外置着色器包（shader_overlay.h）：没显式给 DM_MSL_DIR / DM_NVN_SHMAP 时，文档目录 gal/<程序号>/shaders/direct 有本链号的库就用它（更新着色器包不必重签），否则照旧包内
     if (!getenv("DM_MSL_DIR") && !getenv("DM_NVN_SHMAP")) {
-        char ov[1100]; int r = s2a_shader_overlay_direct(ov, sizeof ov, s2a_npdm_program_id(), DMSH_CHAIN);
+        char ov[1100]; int r = s2a_shader_overlay_direct(ov, sizeof ov, pid, DMSH_CHAIN);
         if (r > 0) { setenv("DM_MSL_DIR", ov, 1); snprintf(p, sizeof p, "%s/shader_map.tsv", ov); setenv("DM_NVN_SHMAP", p, 1); LOG("直连：用文档目录里的外置着色器包 %s", ov); }
         else if (r < 0) LOG("直连：文档目录里的外置着色器包 %s 没有本链号 b-%s 的库或映射表，用包内的", ov, DMSH_CHAIN);
     }
@@ -560,7 +562,7 @@ static void direct_paths(void) {
     // 本机见过的管线组合（直连层下次起局预建用）与兜底现编产物：<文档根>/wire/<程序号>/。文档根 = S2A_DOCS，否则 $HOME/Documents（iOS 沙盒）；
     //   11-07 前这里固定拼 $HOME/Documents：Mac 宿主不在沙盒，落到用户文稿夹，新签名程序首次 opendir 被隐私授权框挡住、Hades 白屏 90 秒
     s2a_docs_path(p, sizeof p, "wire"); mkdir(p, 0755);
-    s2a_docs_path(p, sizeof p, "wire/%016llX", (unsigned long long)s2a_npdm_program_id()); mkdir(p, 0755);
+    s2a_docs_path(p, sizeof p, "wire/%016llX", (unsigned long long)pid); mkdir(p, 0755);
     { char q[1200]; snprintf(q, sizeof q, "%s/shaders", p); setenv("DM_MSL_FALLBACK", q, 0); }   // 兜底现编产物（着色器线 s2a_dsh_compile 写 <键>_b.metal / .json，§12.3）：库里没有的键再到这里找
     { const char *c = getenv("S2A_COLD_START");   // 冷启动：兜底目录是首启没有的东西，清掉（host/dsh_cold.inc；通用模式的 NxColdStart 在直连模式不跑）
       if (c && !strcmp(c, "1")) { uint64_t b = 0, n = dsh_cold_clear(getenv("DM_MSL_FALLBACK"), &b);
@@ -568,6 +570,10 @@ static void direct_paths(void) {
     strlcat(p, "/pso_user.tsv", sizeof p); setenv("DM_PSO_USER", p, 0);
     LOG("直连：着色器库 %s，映射表 %s", getenv("DM_MSL_DIR"), getenv("DM_NVN_SHMAP"));
 }
+static void direct_paths(void) { direct_paths_for(s2a_npdm_program_id()); }
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild → graphics/nvn/gfx/nvn/nvn_mtl.m nvn_pso_prebuild）：调用方先按开局写好 S2A_GAME_DATA / S2A_DOCS
+void s2a_direct_paths_ahead(uint64_t pid);
+void s2a_direct_paths_ahead(uint64_t pid) { direct_paths_for(pid); }
 static void fail_watch_start(void);   // 直连异常看门（见下）
 static void *direct_bootstrap(const char *name) {
     static pthread_once_t once = PTHREAD_ONCE_INIT, watch = PTHREAD_ONCE_INIT;
@@ -700,14 +706,14 @@ int s2a_direct_device_ok(void) {
     if (ok < 0) {
         ok = 0;
         // 直连回放层有 Metal 4 / Metal 3 两条路（graphics/nvn/gfx/nvn/nvn_be.h，#277 D3）：Metal 4 家族 GPU（系统 26 起）走 Metal 4；其余走 Metal 3，
-        //   要 GPU 在 Metal 3 家族（A13 / M1 起）且有旧队列的驻留集（macOS 15 / iOS 18 起，等于构建的部署下限 tools/toolchain.env）。两条都不行才不直连起手
+        //   要 GPU 在 Metal 3 家族（A14 / M1 起：12-10 D-25FK 实测 iPhone 11 Pro Max 的 A13、iOS 26.3 回 Metal 3 家族 0，同公开文档的 iPhone 最低 A14）且有旧队列的驻留集（macOS 15 / iOS 18 起，等于构建的部署下限 tools/toolchain.env）。两条都不行才不直连起手
         id<MTLDevice> d = MTLCreateSystemDefaultDevice(); int m4 = 0, m3 = 0;
         if (@available(macOS 26.0, iOS 26.0, *)) m4 = d && [d supportsFamily:MTLGPUFamilyMetal4];
         // Metal 3 路径在不在本构建里：问它自己导出的符号（参数表 D3-3 mtl_tab_selftest，叠在编码器 D3-2 之上，它在 = 整条路在）。弱引用、没链进来为空：
         //   路径没合入时没有 Metal 4 的设备照旧不直连起手，不靠合入顺序（10-25 维护者）
         if (@available(macOS 15.0, iOS 18.0, *)) m3 = mtl_tab_selftest && d && [d supportsFamily:MTLGPUFamilyMetal3];
         ok = m4 || m3;
-        // 读数逐项写出（红行，诊断定位卡只摘红行）：玩家诊断里两台 A13（苹果文档属 Metal 3 家族）也被判不能直连，手上没有 A13 实机，靠下一份诊断这行定因
+        // 读数逐项写出（红行，诊断定位卡只摘红行）。玩家诊断里 A13 被判不能直连，12-10 D-25FK 这一行定因：系统对 A13 回 Metal 3 家族 0（不是本构建缺路径），A13 跑不了直连
         if (!ok) {
             NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion; int f3 = d && [d supportsFamily:MTLGPUFamilyMetal3];
             LOG("【红】直连：这台设备既没有 Metal 4 也没有 Metal 3 路径，本局不直连起手（读数：设备 %s，系统 %ld.%ld，Metal 4 家族 %d，Metal 3 家族 %d，本构建 Metal 3 路径 %s）",
@@ -835,7 +841,8 @@ static void fail_watch_start(void) { pthread_t t; if (!pthread_create(&t, NULL, 
 // 每帧绘制数：直连层累计绘制数（nvn_be_stats）按上屏帧取差；在每帧上屏通知里更新
 void nvn_be_stats(uint64_t *passes, uint64_t *draws);
 static _Atomic uint64_t g_ap_draws, g_ap_prev, g_ap_passes, g_ap_pprev;   // 每帧渲染遍数同法（普查极速模式的第二信号，10-30）
-static void ap_draws_tick(void) { uint64_t p, d; nvn_be_stats(&p, &d); d += fe_stats().draws; atomic_store(&g_ap_draws, d - atomic_exchange(&g_ap_prev, d)); atomic_store(&g_ap_passes, p - atomic_exchange(&g_ap_pprev, p)); }
+// 前端层（GL / Vulkan 款）的遍数也加上（12-11）：原先只加绘制、不加遍，GL / Vulkan 款每帧遍数恒 0，自动玩家「遍数到场景量级」这条信号对它们不起作用（街霸 30 周年合集对战画面只有 13 次绘制、到不了 MARK）
+static void ap_draws_tick(void) { uint64_t p, d; nvn_be_stats(&p, &d); fe_t x = fe_stats(); d += x.draws; p += x.passes; atomic_store(&g_ap_draws, d - atomic_exchange(&g_ap_prev, d)); atomic_store(&g_ap_passes, p - atomic_exchange(&g_ap_pprev, p)); }
 uint32_t s2a_direct_ap_draws(void) { uint64_t d = atomic_load(&g_ap_draws); return d > UINT32_MAX ? UINT32_MAX : (uint32_t)d; }
 uint32_t s2a_direct_ap_passes(void) { uint64_t d = atomic_load(&g_ap_passes); return d > UINT32_MAX ? UINT32_MAX : (uint32_t)d; }
 // 最近一帧截图（BGRA8）：直连层只给「下一次上屏时抓一张」的异步回调（mtl_grab_next_present，只在有出图层时抓）。

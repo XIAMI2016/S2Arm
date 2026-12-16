@@ -25,6 +25,7 @@
 """
 import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import argparse, glob, importlib.util, json, ntpath, os, re, shutil, stat, subprocess, sys, tempfile, time
+from contextlib import contextmanager
 from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from pack.orch import shortroot   # noqa: E402
@@ -34,7 +35,7 @@ from pack.metal import toolchain as metal_toolchain   # noqa: E402  Metal 工具
 R = Path(__file__).resolve().parents[2]
 PY = sys.executable
 WIN = os.name == 'nt'
-LINUX = sys.platform.startswith('linux')   # Linux 与 Windows 同走本文件的 Python 编排；安卓只出安卓包，iPhone 走本 PR 的 Darling 分支
+LINUX = sys.platform.startswith('linux')   # Linux 与 Windows 同走本文件的 Python 编排；iPhone 包的 Metal 出库走 Darling
 SRC_EXT = ('.nsp', '.xci', '.nsz', '.xcz')
 
 
@@ -280,7 +281,7 @@ def env_items(target, shell):
     else:
         add('rewriter-deps', os.environ.get('S2A_REWRITER_DEPS') and os.path.isdir(os.environ['S2A_REWRITER_DEPS']), '改写器固定依赖（Capstone / LZ4，S2A_REWRITER_DEPS）')
         add('cmake', shutil.which('cmake') and shutil.which('ninja'), '改写器现编（cmake + ninja）')
-    # OpenGL 款 glslang / spirv-cross 只给苹果离线库用：安卓 GL 款运行时由系统驱动编（graphics/tools/direct/direct_lib.py 安卓分流不出库），Linux 只出安卓、不核
+    # OpenGL 款 glslang / spirv-cross 只给苹果离线库用：安卓 GL 款运行时由系统驱动编（graphics/tools/direct/direct_lib.py 安卓分流不出库），Linux 的 glslangValidator 随包带（Binaries/Prepare/glslang），不核
     if not LINUX:
         # 按接口才用的工具也在起单前核（11-05 维护者：缺就报红停单，不到直连库那步才发现）：OpenGL 款要 glslangValidator，版本与 Mac（Homebrew）同、钉在 glslang/build.sh；
         #   spirv-cross 由直连库按仓库源码现编（translator/spvc_inproc.py cli，要 clang++），不另装
@@ -309,7 +310,10 @@ def env_items(target, shell):
 
 class Run:
     def __init__(self, out, events=None):
+        global ASIDE
+        self.scratch = None
         self.out = Path(out); self.out.mkdir(parents=True, exist_ok=True)
+        ASIDE = self.out / '.s2a-stale'; rmtree_loud(ASIDE, strict=False)   # 上次挪开的删不掉的目录：这次身份能删就清掉，删不掉照说
         self.timing = open(self.out / 'timing.tsv', 'a', encoding='utf-8', newline='\n')
         self.evf = open(events, 'w', encoding='utf-8', newline='\n') if events else None; self.k = 0
 
@@ -450,9 +454,10 @@ def unpack(run, sources, title_id, program_index=0):
                     for i, f in enumerate(files, 1):
                         p = subprocess.run([str(exe), keys, '--inspect', f], capture_output=True)
                         if p.returncode == 0: Path(t, f'i{i}.json').write_bytes(p.stdout)
+                        else: Path(t, f'i{i}.err').write_bytes(p.stderr)
                         idx.write(f'{i}\t{f}\n')
                 p = subprocess.run([PY, '-X', 'utf8', str(R / 'pack/source_pick.py'), t], capture_output=True, text=True, encoding='utf-8', env=dict(env, S2A_WANT_TID=title_id or ''))
-            if p.returncode: raise Fail('认游戏：' + p.stderr.strip()[-300:])
+            if p.returncode: raise Fail('认游戏：' + p.stderr.strip()[-900:])   # 点名的文件最多 3 个、每个原因最多 300 字，留 300 字会把文件名截掉
             for l in p.stderr.splitlines(): print('   ' + l)
             lines = p.stdout.splitlines(); return lines[0], lines[4:]
         tid, sel = run.step('认游戏', pick)
@@ -546,14 +551,51 @@ def glslc_gate(run, x):
     os.environ['DM_GLSLC_HOST'] = str(gamedec_must(run, '用游戏自带的着色器编译器（GLSLC）离线编着色器'))
 
 
+ANDROID_WORK, ANDROID_OWNER = '.android-roots-', '.owner'   # 本单临时根的名字前缀；里面记「进程号 起始时刻」
+
+
+def sweep_android_work(out):
+    """清掉强杀 / 断电留下的本单临时根（一份就是一整个游戏的镜像加产物根，占着盘下一单可能写不下）。
+    只按记录判死：记着的进程不在了（同号的新进程起始时刻不同）才删；没有记录的不碰，启动器开局按一天没动过清（pack/jobs/library.py sweep_private_tmp）。
+    还有残留子进程开着里面的文件时删不掉，说一句、下次再清，不挡这一单"""
+    from pack.orch import roots
+    for old in Path(out).glob(ANDROID_WORK + '*'):
+        if roots.is_link(old) or not old.is_dir(): continue
+        pid, _, start = roots.read(old / ANDROID_OWNER).partition(' ')
+        if not pid.isdecimal() or not start or roots.process_start(int(pid)) == start: continue
+        try: roots.remove_owned(old)
+        except OSError as e: print(f'【黄】上次出包中断留下的临时目录没删干净（下次再清）{old}：{e}', file=sys.stderr)
+
+
+@contextmanager
+def android_workspace(run, x):
+    # #3138：有些读取方按版本路径直接打开 romfs.std。只在本单临时根间交接播种副本，
+    # 解包缓存不动；取消、失败、重试均不复用临时根。目录形态、其他卷与平台照旧。
+    if WIN: sweep_android_work(run.out)
+    if WIN and os.environ.get('S2A_EXFAT_HANDOFF') != '0' and (x / 'romfs.std').is_file() and not (x / 'romfs').is_dir():
+        from pack.orch import roots
+        if roots.exfat(run.out) and not os.environ.get('S2A_ROOT_CUR'):
+            # 收尾删不掉（杀毒软件 / 索引程序开着刚写完的文件）不算这一单失败，也不盖住真正的错误：留下的下次按记录清
+            with tempfile.TemporaryDirectory(dir=run.out, prefix=ANDROID_WORK, ignore_cleanup_errors=True) as tmp:
+                roots.text(Path(tmp) / ANDROID_OWNER, f'{os.getpid()} {roots.process_start(os.getpid())}\n')
+                run.scratch = Path(tmp).resolve()
+                try:
+                    yield
+                finally:
+                    run.scratch = None
+            return
+    yield
+
+
 def stages(run, game, x, src_dir, own=False):
-    roots = run.out / 'roots'
+    roots = run.scratch or run.out / 'roots'
     # S2A_SEED_AOC=1：同 Mac 一键出包（pack/oneclick/oneclick.sh 私有产物根）——解包目录里的追加内容播进产物根。Switch 2 导出（ns2_dump）的 DLC 只在解包目录里、
     #   没有原件 NSP 给 aoc 阶段解，不播就整份丢（11-05 Windows 出包机金刚：导出 DLC 1 个 7270 文件 958 MB，产物根 / 资源包里都没有，直连库并集 15150 对 Mac 包 21036）
     # 轻阶段里的追加内容解包（pack/orch/stages.py _nxu）用本单选定的同一份 nx_unpack：原先它自己去 <S2A_RUN_ROOT>/s2arm/bin 找、找不到又只肯 --no-restore 现编，
     #   而本单解包步编在 run.out/bin（11-09 Windows 出包机 GRID 两单：nx_unpack 源码改了、身份变了，解包步现编成功、轻阶段退 75「离线还原资产未就绪」）。
     #   选一次（预编件 → 已编的 → 现编），显式交下去，两处不再各认各的目录
     env = dict(os.environ, PYTHONUTF8='1', S2A_GAME_SRC=str(src_dir), S2A_SEED_AOC='1', S2A_NX_UNPACK=str(nx_unpack(run)))
+    if run.scratch: env.update(S2A_ANDROID_SCRATCH=str(roots), S2A_ROOTS_NO_BOOT='1')
     span = step_span(run, 1)
     run.step('播种', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--from-extract', str(x), *(['--move-romfs'] if own else []), '--stages', '', *span], 'seed.log', env=env))
     # RomFS 索引阶段按合同 --no-restore 编（不在阶段里悄悄下载）：新检出的代码树（Windows 出包机道按提交新建，11-05 海贼无双4 联调退 75）先在这里还原一次；
@@ -632,15 +674,36 @@ def mem_gb():
 
 
 def mem_avail_mb():
-    """此刻可用的物理内存（MB，空闲 + 可回收的备用页）：Windows 才读（Mac 走 tools/cores.sh 与 mem_admit.sh）；读不到 / 别的平台 None。
+    """此刻可用的物理内存（MB，空闲 + 可回收的备用页）：Windows、Linux 读（Linux 取 /proc/meminfo 的 MemAvailable，同 tools/pool_workers.py；
+    Mac 走 tools/cores.sh 与 mem_admit.sh）；读不到 / 别的平台 None。
     S2A_MEM_AVAIL_MB 可手动指定"""
     v = os.environ.get('S2A_MEM_AVAIL_MB')
     if v and v.isdigit() and int(v) > 0:
         return int(v)
+    if sys.platform == 'linux':
+        from pool_workers import available_mb
+        return available_mb() or None
     if sys.platform != 'win32':
         return None
     m = _win_mem()
     return int(m[1] >> 20) if m else None
+
+
+# Windows metal.exe 每个编译进程的内存（MB）：12-10 i9-13900HX / 32 GB 实测，编批库段每秒采样 1503 个已结束的 metal / metallib 进程
+#   （bin\metal.exe 外壳 + metal\<版本>\bin\metal.exe 编译器同名都计入）：峰值工作集 max 93、p99 84；活过 1 秒以上的 71 个 p90 84。
+#   向上取整留余量。原先沿用 Mac 的 1065 / 420，Windows 上把路数压到 1–3 路（32 线程机器空闲 2.5 GB 时只开 1 路）
+WIN_METAL_PEAK_MB, WIN_METAL_P90_MB = 128, 96
+# Linux（Darling 里跑 Apple 的 metal）：12-10 实测编批库段 1503 个进程 /proc VmHWM max 196、p99 136、p90 120（活过 1.5 秒的 p90 130），向上取整
+LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB = 256, 160
+# Mac：同 tools/cores.sh 缺省（12-10 重量 RSS 最大 189、p90 102，向上取整；原 1065 / 420 是编批库每批源码封顶 0.5 MB 之前量的）
+MAC_METAL_PEAK_MB, MAC_METAL_P90_MB = 256, 128
+
+
+def metal_mb():
+    """(单个 metal 编译进程峰值 MB, 每路 p90 MB)：Windows、Linux、Mac 各用上面实测值"""
+    if WIN: return WIN_METAL_PEAK_MB, WIN_METAL_P90_MB
+    if LINUX: return LINUX_METAL_PEAK_MB, LINUX_METAL_P90_MB
+    return MAC_METAL_PEAK_MB, MAC_METAL_P90_MB
 
 
 def parallel(jobs, gb, avail_mb=None):
@@ -650,7 +713,7 @@ def parallel(jobs, gb, avail_mb=None):
     预算 = 物理内存 × 3/4，和「此刻可用内存 − 1 GB」取小（执行锁读写化后玩着一款时也能出包：那局占着的内存不算进来就会开过头；
     机器空闲时可用内存比总量的 3/4 多，预算和原来一样）：
     - 重活：min(jobs, 预算 GB ÷ 1.5 GB)
-    - 直连库：min(jobs, 1 + (预算 MB − dsh 主进程 1740 MB − 1 个 metal 峰值 1065 MB) ÷ metal p90 420 MB)
+    - 直连库：min(jobs, 1 + (预算 MB − dsh 主进程 1740 MB − 1 个 metal 峰值) ÷ metal p90)，metal 两个数按平台取（metal_mb）
     都至少 1；环境给了 S2A_CPU_BAKE / S2A_DIRECT_J 就用给的；内存读不到按 jobs（不拦，照旧跑）"""
     bake = direct_j = jobs
     if gb:
@@ -658,26 +721,24 @@ def parallel(jobs, gb, avail_mb=None):
         if avail_mb is not None:
             budget_gb, budget_mb = min(budget_gb, max(0, avail_mb - 1024) // 1024), min(budget_mb, max(0, avail_mb - 1024))
         bake = min(jobs, budget_gb * 2 // 3)
-        direct_j = min(jobs, 1 + (budget_mb - 1740 - 1065) // 420)
+        peak, p90 = metal_mb()
+        direct_j = min(jobs, 1 + (budget_mb - 1740 - peak) // p90)
     env = lambda k, d: int(os.environ[k]) if os.environ.get(k, '').isdigit() and int(os.environ[k]) > 0 else d
     return max(1, env('S2A_CPU_BAKE', bake)), max(1, env('S2A_DIRECT_J', direct_j))
+
+
+def linux_metal_env(env):
+    """Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，要调 Metal 工具的子进程（抽取 + 直连库、随包管线）都用这份环境"""
+    env['S2A_METAL_BACKEND'] = 'darling'
+    env['PATH'] = (os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')) + os.pathsep + env['PATH']
 
 
 def direct(run, cur, target, jobs, tid=None, name='direct'):
     """直连库。缓存：S2A_DIRECT_CACHE（整条路径）> S2A_DIRECT_CACHE_ROOT/<程序号>（常驻，按款共用，11-06 出包速度线：Windows 出包机原先每单私有、成功即删，同款再出从零翻译 + 编 Metal）
     > <工作目录>/dcache（本单私有）。常驻时同款两单按文件锁串行（日志 logs/、跑局知识快照同目录），出完把本次 logs/ 拷回 <工作目录>/dcache/logs
     （tools/tianyan_lane.py 拉 direct_fail.log / 判红日志的路径不变），再按预算淘汰"""
-    if WIN and target != 'android' and not metal_exe().is_file():   # 安卓出 Vulkan 库不用 Metal。物理上做得下去：不带着色器库照出包（product 收 dlib=None），游戏里首次遇到的画面现编、前几分钟会卡
-        run.say(f'【黄】没找到 Metal 开发工具（{metal_exe().parent}）：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
-                f'在「准备这台电脑」装好 Metal 开发工具后重新出包就不卡')
-        run.ev('direct_skipped', reason='metal_missing')
-        return None
-    if LINUX and not WIN and target != 'android' and not _linux_metal_ready():
-        run.say('【黄】没有可用的 Darling Metal 工具链：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
-                '在设置里装好离线着色器后重新出包就不卡')
-        run.ev('direct_skipped', reason='metal_missing')
-        return None
     out = run.out / name   # 多程序合集序号 n：direct_p<n>（sub_programs）
+    metal_gate(target)   # 开头已核过（main / 作业层 --metal-check）；直调本函数的也不许没 Metal 往下走
     # 直连翻译库：启动器随发版预编的在就用（同 Mac pack/stage_direct.sh 内置 dsx/libdsx.dylib）；源码树现编（Windows dsx_win.py，Linux graphics/dsx/Makefile 的 linux/libdsx.so）
     dsx = (prebuilt(dsx_rel()) or R / ('build/dsx/win/dsx.dll' if WIN else 'build/dsx/linux/libdsx.so')) if WIN or LINUX else None
     if WIN and not prebuilt(dsx_rel()): run.step('编 dsx', lambda: run.sh([PY, '-X', 'utf8', str(R / 'graphics/dsx/dsx_win.py'), str(dsx)], 'dsx_build.log'))
@@ -693,10 +754,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     # Python / C# 编译器包装都读这个目录，metal 与 metallib 必须来自同一安装。
     if WIN and target != 'android': env['S2A_METAL_BIN'] = mixed(metal_bin())
     if LINUX and not WIN and target != 'android':
-        # Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，Build.cs / dmsh_chain.py 不用改。
-        env['S2A_METAL_BACKEND'] = 'darling'
-        shim = os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')
-        env['PATH'] = shim + os.pathsep + env['PATH']
+        linux_metal_env(env)
     if dsx: env['DSX_LIB'] = mixed(dsx)
     gv = ((prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX and not WIN
           else prebuilt('glslang/glslangValidator.exe'))   # OpenGL 款离线翻译（gl_shaders.py 认 GLSLANG）：预编的在、调用方没另给就用它
@@ -725,9 +783,23 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     return built_lib(run, out)
 
 
+SHADERS_PARTIAL = '有一部分着色器没能提前编好：'   # 作业层按这一行上完成页（pack/jobs/milestones.py ShaderNotes）
+
+
+def extract_lost(log):
+    """直连库日志里「S2Arm 抽取没跑成（原因；…/s2x.log）」→ 原因（去掉文件路径）；没有 → ''。
+    12-13：Windows 上这一路作废、一款 115 支只剩 3 支，出包照样一路绿，玩家和我们都看不出来"""
+    try: text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError: return ''
+    m = re.search(r'S2Arm 抽取没跑成（(.*)；[^；\n]*s2x\.log），只用直连抽取的结果', text)
+    return re.split(r""":\s*['"]""", m[1], maxsplit=1)[0].strip()[:160] if m else ''
+
+
 def built_lib(run, out):
     """直连库工具跑完 → 输出目录；没出（这款没有可抽的着色器，工具正常退出却不建目录）→ None，调用方按「不带直连库」照常出包。
     12-05 D-SGRF：原先不管建没建都返回路径，组工作根拿它建联接报「联接目标不存在」，非 NVN 图形的款安卓包每次都出不了"""
+    why = extract_lost(run.out / 'direct_lib.log')
+    if why: run.say(f'【黄】{SHADERS_PARTIAL}{why}')
     if Path(out).is_dir():
         return out
     run.say('这款没有可出的直连库（没有可抽的着色器），不带直连库照常出包')
@@ -756,6 +828,30 @@ def _linux_metal_ready():
     return True
 
 
+def metal_missing(target):
+    """出 iPhone / iPad 包要的 Metal 工具没就绪 → 给玩家的一句（缺什么、去哪装、装好接着出）；就绪或不出苹果包 → None。
+    12-15 维护者拍板（#3235 D-BE46）：「没装 Metal 开发工具就提示用户安装」——只留这一种方案：开工前就停、不解包不白等；
+      原先的「这次不带着色器库、继续往下走」（Windows 直连阶段跳过 / Linux 确认页「仍然出包」 / 4785ce29e 的运行时现编空库）全部删掉，
+      那条路 12-10 起会在最后核资源包时整单失败（Windows 没装 Metal 的电脑出 iPhone 包必失败）"""
+    if target == 'android':
+        return None
+    if WIN:
+        if metal_exe().is_file(): return None
+        return (f'需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器（没找到 {metal_exe().parent}）。'
+                '在 S2Arm「准备这台电脑」装好 Metal 开发工具，回来接着出包。')
+    if LINUX:
+        if _linux_metal_ready(): return None
+        return ('需要先安装离线着色器（Darling + Apple Metal Toolchain）：出 iPhone / iPad 包要用它编着色器。'
+                '在 S2Arm「设置 → 离线着色器」点「下载并安装离线着色器」，装好回来接着出包。')
+    return None
+
+
+def metal_gate(target):
+    """开工前（解包之前）核 Metal 工具：缺了就停，原因写给玩家（作业层 pack/jobs/ipa.py 在自己解包之前用 --metal-check 先问同一个判据）"""
+    why = metal_missing(target)
+    if why: raise Fail(why)
+
+
 def mac_targets():
     """目标表（pack/pso_targets.tsv）里 macOS 最新一个大版本的全部「出」架构 → (大版本, [架构])；表读不到 → (None, [])"""
     try:
@@ -776,6 +872,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     Mac 包（plat='macos'，Linux / Windows 出给 Mac）：出包机看不到那台 Mac，作业层没给目标就出表里全部 macOS「架构 × 大版本」（S2A_PSO_ARCHS_ALL=1，
     宁多不缺），Mac 宿主按本机大版本取 pipelines.macos<大版本>（graphics/nvn/gfx/nvn/pso_archive.h par_bundle_dir）。
     原先 Windows 一键出包没有这一段，Windows 出的包一份随包管线都没有、首遇全靠设备现编（12-02 根因②）；Linux 出包 12-08 前同样没有。出不了照常出包：打黄、记事件，作业层完成页明说没带上"""
+    cnt = run.out / 'cpso.count'; cnt.unlink(missing_ok=True)   # 各大版本基础管线「出 \t 共」（base_pipelines.py --count）：组工作根时拷成 .stage_direct_cpso.count，完成页读
     if not dlib or not Path(dlib).is_dir():
         return
     penv = dict(os.environ, PYTHONUTF8='1')
@@ -791,27 +888,67 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
         why = (p.stderr.strip().splitlines() or ['推不出目标对'])[-1][:200]
         run.say(f'【黄】随包管线这次没出：{why}'); run.ev('cpso_skipped', reason='no_pairs'); return
     rows = [l.split('\t') for l in p.stdout.splitlines() if l.count('\t') >= 2]
-    croot = os.environ.get('S2A_DIRECT_CACHE_ROOT'); cache = (Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
+    # 缓存同直连库那一步：作业层给的 S2A_DIRECT_CACHE（这款的常驻缓存）> S2A_DIRECT_CACHE_ROOT/<程序号> > 工作目录。12-13：原先不认第一个，缓存落在工作目录、
+    #   出完就清，玩家每次重出都从头编（一款 5474 对的大作半小时以上）
+    croot, own = os.environ.get('S2A_DIRECT_CACHE_ROOT'), os.environ.get('S2A_DIRECT_CACHE')
+    cache = (Path(own) if own else Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
     env = dict(os.environ, PYTHONUTF8='1', S2A_METAL_BIN=mixed(metal_bin()))
+    if LINUX and not WIN: linux_metal_env(env)
     for d in Path(dlib).glob('pipelines*'): rmtree_loud(d)
     # 按系统大版本分目录（同 Mac pack/stage_direct_cpso.sh：iOS 27 设备不认 26 目标的归档）；Metal 工具出不了的大版本（12-02 Windows 出包机上的
     #   32023.850 不认 iOS 27、不认 g19p）这一份就没有，记事件，作业层完成页按缺的大版本明说（pack/jobs/ipa.py base_pipelines_note）
     name = 'iOS' if plat == 'ios' else 'macOS'
-    got, miss = [], []
+    got, miss, broke, none = [], [], [], []   # 出了 / 工具出不了这个大版本 / 别的原因没编成 / 没有可提前编的
     for osv in sorted({int(r[1]) for r in rows}, reverse=True):
         archs = sorted({r[0] for r in rows if int(r[1]) == osv}); out = Path(dlib) / f'pipelines.{plat}{osv}'
         arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '-j', str(jobs)]
+        rcs, why = [], ''
         try:
             for tool in ('cs_pipelines', 'base_pipelines'):
-                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg,
-                                                                   f'{tool}_{plat}{osv}.log', env=env, ok=(0, 3)))
+                log = f'{tool}_{plat}{osv}.log'
+                rc = run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg
+                                                                   + (['--count', mixed(cnt)] if tool == 'base_pipelines' else []),
+                                                                   log, env=env, ok=(0, 3)))
+                rcs.append(rc)
+                if rc: why += (run.out / log).read_text(encoding='utf-8', errors='replace')
         except Fail as e:
+            rcs.append(1)
             run.say(f'【黄】随包管线 {name} {osv} 这次没出：{e}')
         n = sum(1 for f in out.glob('p*.mtl4archive*')) if out.is_dir() else 0
-        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对')
-        else: rmtree_loud(out, strict=False); miss.append(osv)
+        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对' + ''.join(f'（基础管线 {r[1]} / {r[2]} 对）' for r in rows_of(cnt) if r[0] == out.name))
+        else:
+            rmtree_loud(out, strict=False)
+            if any(rcs) and cnt.is_file():   # 计算管线没编成、基础管线 0 对：抹掉「0 / 0」那行，完成页按没编成报，不当成没有可编的
+                cnt.write_text(''.join('\t'.join(r) + '\n' for r in rows_of(cnt) if r[0] != out.name or r[2] != '0'), encoding='utf-8')
+            (none if not any(rcs) else miss if 'Metal 工具出不了' in why else broke).append(osv)
+            if osv in miss:   # 计数行末尾记「tool」：完成页只有这一种说「Metal 开发工具版本不支持」，别的原因说没编成（ipa.base_pipelines_note）
+                cnt.write_text(''.join('\t'.join(r) + '\n' for r in rows_of(cnt) if r[0] != out.name) + f'{out.name}\t0\t0\ttool\n', encoding='utf-8')
     if miss: run.ev('cpso_skipped', reason='tool', os=miss); run.say(f'【黄】随包管线 {name} {"、".join(map(str, miss))} 没出（这台的 Metal 开发工具出不了），这些系统版本的设备首次遇到的画面现编')
+    if broke: run.ev('cpso_skipped', reason='failed', os=broke); run.say(f'【黄】随包管线 {name} {"、".join(map(str, broke))} 没编成（原因见 cs_pipelines / base_pipelines 日志），这些系统版本的设备首次遇到的画面现编')
+    if none: run.say(f'随包管线 {name} {"、".join(map(str, none))}：这款没有可提前编的（计算着色器 0 支、认得出的顶点 + 片元对 0 对），首次遇到的画面现编')
     if got: run.say('🟢 随包管线：' + '；'.join(got))
+
+
+def rows_of(p):
+    """base_pipelines.py --count 写的「目录名 \t 出 \t 共」逐行 → [[目录名, 出, 共]]；没有 → []"""
+    try: return [l.split('\t') for l in Path(p).read_text(encoding='utf-8').splitlines() if l.count('\t') >= 2]
+    except OSError: return []
+
+
+ASIDE = None   # 删不掉的目录挪到哪（本作业工作根下，Run 设）；没设就挪到同级的点名目录
+
+
+def move_aside(p):
+    """删不掉的目录整个改名挪开，返回新位置；挪不动返回 None。改名只要上级目录给删子项的权限，不用读得了里面（12-15 D-WW9W：
+    以管理员身份出过包，Python 3.12.4+ 的 mkdtemp 建的目录只给 SYSTEM / 管理员组 / 属主，属主是管理员组；之后普通身份列不出它、删不掉，
+    这一单每次出包都停在「删不掉」。Windows 实测：普通身份 rmtree 报 WinError 5，同一身份改名上级目录成功）"""
+    stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}'
+    for dst in ([ASIDE / f'{p.name}-{stamp}'] if ASIDE else []) + [p.with_name(f'.s2a-stale-{p.name}-{stamp}')]:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True); os.replace(p, dst); return dst
+        except OSError:
+            continue
+    return None
 
 
 def rmtree_loud(p, strict=True):
@@ -836,6 +973,12 @@ def rmtree_loud(p, strict=True):
             shutil.rmtree(p, onerror=retry)
     except OSError as e:
         if strict:
+            # 之后要在原处重建：挪开也满足「残留不混进新产物」，这次照常出包；挪不动才停
+            dst = move_aside(Path(p))
+            if dst:
+                print(f'【黄】{p} 删不掉（{e.strerror or e}；{getattr(e, "filename", "") or ""}），已整个挪到 {dst}，这次照常出包。'
+                      f'以管理员身份出过包会留下只有管理员能删的文件：以管理员身份运行一次启动器再出包会清掉它，也可以在资源管理器里删这个目录', file=sys.stderr)
+                return
             raise OSError(e.errno, f'删不掉 {p}（{e.strerror or e}；{getattr(e, "filename", "") or ""}）') from e
         print(f'【黄】没删干净 {p}：{e}', file=sys.stderr)
 
@@ -860,13 +1003,24 @@ def junction(dst, src):
 
 def product(run, cur, dlib, w=None):
     """工作根 = 现行版本各项联接（不拷、不改不可变版本）+ shaders/direct → 直连库输出；dlib=None 不联直连库（出包重叠的早期包）。w 缺省 <输出>/pkg/product（多程序合集的序号 n 组在 product/programs/<n>）"""
-    w = w or run.out / 'pkg' / 'product'
+    w = w or (run.scratch or run.out / 'pkg') / 'product'
     if w.exists(): subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', str(w)], check=True) if WIN else shutil.rmtree(w)
     w.mkdir(parents=True)
     for e in os.listdir(cur):
         s = cur / e
         if e in ('pkg', 'shaders'): continue
-        junction(w / e, os.path.realpath(s)) if s.is_dir() else shutil.copy2(s, w / e)
+        if s.is_dir(): junction(w / e, os.path.realpath(s))
+        elif e == 'romfs.std':
+            # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
+            #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
+            from pack.orch import roots as orch_roots
+            if run.scratch:
+                store = orch_roots.Roots(run.scratch, scratch=run.scratch)
+                if store.handoff(cur, w): continue
+            orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
+        else: shutil.copy2(s, w / e)
+    if run.scratch and not (w / 'romfs.std').is_file():   # 前面某个阶段中止时镜像没能放回现行版本（roots.Transaction.abort）：报出来，不出缺 RomFS 的包
+        raise Fail('本单临时根里没有 RomFS 镜像（前面的阶段中止时没放回来），重新出包即可')
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w
@@ -984,9 +1138,10 @@ def step_span(run, units):
 
 def refresh_stage(run, game, name):
     """单跑一个产物根阶段（pack.orch.refresh --stages <名>）→ 跑完的现行根"""
-    roots = run.out / 'roots'
+    roots = run.scratch or run.out / 'roots'
     span = step_span(run, 1)
-    run.step(f'安卓 {name}', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--stages', name, *span], f'{name}.log'))
+    env = dict(os.environ, S2A_ANDROID_SCRATCH=str(roots), S2A_ROOTS_NO_BOOT='1') if run.scratch else None
+    run.step(f'安卓 {name}', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--stages', name, *span], f'{name}.log', env=env))
     from pack.orch import current
     return Path(os.path.realpath(current.read(roots, game)))
 
@@ -994,7 +1149,7 @@ def refresh_stage(run, game, name):
 def android_chain(run, game, cur, jobs, tid):
     """安卓 direct 链（配置推导 → 抽取 → 直连库，出离线 Vulkan 库 shaders/direct/b-<链>-vk/）：按唯一的阶段清单逐段跑，同 Mac pack/refresh.sh 安卓段——
     标 windows=direct_lib 的几段由 direct()（同 iOS，调 graphics/tools/direct/direct_lib.py，目标 android）一次做完，其余经 pack.orch.refresh 单跑；
-    跑不跑问同一个开关（package.py direct_enabled）；黄口径的一段失败打黄、后面不跑、照常出包（手机首遇现编）。
+    跑不跑问同一个开关（package.py direct_enabled）；三段在 target.json 里都是红口径（12-10），一段失败即停出包；Vulkan / OpenGL 款各段正常退 0、不出库。
     （11-19 起 Windows 安卓段一直没接这条链，Windows 出的安卓包从来不带直连库，12-04 补上）→ (现行根, 库目录或 None)"""
     pkg = android_package()
     chain = [r for r in pkg.refresh_plan('windows') if r['chain']]
@@ -1022,7 +1177,8 @@ def android_chain(run, game, cur, jobs, tid):
 def android(run, cur):
     """--target android：同 Mac 一键出包的安卓段（pack/oneclick/oneclick.sh）——package.py 出改写模块 + IMG 形态资源包（S2A_ANDROID_ENGINE：
     启动器随发版带的 Binaries/Android/engine，取其 identity.json；Windows 上不跑 Gradle），启动器作业层再打成 .s2arm + .img。→ (程序目录, 资源包)"""
-    run.step('安卓出包', lambda: run.sh([PY, '-X', 'utf8', str(R / 'pack/targets/android/package.py'), '--root', str(cur), '--out', str(run.out)], 'android.log'))
+    env = dict(os.environ, S2A_ANDROID_SCRATCH=str(run.scratch)) if run.scratch else None
+    run.step('安卓出包', lambda: run.sh([PY, '-X', 'utf8', str(R / 'pack/targets/android/package.py'), '--root', str(cur), '--out', str(run.out)], 'android.log', env=env))
     try:
         delivery = json.loads((run.out / 'android.log').read_text(encoding='utf-8').strip().splitlines()[-1])
         program, res = Path(delivery['program']), Path(delivery['pack'])
@@ -1050,6 +1206,10 @@ def share_walk_dir(out):
     os.environ.setdefault('S2A_ROMFS_WALK', str(Path(out).resolve() / '.romfs-walk'))
 
 
+# POSIX：Python multiprocessing 的套接字落在 <TMPDIR>/pymp-<8 位>/sock-<12 位>（多 32 字），整条要短于 sun_path（Linux 108、macOS 104，含结尾 0）。
+#   CPython 3.14 太长时本应退回 /tmp，但它按 sock-<8 位> 算、少算 4 字：TMPDIR 76–79 字时 Linux 起进程池（forkserver）bind 报 AF_UNIX path too long
+#   （12-10 Linux 出包安卓直连抽取 0/127 失败，TMPDIR 正好 79 字）。不依赖解释器修没修：超了就给 TMPDIR 一个短入口
+SUN_PATH_RESERVED, SUN_PATH_MAX = 32, (108 if sys.platform.startswith('linux') else 104)
 TEMP_MAX = 200   # TMP / TEMP 的上限：超过 MAX_PATH 时 CreateProcess 的兼容性查询（BasepQueryAppCompat）在 GetTempPath 上无限循环，子进程永远起不来
 
 
@@ -1095,6 +1255,22 @@ def _work_temp_root(out):
     return ntpath.abspath(path)
 
 
+def posix_short_temp(t):
+    """POSIX 临时目录短入口：/tmp/s2a-t<路径哈希 12 位> 软链到 t（文件照旧落工作盘，只有路径短）。同一路径每次同名；
+    已有同名软链指向别处（旧作业留下的）就换指向；本进程退出时拆掉（仍指向 t 才拆，只删软链本身）；/tmp 下建不了入口 → 退回系统临时目录（打一行黄）"""
+    import atexit, hashlib
+    s = Path('/tmp') / ('s2a-t' + hashlib.sha1(str(t).encode()).hexdigest()[:12])
+    try:
+        if not (s.is_symlink() and os.readlink(s) == str(t)):
+            if s.is_symlink(): s.unlink()
+            os.symlink(str(t), str(s))
+        atexit.register(lambda: s.is_symlink() and os.readlink(s) == str(t) and s.unlink())
+        return s
+    except OSError as e:
+        print(f'【黄】临时目录路径太长（{len(str(t))} 字）且建不了 /tmp 短入口（{e}），临时文件用系统临时目录', file=sys.stderr)
+        return Path('/tmp')
+
+
 def work_temp(out):
     """临时文件跟工作目录走（11-06 维护者：Windows 出包机 C 盘被编库临时文件写满，时之笛出库两次失败；玩家机 C 盘常常很小）：
     本进程与全部子进程（C# 编库 Path.GetTempPath、Python tempfile、dotnet、bash）的 TMP / TEMP / TMPDIR 指到 <工作目录>/tmp，
@@ -1105,6 +1281,7 @@ def work_temp(out):
         print('【黄】工作目录路径太长且建不了短路径入口，临时文件用系统 Temp', file=sys.stderr)
         return None
     t.mkdir(parents=True, exist_ok=True)
+    if not WIN and len(str(t)) + SUN_PATH_RESERVED >= SUN_PATH_MAX: t = posix_short_temp(t)
     for k in ('TMP', 'TEMP', 'TMPDIR'): os.environ[k] = str(t)
     tempfile.tempdir = None   # tempfile 缓存过系统 Temp 的话重新按环境变量取
     return t
@@ -1119,8 +1296,13 @@ def main(argv=None):
     ap.add_argument('--check', action='store_true'); ap.add_argument('--from-extract'); ap.add_argument('--events')
     ap.add_argument('--rt-shaders', metavar='DIR')   # 内部验证包：真机转储的着色器并进解包目录（put_rt）；不给 = 不带（缺省行为不变）
     ap.add_argument('--install', metavar='UDID'); ap.add_argument('--name'); ap.add_argument('--suffix'); ap.add_argument('--plumesign'); ap.add_argument('--devpush')
+    ap.add_argument('--metal-check', action='store_true')   # 只核出苹果包要的 Metal 工具：缺 → 打玩家句退 1，就绪退 0（作业层解包前先问，pack/jobs/ipa.py）
     ap.add_argument('--patches', action='store_true')   # 维护方出包机道：解包后按真构建号取统一包的社区补丁（community_patches），同启动器作业层 patches.prepare
     a = ap.parse_args(argv)
+    if a.metal_check:
+        why = metal_missing(a.target)
+        if why: print(why)
+        return 1 if why else 0
     if a.install and a.target != 'ios': ap.error('--install 只用于 --target ios')
     if a.target == 'android':   # 同 pack/oneclick/oneclick.sh：各阶段按安卓出（改写目标、出库平台），宽屏不自动跑
         os.environ.update(S2A_PACK_PLAT='android', S2A_TARGET='android', S2A_WIDEN_AUTO_RUN='0')
@@ -1146,9 +1328,10 @@ def main(argv=None):
     work_temp(run.out)
     share_walk_dir(a.out)
     # 自检只当提示、不拦（不许堵门，11-14 诊断#9478d5：一项判缺就整单退 75，什么都不做）：照做，真用到缺的那件的那步才失败、报那步的原话；
-    #   Metal 不是必需的：没有就这次不带着色器库（direct 里跳过），游戏里首次遇到的画面现编
+    #   出 iPhone / iPad 包的 Metal 工具例外：开工前就核（metal_gate），缺了当场停、告诉玩家去装（12-15 维护者：不再「这次不带着色器库」往下走）
     for n, _, why, *_ in bad: run.say(f'【黄】环境自检说缺 {n}：{why}（照做，到要用它的那步再看）')
     try:
+        metal_gate(a.target)
         x, tid, src_dir = from_extract(run, a.from_extract) if a.from_extract else unpack(run, a.source, a.title_id)
         if a.rt_shaders:
             if a.from_extract: raise Fail('--rt-shaders 不和 --from-extract 同用（那是别人的解包目录，不往里写）：把转储放进解包目录的 rt_shaders/')
@@ -1157,18 +1340,21 @@ def main(argv=None):
         if a.patches: community_patches(run, x, tid, a.target)
         game = 't' + tid.lower()
         run.span = [0, refresh_units(a.target)]
-        cur = stages(run, game, x, src_dir, own=not a.from_extract)   # 本单自己解的包（下次解包整目录重建）：播种整目录搬 RomFS；--from-extract 是别人的目录，照旧克隆
         if a.target == 'android':   # 同 Mac 一键出包：抽取 + 直连库 → 工作根（shaders/direct → 库）→ package.py
-            cur, dlib = android_chain(run, game, cur, a.jobs, tid)
-            w = run.step('组工作根', lambda: product(run, cur, dlib))
-            program, res = android(run, w)
-            run.say(f'🟢 {tid} 安卓程序 → {program} + 资源包 {res}；合计 {time.time() - t0:.0f} 秒')
-            run.ev('result', ok=True, program=str(program), pack=str(res), aoc_missing=aoc_missing(cur), elapsed=int(time.time() - t0))
-            return 0
+            with android_workspace(run, x):
+                cur = stages(run, game, x, src_dir, own=not a.from_extract)
+                cur, dlib = android_chain(run, game, cur, a.jobs, tid)
+                w = run.step('组工作根', lambda: product(run, cur, dlib))
+                program, res = android(run, w)
+                run.say(f'🟢 {tid} 安卓程序 → {program} + 资源包 {res}；合计 {time.time() - t0:.0f} 秒')
+                run.ev('result', ok=True, program=str(program), pack=str(res), aoc_missing=aoc_missing(cur), elapsed=int(time.time() - t0))
+                return 0
+        cur = stages(run, game, x, src_dir, own=not a.from_extract)   # 本单自己解的包（下次解包整目录重建）：播种整目录搬 RomFS；--from-extract 是别人的目录，照旧克隆
         early = Early(run, a, cur, game).start() if a.install and a.target == 'ios' else None
         dlib = direct(run, cur, a.target, a.jobs, tid)
         if (WIN or LINUX) and a.target in ('ios', 'mac'): cpso(run, dlib, a.jobs, tid, 'ios' if a.target == 'ios' else 'macos')
         w = run.step('组工作根', lambda: product(run, cur, dlib))
+        if (run.out / 'cpso.count').is_file(): shutil.copy2(run.out / 'cpso.count', w / '.stage_direct_cpso.count')   # 完成页读（pack/jobs/ipa.py base_pipelines_note）
         sub_programs(run, a, x, w, src_dir)
         if a.target == 'ios':
             p, title = ipa(run, w, game, a.shell, a.bundle_id, a.suffix if a.suffix is not None else ('Win' if a.install else ''))

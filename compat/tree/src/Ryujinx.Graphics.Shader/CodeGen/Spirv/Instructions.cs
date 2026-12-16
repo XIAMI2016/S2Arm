@@ -1,3 +1,4 @@
+// S2Arm modification: handle TXQ depth of a non-array 2D or cube image.
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.StructuredIr;
 using Ryujinx.Graphics.Shader.Translation;
@@ -1593,6 +1594,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             else
             {
                 SamplerType type = context.SamplersTypes[texOp.GetTextureSetAndBinding()];
+                // Non-array 2D and cube size queries return only width and height.
+                // TXQ depth is 1 in both cases. Arrays need the actual layer count.
+                if (texOp.Index == 2 &&
+                    (type & (SamplerType.Mask | SamplerType.Array)) is SamplerType.Texture2D or SamplerType.TextureCube)
+                {
+                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), 1));
+                }
+
                 bool hasLod = !type.HasFlag(SamplerType.Multisample) && type != SamplerType.TextureBuffer;
 
                 int dimensions = (type & SamplerType.Mask) == SamplerType.TextureCube ? 2 : type.Dimensions;

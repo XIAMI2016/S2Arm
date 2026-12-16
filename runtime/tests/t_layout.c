@@ -199,24 +199,6 @@ int main(void) {
     EQ(s2a_layout_compute(2,0,MOD,0,W,64*GB,&L,&mb,&sb),(uint64_t)-1);
     EQ(s2a_layout_compute(3,0,MOD,0,W+32*MB,64*GB,&L,&mb,&sb),(uint64_t)-2);
     EQ(s2a_layout_compute(3,0,MOD,0,W,65*GB,&L,&mb,&sb),(uint64_t)-2);
-    // #1441 报给游戏的别名区大小：期望用玩家现场数手算（iPhone 17 / iOS 26.3：窗口 0x3c0000000 +48 GiB、别名区 0x3de1fc000 +64 GiB、
-    //   空洞 49152 MB 放不下标准布局 76030 MB）。窗口末 0xfc0000000 − 别名起 0x3de1fc000 = 0xbe1e04000（47.53 GiB）→ 按 GiB 取整 47 GiB
-    { const uint64_t AB = 0x3de1fc000ull, AS = 64 * GB, WE = 0x3c0000000ull + 48 * GB, HOLE = 49152 * MB, NEED = 76030 * MB;
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, 0, 0), 47 * GB);                 // 放不下、伸出窗口、没静态结论、没越界记录：收到 47 GiB
-      EQ(s2a_alias_report_size(AB, AS, WE, NEED, NEED, 0, 0), AS);                      // 空洞放得下标准布局：一个字节不变
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, 12, 0), AS);                     // 别名优先（已按静态结论收进窗口的那支）：不在这里动
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, -5, 0), 47 * GB);                // 上限不定：照收（11-21 起；收小后申请失败记下、下局不收）
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, -5, 1), AS);                     // 上限不定、上次收小后出过事（越界 / 申请失败）：恢复原值
-      // ⑤ 上限不定、静态认出开局大块（11-21 一款大游戏 63 GB 收到 58 GB 后开局申请失败）：大块起点 = (AB + 0x3FE00000) 按 GiB 向上取整 = 0x440000000，
-      //    大块长 (|g| − 1) GiB；收小后末端 = AB + 47 GiB = 0xF9E1FC000。46 GB → 末端 0xF80000000 < 收小末端：照收；47 GB → 0xFC0000000 ≥：不收；63 GB：不收
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, -46, 0), 47 * GB);
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, -47, 0), AS);
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, -63, 0), AS);
-      EQ(s2a_alias_report_size(AB, AS, WE, HOLE, NEED, 0, 1), AS);                      // 上次收小后越界过：恢复原值
-      EQ(s2a_alias_report_size(AB, 40 * GB, AB + 41 * GB, HOLE, NEED, 0, 0), 40 * GB);  // 别名区整段在窗口里：不收
-      EQ(s2a_alias_report_size(AB, AS, AB + 7 * GB + 512 * MB, HOLE, NEED, 0, 0), AS);  // 窗口里只剩 7.5 GiB（取整 7 < 8）：不收
-      EQ(s2a_alias_report_size(AB, AS, AB - GB, HOLE, NEED, 0, 0), AS);                 // 窗口末在别名起点之前：不收
-    }
     printf("%s t_layout：%d 处不符\n", bad ? "✗" : "✓", bad);
         // D-PR33（多款容器选定游戏后按学到的跨度收窗口前的试算，s2a_layout_cap_fits）：现场 39 位、堆模式（系统资源 0）、模块 36 MB、窗口基址 0xc00000000，
     //   上一局要过 3252 MB 普通堆。期望（手写）：收到 3072 MB 时堆区装不下 → 不收；原窗口 15360 MB 装得下 → 收；布局失败（-2）一律不收
@@ -226,5 +208,24 @@ int main(void) {
       int r2 = s2a_layout_compute(3, 0, 36 * MB, 0, WB3, 15360 * MB, &T3, &tmb, &tsb);
       EQ(s2a_layout_cap_fits(r2, T3.heap_base, WB3 + 15360 * MB, WANT), 1);
       EQ(s2a_layout_cap_fits(-2, WB3, WB3 + 64 * GB, WANT), 0); }
+    {   // 换局留下的签名代码段（D-3M7C，期望手写）：窗口 W +55 GiB，上一支程序的代码 [W, W+64 MiB)
+        //   冲突：① 新布局模块区在 W+32 GiB（614 MiB），布局 [W, W+60 GiB) → 1（TLS/IO 压在代码上）；② 新模块区就是 [W, W+94 MiB)（同款重启）→ 0；
+        //         ③ 代码在布局之外 [W+70 GiB, +64 MiB) → 0
+        //   避开取最大一块：④ 一段 [W, W+64 MiB) → 从 W+1 GiB 起 54 GiB；⑤ 两段再加 [W+30 GiB, +100 MiB) → 前一空段 [W+1, W+30) GiB 29 GiB 比后一段 24 GiB 大；
+        //         ⑥ 没有留下的 → 整窗 W +55 GiB；⑦ 代码盖满整窗 → 没有（0）
+        uint64_t one[1][2] = {{W, W + 64 * MB}}, two[2][2] = {{W + 30 * GB, W + 30 * GB + 100 * MB}, {W, W + 64 * MB}}, far[1][2] = {{W + 70 * GB, W + 70 * GB + 64 * MB}}, all[1][2] = {{W, W + 55 * GB}};
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W + 32 * GB, W + 32 * GB + 614 * MB, (const uint64_t (*)[2])one, 1), 1);
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W, W + 94 * MB, (const uint64_t (*)[2])one, 1), 0);
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W + 32 * GB, W + 32 * GB + 614 * MB, (const uint64_t (*)[2])far, 1), 0);
+        uint64_t gw = 0, gs = 0;
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])one, 1, &gw, &gs), 1); EQ(gw, W + GB); EQ(gs, 54 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])two, 2, &gw, &gs), 1); EQ(gw, W + GB); EQ(gs, 29 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])one, 0, &gw, &gs), 1); EQ(gw, W); EQ(gs, 55 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])all, 1, &gw, &gs), 0);
+        // ⑧ 避开后重排的布局不再冲突：类型 3、系统资源 0、模块 614 MiB 在 [W+1 GiB, +54 GiB) 里排（堆模式：模块在起点 +32 GiB），代码段 [W, W+64 MiB) 在布局之外
+        s2a_layout T8; uint64_t m8 = 0, s8 = 0;
+        EQ(s2a_layout_compute(3, 0, 614 * MB, 0, W + GB, 54 * GB, &T8, &m8, &s8), 0);
+        EQ(T8.tlsio_base >= W + GB, 1);
+        EQ(s2a_layout_code_clash(T8.win_base, T8.win_base + T8.win_size, m8, m8 + 614 * MB, (const uint64_t (*)[2])one, 1), 0); }
 return bad != 0;
 }

@@ -17,6 +17,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/read-texels-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -55,7 +57,7 @@ objs = []
 def build_others():
     for x in others:   # 不变的部分只编一次
         o = OUT / ('obj_%s.o' % Path(x).stem)
-        subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+        cc_cache.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         objs.append(str(o))
 
 
@@ -66,9 +68,9 @@ def run(name, srcs):
     o_entry, o_exec = d / 'rp_entry.o', d / 'rp_exec.o'
     extra = [] if name == 'positive' else ['-w']   # 变异副本难免带「没用到」类告警，只有正对照的告警有意义
     for src, o in ((d / 'rp_entry.c', o_entry), (d / 'rp_exec.c', o_exec)):
-        subprocess.run([CC, *flags, *(['-Werror'] if name == 'positive' else extra), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+        cc_cache.run([CC, *flags, *(['-Werror'] if name == 'positive' else extra), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
-    subprocess.run([CC, *objs, str(o_entry), str(o_exec), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *objs, str(o_entry), str(o_exec), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
 
 

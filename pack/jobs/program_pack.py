@@ -97,6 +97,9 @@ def build(c, gid, *, kit=None, shell=None, info=None, banner=None, platform="ios
     键没变不重出。kit / shell / info 单测可给（缺省：programs.kit_dir、本版 iPhone 壳、compat）。
     platform = "tvos"：Apple TV 版（<cache>/package-tvos/），壳缺省取 tvOS 预编壳，出包子进程带 S2A_APPLE_OS=tvos（镜像包标 tvOS 平台，tvOS 的 dyld 不认标 iOS 的库）"""
     gid = gid.upper()
+    if banner is None:
+        import library
+        banner = library.banner_for_export(c, gid)   # 导入后马上出包会赶在后台抓横图前面（#2913，包里永远是方图标）：先等 / 补抓这一款，有上限、抓不到照出
     kit, info, banner, key = _package_key(c, gid, kit, info, banner, platform)
     dest = programs.cache(c, gid) / _dirs(platform)[0]
     if (dest / KEY).is_file() and (dest / KEY).read_text(encoding="utf-8") == key and (dest / image_name(gid)).is_file():
@@ -118,7 +121,7 @@ def build(c, gid, *, kit=None, shell=None, info=None, banner=None, platform="ios
         if got.get("gid") != gid:
             raise Failure(f"程序件 {kit} 的程序号是 {got.get('gid')}，不是 {gid}", code="job_failed")  # 非玩家句
         import core
-        (out / META).write_text(json.dumps(dict(info, name=got.get("name", ""), display_version=got.get("display_version", ""),
+        (out / META).write_text(json.dumps(dict(info, name=got.get("name", ""), names=got.get("names") or {}, display_version=got.get("display_version", ""),
                                                 image_sha256=_sha(out / image_name(gid)), **core.packed_by(c.engine)), ensure_ascii=False), encoding="utf-8")   # 出包版本记在出程序的这一刻：键没变复用的旧包照旧是当初那版出的
         (out / KEY).write_text(key, encoding="utf-8")
         if dest.exists():
@@ -136,6 +139,8 @@ def catalogue(gid, meta, image, team):
     out = dict(schema=SCHEMA, title_id=gid, name=meta.get("name", ""), display_version=meta.get("display_version", ""),
                host_abi=meta["host_abi"], chain=meta["chain"], rewriter_id=meta.get("rewriter_id", ""),
                image=image_name(gid), image_sha256=_sha(image), team=team)
+    if meta.get("names"):   # 各语言标题（ship_ext program）：手机 App 游戏库按界面语言选，没有就用 name
+        out["names"] = meta["names"]
     out.update({k: meta[k] for k in PACKED_BY if meta.get(k)})   # 出包版本（build 时记的；没记 = 本字段之前出的包，手机起局写「未记」）
     if (Path(image).parent / "Games" / gid / "icon.jpg").is_file():
         out["icon"] = f"Games/{gid}/icon.jpg"

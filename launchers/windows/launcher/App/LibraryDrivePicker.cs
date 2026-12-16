@@ -27,7 +27,7 @@ public sealed partial class EnvironmentWindow
     /// <summary>该不该先问玩家放哪块盘：没选过位置（无设置文件、缺省位置也没建好库）、用的是标准私有目录（--data-root 和测试不问）、
     ///   这次还没选过、本机能放库的盘不止一块。只有一块盘时照旧直接建，不多问一步</summary>
     private bool NeedsLibraryDrive(string defaultLib) =>
-        !libraryDriveChosen && !File.Exists(LibraryPreference)
+        !OperatingSystem.IsLinux() && !libraryDriveChosen && !File.Exists(LibraryPreference)   // Linux 首启直接用 ~/S2Arm（没有盘符这回事），要换位置在设置里换
         && SameFolder(privateRoot, LibraryPaths.StandardPrivateRoot)
         && !File.Exists(Path.Combine(defaultLib, ".s2arm-library.json"))
         && LibraryDrives().Count > 1;

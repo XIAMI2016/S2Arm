@@ -34,6 +34,8 @@ class SpaceMeasured(JobCase):
         super().setUp()
         env = patch.dict(os.environ, {})   # 只有直连（11-07）；实测账只认直连行
         env.start(); self.addCleanup(env.stop)
+        # 规则期望都按 APFS 存放位置（能克隆、资源包不另占）手写：钉住卷格式，不随跑测机器临时目录所在的盘（Linux 门禁是 ext4）变；测别的格式的各条在用例里另行打桩
+        apfs = patch.object(library, "volume_format", return_value="apfs"); apfs.start(); self.addCleanup(apfs.stop)
 
     def context(self, operation="ipa", **extra):
         self.sequence += 1

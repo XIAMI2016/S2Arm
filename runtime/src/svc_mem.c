@@ -297,12 +297,18 @@ static uint32_t ov_clip(const struct perm_ov *g, int gn, uint64_t addr, uint64_t
 }
 static uint32_t perm_clip(uint64_t addr, uint64_t *b, uint64_t *s, uint32_t perm) { return ov_clip(g_perm, g_nperm, addr, b, s, perm); }
 // MapMemory 的栈（ST_STACK 带源）映射期间源是借出（Ryujinx KPageTableBase.Map 给源置 Borrowed、Unmap 清）；代码内存 / 传输内存的源在建立对象时借出，这里不管
+#ifdef S2A_UNIT_TEST
+int s2a_mem_test_skip_borrow_mark;   // 单测：栈映射不给源置借出位（造「0x04 回 0 但源区没记借出」，核常开审计能报出来）
+#define S2A_TEST_SKIP_BORROW_MARK s2a_mem_test_skip_borrow_mark
+#else
+#define S2A_TEST_SKIP_BORROW_MARK 0
+#endif
 static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st, uint32_t h) { vm_mutation_check("映射表新增"); perm_set(b, b + n, -1); if (g_nmap >= MAX_MAP) die("映射表满"); g_map[g_nmap] = (typeof(g_map[0])){b, n, src, st, h, 3};
 #if (defined(__ANDROID__) || defined(__OHOS__))
     g_map_flags[g_nmap] = 0;
 #endif
     g_nmap++; map_peak(st, b, n, 1);
-    if (st == ST_STACK && src) attr_set(src, src + n, ATTR_BORROWED); }
+    if (st == ST_STACK && src && !S2A_TEST_SKIP_BORROW_MARK) attr_set(src, src + n, ATTR_BORROWED); }
 static void map_del(int i) { vm_mutation_check("映射表删除"); perm_set(g_map[i].base, g_map[i].base + g_map[i].size, -1); map_peak(g_map[i].state, g_map[i].base, g_map[i].size, 0);
     if (g_map[i].state == ST_STACK && g_map[i].src) attr_set(g_map[i].src, g_map[i].src + g_map[i].size, -1);
     g_map[i] = g_map[--g_nmap];
@@ -370,13 +376,44 @@ static uint64_t code_bytes(void) {
 static uint64_t g_pool_headroom_div = 8;
 static uint64_t g_pool_grown;   // 扩过的池（0 = 没扩过）
 static uint64_t pool_eff(void) { return g_pool_grown > APP_POOL ? g_pool_grown : APP_POOL; }
+// 宿主余量的取法（纯函数，各平台都编、单测直接测）：宿主接口给了完整的内存读数就按 MemAvailable（可回收的页缓存也算），
+//   否则退回完全空闲页数 avphys（只会更保守）。安卓 host_avail 取齐这几个数交给它
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys);
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys) {
+    return meminfo_ok && mem_available && mem_available <= mem_total ? mem_available : avphys;
+}
 #ifdef S2A_UNIT_TEST
 static uint64_t g_test_host_avail;
 void s2a_mem_test_host_avail(uint64_t v) { g_test_host_avail = v; g_pool_grown = 0; }
+void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys) { s2a_mem_test_host_avail(s2a_host_avail_pick(ok, avail, total, avphys)); }
 void s2a_mem_test_headroom_div(uint64_t d) { g_pool_headroom_div = d ? d : 8; }
 static uint64_t host_avail(void) { return g_test_host_avail; }
 #elif defined(__ANDROID__)
-static uint64_t host_avail(void) { long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); return n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0; }
+// 安卓按 MemAvailable 算宿主余量（宿主接口 meminfo：/proc/meminfo，ActivityManager 同口径；开局自检「当前可用」也读它）。
+//   原先用 sysconf(_SC_AVPHYS_PAGES)：只数完全空闲的页、不算可回收的页缓存，安卓把大部分内存拿去做页缓存，它常年只有几百 MB——
+//   D-BW2D（16 GB 机，起局即按池上限挂物理内存的一款）：开局自检「当前可用 4961 MB」，超池那一刻这里读到 632 MB，扣掉留的 512 MB 池只扩了 4 MB 就拒，
+//   游戏拿到 ResLimitExceeded 用了垃圾指针、起局 1.3 秒必崩。接口没就绪时退回旧口径（只会更保守）
+#include "s2a_hostapi.h"
+// 弱链接[host]：s2a_host_get（安卓宿主提供；只链运行时的单测目标里没有，取不到按接口没就绪、退回旧口径）
+#pragma weak s2a_host_get
+static uint64_t host_avail_read(int *ok_out, uint64_t *mem_available, uint64_t *avphys_out) {
+    const s2a_host_api_v1 *h = s2a_host_get ? s2a_host_get() : NULL;
+    long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); const uint64_t avphys = n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0;
+    s2a_host_meminfo m = {.size = sizeof m, .abi_version = S2A_HOST_API_ABI_VERSION};
+    int ok = h && h->hdr.size >= sizeof *h && h->hdr.abi_version == S2A_HOST_API_ABI_VERSION && (h->capabilities & S2A_HOST_CAP_MEMINFO) &&
+             h->meminfo && h->meminfo->hdr.size >= sizeof *h->meminfo && h->meminfo->hdr.abi_version == S2A_HOST_API_ABI_VERSION && h->meminfo->query &&
+             !h->meminfo->query(h->host, &m) && m.size >= sizeof m;
+    *ok_out = ok; *mem_available = ok ? m.available_bytes : 0; *avphys_out = avphys;
+    return s2a_host_avail_pick(ok, m.available_bytes, m.total_bytes, avphys);
+}
+static uint64_t host_avail(void) { int ok; uint64_t ma, ap; return host_avail_read(&ok, &ma, &ap); }
+// 起局布局后打一行：扩池会用的宿主余量此刻读到多少、取的是哪个口径（旧口径空闲页并列作对照）。正常局不超池、host_avail 不会被调，
+//   没有这一行就看不出真机上新口径生效没有；以后查内存问题（超池、被系统杀）也先看它
+static void host_avail_report(void) {
+    int ok; uint64_t ma, ap; const uint64_t v = host_avail_read(&ok, &ma, &ap);
+    LOG("宿主余量口径：MemAvailable %s%llu MB｜空闲页 %llu MB｜扩池取 %llu MB（%s）", ok ? "" : "未取到 ", (unsigned long long)(ma >> 20),
+        (unsigned long long)(ap >> 20), (unsigned long long)(v >> 20), ok && ma && v == ma ? "MemAvailable" : "空闲页");
+}
 #else
 uint64_t s2a_host_mem_avail(void);   // 苹果平台实现 runtime/src/hostmem_apple.c（iPhone：离系统给本 App 的上限还剩多少；Mac：空闲 + 可回收页）
 static uint64_t host_avail(void) { return s2a_host_mem_avail(); }
@@ -474,7 +511,7 @@ static int alias_first_hint(const char *npdm, uint64_t pid) {
         if (!strncmp(line, "大区来源\t分配器初始化", strlen("大区来源\t分配器初始化"))) g_alias_alloc = 1;   // addr_need.py：静态大区经 StandardAllocator 初始化申请（改写器闸门压得了）
         if (!strncmp(line, "别名区GB\t", strlen("别名区GB\t"))) alias = strtoull(line + strlen("别名区GB\t"), NULL, 10);
         else if (!strncmp(line, "别名区上限\t不定", strlen("别名区上限\t不定"))) unbounded = 1;
-        else if (!strncmp(line, "上限不定原因\t", strlen("上限不定原因\t"))) { line[strcspn(line, "\n")] = 0; LOG("布局提示：别名区上限不定（窗口放不下时照样收到窗口末；收小后申请地址区失败就记下本款、下一局不收）——%s", line + strlen("上限不定原因\t")); }
+        else if (!strncmp(line, "上限不定原因\t", strlen("上限不定原因\t"))) { line[strcspn(line, "\n")] = 0; LOG("布局提示：别名区上限不定（窗口放不下时不收、报标准尺寸，伸出段走远端）——%s", line + strlen("上限不定原因\t")); }
         else if (!strncmp(line, "程序号\t", strlen("程序号\t"))) { tp = strtoull(line + strlen("程序号\t"), NULL, 16); has_pid = 1; }
     }
     fclose(f);
@@ -487,12 +524,7 @@ __attribute__((weak)) void s2a_init_failed(int code) { (void)code; }   // 弱定
 __attribute__((weak)) void s2a_init_failed_mem(int code, unsigned long long need_mb, unsigned long long have_mb) { (void)need_mb; (void)have_mb; s2a_init_failed(code); }   // 同上：宿主里 host_main.c 的强定义带着两个数上提示页
 // 布局只算一次：模块装载（loader.c 要模块段起点）早于 s2a_mem_init，两处都经这里。只看 NPDM 与宿主占到的窗口（layout.c）
 static int g_lay_ok; static uint64_t g_mod_base, g_shadow_base, g_lay_need;
-// 报给游戏的别名区大小（GetInfo AliasSize，#1441）：0 = 照 L.alias_size。内部布局与映射检查仍按 L.alias_size，只有告诉游戏的值可能收小（layout.c s2a_alias_report_size）
-static uint64_t g_alias_report, g_lay_pid;
-static int alias_full_path(char *out, size_t n, uint64_t pid) {
-    const char *ov = getenv("S2A_ALIAS_FULL"); if (ov && *ov) { snprintf(out, n, "%s", ov); return 1; }   // 单测 / 诊断指定
-    return pid ? s2a_docs_path(out, n, "wire/%016llX/alias_full", (unsigned long long)pid) : 0;
-}
+static uint64_t g_lay_pid;
 // 这款真要过的普通堆（字节，十进制一行）：SetHeapSize 超出堆区时记（只增不减），起局布局前读回给 layout.c s2a_layout_heap_floor_set（D-NGH9 / #947）
 static int heap_need_path(char *out, size_t n, uint64_t pid) {
     const char *ov = getenv("S2A_HEAP_NEED"); if (ov && *ov) { snprintf(out, n, "%s", ov); return 1; }   // 单测 / 诊断指定
@@ -503,7 +535,7 @@ static uint64_t heap_need_read(uint64_t pid) {
     if (f) { if (fscanf(f, "%llu", &v) != 1) v = 0; fclose(f); }
     return v;
 }
-// 写本款学到的记录（wire/<程序号>/heap_need、alias_full）：这款第一次起局时 wire/<程序号>/ 还没人建（别的写手在局中才建），fopen 直接失败，
+// 写本款学到的记录（wire/<程序号>/heap_need）：这款第一次起局时 wire/<程序号>/ 还没人建（别的写手在局中才建），fopen 直接失败，
 //   原先报「记录写不进」、不进程内重开，游戏随后自己 Abort（D-96J2：第一局堆区 192 MB、游戏要 2.6 GB）。打不开就建上两级目录再开一次
 static FILE *wire_open_w(const char *p) {
     FILE *f = fopen(p, "w"); if (f) return f;
@@ -531,41 +563,16 @@ int s2a_mem_heap_learned_restart(void) {
     LOG("普通堆不够、已记下 %llu MB（本局布局按 %llu MB）：自动进程内重开一局，新局堆区按记下的给（#947）", (unsigned long long)(need >> 20), (unsigned long long)(g_lay_heap_floor >> 20));
     return 1;
 }
-static int alias_full_seen(uint64_t pid) { char p[1024]; FILE *f = alias_full_path(p, sizeof p, pid) ? fopen(p, "r") : NULL; if (f) fclose(f); return f != NULL; }   // 只用 fopen / fclose：安卓 VM 端点集合（check_endpoints.py）
-// 收小后游戏照旧映射到收掉的那段（它没按报的大小来，比如写死了 64 GiB）：这一局照常服务（那段在 L.alias_size 内，伸出窗口的走远端，同收小前），
-//   报一次红并记下本款，下次起局恢复原值——宁慢不写错
-// 收小后 SDK 申请地址区失败（gate.c 地址区返回门调，rc = AllocateAddressRegion 的返回值）：本局报给游戏的别名区收小过才管。当场记下本款（同上 alias_full，下一局恢复原值）、
-//   打一行红（开局 / 局中分开写，诊断里能统计），并让下次启动问发诊断。本局不救：游戏接下来会把 0 当地址用（11-21 D-97S7：收到 11 GB、开局即失败、随后段错误）
-void s2a_alias_alloc_failed(uint32_t rc) {
-    if (!g_alias_report || g_alias_report >= L.alias_size) return;
+// SDK 申请地址区失败（gate.c 地址区返回门调，rc = VammManager::AllocateAddressRegion 的返回值）：游戏接下来会把 0 当地址用、崩在宿主（D-SS2T 等）。
+//   报给游戏的别名区 = 内部别名区（12-12 起不另收），伸出窗口那段有远端兜底，走到这里就是别名区真耗尽 / 碎片——不再把 0 交给游戏继续跑：
+//   打红、会话标记改成「游戏中止」（下次启动问发诊断，sesdiag.c），按「设备地址空间不够」停局（同 SetHeapSize 超出窗口那条；宿主里不返回）。
+//   只链本文件的单测 / 没有失败出口的宿主（安卓、鸿蒙走 plat 布局，不经这道门）回到调用方，返回值原样还给游戏
+void s2a_aregion_failed(uint32_t rc) {
     static _Atomic int said; if (atomic_exchange(&said, 1)) return;
-    char p[1024]; int ok = 0;
-    if (alias_full_path(p, sizeof p, g_lay_pid)) { FILE *f = wire_open_w(p); if (f) ok = !fclose(f); }
     uint64_t (*pc)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mtl_present_count"); uint64_t frames = pc ? pc() : 0;   // 直连图形层；单测 / 安卓没有 = 按开局算
-    LOG("【红】收小后%s申请地址区失败：报给游戏的别名区 %llu MB（内部 %llu MB），SDK AllocateAddressRegion 回 %#x（已出 %llu 帧）；%s", frames ? "局中" : "开局",
-        (unsigned long long)(g_alias_report >> 20), (unsigned long long)(L.alias_size >> 20), rc, (unsigned long long)frames, ok ? "已记下本款，下一局别名区恢复原值" : "记录写不进，下一局仍会收小");
-    // 每一次都要能从玩家诊断里统计到：会话标记改成「游戏中止」，下次启动问发诊断（sesdiag.c，同 Break 收局那条）；本局接下来多半段错误，标记不删
-    { void (*ab)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_sesmark_abort_home"); if (ab) ab(); }
-}
-// #1441 第四条不收小（12-02）：游戏模块导入 nn::os::GetRemoteMemoryUsage = 带远端内存的新一代 sdk。起局重定位时（loader.c，游戏代码跑之前、游戏第一次问
-//   GetInfo 3 之前）见到这个导入，就把报给游戏的别名区改回原值，伸出窗口那段照旧走远端（慢，但不崩）。依据是相关特征、不是因果：两款 Switch 2 新游戏
-//   （0400C76024710000 新构建、0400569027BF4000）别名区收到 <32 GB 时开局在游戏自带分配器读空指针即崩、≥42 GB 时 0 崩，二者都导入它；不导入的
-//   （0400380020056000 等）收到 <32 GB 照常跑。这两款崩时 SDK AllocateAddressRegion 没失败、也没越界映射、出包静态分析也没认出大区，前三条都抓不到。
-//   原件到了再核它们开局要多大、怎么拿，补全出包静态分析后看这条能不能收紧。回 1 = 这次改回了原值
-int s2a_alias_import_note(const char *module, const char *name) {
-    if (!name || !module || strcmp(name, "_ZN2nn2os20GetRemoteMemoryUsageEv") || !strcmp(module, "sdk")) return 0;
-    if (!g_alias_report || g_alias_report >= L.alias_size) return 0;   // 没收小（放得下 / 已按前三条不收）：什么都不改
-    LOG("别名区不收小：因 %s 导入 GetRemoteMemoryUsage（带远端内存的新一代 sdk，相关特征、2 款样本，等原件再核因果），这局报 %llu GB（原拟收到 %llu GB）、伸出窗口那段走远端",
-        module, (unsigned long long)(L.alias_size >> 30), (unsigned long long)(g_alias_report >> 30));
-    g_alias_report = L.alias_size;
-    return 1;
-}
-static void alias_report_overrun(uint64_t a, uint64_t size) {
-    static _Atomic int said; if (atomic_exchange(&said, 1)) return;
-    char p[1024]; int ok = 0;
-    if (alias_full_path(p, sizeof p, g_lay_pid)) { FILE *f = wire_open_w(p); if (f) ok = !fclose(f); }   // 空文件即标记；越界地址在下面这行红里
-    LOG("【红】别名区收小后游戏仍映射到收掉的那段（%#llx +%#llx，报给游戏的别名区到 %#llx）：这局照常走远端，%s", (unsigned long long)a, (unsigned long long)size,
-        (unsigned long long)(L.alias_base + g_alias_report), ok ? "已记下本款，下次起局别名区恢复原值" : "记录写不进，下次起局仍会收小");
+    // 只报红、不停局（12-12 定：只有物理上做不下去才停）：结果码原样还给游戏（同真机），游戏看结果码换小尺寸重试的照常跑；真用完别名区后游戏崩了，诊断里有这一行直接定因
+    LOG("【红】%s申请地址区失败：SDK AllocateAddressRegion 回 %#x（已出 %llu 帧），别名区 %#llx +%llu MB（窗口末 %#llx）已放不下游戏要的地址区；结果码原样还给游戏（游戏若不看结果码会把 0 当地址用）",
+        frames ? "局中" : "开局", rc, (unsigned long long)frames, (unsigned long long)L.alias_base, (unsigned long long)(L.alias_size >> 20), (unsigned long long)(L.win_base + L.win_size));
 }
 // 地址空间不够这款（layout.c s2a_alias_big_tops_window）：静态大区末端顶到窗口末、别名区又伸出窗口 → 游戏其余地址区必落远端，可能非常卡或停在开头。
 //   日志打黄；iOS 人手局弹「仍要启动」页（不拦，点了照常起局）；自动化局不弹；Mac 只打日志（宿主没有确认页通道）
@@ -619,12 +626,10 @@ static void layout_prepare(const char *npdm) {
     uint32_t t, ms; uint64_t sr, pid, wb, ws;
     if (npdm_read(npdm, &t, &sr, &ms, &pid, 1)) die("读不到 NPDM：%s", npdm);
     s2a_window_get(&wb, &ws);
-    uint64_t ws_hole = ws;   // 宿主占到的空洞（下面可能按学到的跨度再收）：判「放不下标准布局」用它（#1441）
     char detail[256] = {0};
     int platform_result = plat_layout_override(npdm, t, sr, pid, wb, ws, &L, &g_lay_need, detail, sizeof detail);
     if (!platform_result) {
         if (detail[0]) LOG("地址需求：%s", detail);
-        g_alias_report = L.alias_size;
         s2a_window_trim(L.win_size); g_lay_ok = 1; return;
     }
     if (platform_result != ENOTSUP) die("【红】平台地址布局失败：%s", detail);
@@ -632,7 +637,7 @@ static void layout_prepare(const char *npdm) {
     g_lay_need = s2a_layout_need(t, sr, mod);
     // 多款容器选定游戏后按这一款自己学到的跨度收窗口（#55248c）：构造期还没选游戏，窗口按包内各款学到跨度的最大值给（vawin.c），
     //   一款跨度大的（或没记录、按标准布局算的）会把别款的窗口撑大、宿主被饿——11-16 马车世界三台：本款只碰到 13.6 GB，窗口却按别款 40 GB 给，
-    //   宿主只剩 11 GB，虚拟池预留减半到 16 MB 也占不到、Metal 拿到空数据崩。布局按收窄后的大小算，多出的尾部由下面 s2a_window_trim 还给宿主；
+    //   宿主只剩 11 GB，虚拟池预留减半到 16 MB 也占不到、Metal 拿到空数据崩。布局按收窄后的大小算，多出的还给宿主：没有远端段的由下面 s2a_window_trim 还尾部，有远端段的上移窗口底（s2a_window_slide_top）；
     //   只在窗口本来就放不下标准布局（按需档）时收：放得下的款照旧给满标准布局，不因学到的跨度小而改成按需。
     //   收窄后放不下走原有自愈（-2 → 删记录、放宽重算）。单款包构造期已按本款跨度给，这里至多再收 1 GiB 取整的零头
     uint64_t cap = 0, cap_span = 0;
@@ -650,7 +655,10 @@ static void layout_prepare(const char *npdm) {
       if (ws < g_lay_need && cap && cap < ws) {
           s2a_layout tl; uint64_t tmb = 0, tsb = 0, want = g_lay_heap_floor ? g_lay_heap_floor : APP_POOL;
           if (s2a_layout_cap_fits(s2a_layout_compute(t, sr, mod, alias_gb, wb, cap, &tl, &tmb, &tsb), tl.heap_base, wb + cap, want)) {
-              LOG("地址窗口：按本款（%016llx）学到的跨度收到 %llu MB（原 %llu MB），其余还给宿主", (unsigned long long)pid, (unsigned long long)(cap >> 20), (unsigned long long)(ws >> 20)); ws = cap;
+              LOG("地址窗口：按本款（%016llx）学到的跨度收到 %llu MB（原 %llu MB）", (unsigned long long)pid, (unsigned long long)(cap >> 20), (unsigned long long)(ws >> 20));
+              // 收窄后有远端段（试算的 tsb 非 0）：窗口末之后不能给宿主，改为窗口顶不动、底上移（vawin.c）；没有远端段照旧从尾部还
+              int (*slide)(uint64_t) = (int (*)(uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_slide_top");
+              if (tsb && slide && slide(cap)) s2a_window_get(&wb, &ws); else ws = cap;
               void (*cap_try)(const char *, uint64_t, uint64_t) = (void (*)(const char *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_cap_try");
               if (cap_try) cap_try(NULL, pid, cap_span); }   // 首帧上屏删；没到首帧下一局就不按这个跨度收（vawin.c s2a_window_span_trust）
           else LOG("地址窗口：本款（%016llx）学到的跨度只够 %llu MB 窗口，堆区装不下要的 %llu MB 堆，不收窄（保持 %llu MB）",
@@ -667,6 +675,19 @@ static void layout_prepare(const char *npdm) {
         s2a_init_failed_mem(S2A_INIT_FAIL_E_DEVICE_ADDRESS, g_lay_need >> 20, ws >> 20);   // 宿主里不返回；提示页带「这款要多少（标准布局）、这次给了多少（窗口）」
         die("窗口放不下（没链宿主的失败出口）");
     }
+    // 进程内换局留下的签名代码段（vawin.c 重建窗口时记；iOS 盖不掉）只许落在新布局的模块区里：落在 TLS/IO / 栈 / 堆 / 别名区上就在窗口里避开它们、取最大一块重排
+    //   （layout.c s2a_layout_code_clash / _gap，12-11 D-3M7C：多程序合集切程序后 TLS/IO 压在上一支的代码页上，TLR 页 mprotect EACCES abort）
+    { int (*kept)(uint64_t (*)[2], int) = (int (*)(uint64_t (*)[2], int))dlsym(RTLD_DEFAULT, "s2a_window_kept_code");   // vawin.c；安卓 / 单测没有 = 没有留下的
+      uint64_t sp[32][2]; int n = kept ? kept(sp, 32) : 0;
+      uint64_t hi = L.alias_base + L.alias_size > L.win_base + L.win_size ? L.alias_base + L.alias_size : L.win_base + L.win_size;
+      if (n && s2a_layout_code_clash(L.win_base, hi, g_mod_base, g_mod_base + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+          uint64_t W2 = 0, S2 = 0, tmb = 0, tsb = 0; s2a_layout tl;
+          if (s2a_layout_code_gap(wb, ws, sp, n, &W2, &S2) && s2a_layout_compute(t, sr, mod, alias_gb, W2, S2, &tl, &tmb, &tsb) == 0 &&
+              !s2a_layout_code_clash(tl.win_base, tl.alias_base + tl.alias_size > tl.win_base + tl.win_size ? tl.alias_base + tl.alias_size : tl.win_base + tl.win_size, tmb, tmb + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+              LOG("地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，改在窗口 %#llx +%llu MB 里排（原从 %#llx 起）", n, (unsigned long long)W2, (unsigned long long)(S2 >> 20), (unsigned long long)L.win_base);
+              L = tl; g_mod_base = tmb; g_shadow_base = tsb;
+          } else LOG("【红】地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，窗口里避开它们排不下本款（线程 / 内存在那几段上会被拒）", n);
+      } }
     if (sr && !alias_gb && L.stack_size && L.stack_size < (2ull << 30))   // layout.c 丁：乙放不下时栈区压小、堆区给前段剩下的（12-04 D-7JWF Apple TV 4 GB 窗口）
         LOG("地址布局：窗口 %llu MB 放不下满尺寸前段，走紧凑档（丁）：栈区 %llu MB、堆区 %llu MB（应用池 %llu MB）；游戏要的堆超出时 SetHeapSize 回资源不足并记下，下一局按它给",
             (unsigned long long)(ws >> 20), (unsigned long long)(L.stack_size >> 20), (unsigned long long)(L.heap_size >> 20), (unsigned long long)(S2A_APP_POOL >> 20));
@@ -675,7 +696,7 @@ static void layout_prepare(const char *npdm) {
     if (g_shadow_base && far_direct_on()) {
         int (*ext)(uint64_t) = (int (*)(uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_extend_up");
         uint64_t ae = L.alias_base + L.alias_size;
-        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = ws; g_shadow_base = 0; }
+        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = wb + ws - L.win_base; g_shadow_base = 0; }
     }
     if (L.win_size < g_lay_need && L.alias_base + L.alias_size <= L.win_base + L.win_size)   // 甲，或别名优先的乙放得下静态大区 + 余量（别名区收到窗口末，layout.c）
         LOG("地址按需：标准布局要 %llu MB，宿主占到 %llu MB——别名区 %llu MB 整段在窗口内（静态大区 %d GB），不伸出、不开远端",
@@ -684,15 +705,8 @@ static void layout_prepare(const char *npdm) {
         LOG("地址按需：标准布局要 %llu MB，宿主占到 %llu MB——小区在前、别名区伸出窗口 %llu MB（只是承诺）；游戏映射到宿主没占到的地址回内存不足并报红",
             (unsigned long long)(g_lay_need >> 20), (unsigned long long)(L.win_size >> 20), (unsigned long long)((L.alias_base + L.alias_size - L.win_base - L.win_size) >> 20));
     g_lay_pid = pid;
-    { int full = alias_full_seen(pid);
-      g_alias_report = s2a_alias_report_size(L.alias_base, L.alias_size, L.win_base + L.win_size, ws_hole, g_lay_need, alias_gb, full);
-      if (g_alias_report < L.alias_size)
-          LOG("别名区收小到 %llu GB 报给游戏（原 %llu GB）：空洞 %llu MB 放不下标准布局 %llu MB、别名区伸出窗口，收到窗口末让游戏的内存落在窗口里、不走远端缺页代执行（#1441）",
-              (unsigned long long)(g_alias_report >> 30), (unsigned long long)(L.alias_size >> 30), (unsigned long long)(ws_hole >> 20), (unsigned long long)(g_lay_need >> 20));
-      else if (full && s2a_alias_report_size(L.alias_base, L.alias_size, L.win_base + L.win_size, ws_hole, g_lay_need, alias_gb, 0) < L.alias_size)
-          LOG("【黄】别名区不收小：本款上次收小后仍映射到收掉的那段（wire/%016llX/alias_full），这局照旧报 %llu GB、伸出段走远端", (unsigned long long)pid, (unsigned long long)(L.alias_size >> 30)); }
     { void (*late)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_window_snap_late"); if (late) late(!g_shadow_base); }   // 没有远端段的款：收尾还回去的那段里补放快照区（vawin.c）
-    s2a_window_trim(L.win_size);   // 布局之外的窗口尾部交给宿主（vawin.c）
+    s2a_window_trim(L.win_base + L.win_size - wb);   // 布局之外的窗口尾部交给宿主（vawin.c；布局为避开留下的代码段从窗口中间起排时，前面那段照旧占着）
     if (g_shadow_base) s2a_far_set(L.win_base + L.win_size, L.alias_base + L.alias_size, L.heap_base, L.heap_base + L.heap_size);   // 乙：别名区伸出窗口，伸出段走远端影子（far.c）
     g_lay_ok = 1;
     addr_short_note(alias_gb);
@@ -791,6 +805,9 @@ uint64_t s2a_mem_init(const char *npdm) {
     if (g_npdm_ounce) { void s2a_guest_tick_hz_set(uint64_t); s2a_guest_tick_hz_set(31250000); LOG("NPDM 是 Switch 2 布局：系统计数器按 31.25 MHz"); }
     LOG("布局：程序号 %016llx 类型 %u SystemResourceSize %#llx｜别名 %#llx+%#llx 堆 %#llx+%#llx 栈 %#llx+%#llx TLS/IO %#llx+%#llx 可随机 %#llx+%#llx",
         (unsigned long long)g_program_id, t, (unsigned long long)sr, (unsigned long long)L.alias_base, (unsigned long long)L.alias_size, (unsigned long long)L.heap_base, (unsigned long long)L.heap_size, (unsigned long long)L.stack_base, (unsigned long long)L.stack_size, (unsigned long long)L.tlsio_base, (unsigned long long)L.tlsio_size, (unsigned long long)L.aslr_base, (unsigned long long)L.aslr_size);
+#if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
+    host_avail_report();
+#endif
 #if !defined(__ANDROID__) && !defined(__OHOS__)
     { void (*carve)(uint64_t, uint64_t) = (void (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_guest_file_carve"); if (carve) carve(L.alias_base, L.alias_size); }   // 按名字取：只链本文件的单测没有 vawin.c   // 文件后备时物理映射区（GPU 每帧写的内存池）保持匿名（vawin.c，#964 a）
 #endif
@@ -1030,8 +1047,37 @@ static map_failure map_failure_new(uint64_t dst, uint64_t src, uint64_t size, ui
     return (map_failure){.dst=dst, .src=src, .size=size, .result=result, .pc=pc,
                          .thread=(uintptr_t)pthread_self(), .host_errno=host_errno, .guest_result=(result != 0), .reason=reason};
 }
+// MapMemory 因源状态回 0xD401 时，新版 SDK（MapAliasStack(PKv, PKv, m)）先查目标、目标空闲就逐块 QueryMemory 源区，
+//   哪块不是「状态 CodeData 4 / Normal 5 / AliasCodeData 9、属性 0、权限读写」就断言中止（D-4WB4 等 10 张卡：Break 原因 0、结果码 0，
+//   反汇编同签名 SDK 核过），游戏这一次没有重试。这条路必死，所以不跟 S2A_MAP_DIAG：每进程常开一次，照 SDK 的判法报出第一块不合格的
+//   源区账本，并指出借出方（栈映射的源 → 哪个目标；否则是传输内存 / 代码内存）。持 g_mu 拼好、放锁后再打
+static atomic_flag g_src_state_seen = ATOMIC_FLAG_INIT;
+static int src_state_note_locked(uint64_t dst, uint64_t src, uint64_t size, char *out, size_t cap) {
+    if (atomic_flag_test_and_set(&g_src_state_seen)) return 0;
+    uint64_t p = src, end = src + size; s2a_meminfo mi; memset(&mi, 0, sizeof mi); int bad = 0;
+    while (p < end) {
+        query(p, &mi);
+        int ok_state = mi.state == ST_CODEDATA || mi.state == ST_HEAP || mi.state == 9;
+        if (!ok_state || mi.attr || mi.perm != 3 || !mi.size || mi.base + mi.size <= p) { bad = 1; break; }
+        p = mi.base + mi.size;
+    }
+    char who[96] = "";
+    if (bad && mi.attr) {
+        snprintf(who, sizeof who, "借出方=传输内存或代码内存");
+        for (int i = 0; i < g_nmap; i++)
+            if (g_map[i].state == ST_STACK && g_map[i].src && g_map[i].src < p + 0x1000 && p < g_map[i].src + g_map[i].size) {
+                snprintf(who, sizeof who, "借出方=栈映射 %#llx+%#llx 的源", (unsigned long long)g_map[i].base, (unsigned long long)g_map[i].size); break; }
+    }
+    if (bad) snprintf(out, cap, "MapMemory源不合格：dst=%#llx src=%#llx size=%#llx 第一块不合格 %#llx：账本 %#llx+%#llx state=%#x attr=%#x perm=%#x %s（SDK 判法：state 4/5/9、attr 0、perm 3）",
+                      (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size, (unsigned long long)p,
+                      (unsigned long long)mi.base, (unsigned long long)mi.size, mi.state, mi.attr, mi.perm, who);
+    else snprintf(out, cap, "MapMemory源不合格：dst=%#llx src=%#llx size=%#llx 按 SDK 判法逐块都合格（readable / attr_any 与 QueryMemory 不一致）",
+                  (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size);
+    return 1;
+}
 #ifdef S2A_UNIT_TEST
 void s2a_mem_test_map_diag_reset(void) { atomic_flag_clear(&g_map_failure_seen); }
+void s2a_mem_test_src_state_reset(void) { atomic_flag_clear(&g_src_state_seen); }
 void s2a_mem_test_stack(uint64_t base, uint64_t size) { L.stack_base = base; L.stack_size = size; }
 #endif
 
@@ -1073,7 +1119,16 @@ static int in_as(uint64_t a, uint64_t n);
 __attribute__((visibility("default"), used)) uint64_t s2a_ipc_addr39(uint64_t a) {
     const uint64_t B36 = 1ull << 36, B39 = 1ull << 39;
     if (!a || in_as(a, 1)) return a;
-    if (L.as_type == 1 && L.win_base >= B36 && a < B36) { uint64_t hi = L.win_base & ~(B36 - 1); return s2a_mem_mapped(a | hi, 1) ? a | hi : a; }
+    if (L.as_type == 1 && L.win_base >= B36 && a < B36) {
+        uint64_t hi = L.win_base & ~(B36 - 1);
+        if (s2a_mem_mapped(a | hi, 1)) return a | hi;
+        // 安卓的模块在 APK 映射里、不在窗口这一块（苹果的模块在窗口里，上一行已认）：游戏静态数据的地址按各模块所在的块补（一个模块可能跨两块）
+        for (int i = 0; i < g_nmod; i++) {
+            const uint64_t b = (uint64_t)g_mod[i].base, e = b + g_mod[i].size;
+            for (uint64_t k = b & ~(B36 - 1); k < e; k += B36) if ((a | k) >= b && (a | k) < e && s2a_mem_mapped(a | k, 1)) return a | k;
+        }
+        return a;
+    }
     if (a >= B39) return a;
     return s2a_mem_mapped(a | B39, 1) ? a | B39 : a;
 }
@@ -1154,9 +1209,8 @@ void s2a_mem_test_lockorder_abort(void) { GMU_LOCK(); s2a_mem_lockorder_vp_enter
 static void punch_reset_locked(void);   // #258 懒清零状态复位（定义在 pages_release 前）
 #endif
 // 单测：不经 NPDM / 窗口，直接摆出别名区、堆、映射表与子页位
-void s2a_mem_test_alias_report(uint64_t v) { g_alias_report = v; }   // 单测：设报给游戏的别名区大小（#1441）
 void s2a_mem_test_setup(uint64_t alias_base, uint64_t alias_size, uint64_t win_base, uint64_t win_size, void *heap, uint64_t heap_cur) {
-    memset(&L, 0, sizeof L); L.alias_base = alias_base; L.alias_size = alias_size; L.win_base = win_base; L.win_size = win_size; g_alias_report = 0;
+    memset(&L, 0, sizeof L); L.alias_base = alias_base; L.alias_size = alias_size; L.win_base = win_base; L.win_size = win_size;
 #if defined(__ANDROID__) || defined(__OHOS__)
     s2a_android_mirror_init((uintptr_t)win_base, (size_t)win_size);
 #endif
@@ -1284,6 +1338,13 @@ void s2a_guest_va_report(const char *when) {
 #endif
 }
 
+// GetInfo IdleTick 的安卓估算：now = 系统计数，busy = 本进程累计处理器时间（同单位）。多核宿主上 busy 会跑得比墙钟快，回过的值不许倒退
+uint64_t s2a_idle_tick_est(uint64_t now, uint64_t busy, unsigned cores, _Atomic uint64_t *last) {
+    busy /= cores ? cores : 1;
+    uint64_t v = now > busy ? now - busy : 0, was = atomic_load(last);
+    while (v > was && !atomic_compare_exchange_weak(last, &was, v)) {}
+    return v > was ? v : was;
+}
 // ---------- 报红 / 外部 ----------
 // 已接上的号、按语义回了失败码（堆区不够、句柄不是伪句柄、信息类型不认识）：打普通日志（每号首次与第 2^k 次），不进报红通道——
 //   gate.c s2a_svc_red 只留给分派里真没接的号（退出汇总「未实现系统调用」按它计；10-26 五款的「未实现 0x1」其实是堆区不够）
@@ -1305,7 +1366,7 @@ enum { I_CoreMask = 0, I_PriorityMask = 1, I_AliasAddr = 2, I_AliasSize = 3, I_H
        I_SysResTotal = 16, I_SysResUsed = 17, I_ProgramId = 18, I_UserExcAddr = 20, I_TotalNonSys = 21, I_UsedNonSys = 22, I_IsApplication = 23,
        I_FreeThreadCount = 24, I_ThreadTickCount = 25, I_IsSvcPermitted = 26, I_AliasExtraSize = 28,
        I_RemoteAddr = 29, I_RemoteSize = 30, I_RemoteUsage = 31, I_RemoteUsagePeak = 32, I_PageSize = 33,   // Switch 2（switchbrew SVC [S2]）
-       I_ThreadTickCountOld = 0xF0000002 };   // 25 是 4.0.0 起的正式号，0xF0000002 是旧号
+       I_MesosphereCurrentProcess = 65001, I_ThreadTickCountOld = 0xF0000002 };   // 25 是 4.0.0 起的正式号，0xF0000002 是旧号
 
 static uint64_t heap_region(void) { return L.heap_size; }
 // ---------- 资源上限对象（系统调用批 B，照 Ryujinx KResourceLimit / ProcessLoaderHelper）----------
@@ -1376,6 +1437,9 @@ static uint64_t va_short(int num, uint64_t a, uint64_t n, const char *region) {
 // 只链本文件的单测没有 far.c：弱定义（探针关）；宿主链了 far.c 用它的
 __attribute__((weak)) void s2a_far_set(uint64_t lo, uint64_t hi, uint64_t sh_lo, uint64_t sh_hi) { (void)lo; (void)hi; (void)sh_lo; (void)sh_hi; }
 __attribute__((weak)) uint64_t s2a_far_floor(void) { return UINT64_MAX; }
+// guest_why.c 强定义（游戏中止时写明断言原文 / 没接住的 C++ 异常 / 最后的调试输出）；只链本文件的单测用这两份空的
+__attribute__((weak)) int s2a_guest_why(uint64_t sp) { (void)sp; return 0; }
+__attribute__((weak)) void s2a_guest_why_dbg(const char *s, size_t n) { (void)s; (void)n; }
 __attribute__((weak)) int s2a_far_has(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 __attribute__((weak)) int s2a_far_map(uint64_t a, uint64_t n) { (void)a; (void)n; return -1; }
 __attribute__((weak)) void s2a_far_report(const char *when) { (void)when; }
@@ -1989,8 +2053,10 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             int report = map_failure_claim();
             map_failure f = map_failure_new(dst, src, size, 0xD401, orig, 0, "source-state");
             if (report) map_failure_snapshot(&f, "failure");
+            char note[320]; int noted = src_state_note_locked(dst, src, size, note, sizeof note);
             GMU_UNLOCK();
             if (report) map_failure_log(&f);
+            if (noted) LOG("【红】%s", note);
             regs[0] = 0xD401; return 1;
         }
         uint64_t page = memory_protection_page();
@@ -2225,7 +2291,6 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         if (!L.sys_resource_size) { regs[0] = 0xD401; return 1; }   // 没有 SystemResourceSize 不能用（Ryujinx：PersonalMmHeap 为 0 即拒）
         if ((a | size) & 0xfff || !size) { regs[0] = 0xCC01; return 1; }   // InvalidAddress
         if (a + size < a || a < L.alias_base || a + size > L.alias_base + L.alias_size) { regs[0] = 0xDC01; return 1; }   // InvalidMemoryRegion
-        if (num == 0x2C && g_alias_report && g_alias_report < L.alias_size && a + size > L.alias_base + g_alias_report) alias_report_overrun(a, size);   // #1441
         uint64_t lo = a & ~(HPG - 1), hi = (a + size + HPG - 1) & ~(HPG - 1);
 #if (defined(__ANDROID__) || defined(__OHOS__))
         int mapping = num == 0x2C;
@@ -2397,9 +2462,9 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         if (atomic_load(&g_heap_noted) && !s2a_mem_heap_learned_restart()) { LOG("游戏在堆不够后退出：本款要的堆已记下，下一局按它给"); s2a_init_failed(S2A_INIT_FAIL_E_HEAP_LEARNED); }
         session_guest_end("游戏调 ExitProcess"); s2a_host_shutdown("游戏调 ExitProcess"); for (;;) pause();
     case 0x1E: { uint64_t s2a_det_tick(uint64_t); regs[0] = s2a_det_tick(guest_tick()); return 1; }   // GetSystemTick：x0 = 计数（无 Result）
-    case 0x24: {  // GetProcessId(→x1; w1 句柄)：只认本进程 / 本线程伪句柄
-        uint32_t h = (uint32_t)regs[1]; uint64_t s2a_process_id(void);
-        if (h != S2A_H_CUR_PROCESS && h != S2A_H_CUR_THREAD) { svc_fail_log(num, 0xE401, "句柄不是本进程 / 本线程伪句柄"); regs[0] = 0xE401; return 1; }
+    case 0x24: {  // GetProcessId(→x1; w1 句柄)：当前客体进程或当前线程伪句柄
+        uint32_t h = (uint32_t)regs[1];
+        if (h != S2A_H_CUR_THREAD && !s2a_process_handle_is(h)) { svc_fail_log(num, 0xE401, "句柄不是本进程或本线程伪句柄"); regs[0] = 0xE401; return 1; }
         regs[0] = 0; regs[1] = s2a_process_id(); return 1;
     }
     case 0x26: {  // Break(x0 原因, x1 指针, x2 大小)：SDK 致命中止
@@ -2420,6 +2485,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             LOG("【红】Break 载荷结果码 %#x（%04u-%04u：模块 %u、描述 %u）", r, 2000 + (r & 0x1FF), (r >> 9) & 0x1FFF, r & 0x1FF, (r >> 9) & 0x1FFF);
         }
         s2a_backtrace(regs[29]);
+        s2a_guest_why(regs[100]);   // regs[100] = 客体 sp（entry.S 门帧 [800]）；断言原文 / 没接住的 C++ 异常 / 最后的调试输出（guest_why.c）
         // 这一局普通堆超出堆区、已记下要的堆（D-NGH9）：游戏拿到 0xD001 自己中止。告诉玩家「需要更多内存、已记下、再点一次开始」，不按崩溃说
         //   （iOS 人手局停提示页，Mac / 自动化局失败退出，Mac 启动器按同一句话报，pack/jobs/build.py）。没记下（写不进）照旧走下面
         if (atomic_load(&g_heap_noted) && !s2a_mem_heap_learned_restart()) { LOG("游戏在堆不够后中止：本款要的堆已记下，下一局按它给"); s2a_init_failed(S2A_INIT_FAIL_E_HEAP_LEARNED); }
@@ -2433,6 +2499,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
     }
     case 0x27: { static int dbg = -1; if (dbg < 0) { const char *e = getenv("S2A_GUEST_LOG"); dbg = e && *e == '1'; }   // OutputDebugString(x0 串, x1 长)
         if (dbg) LOG("[游戏] %.*s", (int)regs[1], (const char *)regs[0]);
+        if (regs[1] && win_has(regs[0], regs[1] < 1024 ? regs[1] : 1024)) s2a_guest_why_dbg((const char *)regs[0], (size_t)regs[1]);   // 一直留最近 4 KB，游戏中止时打出（guest_why.c）
         regs[0] = 0; return 1; }
     case 0x30: case 0x31: case 0x37: {   // GetResourceLimitLimit / Current / PeakValue(→x1; w1 句柄, w2 资源)
         int64_t v = 0; int e = rl_value((uint32_t)regs[1], (uint32_t)regs[2], num == 0x30 ? 0 : num == 0x31 ? 1 : 2, &v);
@@ -2604,7 +2671,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
     case 0x2A: case 0x2B: regs[0] = 0; return 1;   // Flush(Entire)DataCache：苹果芯片 CPU 与显卡缓存一致，无可做
     case 0x29: {  // GetInfo(→x1; w1 类型, w2 句柄, x3 子号)
         uint64_t id = regs[1], v = 0; uint32_t hd = (uint32_t)regs[2]; int64_t sub = (int64_t)regs[3];
-        // 参数校验照 Ryujinx Syscall.GetInfo：进程类各项子号须 0（InvalidCombination）、句柄须是本进程（伪句柄 0xFFFF8001，InvalidHandle）；
+        // 参数校验照 Ryujinx Syscall.GetInfo：进程类各项子号须 0（InvalidCombination）、句柄须是本进程（InvalidHandle）；
         //   调试器 / 资源上限 / 随机熵句柄须 0；随机熵子号 0–3
         switch (id) {
         case I_CoreMask: case I_PriorityMask: case I_AliasAddr: case I_AliasSize: case I_HeapAddr: case I_HeapSize: case I_TotalMem: case I_UsedMem:
@@ -2612,8 +2679,14 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         case I_TotalNonSys: case I_UsedNonSys: case I_IsApplication: case I_FreeThreadCount: case I_AliasExtraSize:
         case I_RemoteAddr: case I_RemoteSize: case I_RemoteUsage: case I_RemoteUsagePeak: case I_PageSize:
             if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
-            if (hd != 0xFFFF8001u) { regs[0] = 0xE401; regs[1] = 0; return 1; }
+            if (!s2a_process_handle_is(hd)) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             break;
+        case I_MesosphereCurrentProcess:   // Atmosphère 扩展，照 Ryujinx 返回当前客体进程的独立句柄
+            if (hd) { regs[0] = 0xE401; regs[1] = 0; return 1; }
+            if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
+            regs[1] = s2a_process_handle_new();
+            regs[0] = regs[1] ? 0 : 0xD201;
+            return 1;
         case I_DebuggerAttached: case I_ResourceLimit:
             if (hd) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
@@ -2631,7 +2704,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         switch (id) {
         case I_CoreMask: v = g_core_mask; break;
         case I_PriorityMask: v = g_prio_mask; break;
-        case I_AliasAddr: v = L.alias_base; break;  case I_AliasSize: v = g_alias_report ? g_alias_report : L.alias_size; break;
+        case I_AliasAddr: v = L.alias_base; break;  case I_AliasSize: v = L.alias_size; break;
         case I_HeapAddr: v = L.heap_base; break;    case I_HeapSize: v = L.heap_size; break;
         case I_AslrAddr: v = L.aslr_base; break;    case I_AslrSize: v = L.aslr_size; break;
         case I_StackAddr: v = L.stack_base; break;  case I_StackSize: v = L.stack_size; break;
@@ -2670,8 +2743,11 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             if ((uint32_t)regs[2]) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             if (sub != -1 && sub != core) { regs[0] = 0xE801; regs[1] = 0; return 1; }
 #if (defined(__ANDROID__) || defined(__OHOS__))
-            svc_fail_log(num, 0xF001, "GetInfo IdleTick 的 Android 逐核计时未接通");
-            regs[0] = 0xF001; regs[1] = 0; return 1;
+            // 应用读不到逐核计时（/proc/stat 被 SELinux 拒）：累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减。
+            //   原先回 0xF001，0100E67012924000 拿它当随机种子、拿到错误就自行中止（#3148）
+            static _Atomic uint64_t last; struct timespec cpu;
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+            v = s2a_idle_tick_est(guest_tick(), s2a_ns_to_tick((uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec), (unsigned)s2a_thread_hw_cores(), &last); break;
 #else
             natural_t nc = 0; processor_info_array_t info; mach_msg_type_number_t cnt; uint64_t idle = 0;
             if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &nc, &info, &cnt) == KERN_SUCCESS) {
@@ -2783,7 +2859,36 @@ void s2a_mem_session_reset(void) {
 }
 
 // 替页与栈搬移SVC进入安全点；普通查询与时钟不承担停全局线程的成本。
+// D-4WB4 常开审计（不看 S2A_MAP_DIAG）：栈映射漏还只有两种来路——某次 0x05 调到了但回了错误码，或某次 0x04 回 0 却没把借出记在源区上。
+//   0x04 / 0x05 每次回非 0 都打一行（地址、长度、回码、线程；每进程至多 64 行；预期内的撞位重试打普通行、其余打红）；回 0 时核源区：0x04 后整段应已借出，0x05 后应已还清
+//   （借出互斥，还回后不可能有别人借着），对不上打红。正常成功不出行
+static _Atomic int g_stack_audit_lines;
+static void stack_map_audit(int num, uint64_t dst, uint64_t src, uint64_t size, uint64_t rc) {
+    const char *name = num == 0x04 ? "MapMemory" : "UnmapMemory";
+    if (rc) {
+        // 预期内会出现的回码打普通行，正常局不该出现的打红（红行进分诊签名）。预期内的只有一种：MapMemory 目标已占（SDK 选栈撞位、
+        //   换位重试，正常局也有）。其余——UnmapMemory 任何非 0（漏还的签名）、MapMemory 的对齐 / 大小 / 越界 / 栈区外 / 源区不合格 /
+        //   宿主窗口不足——SDK 正常不会触发，打红
+        int busy = 0;
+        if (num == 0x04 && rc == 0xD401) { GMU_LOCK(); busy = map_find(dst, size) != 0; GMU_UNLOCK(); }
+        if (atomic_fetch_add(&g_stack_audit_lines, 1) < 64)
+            LOG("%s%s 回 %#llx：dst=%#llx src=%#llx size=%#llx 线程 %#llx%s", busy ? "" : "【红】", name, (unsigned long long)rc, (unsigned long long)dst,
+                (unsigned long long)src, (unsigned long long)size, (unsigned long long)(uintptr_t)pthread_self(), busy ? "（目标已占，SDK 换位重试）" : "");
+        return;
+    }
+    if (!src || !size || src + size <= src) return;
+    const int want = num == 0x04;
+    uint64_t bad = 0; int found = 0;
+    GMU_LOCK();
+    for (uint64_t p = src & ~0xfffull; p < src + size; p += 0x1000)
+        if (attr_any(p, p + 0x1000) != want) { bad = p; found = 1; break; }
+    GMU_UNLOCK();
+    if (found && atomic_fetch_add(&g_stack_audit_lines, 1) < 64)
+        LOG("【红】%s 回 0 但源区借出账不对：dst=%#llx src=%#llx size=%#llx，%#llx 应%s 线程 %#llx", name, (unsigned long long)dst,
+            (unsigned long long)src, (unsigned long long)size, (unsigned long long)bad, want ? "已借出" : "已还清", (unsigned long long)(uintptr_t)pthread_self());
+}
 int svc_mem(int num, uint64_t *regs, uint64_t orig) {
+    const uint64_t a0 = regs[0], a1 = regs[1], a2 = regs[2];
 #if (defined(__ANDROID__) || defined(__OHOS__))
     // 0x02 SetMemoryPermission 也改表（宿主保护 + 权限账，审计 P1-10）：要与换页串行，但不替页，只取串行 epoch、不停全体
     int backing = num == 0x01 || num == 0x02 || num == 0x2C || num == 0x2D || num == 0x04 || num == 0x05 || num == 0x13 || num == 0x14 || num == 0x4c || num == 0x51 || num == 0x52;
@@ -2845,12 +2950,14 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
     fast = 0;
     ++g_phys_retry;
     }
+    if (handled && (num == 0x04 || num == 0x05)) stack_map_audit(num, a0, a1, a2, regs[0]);
     return handled;
 #else
     int backing = num == 0x01 || num == 0x02 || num == 0x2C || num == 0x2D || num == 0x04 || num == 0x05 || num == 0x13 || num == 0x14 || num == 0x4c || num == 0x51 || num == 0x52;   // 同安卓那张表
     if (backing) pthread_mutex_lock(&g_vm_writer);
     int handled = svc_mem_impl(num, regs, orig);
     if (backing) pthread_mutex_unlock(&g_vm_writer);
+    if (handled && (num == 0x04 || num == 0x05)) stack_map_audit(num, a0, a1, a2, regs[0]);
     return handled;
 #endif
 }

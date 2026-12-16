@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "下游深度方案登记表（pack/jobs/downstream.py 读）。一条 = 一个下游项目做的专门移植：程序号命中时启动器弹确认页，玩家选了，出包最后一步改用下游的做包工具。下游自己适配 S2Arm，S2Arm 只下载它的包件（挂 s2arm.com：下游源码 + 壳 + 预编翻译工具 + bundle.json），按 sha256 核。升级下游 = 改 bundle 的 tag / commit / sha256 / urls。游戏名不写进这里，界面上的游戏名取玩家自己游戏包里的名字。",
+  "about": "下游深度方案登记表（pack/jobs/downstream.py 读）。一条 = 一个下游项目做的专门移植：程序号命中时启动器弹确认页，玩家选了，出包最后一步改用下游的做包工具。下游自己适配 S2Arm，S2Arm 只下载它的包件（挂 s2arm.com：下游源码 + 壳 + 预编翻译工具 + bundle.json），按 sha256 核。升级下游 = 改 bundle 的 tag / commit / sha256 / urls。游戏名不写进这里，界面上的游戏名取玩家自己游戏包里的名字。targets 按平台登记（ios = iPhone / iPad 的壳与导入包，android = 独立 APK 与导入包）：哪个平台登记了，玩家勾那个平台时才弹确认页。",
   "schemes": [
     {
       "id": "d2r-mobile",
@@ -28,24 +28,85 @@
           "tool": "dm/tools/d2rm_pack.py",
           "hosts": ["mac", "windows"],
           "entitlements": ["com.apple.developer.kernel.increased-memory-limit", "com.apple.developer.kernel.extended-virtual-addressing"]
+        },
+        "android": {
+          "tool": "dm/tools/d2rm_android.py",
+          "hosts": ["mac"],
+          "package": "com.xiaoboluo.d2r",
+          "apk": {
+            "urls": ["https://dl.s2arm.com/d2r/v2.3.8/D2RMobile-android.apk",
+                     "https://github.com/jhaizhou-ops/d2r-mobile/releases/download/v2.3.8/D2RMobile-android.apk"],
+            "sha256": "6d12bd88746486b2af718efd8914b5116b98467910b0e677e078c7a5a0d46fd8",
+            "tag": "v2.3.8"
+          }
         }
       },
       "copy": {
         "zh": {
           "title": "这款有专门的深度优化方案",
           "body": "推荐用 D2R-Mobile 方案：专为这款做的移植，离线单机、60 帧、整套触屏操作。",
-          "points": ["支持 1.0.34.0 与 1.0.35.0 更新",
-            "手机要 iOS 26 及以上", "手机上会多一个独立 App（免费 Apple ID 最多装 3 个 App）", "游戏资源约 5.6 GB，第一次装到手机要推一次"],
+          "points": ["支持 1.0.34.0 与 1.0.35.0 更新"],
+          "targetPoints": {
+            "ios": ["手机要 iOS 26 及以上", "手机上会多一个独立 App（免费 Apple ID 最多装 3 个 App）", "游戏资源约 5.6 GB，第一次装到手机要推一次"],
+            "android": ["手机要安卓 12 及以上", "显卡要支持 Vulkan 1.1", "手机上会多一个独立 App「D2R Mobile」，第一次打开要允许「所有文件访问」", "游戏资源约 5.6 GB，第一次装到手机要推一次"]
+          },
           "recommend": "用 D2R-Mobile 方案（推荐）",
           "original": "仍用原版方案"
         },
         "en": {
           "title": "This game has a dedicated, deeply optimized port",
           "body": "We recommend the D2R-Mobile route: a port made for this game, fully offline, 60 fps, with complete touch controls.",
-          "points": ["Supports updates 1.0.34.0 and 1.0.35.0",
-            "The phone needs iOS 26 or later", "Your phone gets one more separate app (a free Apple ID can install at most 3 apps)", "About 5.6 GB of game resources are copied to the phone once"],
+          "points": ["Supports updates 1.0.34.0 and 1.0.35.0"],
+          "targetPoints": {
+            "ios": ["The phone needs iOS 26 or later", "Your phone gets one more separate app (a free Apple ID can install at most 3 apps)", "About 5.6 GB of game resources are copied to the phone once"],
+            "android": ["The phone needs Android 12 or later", "The GPU must support Vulkan 1.1", "Your phone gets one more separate app, “D2R Mobile”; on first launch, allow “All files access”", "About 5.6 GB of game resources are copied to the phone once"]
+          },
           "recommend": "Use D2R-Mobile (recommended)",
           "original": "Keep the standard route"
+        },
+        "ja": {
+          "title": "このゲームには専用の深い最適化版があります",
+          "body": "D2R-Mobile 方式をおすすめします。このゲーム専用の移植で、オフラインで遊べて 60 fps、タッチ操作にも完全対応しています。",
+          "points": ["アップデート 1.0.34.0 と 1.0.35.0 に対応"],
+          "targetPoints": {
+            "ios": ["iPhone は iOS 26 以降が必要", "スマートフォンに独立したアプリがもう 1 つ増えます（無料の Apple ID ではアプリは最大 3 つまで）", "ゲームデータは約 5.6 GB。スマートフォンへの初回コピーが一度必要です"],
+            "android": ["スマートフォンは Android 12 以降が必要", "GPU が Vulkan 1.1 に対応している必要があります", "スマートフォンに独立したアプリ「D2R Mobile」がもう 1 つ増えます。初回起動時に「すべてのファイルへのアクセス」を許可してください", "ゲームデータは約 5.6 GB。スマートフォンへの初回コピーが一度必要です"]
+          },
+          "recommend": "D2R-Mobile を使う（おすすめ）",
+          "original": "標準の方式を使う"
+        },
+        "es": {
+          "title": "Este juego tiene una versión profunda y optimizada propia",
+          "body": "Recomendamos la ruta D2R-Mobile: un port hecho para este juego, totalmente sin conexión, a 60 fps y con controles táctiles completos.",
+          "points": ["Compatible con las actualizaciones 1.0.34.0 y 1.0.35.0"],
+          "targetPoints": {
+            "ios": ["El teléfono necesita iOS 26 o posterior", "Tu teléfono tendrá una app independiente más (un Apple ID gratuito permite como máximo 3 apps)", "Los datos del juego ocupan unos 5,6 GB y se copian al teléfono una vez"],
+            "android": ["El teléfono necesita Android 12 o posterior", "La GPU debe ser compatible con Vulkan 1.1", "Tu teléfono tendrá una app independiente más, «D2R Mobile»; al abrirla por primera vez, permite el acceso a todos los archivos", "Los datos del juego ocupan unos 5,6 GB y se copian al teléfono una vez"]
+          },
+          "recommend": "Usar D2R-Mobile (recomendado)",
+          "original": "Mantener la ruta estándar"
+        },
+        "fr": {
+          "title": "Ce jeu dispose d'un port dédié et profondément optimisé",
+          "body": "Nous recommandons la solution D2R-Mobile : un port réalisé pour ce jeu, entièrement hors ligne, à 60 i/s et avec des commandes tactiles complètes.",
+          "points": ["Prend en charge les mises à jour 1.0.34.0 et 1.0.35.0"],
+          "targetPoints": {
+            "ios": ["Le téléphone doit tourner sous iOS 26 ou ultérieur", "Une application séparée de plus sera installée sur le téléphone (un identifiant Apple gratuit autorise au maximum 3 apps)", "Les données du jeu font environ 5,6 Go et sont copiées une fois sur le téléphone"],
+            "android": ["Le téléphone doit tourner sous Android 12 ou ultérieur", "La carte graphique doit prendre en charge Vulkan 1.1", "Une application séparée de plus, « D2R Mobile », sera installée ; au premier lancement, autorisez l'accès à tous les fichiers", "Les données du jeu font environ 5,6 Go et sont copiées une fois sur le téléphone"]
+          },
+          "recommend": "Utiliser D2R-Mobile (recommandé)",
+          "original": "Conserver la solution standard"
+        },
+        "zh-Hant": {
+          "title": "這款有專門的深度最佳化方案",
+          "body": "推薦用 D2R-Mobile 方案：專為這款做的移植，離線單機、60 幀、整套觸控操作。",
+          "points": ["支援 1.0.34.0 與 1.0.35.0 更新"],
+          "targetPoints": {
+            "ios": ["手機要 iOS 26 以上", "手機上會多一個獨立 App（免費 Apple ID 最多裝 3 個 App）", "遊戲資源約 5.6 GB，第一次裝到手機要推一次"],
+            "android": ["手機要 Android 12 以上", "顯示卡要支援 Vulkan 1.1", "手機上會多一個獨立 App「D2R Mobile」，第一次開啟要允許「所有檔案存取」", "遊戲資源約 5.6 GB，第一次裝到手機要推一次"]
+          },
+          "recommend": "用 D2R-Mobile 方案（推薦）",
+          "original": "仍用原版方案"
         }
       }
     }

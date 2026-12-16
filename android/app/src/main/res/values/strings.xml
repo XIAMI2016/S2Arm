@@ -81,13 +81,31 @@
     <string name="ldn_test_failed">Could not connect to %1$s:30456 within 3 seconds, or the connection was refused. Start the relay game, keep it in the foreground, and check the VPN/network and firewall. You can still save and try later.</string>
     <string name="ldn_saved">Saved. Fully exit the app and reopen to apply.</string>
     <string name="ldn_help">All players must use the same relay. Keep the relay app in the foreground. Use a reachable public, LAN or externally configured VPN IPv4; no VPN is included. Fixed TCP port 30456 must be reachable. Hosting listens on all network interfaces and opens port 30456 to reachable peers; use trusted networks only. Manual mode does not discover or elect a relay. Fully exit the app and reopen after changes; returning to a running game keeps its previous settings.</string>
-    <string name="fps_overlay_show">Show FPS and memory (FPS = successful frame submissions)</string>
+    <string name="fps_overlay_show">Show FPS, memory and temperature (FPS = successful frame submissions)</string>
     <string name="quality_high">High quality</string>
     <string name="quality_saver">Battery saver</string>
     <string name="quality_note">High quality turns on edge-adaptive spatial upscaling and similar features for a sharper picture.</string>
-    <string name="fps_overlay_description">Successful game frame submissions per second, not the screen refresh rate; and this app\'s memory, updated every 5 seconds</string>
+    <string name="fps_overlay_description">Successful game frame submissions per second, not the screen refresh rate; this app\'s memory, updated every 5 seconds; battery temperature and the system heat level, updated every second</string>
     <!-- In-game overlay line; verbatim S2A_UI_HUD_BRIEF_EN (runtime/include/s2a_ui_text.h) with %llu / %s as %1$s / %2$s (#528 item 15) -->
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">Battery %1$s · Heat %2$s</string>
+    <string-array name="thermal_levels">
+        <item>normal</item>
+        <item>light</item>
+        <item>moderate</item>
+        <item>severe</item>
+        <item>critical</item>
+        <item>emergency</item>
+        <item>shutdown</item>
+    </string-array>
+    <string name="fps_overlay_position">Overlay position</string>
+    <string-array name="fps_overlay_positions">
+        <item>Top center</item>
+        <item>Top left</item>
+        <item>Top right</item>
+        <item>Bottom left</item>
+        <item>Bottom right</item>
+    </string-array>
     <!-- #528 item 15: player diagnostic bundle (library screen) -->
     <string name="export_diagnostics">Export diagnostics…</string>
     <string name="export_diagnostics_running">Exporting diagnostics…</string>
@@ -218,10 +236,12 @@
     <string name="library_delete">Delete game</string>
     <string name="library_delete_cancel">Cancel</string>
     <string name="library_delete_title">Delete “%1$s”?</string>
-    <string name="library_delete_message">This removes the game’s package and frees about %1$s.\n\nYour saves are kept: import the same game again later and you can pick up where you left off.\n\nThis can’t be undone.</string>
+    <string name="library_delete_message">This removes the game’s package along with its mods and cheats, and frees about %1$s.\n\nYour saves are kept (about %2$s): import the same game again later and you can pick up where you left off. Tick “Also delete saves” to remove them too.\n\nThis can’t be undone.</string>
     <string name="library_delete_busy_playing">This game is running. Quit the game, then delete it.</string>
     <string name="library_delete_busy_import">A game is being imported. Delete it after the import finishes.</string>
     <string name="library_deleted">Deleted “%1$s” and freed %2$s. Your saves are kept.</string>
+    <string name="library_deleted_with_saves">Deleted “%1$s” and its saves, and freed %2$s.</string>
+    <string name="library_delete_saves">Also delete saves</string>
     <string name="library_delete_failed">Couldn’t delete “%1$s”. Reopen S2Arm and try again; if it still fails, report a problem in Settings.</string>
     <string name="library_your_games">YOUR GAMES</string>
     <string name="library_position">%1$d of %2$d</string>
@@ -266,9 +286,18 @@
     <string name="mods_note_empty">The romfs of “%1$s” is empty; skipped</string>
     <string name="mods_note">Mods apply from the next launch, stacked by folder name (later ones win). Uncheck to turn one off. Change mods while the game is not running.</string>
     <string name="touch_appearance_opacity">Control opacity</string>
+    <string name="touch_menu_page_auto">Touch page: auto (now %1$s)</string>
+    <string name="touch_menu_page_locked">Touch page: %1$s (tap for next)</string>
     <string name="touch_appearance_smaller">Smaller</string>
     <string name="touch_appearance_larger">Larger</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s button</string>
+    <string name="touch_key_size">Size</string>
+    <string name="touch_key_opacity">Opacity</string>
+    <string name="touch_key_hide">Hide this button</string>
+    <string name="touch_key_reset">Reset this button</string>
+    <string name="touch_key_hint">Drag to move. Tap a button to adjust its own size / opacity (this game only).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">Community patches</string>
     <string name="cpatch_notice">Full screen and higher frame rates add load and use more power in exchange for a better experience; turn them on as you like on lower-end devices.</string>
@@ -313,11 +342,33 @@
     <string name="game_language_restart">Takes effect the next time you open this game.</string>
     <string name="game_language_fallback">This game doesn\'t have %1$s; it starts in %2$s.</string>
     <string name="game_language_got_it">Got it</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Interface language</string>
+    <string name="ui_language_item">Interface language: %1$s</string>
+    <string name="ui_language_system">Same as system</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Close and reopen S2Arm to use the new language.</string>
+    <string name="ui_language_save_failed">Could not save the interface language.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Sound</string>
     <string name="game_volume_item">Sound: %1$s</string>
     <string name="game_volume_mute">Mute</string>
     <string name="game_volume_save_failed">Could not save the sound setting for this game.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Rumble strength</string>
+    <string name="rumble_strength_item">Rumble strength: %1$s</string>
+    <string name="rumble_level_0">Weakest</string>
+    <string name="rumble_level_1">Weak</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Strong</string>
+    <string name="rumble_level_4">Strongest</string>
+    <string name="rumble_level_5">Max blast</string>
+    <string name="rumble_strength_save_failed">Could not save the rumble strength for this game.</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">Cheats</string>
     <string name="cheats_import">Import .txt</string>
@@ -403,15 +454,16 @@
     <string name="guide_art_code_hint">Paste this code in the group chat or a GitHub issue</string>
     <string name="odpack_entry">Pack on this phone (Beta)</string>
     <string name="odpack_beta_note">Beta: best tried by developers first. Feedback welcome so we can improve it together.</string>
-    <string name="odpack_how">Choose the folder on your phone that holds the game files (NSP / XCI: base game, update and DLC) and your prod.keys. The files are read where they are; nothing needs to be moved. Packing takes tens of minutes and keeps the screen on. Some phones (vivo, for example) pause it while S2Arm is in the background and it picks up again when you come back; to keep it running in the background, allow S2Arm to run in the background in the system settings. The finished game is imported into the library automatically.</string>
+    <string name="odpack_how">Choose the folder on your phone that holds the game files (NSP / XCI: base game, update and DLC, or one .nup container; a .nup needs no prod.keys) and your prod.keys. The files are read where they are; nothing needs to be moved. Packing takes tens of minutes and keeps the screen on. Some phones (vivo, for example) pause it while S2Arm is in the background and it picks up again when you come back; to keep it running in the background, allow S2Arm to run in the background in the system settings. The finished game is imported into the library automatically.</string>
     <string name="odpack_bg_settings">Allow running in the background</string>
     <string name="odpack_folder">Game folder: %1$s</string>
     <string name="odpack_folder_none">No game folder chosen yet</string>
     <string name="odpack_pick_folder">Choose game folder</string>
     <string name="odpack_change_folder">Change folder</string>
     <string name="odpack_pick_keys_note">No prod.keys in this folder. Choose your prod.keys file.</string>
+    <string name="odpack_wrong_keys_note">That file is not prod.keys. Choose your prod.keys file.</string>
     <string name="odpack_scanning">Reading the game folder…</string>
-    <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz files in %1$s</string>
+    <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz / .nup files in %1$s</string>
     <string name="odpack_space">Your game files: %1$s. Packing needs about %2$s more free space while it runs (free now: %3$s). If space runs out, packing stops with an error.</string>
     <string name="odpack_no_folder">Choose the folder that holds the game files first.</string>
     <string name="odpack_start">Start packing</string>
@@ -430,4 +482,32 @@
     <string name="odpack_channel">Packing</string>
     <string name="game_session_channel">Game sessions</string>
     <string name="game_session_active">Game running; stays active in background</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">Full screen</string>
+    <string name="settings_fullscreen_patch_note">Community full-screen patch</string>
+    <string name="settings_fps_title">Frame rate</string>
+    <string name="settings_fps_patch_note">Community patch · up to %1$d fps</string>
+    <string name="settings_patch_note">Community patch</string>
+    <string name="game_back_confirm">Press Back again to exit the game</string>
+    <string name="gpu_driver_import">Import a third-party GPU driver…</string>
+    <string name="gpu_driver_zip">From a .zip package</string>
+    <string name="gpu_driver_folder">From a folder</string>
+    <string name="gpu_driver_clear">Use the system driver again</string>
+    <string name="gpu_driver_none">Current driver: system</string>
+    <string name="gpu_driver_current">Current driver: %1$s (takes effect the next time a game starts)</string>
+    <string name="gpu_driver_ok">Driver %1$s imported; it takes effect the next time a game starts</string>
+    <string name="gpu_driver_cleared">Back to the system driver; it takes effect the next time a game starts</string>
+    <string name="gpu_driver_not_archive">That file is not a .zip package</string>
+    <string name="gpu_driver_too_big">That driver package is too large (at most 256 files and 512 MB)</string>
+    <string name="gpu_driver_bad">That does not look like a driver package (it needs meta.json with libraryName and the library file)</string>
+    <string name="gpu_driver_no_external">This app has no external storage folder to record the selection in</string>
+    <string name="gpu_driver_io">Import failed; please try again</string>
+    <string name="gpu_driver_io_detail">Import failed: %1$s</string>
+    <string name="gpu_readiness_open">GPU readiness check…</string>
+    <string name="gpu_readiness_title">GPU readiness</string>
+    <string name="gpu_readiness_copy">Copy</string>
+    <string name="gpu_readiness_copied">Report copied</string>
+    <string name="gpu_readiness_system">System driver</string>
+    <string name="gpu_readiness_empty">No device profile yet. Start a game once, then open this again.</string>
+    <string name="gpu_driver_known_bad">Note: %1$s is a known problematic build (striped picture or broken menus on some Adreno phones). Imported anyway; pick another driver if the game draws wrong.</string>
 </resources>

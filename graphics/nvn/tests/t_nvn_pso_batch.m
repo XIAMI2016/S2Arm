@@ -99,8 +99,31 @@ int main(void) { @autoreleasepool {
     pthread_mutex_lock(&g_par_mu); NSUInteger after = g_par_todo.count; pthread_mutex_unlock(&g_par_mu);
     VERIFY(after == before, "⑥c 不写时 par_note 不进待写队列（%lu → %lu）", (unsigned long)before, (unsigned long)after);
     g_par_nowrite = 0; atomic_store(&g_par_closing, 0);
-    // ⑧ 一批写到一半正常收局（#618）：不留标记，下一局照常写
+    // ⑳ 补编的先写（12-14）：预热记 3 条、补编记 2 条，交错着记。期望队列顺序 = 补编 2 条（按记的先后）在前、预热 3 条在后；限时写盘给足时间 → 剩 0、5 条都进归档
+    { pthread_mutex_lock(&g_par_mu); REQUIRE(!g_par_todo.count); g_par_writer = 1; pthread_mutex_unlock(&g_par_mu);   // 当作写手在跑：par_note 不另起
+      NSArray *in = @[@"t-w0", @"t-f0", @"t-w1", @"t-f1", @"t-w2"], *want = @[@"t-f0", @"t-f1", @"t-w0", @"t-w1", @"t-w2"]; NSMutableArray *got = [NSMutableArray array];
+      for (NSUInteger i = 0; i < in.count; i++) { par_write_in_place = [in[i] hasPrefix:@"t-f"] ? 2 : 1; par_note(in[i], descs[10 + i]); } par_write_in_place = 0;
+      pthread_mutex_lock(&g_par_mu); for (NSArray *it in g_par_todo) [got addObject:it[0]]; g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
+      VERIFY([got isEqualToArray:want], "⑳a 待写顺序 %s，期望 %s", [got componentsJoinedByString:@","].UTF8String, [want componentsJoinedByString:@","].UTF8String);
+      long left = par_flush_for(60000, "unit test"); int in5 = 0; for (NSString *k in in) in5 += [g_par_have containsObject:k];
+      VERIFY(left == 0 && in5 == 5 && g_par_fill_n == 0, "⑳b 限时写盘时间够：剩 %ld（期望 0）、进归档 %d（期望 5）、补编计数归 %lu（期望 0）", left, in5, (unsigned long)g_par_fill_n); }
+    // ㉑ 写盘卡住（占住写锁）→ 到点就返回，不陪它等：上限 200 ms，期望 200–1500 ms 之间回来、这一条没进归档；放开后它照常写完
+    { pthread_mutex_lock(&g_par_mu); g_par_writer = 1; pthread_mutex_unlock(&g_par_mu); par_note(@"t-stuck", descs[15]); pthread_mutex_lock(&g_par_mu); g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
+      pthread_mutex_lock(&g_par_wmu); uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_flush_for(200, "unit test, stuck"); double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+      pthread_mutex_lock(&g_par_mu); int had = [g_par_have containsObject:@"t-stuck"]; pthread_mutex_unlock(&g_par_mu); pthread_mutex_unlock(&g_par_wmu);
+      int fin = 0; for (int i = 0; i < 1000 && !fin; i++) { usleep(10000); pthread_mutex_lock(&g_par_mu); fin = [g_par_have containsObject:@"t-stuck"]; pthread_mutex_unlock(&g_par_mu); }
+      VERIFY(ms >= 190 && ms < 1500 && !had && fin, "㉑ 写盘卡住：%.0f ms 后返回（期望 200–1500）、当时没进归档 %d（期望 1）、放开后写完 %d（期望 1）", ms, !had, fin); }
+    // ㉒ 剩的时间连一条都写不完 → 不取（不起写到一半的批）；每条 50 ms、剩 120 ms → 取 2 条
+    { pthread_mutex_lock(&g_par_mu); for (int i = 0; i < 5; i++) [g_par_todo addObject:@[[NSString stringWithFormat:@"t-fit%d", i], descs[20 + i]]]; pthread_mutex_unlock(&g_par_mu);
+      uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); atomic_store(&g_par_item_ns, 1000000000000ull); NSArray *none = par_take(now + 10000000000ull);
+      atomic_store(&g_par_item_ns, 50000000000ull); NSArray *two = par_take(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 120000000000ull);
+      VERIFY(!none && two.count == 2, "㉒ 一条都写不完取 %lu（期望 0）；够两条半取 %lu（期望 2）", (unsigned long)none.count, (unsigned long)two.count);
+      pthread_mutex_lock(&g_par_mu); [g_par_todo removeAllObjects]; pthread_mutex_unlock(&g_par_mu); atomic_store(&g_par_item_ns, 0); }
+    // ⑧ 正常收局（#618 / 12-14）：已记下的 2 条先写完再走（时间给足）、不留标记，下一局照常写
+    pthread_mutex_lock(&g_par_mu); g_par_writer = 1; pthread_mutex_unlock(&g_par_mu); par_note(@"t-exit0", descs[16]); par_note(@"t-exit1", descs[17]); pthread_mutex_lock(&g_par_mu); g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
+    g_par_exit_ms = 60000;
     s2a_pso_archive_exit();
+    VERIFY([g_par_have containsObject:@"t-exit0"] && [g_par_have containsObject:@"t-exit1"], "⑧0 收局前把记下的写完：2 条都进归档");
     VERIFY(![NSFileManager.defaultManager fileExistsAtPath:wflag], "⑧ 写到一半正常收局：没有标记");
     par_check_dead_write();
     VERIFY(g_par_nowrite == 0, "⑨ 下一局起局：照常写（nowrite=%d）", g_par_nowrite);

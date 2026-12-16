@@ -21,6 +21,8 @@ VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { (v
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { (void)w; (void)x; (void)y; return 0; }
 uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本用例不链 rp_entry.c
 void nvn_plat_safepoint(void) {}
+// 跨局首用贴图预上传（rp_tex_pre.inc，经 rp_res.c）要清单目录：平台件 plat_nvn.c 依赖 android/log.h 宿主编不了，本测试不测预上传，给空目录 = 预上传不开
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }
 void nvn_plat_log(int level, const char *cls, const char *s) { (void)level; fprintf(stderr, "[%s] %s\n", cls, s); }
 static VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,

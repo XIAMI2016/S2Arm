@@ -37,6 +37,8 @@ ck(mg == ['S\te4b5b0967a3cd0b3_b\t1', 'C\te4b5b0967a3cd0b3_b', ''], f'④ mng：
 ck((seeds / '0100CCCC00000000/zc_crowd.tsv').read_text() == own, '⑤ 我方种子文件不动')
 t0 = (seeds / '0100AAAA00000000/ext_nx.tsv').stat().st_mtime_ns; o = run()
 ck((seeds / '0100AAAA00000000/ext_nx.tsv').stat().st_mtime_ns == t0 and '改写 0 份' in o.stdout, '⑥ 再跑内容没变不重写')
+g = ['git', '-C', str(T / 'm/nx'), '-c', 'user.name=t', '-c', 'user.email=t@t']; subprocess.run(g + ['commit', '-q', '--allow-empty', '-m', 'y'], check=True); o = run()
+ck((seeds / '0100AAAA00000000/ext_nx.tsv').read_text() == nx and '改写 0 份' in o.stdout, '⑥b 上游只是提交号变了 → 不重写，首行仍记取到这份内容的那个提交')
 sys.path.insert(0, str(R / 'tools')); import patch_pack
 items = {r['path']: r for r in patch_pack.seed_rows(str(seeds))}
 e = items.get('dm/games/0100AAAA00000000/pso_manifest.tsv', {}); m = items.get('0100CCCC00000000/zc_crowd.tsv', {})

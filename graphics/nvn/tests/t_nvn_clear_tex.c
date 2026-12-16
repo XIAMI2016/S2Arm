@@ -692,6 +692,56 @@ static void c_delay_clear_multiple(void) {
     delay_clear = 0;
 }
 
+static void test_clear_tex_skip_zero(void) {
+    // 整面 OP_CLEAR_TEX（单级单层 2D 颜色图）：nvk_clear_skip_zero=1 跳过冗余 zero_fill（g_nup==0）；=0 退回旧行为（g_nup==1）。
+    // 局部矩形、局部掩码、多 mip、多 layer 即使开关开也必须保留填零（绝不漏清未覆盖区域）。
+    for (int mode = 0; mode < 2; mode++) {
+        const int on = mode == 0;
+        g_flag_clear_skip_zero = on ? -1 : 0;
+        clear_fresh();
+        tex_t a = mk_tex(795, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        stream s = {0};
+        clear_op(&s, &a, 0, 0, 16, 16, 15);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == (on ? 0 : 1) && g_cv.n == 1 && nvn_unimpl_kinds() == 0);
+    }
+    g_flag_clear_skip_zero = -1;
+    {   // 局部矩形：未清区必须保留填零
+        clear_fresh();
+        tex_t p = mk_tex(797, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        stream s = {0};
+        clear_op(&s, &p, 0, 0, 8, 16, 15);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 1);
+    }
+    {   // 局部掩码（缺 alpha）：未清分量必须保留填零
+        clear_fresh();
+        tex_t p = mk_tex(798, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        stream s = {0};
+        clear_op(&s, &p, 0, 0, 16, 16, 7);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 1);
+    }
+    {   // 多 mip：未清 mip 1..2 必须保留填零
+        clear_fresh();
+        tex_t m = mk_tex(799, 0, NVN_FORMAT_RGBA8, 16, 16, 3, 0);
+        stream s = {0};
+        clear_op(&s, &m, 0, 0, 16, 16, 15);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 3);
+    }
+    {   // 多 layer 2D_ARRAY：未清层 1..3 必须保留填零
+        clear_fresh();
+        tex_t arr = mk_tex(802, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        stream s = {0};
+        clear_op(&s, &arr, 0, 0, 16, 16, 15);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 4);
+    }
+    g_flag_clear_skip_zero = -1;
+}
+
 int main(void) {
     c_delay_clear();
     c_delay_clear_draw_tex();
@@ -706,6 +756,7 @@ int main(void) {
     t_clear_tex_fold();
     test_deferred_clear_first_attachment();
     test_whole_and_order(); test_partial(); test_empty_and_bounds(); test_levels_layers_and_types();
+    test_clear_tex_skip_zero();
     pass_fresh();
     printf("%s t_nvn_clear_tex：%d 项断言，%d 项失败\n", g_fail ? "✗" : "✓", g_checks, g_fail);
     return g_fail ? 1 : 0;

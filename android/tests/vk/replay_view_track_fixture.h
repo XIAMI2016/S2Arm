@@ -12,5 +12,10 @@ int rp_view_track_reuse(const struct rp_view_track *t) { (void)t; return 0; }
 uint64_t rp_res_thread_uploads(void) { return 0; }
 uint64_t rp_res_thread_upload_last(int *how) { if (how) *how = 0; return 0; }
 uint64_t rp_res_thread_upload_prevser(void) { return 0; }
+void rp_res_thread_upload_late(int *all_proven, uint64_t *min_prev_clean, uint64_t *min_ev) {
+    if (all_proven) *all_proven = 0;
+    if (min_prev_clean) *min_prev_clean = 0;
+    if (min_ev) *min_ev = 0;
+}
 // 「序号 → 存储」映射的代号（rp_res.c）：本夹具不链 rp_res.c，存储映射从不变，代号恒定
 uint64_t rp_tex_ser_gen(void) { return 0; }

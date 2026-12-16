@@ -2,7 +2,7 @@
 # 出包·共享·系统数据阶段（J07 #183）：pack/stages/sysdata.sh <款>
 # 对外入口只转发；阶段逻辑与 main 同步，只有 H 改为 pack/ 父目录。
 # 把服务层要的系统数据放进产物根 systemdata/（游戏数据目录的一部分，iOS 上随资源包走）：
-#   systemdata/fonts/   共享字体 .bfttf（文件名同 Ryujinx），缺省开源替代字体（来源规则见下面 open_fonts 处）；任天堂原版只在显式给 S2A_FONTS 时用，不进仓库、只进包
+#   systemdata/fonts/   共享字体 .bfttf（文件名同 Ryujinx），缺省开源替代字体（来源规则见下面 s2a_open_fonts 处）；任天堂原版只在显式给 S2A_FONTS 时用，不进仓库、只进包
 #   systemdata/010000000000080E/   时区数据：已有真系统数据就保留，否则从钉版 IANA 源码生成；来源变化时重新生成
 #   systemdata/<号>/   其它系统数据（Mii 资源 0802、屏蔽词 0823 等）：每款都提供，不按款判断（10-25 维护者：逐款需求表漏登 0823，数码宝贝港版起局 Break）。
 #                      pack/sysdata_need.py 逐号：产物根有真的就留；玩家系统数据目录 S2A_SYSDATA（一键出包 --sysdata）有就拷真的；都没有就由 pack/sysdata_synth.py
@@ -32,19 +32,10 @@ fi
 # 共享字体（维护者 10-30 拍板：缺省用开源替代字体，任天堂原版只在显式给 S2A_FONTS / 一键出包 --fonts 时用）：
 #   S2A_FONTS → 装着的 S2Arm.app 自带 Contents/Resources/Fonts（S2A_APP_FONTS_DIRS 可换，单测用）→ 开源字体产物目录 S2A_OPENFONTS_DIR（缺省 <运行根>/s2arm/openfonts，运行根 = S2A_RUN_ROOT，缺省 ~/.s2arm/run）；
 #   产物目录的生成器戳（.generator.sha256，同 launchers/macos/build_app.py）与 pack/fonts/make_open_fonts.py 不符或不满 7 个就现做：临时目录做完再换进位，并发出包不撞
-open_fonts() {
-  local d=${S2A_OPENFONTS_DIR:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/openfonts} gen=$R/pack/fonts/make_open_fonts.py h t
-  h=$(shasum -a 256 "$gen" | cut -d' ' -f1)
-  ok() { [ "$(cat "$d/.generator.sha256" 2> /dev/null)" = "$h" ] && [ "$(ls "$d"/*.bfttf 2> /dev/null | wc -l)" -eq 7 ]; }
-  ok && { echo "$d"; return 0; }
-  t=$d.tmp.$$; rm -rf "$t"; echo "  共享字体：现做开源替代字体（${d}，生成器 ${h:0:8}）" >&2
-  "${S2A_PYTHON:-python3}" "$gen" "$t" >&2 || { rm -rf "$t"; return 1; }
-  echo "$h" > "$t/.generator.sha256"
-  ok && { rm -rf "$t"; echo "$d"; return 0; }   # 并发的另一份出包先做好了
-  rm -rf "$d" && mv "$t" "$d" || { rm -rf "$t"; return 1; }; echo "$d"; }
+source "$H/fonts/open_fonts.sh"   # s2a_open_fonts：开源替代字体产物目录（与 pack/onphone/sysdata_template.sh 共用）
 if [ -n "${S2A_FONTS:-}" ]; then FS=$S2A_FONTS
 else FS=$(for f in ${S2A_APP_FONTS_DIRS:-/Applications/S2Arm.app/Contents/Resources/Fonts "$HOME/Applications/S2Arm.app/Contents/Resources/Fonts"}; do ls "$f"/*.bfttf > /dev/null 2>&1 && { echo "$f"; break; }; done)
-  [ -n "$FS" ] || FS=$(open_fonts) || { echo "【红】$G 开源替代字体做不出来：生成器依赖装好再出（${S2A_PYTHON:-python3} -m pip install -r pack/fonts/requirements.txt），或一键出包给 --fonts <目录>"; exit 1; }
+  [ -n "$FS" ] || FS=$(s2a_open_fonts "$R") || { echo "【红】$G 开源替代字体做不出来：生成器依赖装好再出（${S2A_PYTHON:-python3} -m pip install -r pack/fonts/requirements.txt），或一键出包给 --fonts <目录>"; exit 1; }
 fi
 F=$(cd "$FS" && pwd -P) || { echo "【红】没有共享字体目录（${FS}）"; exit 1; }
 ls "$F"/*.bfttf > /dev/null 2>&1 || { echo "【红】$F 里没有 .bfttf"; exit 1; }

@@ -14,3 +14,9 @@ uint64_t s2a_host_mem_avail(void) {
     return ((uint64_t)vs.free_count + vs.inactive_count + vs.purgeable_count + vs.speculative_count) * pg;
 }
 #endif
+// 本进程实占（phys_footprint，系统按它判超限杀进程），读不到回 0。核心代码（ap_host.c 停帧现场标题）按 dlsym 取，不在核心里包含 mach 头（分层 R-02）
+#include <mach/mach.h>
+uint64_t s2a_host_footprint(void) {
+    task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? vi.phys_footprint : 0;
+}

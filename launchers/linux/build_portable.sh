@@ -11,14 +11,14 @@
 #
 #   launchers/linux/build_portable.sh [输出目录]        # 默认 build/linux/portable
 #
-# 产物（给 bundle_ios.py 用）：
+# 产物（bundle_linux.py --portable 整个目录收；iPhone 包和安卓包同一套）：
 #   <输出>/launcher/            dotnet publish 输出
 #   <输出>/Prepare/             Binaries/Prepare（含 devpush）
 #   <输出>/impactor/plumesign-linux-x86_64
 #   <输出>/usbmuxd/           随包用户态设备服务（bin/ lib/ udev 规则/ 源码与许可）
 #   <输出>/ca/cacert.pem      Mozilla CA 证书包（最小系统没装 ca-certificates 时兜底）
 #   <输出>/tools/             ipsw + 静态 7z（一键下载 Apple Metal Toolchain 解包用）
-#   <输出>/zstd                 静态 1.5.7（替换 Runtime/zstd）
+#   <输出>/zstd-bin/            静态 zstd 1.5.7 + LICENSE（给 bundle_runtime_linux.py --zstd）
 #   <输出>/manifest.json        各产物 glibc 门槛与 SHA-256
 #
 # 环境变量：S2A_BUILD_IMAGE（默认 almalinux:9）、S2A_RUSTC（默认 1.99.1）、
@@ -54,7 +54,12 @@ pin() { s2a_source_fetch "$1" "$2" "$3" >/dev/null || exit 1; printf '/cache/sou
 VER=$(git -C "$ROOT" tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1 | sed 's/^v//')
 [ -n "$VER" ] || VER=0.1.0
 SHA=$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-say "构建镜像 ${IMAGE}（glibc 2.34），版本 ${VER}+${SHA}，产物写 ${OUT}"
+# 预编件清单 prepare.json 的 source（bundle_prepare_win.source_id 同一写法），同样在宿主算
+SOURCE_ID=$(git -C "$ROOT" rev-parse HEAD); [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || SOURCE_ID="$SOURCE_ID+dirty"
+# 正式版判定同 csproj（HEAD 正好在发版 tag 上且没改动）。也要在宿主判：容器里 git 查不到 tag，顶栏会把正式包写成「<版本>-dev+<提交号>」
+RELEASE=false
+if git -C "$ROOT" tag --points-at HEAD --list "v$VER" 2>/dev/null | grep -q . && [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>&1)" ]; then RELEASE=true; fi
+say "构建镜像 ${IMAGE}（glibc 2.34），版本 ${VER}+${SHA}（正式版：${RELEASE}），产物写 ${OUT}"
 # 上一次容器以 root 写过 ${OUT}（Prepare、源码副本里的 build/ 目录）：先交还权限，否则宿主 rsync / cp 会被拒
 docker run --rm -v "$OUT:/out" alpine:3 sh -c "chown -R ${UID_}:${GID_} /out" >/dev/null 2>&1 || true
 
@@ -97,16 +102,16 @@ if ! impactor_ok "$IMPACTOR_CACHE"; then
     mv "$IMPACTOR_CACHE.tmp" "$IMPACTOR_CACHE"
 fi
 
-# 缓存挂载：sources/ 读写（容器里 bundle_prepare_ios.py 取 glslang 源码也走同一个 s2a_source_fetch）；工具链目录跨次复用
+# 缓存挂载：sources/ 读写（容器里取 glslang 源码也走同一个 s2a_source_fetch）；dotnet/ 是 android/cs/build.sh 放钉版 SDK 的位置；工具链目录跨次复用
 docker run --rm -v "$OUT:$OUT" -w "$OUT/src" \
     -v "$CACHE/sources:/cache/sources" -v "$CACHE/git:/cache/git:ro" -e S2A_BUILD_CACHE=/cache \
-    -v "$CACHE/dotnet:/opt/dotnet" -v "$CACHE/rustup:/root/.rustup" -v "$CACHE/cargo:/root/.cargo" \
+    -v "$CACHE/dotnet:/cache/dotnet" -v "$CACHE/rustup:/root/.rustup" -v "$CACHE/cargo:/root/.cargo" \
     -v "$CACHE/nuget:/root/.nuget/packages" -v "$CACHE/dnf:/var/cache/dnf" \
     -e FONT_SRC="$FONT_SRC" -e OFL_SRC="$OFL_SRC" -e USBMUXD_SRC="$USBMUXD_SRC" -e IMPACTOR_TREE="$IMPACTOR_TREE" \
     -e CAPSTONE_SRC="$CAPSTONE_SRC" -e LZ4_SRC="$LZ4_SRC" \
     -e OUT="$OUT" -e RUSTC_WANT="$RUSTC_WANT" -e HOST_UID="$UID_" -e HOST_GID="$GID_" \
     -e S2A_DNF_MIRROR -e RUSTUP_DIST_SERVER -e RUSTUP_UPDATE_ROOT \
-    -e S2A_VER="$VER" -e S2A_SHA="$SHA" "$IMAGE" bash -lc '
+    -e S2A_VER="$VER" -e S2A_SHA="$SHA" -e S2A_SOURCE_ID="$SOURCE_ID" -e S2A_RELEASE="$RELEASE" "$IMAGE" bash -lc '
 set -euo pipefail
 say() { echo "[portable] $*"; }
 trap "echo \"[portable] 【红】失败：行 \$LINENO\"" ERR
@@ -130,12 +135,11 @@ dnf -q install -y ninja-build >/dev/null 2>&1 || dnf -q install -y ninja >/dev/n
 dnf -q install -y epel-release >/dev/null 2>&1 || true
 dnf -q install -y --setopt=install_weak_deps=False libplist-devel libusbx-devel >/dev/null || { echo "[portable] 【红】装不上 libplist-devel / libusbx-devel"; exit 1; }
 
-if [ ! -x /opt/dotnet/dotnet ]; then   # /opt/dotnet 是挂进来的缓存：装过一次就复用
-    say "装 .NET 10 SDK"
-    curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-    bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /opt/dotnet >/dev/null
-fi
-ln -sf /opt/dotnet/dotnet /usr/local/bin/dotnet
+# .NET SDK 与安卓构建同一份钉版（按 SHA-512 引导，留在挂进来的 /cache/dotnet 里）：启动器、预编件、dsh_vklib 的指纹都用它，不各装各的
+S2A_ANDROID_DOTNET=$(bash android/cs/build.sh --print-dotnet | tail -1)
+[ -x "$S2A_ANDROID_DOTNET" ] || { echo "[portable] 【红】取不到钉版 .NET SDK"; exit 1; }
+export S2A_ANDROID_DOTNET DOTNET="$S2A_ANDROID_DOTNET"
+ln -sf "$DOTNET" /usr/local/bin/dotnet
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 say "dotnet $(dotnet --version) / python $(python3.12 --version | cut -d" " -f2) / $(clang --version | head -1)"
 
@@ -150,7 +154,7 @@ rustup toolchain install "$RUSTC_WANT" --profile minimal >/dev/null 2>&1   # 缓
 rustup default "$RUSTC_WANT" >/dev/null
 say "rustc $(rustc --version)"
 
-# 2) 预编工具（Prepare）：nx_unpack、gamedec、romfs_index、dsh_batch、dsx、spvc、rewriter、codecs、astc、devpush
+# 2) 预编工具（Prepare）：iPhone 包和安卓包要的都在一份里，清单见 bundle_prepare_linux.py
 # 改写器固定依赖：按 prepare_deps.py 的内容指纹判（钉版写在它的 SOURCES 里，它也算进改写器 .source 指纹）；
 #   指纹对上才沿用解好的目录，对不上（钉版换了、上次解到一半）就删了重解。源码包取自缓存（已按 sha256 校验）
 DEPS="$OUT/src/build/rewriter-deps"; DEPS_FP=$(sha256sum runtime/rewriter/prepare_deps.py | cut -d" " -f1)
@@ -164,24 +168,22 @@ fi
 # 每次都重编：prepare.json 只记文件哈希、不记编它的源码，nx_unpack / gamedec / codecs 等也没有源码指纹，「已存在就跳过」判不出旧件。
 #   12-08 换源码重跑本脚本，沿用了旧源码编的改写器：出包时它的指纹对不上本引擎、退去现编，玩家机上没有 CMake，「准备资源」rc=75
 say "编预编工具（Prepare）"
-rm -rf "$OUT/Prepare"   # 上一次的产物或中途失败的半成品（bundle_prepare_ios.py 要求空目录）
-python3.12 launchers/linux/bundle_prepare_ios.py "$OUT/Prepare"
+rm -rf "$OUT/Prepare"   # 上一次的产物或中途失败的半成品（bundle_prepare_linux.py 要求空目录）
+python3.12 launchers/linux/bundle_prepare_linux.py "$OUT/Prepare"
 
 # 3) 启动器（.NET NativeAOT，RID linux-x64）
 # 界面字体 Manrope 没有中文字形：随包 Noto Sans SC 作 Avalonia 的兜底字体（Program.cs 里 FontManagerOptions），
 #   精简系统没装 CJK 字体时中文不是方块。字体只在构建副本里，不进仓库。
 say "取界面中文兜底字体（Noto Sans SC，OFL）"
-FONT=launchers/linux/launcher/App/Assets/Fonts/NotoSansSC-Regular.otf
+FONT=launchers/windows/launcher/App/Assets/Fonts/NotoSansSC-Regular.otf
 install -m 644 "$FONT_SRC" "$FONT"   # 宿主已按钉的 sha256 取进缓存（缓存文件是 0600，落位时给 644）
-mkdir -p launchers/linux/launcher/App/licenses
-install -m 644 "$OFL_SRC" launchers/linux/launcher/App/licenses/NotoSansSC-OFL.txt
 
-say "发布启动器（AOT）"
+say "发布启动器（AOT；与 Windows 同一个工程）"
 rm -rf "$OUT/launcher"
-dotnet publish launchers/linux/launcher/App/S2Arm.Linux.csproj -c Release -r linux-x64 -o "$OUT/launcher" -v q \
-    -p:S2ArmVersion="$S2A_VER" -p:S2ArmCommit="$S2A_SHA"
+dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r linux-x64 -o "$OUT/launcher" -v q \
+    -p:S2ArmVersion="$S2A_VER" -p:S2ArmCommit="$S2A_SHA" -p:S2ArmRelease="$S2A_RELEASE"
 mkdir -p "$OUT/launcher/licenses"
-cp -f launchers/linux/launcher/App/licenses/NotoSansSC-OFL.txt "$OUT/launcher/licenses/"
+install -m 644 "$OFL_SRC" "$OUT/launcher/licenses/NotoSansSC-OFL.txt"
 
 # 4) usbmuxd（随包、用户态）：系统没有 /var/run/usbmuxd 时由启动器起在私有 socket，不改系统服务
 say "编 usbmuxd 1.1.1（USBMUXD_SOCKET_PATH 补丁）"
@@ -234,9 +236,11 @@ apk add -q --no-cache build-base
 tar xzf "$ZSTD_SRC" -C /tmp
 make -C "/tmp/zstd-$ZSTD_WANT/programs" -j"$(nproc)" zstd LDFLAGS=-static >/dev/null 2>&1 || \
     make -C "/tmp/zstd-$ZSTD_WANT/programs" -j"$(nproc)" zstd MOREFLAGS=-static >/dev/null
-install -m 755 "/tmp/zstd-$ZSTD_WANT/programs/zstd" /out/zstd
+mkdir -p /out/zstd-bin
+install -m 755 "/tmp/zstd-$ZSTD_WANT/programs/zstd" /out/zstd-bin/zstd
+install -m 644 "/tmp/zstd-$ZSTD_WANT/LICENSE" /out/zstd-bin/LICENSE
 '
-[ -x "$OUT/zstd" ] || { echo "[portable] 【红】zstd 没编出来"; exit 1; }
+[ -x "$OUT/zstd-bin/zstd" ] || { echo "[portable] 【红】zstd 没编出来"; exit 1; }
 
 # 6) 一键下载 Apple Metal Toolchain 的解包工具（Apple 工具链本身不随包，设置里一键现下）
 #    ipsw：解 Apple 的加密 .aar；7z：解其中的 cryptex DMG。两者都是静态二进制，不占宿主 glibc。
@@ -268,10 +272,11 @@ targets = {
     "launcher/S2Arm": "启动器（AOT）",
     "Prepare/Binaries/Prepare/nx_unpack/nx_unpack": "nx_unpack",
     "Prepare/Binaries/Prepare/dsh_batch/dsh_batch": "dsh_batch",
+    "Prepare/Binaries/Prepare/dsh_vklib/dsh_vklib": "dsh_vklib",
     "Prepare/Binaries/Prepare/rewriter/s2a-rewrite": "改写器",
     "Prepare/Binaries/Prepare/devpush/s2a-devpush": "s2a-devpush",
     "impactor/plumesign-linux-x86_64": "plumesign",
-    "zstd": "zstd（静态）",
+    "zstd-bin/zstd": "zstd（静态）",
 }
 
 def floor(path: Path) -> str:
@@ -313,10 +318,10 @@ for r in rows:
 print(f"最高 glibc 门槛：{manifest['glibcFloor']}")
 PY
 
-say "🟢 完成。接下去打包："
-echo "  launchers/linux/bundle_ios.py <目标> --launcher \"$OUT/launcher\" --prepare \"$OUT/Prepare/Binaries/Prepare\" --impactor \"$OUT/impactor\" --usbmuxd \"$OUT/usbmuxd\" --ca \"$OUT/ca/cacert.pem\" --tools \"$OUT/tools\" ..."
-echo "  并把 \"$OUT/zstd\" 换进 Runtime/zstd/zstd"
-echo "  打包前把 impactor.BUNDLED_LINUX 的 SHA-256 改成："
+say "🟢 完成。接下去："
+echo "  launchers/linux/bundle_runtime_linux.py <运行时目标> --python <可搬 Python> --zstd \"$OUT/zstd-bin/zstd\""
+echo "  launchers/linux/bundle_linux.py <目标> --portable \"$OUT\" ..."
+echo "  随包 plumesign 的 SHA-256（只记录，不钉）："
 python3 - "$OUT" <<'PY'
 import hashlib, sys
 from pathlib import Path

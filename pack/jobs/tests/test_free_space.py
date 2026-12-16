@@ -121,7 +121,7 @@ class LocationSlack(unittest.TestCase):
         probes = {"/外接盘/库": ("exfat", 512 << 10), "/小簇盘/库": ("exfat", 4096)}
         with patch.object(library, "volume_format", side_effect=lambda p: probes.get(str(p), ("apfs", 4096))[0]), \
              patch.object(library, "volume_cluster", side_effect=lambda p: probes.get(str(p), ("apfs", 4096))[1]), \
-             patch.object(library.os, "name", "posix"):
+             patch.object(library.os, "name", "posix"), patch.object(library.sys, "platform", "darwin"):   # 期望按 Mac 规则（APFS 是推荐格式）手写；Linux 规则另见 test_rule
             self.assertEqual(library.location_slack(Path("/外接盘/库")), dict(format="exfat", clusterBytes=512 << 10, slackWarning=True, slackReason="cluster"))
             self.assertEqual(library.location_slack(Path("/小簇盘/库")), dict(format="exfat", clusterBytes=4096, slackWarning=True, slackReason="format"))
             self.assertEqual(library.location_slack(Path("/本机盘/S2Arm")), dict(format="apfs", clusterBytes=4096, slackWarning=False, slackReason=None))

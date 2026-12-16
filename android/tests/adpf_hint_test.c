@@ -2,6 +2,7 @@
 // 生产的 system_tuning.c（本局最短周期）原样链入；/proc/self/task 读数、可选 API 能力位、日志由下面的替身给。
 #include "adpf_hint.h"
 #include "system_tuning.h"
+#include "capacity_affinity.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -13,6 +14,8 @@ static int failed;
 static int64_t clock_ns;
 static int32_t thread_id;
 static uint64_t presenter_cpu_ns, recorder_cpu_ns;
+static int capacity_notes;
+void s2a_capacity_note_present(uint64_t now_ns) { (void)now_ns; capacity_notes++; }   // 容量调度替身：只数报了几次
 uint64_t s2a_adpf_test_cpu_now(int32_t tid) {
     return tid == 42 ? presenter_cpu_ns : tid == 77 ? recorder_cpu_ns : 0;
 }
@@ -753,6 +756,7 @@ int main(void) {
     test_pipeline_ebusy_circuit_breaker();
     test_create_budget();
     test_adaptive_60fps_headroom();
+    CHECK(capacity_notes > 0);   // 报过工作时长的帧都告诉了容量调度
     if (failed) { fprintf(stderr, "adpf: %d checks failed\n", failed); return 1; }
     printf("adpf host lifecycle: passed\n"); return 0;
 }

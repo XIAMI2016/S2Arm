@@ -6,7 +6,7 @@
 //   延后编码时第 1 批的提交只是本线程录制块里的一条记录，没交给编码线程之前 GPU 看不到它：旧实现在这里死等（10-26 怪猎崛起真机第 721 帧停住 45 秒，
 //   宿主栈 up_wait_zero ← up_begin ← pkg_upload ← tex_mtl ← encode_args ← draw）。
 // 期望：一次提交里 6 张贴图各拷到池里，逐纹素等于各自写进存储的色值（色值手写，与被测实现无关），整件不卡死（alarm 120 秒判卡死；原 20 秒，负载高时整件慢过 20 秒就被误判卡死，旧实现是永久死等，120 秒照样分得开）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <signal.h>
 #include <stdint.h>

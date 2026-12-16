@@ -92,13 +92,50 @@ class ExtractImportTests(JobCase):
         import build
         with tf.TemporaryDirectory() as d:
             root = Path(d); src = root / "src"; src.mkdir(); (root / "priv").mkdir(); calls = []
-            def run(args, log, env):
+            def run(args, log, env, on_line=None):
                 stage = Path(args[4])
+                on_line("跳过不属于游戏的文件：128796\n")
                 calls.append((Path(args[3]).name, os.path.lexists(stage / "base"), args[args.index("--base") + 1] if "--base" in args else None))
-            c = SimpleNamespace(private=root / "priv", engine=root, run=run)
+            said = []
+            c = SimpleNamespace(private=root / "priv", engine=root, run=run, diagnostic=lambda text, **kw: said.append((text, kw["code"], kw["severity"])))
             with mock.patch.object(build, "source_path", return_value=src), mock.patch.object(build, "reader_program", return_value="r"):
                 build.extract_folder(c, dict(name="G"), [dict(format="loose")], root / "x", {}, root)
             self.assertEqual(calls, [("ns2_dump.py", False, str(src))])
+            self.assertEqual(said, [("跳过了 128796 个不属于游戏的文件", "foreign_files", "warning")])   # #3186：出包结果说一句，不拦
+
+    def test_edited_romfs_is_repacked(self):
+        # #3186：文件夹形式的游戏改了 romfs 再出包，登记的身份只哈希程序文件、不变，原先判「已验证并复用解包产物」，包里还是旧内容。期望手写
+        import os
+        from unittest import mock
+        import android_export, build, library
+        tid = 0x0100EEEEEEEEE000
+        src = self.make_extract(self.root / "edited", tid)
+        (src / "ctl").mkdir(); (src / "ctl/control.nacp").write_bytes(synthetic_nacp("G", "2.1.0"))
+        _, done = self.worker("import", paths=[str(src)]); self.assertEqual(done["state"], "succeeded")
+        [game] = self.c.catalog()["games"]
+        c = self.c; c.last_rc = 0; logs = self.root / "lg"; logs.mkdir(); c.r["gameId"] = game["id"]
+        romfs = library.source_path(c, game["packages"][0]) / "romfs/data.bin"
+
+        def pack():
+            with mock.patch.object(build, "npdm_isa", lambda *a, **k: "aarch64"):
+                x = build.ensure_extract(c, game, library.selected_packages(game), c.env(), logs)
+            return (x / "romfs/data.bin").read_bytes()
+
+        self.assertEqual(pack(), b"EXTRACT_DATA" * 80)
+        self.assertTrue(build.extract_valid(c, game), "没改：照旧复用")
+        before, ident = android_export.export_inputs(c, {}), library.input_identity(game)
+        self.assertIn("folderStamp", before)
+        romfs.write_bytes(b"MODDED_DATA!" * 80)   # 大小不变，只有修改时间变（玩家按原大小改文件）
+        os.utime(romfs, ns=(romfs.stat().st_atime_ns, romfs.stat().st_mtime_ns + 2_000_000_000))
+        self.assertFalse(build.extract_valid(c, game)); self.assertNotEqual(android_export.export_inputs(c, {}), before)
+        self.assertEqual(pack(), b"MODDED_DATA!" * 80)
+        self.assertTrue(build.extract_valid(c, game)); self.assertEqual(library.input_identity(game), ident, "存档认的身份不变")
+        (src / "romfs/ad.url").write_bytes(b"x"); self.assertFalse(build.extract_valid(c, game), "多一个文件也算变了")
+        (src / "romfs/ad.url").unlink(); self.assertTrue(build.extract_valid(c, game))
+        away = src.rename(self.root / "away"); self.assertTrue(build.extract_valid(c, game), "盘没接上：已有解包照用"); away.rename(src)
+        self.assertFalse(build.seed_from_sibling(c, game, self.root / "r", "k"))
+        game["packages"][0]["format"] = "xci"   # 文件形式的游戏没有指纹，产物键不变
+        self.assertIsNone(build.folder_stamp(c, game))
 
     def test_loose_import_without_keys(self):
         # 通用解包目录（有 exefs/main、exefs/main.npdm 和 romfs/ 目录，没有 unpack.tsv）：不要密钥能导入，format=loose，
@@ -112,6 +149,18 @@ class ExtractImportTests(JobCase):
         self.assertEqual((game["id"], game["name"], pkg["type"], pkg["format"]),
                          (f"{tid:016X}", "Splatoon", "base", "loose"))
         self.assertEqual((self.c.library / "games" / "Splatoon" / "cover.jpg").read_bytes(), b"LOOSE_ICON")
+
+    def test_loose_version_dir_without_nacp_takes_parent_name(self):
+        # 12-12：Switch 2 导出「<游戏名>/<版本号>/{exefs,romfs}」、exefs 里没有 control.nacp 时，库里原先显示版本号目录名（131072），
+        #   改取上一层目录名；目录名不是纯数字的照旧用目录名本身（对照）
+        for tid, rel, want in ((0x04007EF01F8AE000, "Fire-Emblem-Test/131072", "Fire-Emblem-Test"),
+                               (0x04007EF01F8AF000, "Plain-Loose-Dir", "Plain-Loose-Dir")):
+            loose = self.make_loose(self.root / rel, tid)
+            (loose / "exefs" / "control.nacp").unlink()
+            result, done = self.worker("import", paths=[str(loose)])
+            self.assertEqual(done["state"], "succeeded", result.stderr)
+            names = {g["id"]: g["name"] for g in self.c.catalog()["games"]}
+            self.assertEqual(names[f"{tid:016X}"], want)
 
     def test_program_hash_mismatch_imports_with_warning(self):
         # #1522：导出目录 / 散文件导入时先试解程序文件（NSO）、核段哈希。解不开（LZ4）的分支要 lz4，在 tests/ns2_dump_test.sh（钉版解释器）测；夹具：第一段不压缩（标志 0x38 = 三段都核哈希，同真件的核验位），期望句手写

@@ -11,6 +11,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 MUTATIONS = ['and', 'stored', 'clear-reset', 'clear-masks', 'clear-dirty', 'site-comment', 'site-guard', 'site-forward']
 
@@ -127,7 +131,7 @@ def main():
     (a.out / 'NuGet.Config').write_text('<configuration><packageSources><clear /></packageSources></configuration>')
     results = []
     for name, cmd in [('build', [a.dotnet, 'build', str(a.out / 'Proof.csproj'), '-c', 'Release', '--configfile', str(a.out / 'NuGet.Config')]), ('run', [a.dotnet, str(a.out / 'bin/Release/net10.0/Proof.dll')])]:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        r = subprocess.run(cmd, capture_output=True, text=True, **dotnet_timeout.kw(cmd, 300))
         (a.out / (name + '.log')).write_text(r.stdout + r.stderr)
         results.append({'command': cmd, 'exit': r.returncode})
         if r.returncode:

@@ -98,8 +98,11 @@ extract_deb() {
         chmod 644 "$tmp"/*.zst 2> /dev/null || true
         mv "$tmp/data.tar.zst" "$data"                      # zst 压缩的 tar，bsdtar -x 自认
     fi
-    mkdir -p "$(dirname "$dest/$member")"
-    tar -xf "$data" -C "$dest" "$member"
+    # 整包解到临时目录再取这一个成员：macOS 上 bsdtar 按成员名解压缩包时，找到成员就停读、关掉 zstd 子进程的管道，
+    #   zstd 写管道失败退 1，bsdtar 报「Child process exited with status 1」整步红（12-10 v0.7.5 候选；负载高时 20 次败 4 次，看时序）
+    mkdir -p "$tmp/x" "$(dirname "$dest/$member")"
+    tar -xf "$data" -C "$tmp/x"
+    cp -p "$tmp/x/$member" "$dest/$member"
     rm -rf "$tmp"
 }
 

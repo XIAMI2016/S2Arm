@@ -80,7 +80,8 @@ class IosPlatform(JobCase):
         def checks():
             with patch.object(toolchain, "probe", self._probe), patch.object(toolchain, "SDK_SIM_MAPPING", self.mapping), \
                  patch.object(toolchain.subprocess, "run", self._run), patch.object(toolchain, "reader", return_value=Path("x.dll")), \
-                 patch.object(toolchain, "input_interface", return_value=(True, "")), patch("platform.mac_ver", return_value=("26.0", (), "")):
+                 patch.object(toolchain, "input_interface", return_value=(True, "")), patch("platform.mac_ver", return_value=("26.0", (), "")), \
+                 patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
                 return {r["name"]: r for r in toolchain.preflight(self.c)["checks"]}
         self.runtimes = [("27.1", "24A94425")]
         miss = checks()["iOS 平台组件"]

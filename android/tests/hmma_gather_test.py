@@ -81,8 +81,8 @@ def encode(ops, header):
 
 
 def helper_range(ops):
-    name = b'dmsh_hmma16816_f16\0'
-    fid = next(a[0] for op, a in ops if op == 5 and struct.pack(f'<{len(a) - 1}I', *a[1:]).startswith(name))
+    names = (b'dmsh_hmma16816_f16\0', b'dmsh_hmma16816_f16_ordered\0')   # 新翻译器（uvec4 暂存区）的名字带 _ordered
+    fid = next(a[0] for op, a in ops if op == 5 and struct.pack(f'<{len(a) - 1}I', *a[1:]).startswith(names))
     begin = next(i for i, (op, a) in enumerate(ops) if op == 54 and a[1] == fid)
     end = next(i for i in range(begin, len(ops)) if ops[i][0] == 56)
     return begin, end
@@ -133,11 +133,27 @@ def check_lowered(name, data, out, want_loads, want_barriers):
     assert len(fmas) == 128 and fmas == marked, f'{name}: NoContraction must follow each of the 128 FMAs'
 
 
-material = {name: args.spirv_dir / f'cs_hmma_{name}.spv' for name in ('shared', 'changed', 'wide')}
-missing = [str(p) for p in material.values() if not p.is_file()]
-if missing:
-    parser.error('missing translator material ' + ', '.join(missing) +
-                 ' (host: dotnet run --project graphics/tools/direct/tests/compiler -- --emit-hmma build/hmma)')
+# 三套料：现场翻译器出的（--spirv-dir），加两套提交进仓库的夹具——旧形态 u32 暂存区（老翻译器出的库还在玩家机上）、
+#   新形态 uvec4 暂存区（#2861 / #2912 之后的翻译器，辅助函数名带 _ordered）。改写器两种都要认，三套同一组期望。
+#   夹具以 spirv-dis --raw-id 的文本（.spvasm）提交，跑时 spirv-as 汇编（编号原样保留，指纹与二进制版相同）。
+FIXTURES = ROOT / 'android/tests/data/hmma'
+ASSEMBLED = Path(tempfile.mkdtemp(prefix='hmma-fixtures-'))
+import atexit
+atexit.register(shutil.rmtree, ASSEMBLED, True)
+for label in ('u32', 'vec4'):
+    (ASSEMBLED / label).mkdir()
+    for name in ('shared', 'changed', 'wide'):
+        subprocess.run([tool('spirv-as'), '--target-env', 'vulkan1.1', FIXTURES / label / f'cs_hmma_{name}.spvasm',
+                        '-o', ASSEMBLED / label / f'cs_hmma_{name}.spv'], check=True)
+sets = {'live': args.spirv_dir, 'u32': ASSEMBLED / 'u32', 'vec4': ASSEMBLED / 'vec4'}
+materials = {}
+for label, folder in sets.items():
+    material = {name: folder / f'cs_hmma_{name}.spv' for name in ('shared', 'changed', 'wide')}
+    missing = [str(p) for p in material.values() if not p.is_file()]
+    if missing:
+        parser.error(f'missing {label} material ' + ', '.join(missing) +
+                     ' (host: dotnet run --project graphics/tools/direct/tests/compiler -- --emit-hmma build/hmma)')
+    materials[label] = material
 
 with tempfile.TemporaryDirectory() as work:
     tmp = Path(work)
@@ -147,18 +163,23 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run([args.cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *baseline,
                     '-I', ROOT / 'android/native/nvn', '-I', ROOT / 'graphics/third_party/spirv_cross',
                     driver, '-o', exe], check=True)
-    shared = material['shared'].read_bytes()
-    out = rewrite(tmp, 'shared', shared)
-    # Two calls sharing A and B: the second reuses A / B, so 8 vector loads and 2 execution barriers (changed B below: 12 and 4)
-    check_lowered('shared', shared, out, 8, 2)
-    wide = material['wide'].read_bytes()
-    check_lowered('wide', wide, rewrite(tmp, 'wide', wide), 8, 2)
-    changed = material['changed'].read_bytes()
-    check_lowered('changed', changed, rewrite(tmp, 'changed', changed), 12, 4)
-    for name in ('shared', 'wide', 'changed'):
-        subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', tmp / f'{name}.out.spv'], check=True)
-    for name, mutated in (('shift', mutate_shift(shared)), ('scratch', mutate_scratch(shared))):
-        subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', '-'], input=mutated, check=True)
-        assert rewrite(tmp, name, mutated) == mutated, f'{name}: a helper that is not the translator\'s was rewritten'
+    for label, material in materials.items():
+        shared = material['shared'].read_bytes()
+        out = rewrite(tmp, f'{label}-shared', shared)
+        # Two calls sharing A and B: the second reuses A / B, so 8 vector loads and 2 execution barriers (changed B below: 12 and 4)
+        check_lowered(f'{label}-shared', shared, out, 8, 2)
+        wide = material['wide'].read_bytes()
+        check_lowered(f'{label}-wide', wide, rewrite(tmp, f'{label}-wide', wide), 8, 2)
+        changed = material['changed'].read_bytes()
+        check_lowered(f'{label}-changed', changed, rewrite(tmp, f'{label}-changed', changed), 12, 4)
+        for name in ('shared', 'wide', 'changed'):
+            subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', tmp / f'{label}-{name}.out.spv'], check=True)
+        print('【负对照开始】', flush=True)   # 变异样本（错一位移位 / 非 256 暂存）：改写器必须原样放过
+        for name, mutated in (('shift', mutate_shift(shared)), ('scratch', mutate_scratch(shared))):
+            subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', '-'], input=mutated, check=True)
+            assert rewrite(tmp, f'{label}-{name}', mutated) == mutated, \
+                f'{label} {name}: a helper that is not the translator\'s was rewritten'
+        print('【负对照结束】', flush=True)
+        print(f'{label}: lowered (shared 8 / wide 8 / changed 12 vector loads), shift / scratch mutants unchanged', flush=True)
     print('PASS: translator helper lowered (shared A/B 8 vector loads, 128-thread group 8, changed B 12; '
           '128 FMAs keep NoContraction); one-shift-different helper and non-256 scratch unchanged.')

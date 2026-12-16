@@ -166,7 +166,9 @@ namespace S2A.DirectCompiler
                 // Device facts are global; linked policy belongs to an individual request.
                 requiresLinkedVaryingInterface: false,
                 maximumVertexOutputComponents: (int)vertexOutput,
-                maximumFragmentInputComponents: (int)fragmentInput);
+                maximumFragmentInputComponents: (int)fragmentInput,
+                // 顶点转计算的工作组线程上限：只在要拆顶点存储（没有 vertexPipelineStoresAndAtomics）又放不下 32×32 = 1024 时答实数，否则 0（翻译器按上游 32×32）
+                s2aMaximumComputeWorkGroupInvocations: !c.VertexPipelineStoresAndAtomics && c.MaxComputeWorkGroupInvocations < 32 * 32 ? (int)c.MaxComputeWorkGroupInvocations : 0);
         }
 
         // 规范化 body：字段顺序固定、无空白，唯一不含 profileHash。profileHash = sha256(这份字节)。
@@ -236,6 +238,8 @@ namespace S2A.DirectCompiler
                 w.WriteBoolean("supportsIndirectParameters", caps.SupportsIndirectParameters);
                 w.WriteBoolean("supportsDepthClipControl", caps.SupportsDepthClipControl);
                 w.WriteBoolean("s2aVertexPull", caps.S2AVertexPull);
+                if (caps.S2AMaximumComputeWorkGroupInvocations > 0)   // 只在非 0 时写：其余设备的 profile 字节（和 profileHash）不变
+                    w.WriteNumber("s2aMaximumComputeWorkGroupInvocations", caps.S2AMaximumComputeWorkGroupInvocations);
                 w.WriteNumber("uniformBufferSetIndex", caps.UniformBufferSetIndex);
                 w.WriteNumber("storageBufferSetIndex", caps.StorageBufferSetIndex);
                 w.WriteNumber("textureSetIndex", caps.TextureSetIndex);

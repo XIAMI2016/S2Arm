@@ -2,7 +2,7 @@
 // Maxwell's vertex fetch stops at the bound range's size and an attribute past it reads zero; Metal fetches by address with no length. A four-vertex stream sits in a pool whose
 // bytes after it are a marker (as Breath of the Wild's Malice projection read index and descriptor bytes past a 128-byte quad): every vertex id past the range must read 0.
 // The test owns the MSL, its reflection, the vertex bytes and the indices; the expected records are written out by hand below, not computed by the code under test.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { POOL_BYTES = 16384, STRIDE = 16, NVERT = 4, REC_WORDS = 4, OUT_RECS = 64 };
@@ -136,6 +136,24 @@ static int child(int metal3) {
       unsigned nz = 0; for (size_t v = NVERT; v < NBIG; v++) for (int c = 0; c < 4; c++) nz += bout[v * 4 + c] != 0;
       VERIFY(!nz, "4.8 MB span: vertices 4..%d past the range read 0 (%u words not 0; the old 4 MB cap bound it as it is and read the marker after it)", NBIG - 1, nz);
       g_out = save_out; S.vbuf[0] = (NVNbufferRange){.address = (uint64_t)(uintptr_t)input, .size = NVERT * STRIDE}; }
+    // The address can name only a short run of a virtual pool. Binds inside
+    // that run can share an address, but a longer bind needs the resolver's
+    // sparse-page fallback. Draw only the four physically available vertices.
+    {
+        const uint64_t alias = UINT64_C(0x10000100000);
+        REQUIRE(nvn_be_pool_alias(alias, NVERT * STRIDE, (uint64_t)(uintptr_t)input));
+        S.vbuf[0] = (NVNbufferRange){.address = alias, .size = NVERT * STRIDE};
+        run(vs, NULL, 0, 0, 0, NVERT);
+        uint64_t resolved = g_vbuf_resolve;
+        S.vbuf[0].size = 2 * STRIDE;
+        run(vs, NULL, 0, 0, 0, 2);
+        VERIFY(!g_vbuf_cache || g_vbuf_resolve == resolved, "shorter bind is covered by the cached address");
+        resolved = g_vbuf_resolve;
+        S.vbuf[0].size = (NVERT + 1) * STRIDE;
+        run(vs, NULL, 0, 0, 0, NVERT);
+        VERIFY(g_vbuf_resolve == resolved + 1, "a binding beyond the virtual run is resolved again");
+        for (int v = 0; v < NVERT; v++) expect(v, 1, "same base, longer range");
+    }
     unsigned mark_bad = 0; for (size_t i = NVERT * 4; i < POOL_BYTES / 4; i++) mark_bad += input[i] != MARK;
     VERIFY(!mark_bad, "the pool's bytes after the range are untouched (%u changed)", mark_bad);
     nvn_be_drain();

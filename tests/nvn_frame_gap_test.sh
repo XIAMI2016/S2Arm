@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 门禁只看：graphics/nvn/replay/rp_frame_gap.h graphics/nvn/tests/t_frame_gap.c graphics/nvn/replay/rp_exec.c android/native/nvn/backend_vulkan.c
+# 门禁只看：graphics/nvn/replay/rp_gpu_time.h android/native/nvn/nvn_vk_gpu_time.h graphics/nvn/replay/rp_frame_gap.h graphics/nvn/tests/t_frame_gap.c graphics/nvn/replay/rp_exec.c android/native/nvn/backend_vulkan.c
 # 帧内段间空：单测 + 接线 + 负对照。报给游戏的整条路径另在 t_nvn_replay t_frame_gap_report。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"; tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -7,8 +7,20 @@ C=("${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -I "$tmp" -I "$repo/graphics
 "${C[@]}" -o "$tmp/t" "$repo/graphics/nvn/tests/t_frame_gap.c"; "$tmp/t"
 python3 - "$repo" <<'PY'
 import sys
-r = sys.argv[1]; need = {'graphics/nvn/replay/rp_exec.c': ['gap_done(p->frame, d)', 'gap_done(m->frame, d)', 'gap_done(s->frame, d)', 'rp_gap_report_tick(t, gap_ns, s2a_guest_tick_hz())', 'gap_ns && timestamp', 'rp_gap_report_tick(t, act, s2a_guest_tick_hz())', 'i < ts_last_i', 'd->status == NVN_GPU_DONE_OK && d->time_kind == NVN_GPU_TIME_DEVICE'],
-     }   # 本仓（S2Arm）只核回放核心侧：安卓后端不出设备钟段时（NVN_GPU_TIME_DEVICE），帧内段间空在安卓上不生效；鸿蒙后端那几处接线在 S2Harmony 核
+r = sys.argv[1]
+need = {
+    'graphics/nvn/replay/rp_gpu_time.h': ['rp_gap_add(&g_gap, f, d->gpu_t0, d->gpu_t1)', 'd->time_kind == NVN_GPU_TIME_DEVICE',
+                                          'nvn_gpu_cmd_commit(c, signal, rp_gt_done, t, err)'],
+    'graphics/nvn/replay/rp_exec.c': ['rp_gt_commit(pc, g_fence + ++g_mid, pre_done', 'mid_done, m, m->frame',
+                                      'sub_done, s, s ? s->frame', 'rp_gt_commit(c, f, side_done', 'light_done, NULL, rp_frame()',
+                                      'ts_capture(m->ts, d, m->frame)', 'ts_capture(s->ts_current, d, s->frame)',
+                                      't->gap_ns = rp_gt_gap_idle(frame)', 'idle = s->p[i].ts->gap_ns', 'timestamp && s->p[i].calibrated',
+                                      'ts_publish_tick(frame, t, idle)', 'rp_gap_report_tick(t, gap_ns, s2a_guest_tick_hz())', 'rp_gap_report_tick(t, act, s2a_guest_tick_hz())',
+                                      'i < ts_last_i', 'd->status == NVN_GPU_DONE_OK && d->time_kind == NVN_GPU_TIME_DEVICE'],
+    'android/native/nvn/backend_vulkan.c': ['nvk_gt_device_enabled(g.report_calibrate != NULL, nvn_plat_flag("nvk_gpu_time_device", 1))', 'nvk_gt_take(&g.gt_clock,',
+                                             'nvk_gt_publish(&d, s->cmd->gt)'],
+    'android/native/nvn/nvn_vk_gpu_time.h': ['NVN_GPU_TIME_DEVICE : NVN_GPU_TIME_DURATION'],
+}
 bad = [f'{f}: {x}' for f, xs in need.items() for x in xs if x not in open(f'{r}/{f}', encoding='utf-8').read()]
 if bad: print('【红】接线没了：' + '、'.join(bad)); sys.exit(1)
 print('接线 %d 处都在' % sum(len(v) for v in need.values()))

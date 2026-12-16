@@ -223,6 +223,11 @@ GL(eglQuerySurface, EGLBoolean, EGLDisplay d, EGLSurface sf, EGLint attr, EGLint
     else { g_err = EGL_BAD_ATTRIBUTE; return 0; }
     return 1;
 }
+// 建 / 绑上下文失败只回错误码的话，游戏常常不查、随后在没有当前上下文时崩，日志里看不出是哪一步拒的；前 8 次写明错误码和两个相关值
+//   （建：属性名与值，版本不支持时是主 / 次版本；绑：画、读表面的号）
+static void egl_fail(const char *fn, EGLint err, EGLint a, EGLint b) {
+    static _Atomic int n; g_err = err; if (atomic_fetch_add(&n, 1) < 8) GLOG("【黄】 %s 失败：错误码 %#x，相关值 %#x / %#x，当前接口 %#x", fn, (unsigned)err, (unsigned)a, (unsigned)b, (unsigned)g_api);
+}
 GL(eglCreateContext, EGLContext, EGLDisplay d, EGLConfig c, EGLContext share, const EGLint *attrib) {
     (void)d; (void)c;
     // 上下文属性（EGL 1.5 §3.7.1 / EGL_KHR_create_context）：每个上下文都是同一份实现（ES 3.2 / 桌面 4.5，同 eglQueryContext 0x3098），
@@ -232,14 +237,14 @@ GL(eglCreateContext, EGLContext, EGLDisplay d, EGLConfig c, EGLContext share, co
     for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) switch (a[0]) {
         case 0x3098: maj = a[1]; break;   // EGL_CONTEXT_MAJOR_VERSION（= EGL_CONTEXT_CLIENT_VERSION）
         case 0x30FB: min = a[1]; break;   // EGL_CONTEXT_MINOR_VERSION
-        case 0x30FC: if (a[1] & ~7) { g_err = EGL_BAD_ATTRIBUTE; return NULL; } break;   // EGL_CONTEXT_FLAGS_KHR：调试 1 / 向前兼容 2 / 鲁棒访问 4
-        case 0x30FD: if (g_api == EGL_OPENGL_API && (!a[1] || (a[1] & ~3))) { g_err = EGL_BAD_ATTRIBUTE; return NULL; } break;   // 配置档：核心 1 / 兼容 2，ES 上下文忽略（KHR 规定）
-        case 0x31B0: case 0x31B1: case 0x31B2: if (a[1] != 0 && a[1] != 1) { g_err = EGL_BAD_ATTRIBUTE; return NULL; } break;   // EGL 1.5 调试 / 向前兼容 / 鲁棒访问（布尔）
-        case 0x31BD: if (a[1] != 0x31BE && a[1] != 0x31BF) { g_err = EGL_BAD_ATTRIBUTE; return NULL; } break;   // 重置通知策略：不通知 / 丢上下文
-        default: g_err = EGL_BAD_ATTRIBUTE; return NULL;
+        case 0x30FC: if (a[1] & ~7) { egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL; } break;   // EGL_CONTEXT_FLAGS_KHR：调试 1 / 向前兼容 2 / 鲁棒访问 4
+        case 0x30FD: if (g_api == EGL_OPENGL_API && (!a[1] || (a[1] & ~3))) { egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL; } break;   // 配置档：核心 1 / 兼容 2，ES 上下文忽略（KHR 规定）
+        case 0x31B0: case 0x31B1: case 0x31B2: if (a[1] != 0 && a[1] != 1) { egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL; } break;   // EGL 1.5 调试 / 向前兼容 / 鲁棒访问（布尔）
+        case 0x31BD: if (a[1] != 0x31BE && a[1] != 0x31BF) { egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL; } break;   // 重置通知策略：不通知 / 丢上下文
+        default: egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL;
     }
-    if (g_api == EGL_OPENGL_ES_API ? maj > 3 || (maj == 3 && min > 2) : maj > 4 || (maj == 4 && min > 5)) { g_err = EGL_BAD_MATCH; return NULL; }
-    if (share && ((context_t *)share)->dead) { g_err = EGL_BAD_CONTEXT; return NULL; }   // 共享组：对象名字表全进程一张（文件头），无须另建
+    if (g_api == EGL_OPENGL_ES_API ? maj > 3 || (maj == 3 && min > 2) : maj > 4 || (maj == 4 && min > 5)) { egl_fail("eglCreateContext", EGL_BAD_MATCH, maj, min); return NULL; }
+    if (share && ((context_t *)share)->dead) { egl_fail("eglCreateContext", EGL_BAD_CONTEXT, 0, 0); return NULL; }   // 共享组：对象名字表全进程一张（文件头），无须另建
     context_t *x = calloc(1, sizeof *x); if (!x) die("[gl] 上下文分配失败");
     x->st.api = g_api; x->st.depth_mask = 1; x->st.default_draw[0] = 0x0405; /* GL_BACK */
     for (int i = 0; i < GL_COLOR_TARGETS; i++) {
@@ -299,10 +304,10 @@ static void bind_current(surface_t *draw, context_t *c) {
 }
 // draw = NULL 且 c 非空：无表面上下文（EGL_KHR_surfaceless_context，游戏只画自己的帧缓冲对象；0 号帧缓冲不存在）
 GLB(eglMakeCurrent, EGLBoolean, EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext c) { @autoreleasepool { GL_LOCK();
-    (void)d; if (read != draw) { g_err = EGL_BAD_MATCH; return 0; }
+    (void)d; if (read != draw) { egl_fail("eglMakeCurrent", EGL_BAD_MATCH, (EGLint)(intptr_t)draw, (EGLint)(intptr_t)read); return 0; }
     context_t *x = c; surface_t *s = draw;
-    if (x && x != cur_context() && x->dead) { g_err = EGL_BAD_CONTEXT; return 0; }   // 已删的上下文不能新绑（还绑着的线程照用）
-    if (s && s != g_draw && s->dead) { g_err = EGL_BAD_SURFACE; return 0; }
+    if (x && x != cur_context() && x->dead) { egl_fail("eglMakeCurrent", EGL_BAD_CONTEXT, (EGLint)(intptr_t)draw, (EGLint)(intptr_t)read); return 0; }   // 已删的上下文不能新绑（还绑着的线程照用）
+    if (s && s != g_draw && s->dead) { egl_fail("eglMakeCurrent", EGL_BAD_SURFACE, (EGLint)(intptr_t)draw, (EGLint)(intptr_t)read); return 0; }
     bind_current(s, x);
     if (gl_cur && g_draw && !gl_cur->vp[2]) { gl_cur->vp[2] = gl_cur->sc[2] = (GLint)g_draw->w; gl_cur->vp[3] = gl_cur->sc[3] = (GLint)g_draw->h; }   // 第一次绑表面：视口 / 裁剪 = 整个表面（规范）
     return 1;

@@ -1,0 +1,22 @@
+<!-- common（nxsh / split / ue_orch 三个抽取器共用的底层）：RomFS 镜像与按路径读、字节视图、Python 语义小件、UE pak 的 AES / 密钥查找。
+     原先三份 RomfsImage、两份 PakCrypto、两份 Py 各写一遍，行为差异只在细节；这里保留各取最好的一份：
+       RomfsImage / Mem / NativeBuf / Mapped 取 nxsh 那份（文件映射 + SafeFileHandle，刚做过 mmap 内存改造）；
+       RomFile（并发随机读）取 ue_orch 那份，并入 nxsh 的顺序读 API；
+       PakCrypto 取 ue_orch 那份（KeyFits / 并行 Scan），补 nxsh 的 3 参重载；
+       Py 取两者的并集（同名成员取 Python 口径更全的那个）。
+     三个类库与三个对拍控制台都引用本工程（不再各自编一份源码）。 -->
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="BaseIntermediateOutputPath">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>S2A.NxCommon</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Common</RootNamespace>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- obj 路径见同目录 Directory.Build.props 的开头说明 -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="common/*.cs" />
+  </ItemGroup>
+</Project>

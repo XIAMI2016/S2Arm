@@ -506,6 +506,40 @@ int s2a_source_identity(const uint8_t key[8], uint8_t sha[32], uint32_t *code_by
     return rc;
 }
 
+int s2a_source_stamp_read(const uint8_t keys[][8], unsigned count, struct s2a_source_stamp *out, uint64_t *epoch) {
+    if (!keys || !out || !epoch || !count || count > 6) return -1;
+    unsigned i = 0;
+    pthread_mutex_lock(&g_mu);
+    for (; i < count; i++) {
+        const struct entry *e = find_key_locked(keys[i]);
+        if (!e || !e->code || !e->control) break;
+        memcpy(out[i].sha, e->content_sha, sizeof out[i].sha);
+        out[i].code_bytes = e->code_bytes;
+        out[i].control_bytes = e->control_bytes;
+        out[i].version = e->seq;
+    }
+    if (i == count) *epoch = atomic_load_explicit(&g_epoch, memory_order_relaxed);
+    pthread_mutex_unlock(&g_mu);
+    return i == count ? 0 : -1;
+}
+
+int s2a_source_stamp_verify(const struct s2a_source_stamp *stamps, unsigned count, uint64_t *epoch) {
+    if (!stamps || !epoch || !count || count > 6) return -1;
+    unsigned i = 0;
+    pthread_mutex_lock(&g_mu);
+    for (; i < count; i++) {
+        const struct s2a_source_stamp *want = &stamps[i];
+        // 短键与完整摘要前 8 字节相同。查找会拒绝 poisoned、ambiguous 或 retired。
+        const struct entry *e = find_key_locked(want->sha);
+        if (!e || !e->code || !e->control || e->seq != want->version ||
+            e->code_bytes != want->code_bytes || e->control_bytes != want->control_bytes ||
+            memcmp(e->content_sha, want->sha, sizeof want->sha)) break;
+    }
+    if (i == count) *epoch = atomic_load_explicit(&g_epoch, memory_order_relaxed);
+    pthread_mutex_unlock(&g_mu);
+    return i == count ? 0 : -1;
+}
+
 uint64_t s2a_source_epoch(void) { return atomic_load(&g_epoch); }
 uint64_t s2a_source_rejected(void) { return atomic_load(&g_rejected); }
 

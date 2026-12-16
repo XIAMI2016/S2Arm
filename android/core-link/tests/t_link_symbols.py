@@ -261,6 +261,8 @@ class LinkSymbolTests(unittest.TestCase):
             write(touch, (ROOT / "android/native/game_touch.c").read_text())
             write(codec, (ROOT / "android/codecs/s2a_avc.c").read_text())
             self.assertEqual(fixture.check([touch])["missing"], [])
+            print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+            self.addCleanup(print, '【负对照结束】', flush=True)
             for symbol in wanted:
                 with self.subTest(symbol=symbol):
                     provider = touch if symbol.startswith("s2a_android_") else codec

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InArgs {
+    uvec4 args;
+};
+layout(set = 0, binding = 1, std430) writeonly buffer OutArgs {
+    uvec4 out_args;
+};
+void main() {
+    out_args = args;
+}

@@ -27,7 +27,7 @@ API_AVAILABLE(macos(26.0), ios(26.0))
     dispatch_semaphore_t slot_free[3];
     uint64_t last_seq, last_pair_seq, jobs;
     uint64_t made, shown_mid, declined, last_in_ns, made_win0;   // declined：按规则不补的帧（60 帧档 / 跑不满），原图直接上屏
-    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema;   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
+    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema; dm_fi_gate gate;   // gate：停补期间退避试恢复（dm_fi_gate_step）   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
     uint64_t unpaired, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;   // cuts / cut_seq：判成切镜头的次数 / 最近一次的帧号（完成回调里写；下一次插值据此重置历史）   // unpaired：上一帧没进输入图 / 没取到画布，这一帧只当下一帧的前一帧；gpu_*：插值那一槽（缩拷 + 运动矢量 + MetalFX + 画进画布）的 GPU 时间，完成回调里在 g_pq_mu 下累计（每 300 帧一行）
 }
 @end
@@ -82,6 +82,8 @@ static int fi_wanted_now(void) {
 //   （11-23 iPhone：一款开放世界游戏开局 1920→1280 重建那一刻；#1449 同一处）。等三个槽各自的「做完」信号（fi_commit 的完成回调发），最多 2 秒；
 //   等不到（GPU 已挂死）就不出集、把整套对象留在墓地里不放：宁可漏一套，不让 GPU 读放掉的内存
 API_AVAILABLE(macos(26.0), ios(26.0))
+static NSMutableDictionary<NSString *, id> *fi_mfx_kept(void);   // 留着复用的 MetalFX 插值器（fi_get 前）
+API_AVAILABLE(macos(26.0), ios(26.0))
 static int fi_drain(NvPresentFI *f) {   // 1 = 三个槽都做完了、可以出集放掉；0 = 等不到，整套已留进墓地
     static NSMutableArray *graveyard;
     for (int i = 0; i < 3; i++) {
@@ -90,6 +92,7 @@ static int fi_drain(NvPresentFI *f) {   // 1 = 三个槽都做完了、可以出
             MLOG("【红】 frame interpolation: command slot %d of the interpolator being replaced did not finish within 2 s; its textures stay resident and are kept (not freed)", i);
             if (!graveyard) graveyard = [NSMutableArray array];
             [graveyard addObject:f];
+            NSMutableDictionary *kept = fi_mfx_kept(); for (NSString *key in kept.allKeys) if (kept[key] == f->mfx) [kept removeObjectForKey:key];   // 还在 GPU 上跑，别给下一代用
             return 0;
         }
         dispatch_semaphore_signal(f->slot_free[i]);
@@ -253,11 +256,26 @@ static int fi_copy_setup(NvPresentFI *f) {
     return 1;
 }
 // 建 / 重建（画布尺寸与格式跟着 layer；画面比例变了整个重建）。返回 nil = 回退
-// 输入尺寸 w x h 的插值器能不能接着用于 iw x ih 的画面：每边在 0.8～1.25 倍内、宽高比变动不到 10%（见 fi_get）
+// 输入尺寸 w x h 的插值器能不能接着用于 iw x ih 的画面：每边在 0.8～1.25 倍内（见 fi_get）。原先还要宽高比变动不到 10%：满屏开着、游戏动态分辨率时
+//   出图在 2346x1080 ↔ 2866x1080 之间来回跳（比例差 22%），实机一局重建 496 次。输入图本来就是拉满的、补出的帧按真帧比例摆，比例差不影响几何；转屏（宽 0.56 倍）仍挡得住
 static int fi_size_close(int w, int h, int iw, int ih) {
     if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) return 0;
-    double rw = (double)iw / w, rh = (double)ih / h, ra = rw / rh;
-    return rw >= 0.8 && rw <= 1.25 && rh >= 0.8 && rh <= 1.25 && ra >= 1 / 1.1 && ra <= 1.1;
+    double rw = (double)iw / w, rh = (double)ih / h;
+    return rw >= 0.8 && rw <= 1.25 && rh >= 0.8 && rh <= 1.25;
+}
+// Metal 4 版 MetalFX 插值器建过就留着、同尺寸再要时复用，不放：系统框架放掉它时内部显存不还（macOS 27.0.1 上只建只放的最小程序，2346 / 2866x1080 每个漏约 50 MB，
+//   对象已析构；Metal 3 版不漏；实机同样每重建一次多约 52 MB，一局涨 25 GB）。反正要不回来，留着至少能复用。
+//   个数有界：fi_get 先找留着的里面尺寸接近的，只有和每一个都差得远才建新的。调用方已等旧一代的命令槽做完（fi_drain）；等不到的那个从表里摘掉，不给别人用
+API_AVAILABLE(macos(26.0), ios(26.0))
+static NSMutableDictionary<NSString *, id> *fi_mfx_kept(void) { static NSMutableDictionary *k; if (!k) k = [NSMutableDictionary new]; return k; }
+API_AVAILABLE(macos(26.0), ios(26.0))
+static id fi_mfx_get(MTLFXFrameInterpolatorDescriptor *d) {
+    NSString *key = [NSString stringWithFormat:@"%lux%lu", (unsigned long)d.outputWidth, (unsigned long)d.outputHeight];
+    id x = fi_mfx_kept()[key]; if (x) return x;
+    id comp = present_fx_compiler(); x = comp ? [d newFrameInterpolatorWithDevice:g_dev compiler:comp] : nil;   // Metal 4 版：编进上屏队列的命令缓冲
+    if (!x) return nil;
+    [(id<MTLFXFrameInterpolatorBase>)x setFence:[g_dev newFence]];   // 同 MTL4FX 空间放大：Metal 4 下 MetalFX 要带栅栏（只给它内部用；前后顺序由我们编码器的队列级全屏障保证）
+    fi_mfx_kept()[key] = x; return x;
 }
 API_AVAILABLE(macos(26.0), ios(26.0))
 static NvPresentFI *fi_get(CAMetalLayer *layer, NSUInteger cw, NSUInteger ch) {
@@ -267,7 +285,7 @@ static NvPresentFI *fi_get(CAMetalLayer *layer, NSUInteger cw, NSUInteger ch) {
     double s = ch > (NSUInteger)maxh ? (double)maxh / ch : 1;
     int iw = (int)(cw * s) & ~1, ih = (int)(ch * s) & ~1;
     if (f && f->hw == hw && f->hh == hh && f->hpf == layer.pixelFormat && f->w == iw && f->h == ih) return f;
-    // 画面尺寸小幅变动（每边在原来的 0.8～1.25 倍内、宽高比变动不到 10%）不重建，照用这一套：输入缩拷把这一帧的画面拉满进固定尺寸的输入图，
+    // 画面尺寸小幅变动（每边在原来的 0.8～1.25 倍内）不重建，照用这一套：输入缩拷把这一帧的画面拉满进固定尺寸的输入图，
     //   补出的帧按真帧的画面尺寸摆（fi_job），几何与真帧一致。诊断 D-P87G（杀戮尖塔 iPhone，0.6.12）：窗口缩放动画让画面每帧在 1212～1312 × 700～753 之间变，
     //   插值器一局重建约 2500 次，最后一次重建后崩在 MetalFX 内部（读 0x14）。D-YVDD（#2111）同一款屏幕震动也是每帧重建。转横竖屏这类大变照旧整个重建
     if (f && f->hw == hw && f->hh == hh && f->hpf == layer.pixelFormat && fi_size_close(f->w, f->h, iw, ih)) {
@@ -282,6 +300,8 @@ static NvPresentFI *fi_get(CAMetalLayer *layer, NSUInteger cw, NSUInteger ch) {
     static Class dc; static int looked; if (!looked) { looked = 1; dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY); dc = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor"); }
     if (!dc || ![dc supportsDevice:g_dev]) { fi_off("MetalFX frame interpolation is not supported on this device"); return nil; }
     if (!f) {
+        // 留着的里面有尺寸接近的就按它的尺寸建，输入缩拷会拉满：留着的两两都差得远（每边 0.8～1.25 倍以外），尺寸一直变时个数也有上限
+        for (NSString *key in fi_mfx_kept()) { int kw = 0, kh = 0; if (sscanf(key.UTF8String, "%dx%d", &kw, &kh) == 2 && fi_size_close(kw, kh, iw, ih)) { iw = kw; ih = kh; break; } }
         f = [NvPresentFI new]; f->w = iw; f->h = ih;
         MTLFXFrameInterpolatorDescriptor *d = [dc new];
         // 运动矢量 / 深度缺省按 1/4 尺寸交给 MetalFX（DM_PRESENT_FI_MVQ=0 回全尺寸）。11-14 iPhone 实机同包同局对照：超时跳过 10.5% → 1.8%、作业中位 9.64 → 8.95 ms（颜色与输出仍是游戏画面尺寸；我们的块匹配本来就在 1/4 亮度图上做，原先再铺回全尺寸）
@@ -289,10 +309,9 @@ static NvPresentFI *fi_get(CAMetalLayer *layer, NSUInteger cw, NSUInteger ch) {
         int mw = mvq && fi_mv_mode() ? iw / 4 : iw, mh = mvq && fi_mv_mode() ? ih / 4 : ih;
         d.outputWidth = (NSUInteger)iw; d.outputHeight = (NSUInteger)ih; d.inputWidth = (NSUInteger)mw; d.inputHeight = (NSUInteger)mh;
         d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatBGRA8Unorm; d.depthTextureFormat = MTLPixelFormatR32Float; d.motionTextureFormat = MTLPixelFormatRG16Float;
-        id comp = present_fx_compiler(); f->mfx = comp ? [d newFrameInterpolatorWithDevice:g_dev compiler:comp] : nil;   // Metal 4 版：编进上屏队列的命令缓冲
+        f->mfx = fi_mfx_get(d);
         if (!f->mfx) { fi_off("MetalFX makes no Metal 4 frame interpolator for this size"); return nil; }
         id<MTLFXFrameInterpolatorBase> fb = f->mfx;
-        [fb setFence:[g_dev newFence]];   // 同 MTL4FX 空间放大：Metal 4 下 MetalFX 要带栅栏（只给它内部用；前后顺序由我们编码器的队列级全屏障保证）
         for (int i = 0; i < 2; i++) f->in_tex[i] = fi_tex(MTLPixelFormatBGRA8Unorm, iw, ih, fb.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         f->mid_tex = fi_tex(MTLPixelFormatBGRA8Unorm, iw, ih, fb.outputTextureUsage | MTLTextureUsageShaderRead);
         f->depth = fi_tex(MTLPixelFormatR32Float, mw, mh, fb.depthTextureUsage | MTLTextureUsageRenderTarget);
@@ -418,7 +437,8 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
                 fx.depthTexture = f->depth; fx.motionTexture = f->motion; fx.motionVectorScaleX = fx.motionVectorScaleY = (float)f->motion.width / (float)f->w;   // 矢量按全尺寸像素算；按 1/4 尺寸交时换成输入像素
                 fx.deltaTime = period > 0 ? (float)period : 1.f / 30; fx.nearPlane = .1f; fx.farPlane = 1000; fx.fieldOfView = 60; fx.aspectRatio = (float)f->w / f->h;
                 fx.jitterOffsetX = fx.jitterOffsetY = 0; fx.depthReversed = NO; fx.shouldResetHistory = f->last_pair_seq == UINT64_MAX || seq - 1 != f->last_pair_seq || atomic_load(&f->cut_seq) == seq - 1;   // 断开过（不补的帧 / 没配上）或上一帧切了镜头就重置历史
-                [(id)f->mfx encodeToCommandBuffer:cb];   // 同 nvn_present_fx.inc：经 id 发消息（MTL4 棘轮：新代码不直接写 MTL4 类型） fx.outputTexture = fx.prevColorTexture = fx.colorTexture = nil;
+                [(id)f->mfx encodeToCommandBuffer:cb];   // 同 nvn_present_fx.inc：经 id 发消息（MTL4 棘轮：新代码不直接写 MTL4 类型）
+                fx.outputTexture = fx.prevColorTexture = fx.colorTexture = fx.depthTexture = fx.motionTexture = nil;   // 插值器留着复用（fi_mfx_get），不能拉着这一代的贴图
             }
             if (!dm) return 1;
             if (dup) return present_blit_m4(cb, src, dm.texture, crop, f->uv[2], f->tab[2], flip, 1);
@@ -459,9 +479,9 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
     } else fi_ticket_done(ticket);
     if (++f->jobs % 300 == 0) {
         pthread_mutex_lock(&g_pq_mu); uint64_t gn = f->gpu_n, cuts = f->cuts; double gsum = f->gpu_sum, gmax = f->gpu_max; f->gpu_n = 0; f->gpu_sum = f->gpu_max = 0; pthread_mutex_unlock(&g_pq_mu);
-        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
+        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches, %u retries), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
              "GPU per interpolation (copy + motion + MetalFX + present, on the present queue) mean %.2f ms, max %.2f ms over %llu; on screen (system reported) interpolated %llu, game frames %llu",
-             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
+             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, f->gate.trials, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
              gn ? gsum / (double)gn : 0, gmax, (unsigned long long)gn, (unsigned long long)atomic_load(&g_fi_on_mid), (unsigned long long)atomic_load(&g_fi_on_real));
     }
     fi_inflight_add(-1);   // 两张画布都交完（或没取到）：显示链可以挂了
@@ -491,13 +511,15 @@ static int fi_frame(id<MTLTexture> src, const int crop[4], CAMetalLayer *layer, 
     if (dm_fi_tier(period)) {   // GPU 预算：游戏画面 + 一次插值装不进声明周期就不补（dm_fi_budget_ok）
         pthread_mutex_lock(&g_pq_mu); double fims = f->gpu_ema; pthread_mutex_unlock(&g_pq_mu);
         double gms = fi_game_gpu_ms();
-        int ok = dm_fi_budget_ok(!f->over_budget, period, gms / 1e3, fims / 1e3);
-        if (ok == f->over_budget) {
-            f->over_budget = !ok; f->budget_flips++;
-            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%)%s",
-                                           ok ? "back within" : "paused, over", gms, fims, period * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
+        int trial = 0, was = f->gate.over;
+        int ok = dm_fi_gate_step(&f->gate, now / 1e9, period, gms / 1e3, fims / 1e3, &trial);
+        if (trial) { pthread_mutex_lock(&g_pq_mu); f->gpu_ema = 0; pthread_mutex_unlock(&g_pq_mu); }   // 试恢复：插值耗时均值从这几帧的新样本重算（不拿停补前冻住的旧值）
+        if (f->gate.over != was) {
+            f->over_budget = f->gate.over; f->budget_flips++;
+            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%; retry every %.0f s while paused)%s",
+                                           f->gate.over ? "paused, over" : "back within", gms, fims, period * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->gate.backoff, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
         }
-        if (f->over_budget) { allow = 0; f->budget_skips++; }
+        if (!ok) { allow = 0; f->budget_skips++; }
     }
     uint64_t seq = f->n++; BOOL flip = present_ll() != 0;   // the presented window's origin (nvn_mtl.m g_present_ll)
     fi_crop cr = {0}; if (crop) { cr.has = 1; memcpy(cr.c, crop, sizeof cr.c); }

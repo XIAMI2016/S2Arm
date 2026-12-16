@@ -376,6 +376,21 @@ def generate(source, output, metadata=None, key_paths=None):
         except (ValueError, UnicodeError):
             warnings.append({'source': 'manifest.json', 'message': 'invalid JSON object'})
     model, sources, missing = metadata_model(manifest, meta)
+    # 12-15 宿主身份：起局写进宿主日志的「运行版本：<版本>（构建 <提交前 9 位>）」（iOS app.m、安卓 os.c 会话日志首行后），
+    #   manifest / metadata 没给 package.version / package.commit 时按它补；当前 host.log 优先，没有就取名字最大的会话日志
+    logs = [n for n in files if re.fullmatch(r'host(?:[.-][^/]*)?\.log', PurePosixPath(n).name)]
+    for name in sorted(logs, key=lambda n: (PurePosixPath(n).name == 'host.log', n), reverse=True):
+        m = re.search(r'运行版本：([^（\s]+)（构建 ([^）\s]+)）', files[name][1].decode(errors='replace'))
+        if not m:
+            continue
+        # 最先认到的那份日志说了算：它写「?」（取不到）就留空，不往更早的归档局里找（那是别的构建）
+        for field, value, ok in (('version', m[1], m[1] != '?'), ('commit', m[2], re.fullmatch(r'[0-9a-fA-F]{7,40}', m[2]))):
+            if model['package'][field] is None and ok:
+                model['package'][field] = value
+                sources['package.' + field] = name + ':运行版本'
+                if 'package.' + field in missing:
+                    missing.remove('package.' + field)
+        break
     report = dict(schema_version=1, **model, field_sources=sources, missing_fields=missing,
                   warnings=warnings, sessions=[], jobs=[], evidence=[], media_policy='index_only; manual review before sharing')
     truncated = set()

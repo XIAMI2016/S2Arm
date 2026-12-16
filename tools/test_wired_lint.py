@@ -40,7 +40,7 @@ PAYLOAD = image_payload()
 tests = sorted(p for p in files if (TEST.search(p) or (TESTDIR.search(p) and is_entry(p))) and not re.fullmatch(r'tests/[^/]+_test\.sh', p) and p not in PAYLOAD)   # 顶层 tests/*_test.sh 由 tools/gate.sh 自动收（入口），子目录里的 *_test.sh 要有人调（11-01 审计 P1-64：tests/visual/widen_lib_key_test.sh 没人调、扫描看不见）
 # C# 单测工程（10-29 基础设施线：#867 改 graphics/vulkan/core/**，那里的 C# 单测从来没有门禁跑，本扫描也看不见）：tests/ 或 *-tests/ 目录下、或名字带 Test 的 .csproj；
 #   已接线脚本的命令里解析出的路径是这个工程文件或它所在目录（cd 进去再 dotnet build、dotnet build <工程>、dotnet run --project <工程>）就算接上
-CSTEST = re.compile(r'(^|/)([^/]*-)?tests?/[^/]+\.csproj$|Tests?\.csproj$', re.I)
+CSTEST = re.compile(r'(^|/)([^/]*[-_])?tests?/(.+/)?[^/]+\.csproj$|Tests?\.csproj$', re.I)   # 12-15 门禁洞：tests/ 下任意深度（原先只认直接子文件，tests/x/X.csproj 这类 70 个工程扫不到）
 def cs_is_lib(p):   # 库工程（<OutputType>Library 且不是 IsTestProject）是被单测引用的夹具，不是单测本身
     try: t = open(os.path.join(root, p), encoding='utf-8', errors='replace').read()
     except OSError: return False
@@ -308,6 +308,7 @@ def discover_files(argv, variables, here):
 def references(p):
     """只读静态登记，不执行被扫文件；不推断条件、函数调用或动态 shell。"""
     if p.startswith('make:'): return make_references(p)
+    if p.endswith('.csproj'): return set()   # C# 工程是叶子：编跑它的是脚本，工程文件本身不调别的单测（12-15：放宽到 tests/ 任意深度后 5 个 XML 被当 shell 解析报「引号未闭合」）
     try: text = open(os.path.join(root, p), encoding='utf-8', errors='replace').read()
     except OSError: return set()
     found = set()
@@ -555,6 +556,9 @@ def verdict(okl, okp):
 # 负对照标记（11-23 维护者：反证输出混进门禁红步摘要，误导两轮定位）：单测入口里做负对照 / 变异（文中提到 负对照 / negative control / mutant）的，
 #   反证那次的输出要包在「【负对照开始】」「【负对照结束】」之间（tools/gate.sh red_view、gate2 red_reason 据此剔除，按设计红出的行不进摘要与签名）。
 #   存量在 tools/negctl_unmarked.tsv（11-23 生成，只减不增：改到哪支顺手加标记、删这一行）；新单测不在表里又没标记 → 红
+#   输出口径（12-12 商定）：包装脚本自己打的负对照总结行，抓到预期失败（负对照该红、红了）打「负对照·预期：<原句>」，不带【红】；
+#   只有真失败（负对照没红在预期处 / 正控红）才打【红】，且打在段外。夹具二进制自己 CHECK 打的 FAIL / RED 行不逐个改，靠段标记剔除
+#   （android/tests/vk/run.sh neg_relabel 把段内这类行改写成同一前缀）。守望签名、门禁红摘要都不读段内行
 NEGCTL = re.compile(r'负对照|negative control|mutant', re.I)
 negctl_base = {l.split('\t', 1)[0] for l in open(os.path.join(root, 'tools/negctl_unmarked.tsv'), encoding='utf-8') if l.strip() and not l.startswith('#')} \
     if os.path.exists(os.path.join(root, 'tools/negctl_unmarked.tsv')) else set()

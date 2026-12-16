@@ -22,6 +22,8 @@
 //   再拷到输出图的起点。参数不成立（宽高 ≤ 0、步长非正 / 非有限、越出图）报红一次、照整张图做
 static uint64_t g_tensor_skip, g_tensor_up, g_tensor_red, g_tensor_off;
 #include "tensor_widen.h"   // 满屏放宽下挑不出输入几时退回 16:9（#726）
+#include "tensor_rules.h"   // 识别与规则（选图、两族有效区域、输出域）：与安卓回放层 rp_tensor.inc 同一份
+_Static_assert((int)S2A_TENSOR_PUSH_SLOTS == (int)NVN2_PUSH_SLOTS, "tensor_rules.h 的推常量槽数与 NVN2 不符");
 int s2a_screen_w(void); int s2a_screen_h(void);   // runtime/src/widen.c（满屏门之后的屏幕宽 / 高；原生 16:9 = 1920 × 1080）
 int s2a_widen_force_native(int on);   // runtime/src/widen.c：运行中退回原生 16:9（图形单测由 tests/host_stubs.h 给桩）
 static s2a_tensor_widen_t g_tensor_widen;   // 只在 g_rmu 外、派发线程里改（tensor_standin 由录制 / 编码线程串行调）
@@ -48,26 +50,20 @@ static int tensor_push_slot(NvShader *cs) {
     int slot = -1, ntex = 0, nimg = 0;
     for (int i = 0; i < cs->rf.nb; i++) { const nvn_rbind *b = &cs->rf.b[i];
         if (b->kind == NVN_RB_PUSH) slot = slot < 0 ? b->reg : 99; else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TEXU) ntex++; else if (b->kind == NVN_RB_IMG) nimg++; }
-    return ntex == 1 && nimg == 1 && slot >= 0 && slot < NVN2_PUSH_SLOTS ? slot : -1;
+    return s2a_tensor_push_family(ntex, nimg, slot);
 }
 // 本次派发的有效区域（文件头「有效区域」）：成功返回 1，r = {输入内容宽, 高, 输出起点 x, y, 输出宽, 高}（都按宿主存储尺寸）；这一族以外返回 0（照整张图）
 static int tensor_rect(NvShader *cs, const tex_t *tc, id<MTLTexture> c, const tex_t *to, id<MTLTexture> o, NSUInteger r[6]) {
     int slot = tensor_push_slot(cs);
     if (!cs->tensor_sq || slot < 0) return 0;
-    const uint8_t *p = S.push[1][slot]; int32_t x0, y0, w, h; float kx, ky;
-    memcpy(&x0, p + 16, 4); memcpy(&y0, p + 20, 4); memcpy(&w, p + 96, 4); memcpy(&h, p + 100, 4); memcpy(&kx, p + 104, 4); memcpy(&ky, p + 108, 4);
-    double sx = (double)o.width / MAX(to->d.width, 1u), sy = (double)o.height / MAX(to->d.height, 1u);   // 游戏尺寸 → 宿主存储尺寸（满屏放宽 / 内部分辨率，同 dlss_eval）
-    long X0 = lround(x0 * sx), Y0 = lround(y0 * sy), W = lround(w * sx), H = lround(h * sy);
-    double iw = (double)w * kx * c.width, ih = (double)h * ky * c.height;
     (void)tc;
-    if (x0 < 0 || y0 < 0 || W <= 0 || H <= 0 || X0 + W > (long)o.width || Y0 + H > (long)o.height || !isfinite(kx) || !isfinite(ky) || kx <= 0 || ky <= 0
-        || iw < 0.5 || ih < 0.5 || iw > c.width + 0.5 || ih > c.height + 0.5) {
+    uint32_t q[6]; float k[2]; int32_t d[4];
+    if (!s2a_tensor_rect(S.push[1][slot], to->d.width, to->d.height, (uint32_t)o.width, (uint32_t)o.height, (uint32_t)c.width, (uint32_t)c.height, q, k, d)) {
         if (!(cs->tensor_log & 4)) { cs->tensor_log |= 4; MLOG("【红】 张量核网络顶替：%s 推常量槽 %d 的有效区域不成立（输出起点 %d,%d 宽高 %d x %d，步长 %g / %g，输入图 %lux%lu、输出图 %lux%lu），照整张图放大",
-            cs->key, slot, x0, y0, w, h, kx, ky, (unsigned long)c.width, (unsigned long)c.height, (unsigned long)o.width, (unsigned long)o.height); }
+            cs->key, slot, d[0], d[1], d[2], d[3], k[0], k[1], (unsigned long)c.width, (unsigned long)c.height, (unsigned long)o.width, (unsigned long)o.height); }
         return 0;
     }
-    r[0] = (NSUInteger)MAX(lround(iw), 1L); r[1] = (NSUInteger)MAX(lround(ih), 1L); r[2] = (NSUInteger)X0; r[3] = (NSUInteger)Y0; r[4] = (NSUInteger)W; r[5] = (NSUInteger)H;
-    if (r[0] > c.width) r[0] = c.width; if (r[1] > c.height) r[1] = c.height;
+    for (int i = 0; i < 6; i++) r[i] = q[i];
     return 1;
 }
 // 分屏（不带平方的另一族出口层：一张贴图 + 一张图 + 一个推常量槽）：推常量 c[0].xyzw（int）= 输入区域 起点 x,y + 宽高减一，c[1].xyzw（int）= 输出区域 起点 x,y + 宽高减一，
@@ -79,17 +75,9 @@ static int tensor_rect(NvShader *cs, const tex_t *tc, id<MTLTexture> c, const te
 static int tensor_rect_io(NvShader *cs, const tex_t *tc, id<MTLTexture> c, const tex_t *to, id<MTLTexture> o, NSUInteger r[8]) {
     int slot = tensor_push_slot(cs);
     if (cs->tensor_sq || slot < 0 || !c || !o) return 0;
-    const uint8_t *p = S.push[1][slot]; int32_t in[4], out[4];
-    memcpy(in, p, 16); memcpy(out, p + 16, 16);
-    double ix = (double)c.width / MAX(tc->d.width, 1u), iy = (double)c.height / MAX(tc->d.height, 1u);   // 游戏尺寸 → 宿主存储尺寸（同 tensor_rect）
-    double ox = (double)o.width / MAX(to->d.width, 1u), oy = (double)o.height / MAX(to->d.height, 1u);
-    long IX = lround(in[0] * ix), IY = lround(in[1] * iy), iw = lround((in[2] + 1.0) * ix), ih = lround((in[3] + 1.0) * iy);
-    long X0 = lround(out[0] * ox), Y0 = lround(out[1] * oy), W = lround((out[2] + 1.0) * ox), H = lround((out[3] + 1.0) * oy);
-    if (in[0] < 0 || in[1] < 0 || in[2] < 0 || in[3] < 0 || out[0] < 0 || out[1] < 0 || out[2] < 0 || out[3] < 0
-        || iw <= 0 || ih <= 0 || IX + iw > (long)c.width || IY + ih > (long)c.height || W <= 0 || H <= 0 || X0 + W > (long)o.width || Y0 + H > (long)o.height) return 0;
-    double s = (double)W / iw, ai = (double)iw / ih, ao = (double)W / H;
-    if (s < 1.0 - 1e-6 || s > 4.0 + 1e-6 || fabs(ai - ao) / ao > 0.02) return 0;
-    r[0] = (NSUInteger)iw; r[1] = (NSUInteger)ih; r[2] = (NSUInteger)X0; r[3] = (NSUInteger)Y0; r[4] = (NSUInteger)W; r[5] = (NSUInteger)H; r[6] = (NSUInteger)IX; r[7] = (NSUInteger)IY;
+    uint32_t q[8];
+    if (!s2a_tensor_rect_io(S.push[1][slot], tc->d.width, tc->d.height, (uint32_t)c.width, (uint32_t)c.height, to->d.width, to->d.height, (uint32_t)o.width, (uint32_t)o.height, q)) return 0;
+    for (int i = 0; i < 8; i++) r[i] = q[i];
     return 1;
 }
 // 输出区域不是整张输出图时 MetalFX 先写的临时图：输出图的格式、区域宽高，留最近 4 种（同 tensor_sq_tex）
@@ -251,7 +239,7 @@ static void tensor_standin(NvShader *cs) {
     // 两张图的贴图对象在锁里拷成值再用：g_treg 是登记表本身，别的线程登记新编号时在 g_rmu 里 realloc 扩表、旧表释放，出锁后再经 &g_treg[i].t 读就悬空
     //   （11-05 时之笛 Switch 2 版测试设备2：tex_upgrade 读 t->serial 段错误，单测 t_nvn_tensor_treg）。拷贝同录制时的快照（tex_snap），后面只读它的字段
     tex_t to_v = g_treg[otid].t, tc_v; const tex_t *to = &to_v; void *ov = NULL; (void)tex_fast_rid(otid, &ov); id<MTLTexture> o = (__bridge id<MTLTexture>)ov;
-    const tex_t *tc = NULL; id<MTLTexture> c = nil; double ar = o ? (double)o.width / MAX(o.height, 1u) : 0;
+    const tex_t *tc = NULL; id<MTLTexture> c = nil;
     tex_t t1_v; id<MTLTexture> t1 = nil; int n2d = 0;   // 读的二维贴图（不论宽高比）：只有一张时给分屏规则（tensor_rect_io）用
     for (int i = 0; o && i < cs->rf.nb; i++) {
         const nvn_rbind *b = &cs->rf.b[i];
@@ -261,8 +249,7 @@ static void tensor_standin(NvShader *cs) {
         void *tv = NULL; (void)tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
         if (!t || t.textureType != MTLTextureType2D || !t.width || !t.height) continue;
         if (n2d++ == 0) { t1 = t; t1_v = g_treg[tid].t; }
-        double s = (double)o.width / t.width, a = (double)t.width / t.height;
-        if (s < 1.0 - 1e-6 || s > 4.0 + 1e-6 || fabs(a - ar) / ar > 0.02) continue;
+        if (!s2a_tensor_input_ok((uint32_t)o.width, (uint32_t)o.height, (uint32_t)t.width, (uint32_t)t.height)) continue;
         if (!c || t.width * t.height > c.width * c.height) { c = t; tc_v = g_treg[tid].t; tc = &tc_v; }
     }
     rmu_unlock();
@@ -281,7 +268,7 @@ static void tensor_standin(NvShader *cs) {
         }
         return;
     }
-    int dom = cs->tensor_sq ? 1 : cs->tensor_srgb ? 2 : 0;   // 出口层的输出域（文件头）：0 同域、1 平方、2 sRGB 解码
+    int dom = s2a_tensor_domain(cs->tensor_sq, cs->tensor_srgb);   // 出口层的输出域（文件头）：0 同域、1 平方、2 sRGB 解码
     if (!(cs->tensor_log & 2)) { cs->tensor_log |= 2; MLOG("张量核网络顶替：%s 不派发，读 %lux%lu（格式 %lu）→ 写 %lux%lu（格式 %lu）用 MetalFX 空间放大%s", cs->key, (unsigned long)c.width, (unsigned long)c.height, (unsigned long)c.pixelFormat, (unsigned long)o.width, (unsigned long)o.height, (unsigned long)o.pixelFormat,
         dom == 1 ? "；它的输出是读的画面逐分量带符号平方加残差（HMUL2 R, R, |R|），放大前先把输入平方" : dom == 2 ? "；它的输出是读的画面加残差后从 sRGB 解码成线性（HSETP2 R, 0.04045），放大前先把输入 sRGB 解码" : ""); }
     int icrop = io && (rio[6] || rio[7]);   // 分屏输入块不在左上角：先拷进临时图（tensor_rect_io）

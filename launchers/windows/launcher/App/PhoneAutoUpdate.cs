@@ -26,10 +26,16 @@ public sealed partial class EnvironmentWindow
     // 自动更新的后台作业失败不再静默（0.5.0 候选验收：请求体被拒、循环 catch 吞掉，十几分钟一单都没发出也看不出来）：
     //   每次失败写一行 <私有目录>/logs/phone-auto-update.log（诊断包收 logs/），带「连续第几次」；成功一次计数归零。同 Mac S2ArmLauncherModel+PhoneBanner.swift
     private readonly Dictionary<string, int> phoneAutoFails = new();
+    // 连败退避（#3081：手机不在 / 作业一直失败时每 2 分钟照发一单，一夜 182 次）：连败第 n 次（n ≥ 2）后跳过 2^(n-1) - 1 轮，
+    //   间隔 2 → 4 → 8 → 16 → 30 分钟封顶；成功一次（NotePhoneAuto 清零）立即回到每 2 分钟
+    private int phoneAutoBackoffLeft;
+    private string? phoneMismatchAsked;
+    internal static int PhoneAutoBackoffTicks(int fails) => fails < 2 ? 0 : Math.Min((1 << Math.Min(fails - 1, 4)) - 1, 14);
     private void NotePhoneAuto(string operation, string? failure)
     {
-        if (failure is null) { phoneAutoFails.Remove(operation); return; }
+        if (failure is null) { phoneAutoFails.Remove(operation); if (operation == "phoneKeptPull") phoneAutoBackoffLeft = 0; return; }
         var n = phoneAutoFails[operation] = phoneAutoFails.GetValueOrDefault(operation) + 1;
+        if (operation == "phoneKeptPull") phoneAutoBackoffLeft = PhoneAutoBackoffTicks(n);
         try
         {
             var dir = Path.Combine(privateRoot, "logs"); Directory.CreateDirectory(dir);
@@ -131,9 +137,10 @@ public sealed partial class EnvironmentWindow
         // 只按真冲突跳过（维护者「只按真冲突互斥」）：别的作业在跑照样收（升级首启迁移几分钟，原先「有任何作业就整轮跳过」拖到第 360 秒）；
         //   和同一台手机上装机 / 推包的冲突由作业层判（phoneKeptPull 拿不到手机锁就这一轮不收）
         var skip = phoneAutoTicking ? "上一轮还没完" : connectedFolder is null || libraryId is null ? "游戏库没连上"
-            : batchRunning ? "批量出包在跑" : null;
+            : batchRunning ? "批量出包在跑"
+            : phoneAutoBackoffLeft > 0 ? $"连续失败 {phoneAutoFails.GetValueOrDefault("phoneKeptPull")} 次，退避中" : null;
         NotePhoneTick(skip);
-        if (skip is not null) return false;
+        if (skip is not null) { if (phoneAutoBackoffLeft > 0 && !phoneAutoTicking) phoneAutoBackoffLeft--; return false; }
         phoneAutoTicking = true;
         try
         {
@@ -141,7 +148,13 @@ public sealed partial class EnvironmentWindow
             try
             {
                 var job = await PackJobClient.RunAsync(PackRequest("phoneKeptPull", ""), null, CancellationToken.None);
-                if (!job.Report.Succeeded || job.Report.Result.ValueKind != JsonValueKind.Object) { NotePhoneAuto("phoneKeptPull", "作业没成功（作业记录里有原因）"); return false; }
+                if (!job.Report.Succeeded || job.Report.Result.ValueKind != JsonValueKind.Object) {
+                    NotePhoneAuto("phoneKeptPull", $"作业没成功（{job.Report.State}：{job.Report.FailureCode ?? "-"} {job.Report.Message}）");
+                    // 游戏库在启动器外被换掉 / 重建（#3081：重置库后启动器还拿旧库号，每轮都失败）：走游戏库页同一条「这是另一个游戏库」确认（11-17 维护者：说清、让玩家点一下，不悄悄改用），
+                    //   一次连接只问一次；玩家确认后重走选库，库号刷新、退避跟着成功清零
+                    if (job.Report.FailureCode == "library_id_mismatch" && !libraryBusy && phoneMismatchAsked != libraryId) { phoneMismatchAsked = libraryId; _ = RunLibraryAsync("catalog", null); }
+                    return false;
+                }
                 NotePhoneAuto("phoneKeptPull", null);
                 r = job.Report.Result;
             }

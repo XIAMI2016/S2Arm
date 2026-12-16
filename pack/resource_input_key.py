@@ -257,12 +257,14 @@ def read_current(path, full, image=None):
     return h.hexdigest()
 
 
-def resource_key(root):
+def resource_key(root, *, handoff=False):
     root = Path(root).resolve(strict=True)
     current = inventory(root)
     memo = load_memo(root)
     old = memo['entries'] if memo else {}
     if memo and set(old) == set(current) and all(old[n]['signature'] == sig for n, sig in current.items()):
+        if handoff:
+            publish_once(root, memo['key'])
         return memo['key']  # 已验证全部成员/身份，不再读输入字节或重算汇总键。
     changed = [(name, sig) for name, sig in current.items()
                if name not in old or old[name]['signature'] != sig]
@@ -318,6 +320,8 @@ def resource_key(root):
         return key
     save_memo(root, entries, key)
     save_title_memo(root, entries)
+    if handoff:
+        publish_once(root, key)
     return key
 
 
@@ -403,8 +407,6 @@ if __name__ == '__main__':
         publish_once(target, sys.argv[3])
         print(target)
     elif len(sys.argv) == 2:
-        key = resource_key(sys.argv[1])
-        publish_once(sys.argv[1], key)
-        print(key)
+        print(resource_key(sys.argv[1], handoff=True))
     else:
         raise SystemExit('usage: resource_input_key.py ROOT | --clone-result SOURCE KEY < root_begin-output')

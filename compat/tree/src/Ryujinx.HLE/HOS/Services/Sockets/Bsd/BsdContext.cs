@@ -1,3 +1,4 @@
+using Ryujinx.Common.Logging;
 using Ryujinx.HLE.HOS.Services.Sockets.Bsd.Types;
 using System;
 using System.Collections.Concurrent;
@@ -20,9 +21,17 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
 
         private readonly List<IFileDescriptor> _fds;
 
-        private BsdContext()
+        // S2Arm: which descriptor table a command used (D-DNEF / D-KQSX: a game's setsockopt right after its only socket() got EBADF —
+        //   the fd was not in the table the command looked in, and the log could not tell a wrong fd from a different table)
+        private static int _nextId;
+        public int Id { get; }
+        public ulong Pid { get; }
+
+        private BsdContext(ulong pid)
         {
             _fds = [];
+            Id = Interlocked.Increment(ref _nextId);
+            Pid = pid;
         }
 
         public ISocket RetrieveSocket(int socketFd)
@@ -33,6 +42,15 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
             {
                 return socket;
             }
+
+            int count;
+
+            lock (_lock)
+            {
+                count = _fds.Count;
+            }
+
+            Logger.Warning?.Print(LogClass.ServiceBsd, $"bsd fd {socketFd} not a socket in table #{Id} (pid {Pid}, {count} slots): {(file == null ? "empty" : file.GetType().Name)}");
 
             return null;
         }
@@ -192,9 +210,11 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
 
             if (context == null)
             {
-                context = new BsdContext();
+                context = new BsdContext(processId);
 
                 _registry.TryAdd(processId, context);
+
+                Logger.Info?.Print(LogClass.ServiceBsd, $"bsd descriptor table #{context.Id} created for pid {processId}");
             }
 
             return context;
@@ -209,6 +229,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
         {
             if (_registry.Remove(processId, out BsdContext context))
             {
+                Logger.Info?.Print(LogClass.ServiceBsd, $"bsd descriptor table #{context.Id} (pid {processId}) removed");
                 context.Dispose();
             }
         }

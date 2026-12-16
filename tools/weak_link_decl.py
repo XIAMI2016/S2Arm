@@ -3,6 +3,7 @@
 #   python3 tools/weak_link_decl.py check          runtime/src 里每个 __attribute__((weak_import)) 都要有「弱链接[…host…]」登记；全仓（除本工具与 .md）不许手写链接放行参数；缺了 / 有了逐个报出、退出 1
 #   python3 tools/weak_link_decl.py flags <场合>    打印该场合的 -Wl,-U,_<符号> 参数（给不走 make 的测试用，如 Mac 图形 Python 测试），
 #                                                    后接该场合登记的系统库（「// 系统库[<场合,…>]：-lxxx」或「-framework Xxx」）
+#   python3 tools/weak_link_decl.py refs <场合> <nm> <产物…>   Linux 产物里缺定义的弱引用都要在该场合登记，否则红（ELF 照样链过、macOS 才链接红）
 # 系统库登记（11-19）：直连层单测要链的系统框架 / 库原先写死在 graphics/nvn/Makefile 与 runtime/build.mk 的 NVN_TEST_WEAK 一行，谁加减一个库都改这一行
 #   （快照压缩的 -lcompression 撤回 / 合回三次、每次都和别的支撞同一行）。改成在用到它的源文件里登记，那一行只调本工具、不再有人改。
 # 11-01 合入线：原先 5 个单测 mk、gfxmode 单测替身、Mac 图形 Python 测试各抄一份放行清单，加一个弱符号要改 7 处、漏一处门禁就红（织梦岛 s2a_vi_entry 连退两次）。
@@ -16,7 +17,7 @@ DECL_GLOBS = ("runtime/src/*.c", "ios/*.m", "graphics/nvn/gfx/*/*.m", "graphics/
 #   时把安卓源码也读进来，壳输入表 shell.tsv 就得登记 48 个安卓文件，安卓每加一个 .c 出壳就红，如 92517a319）。
 #   安卓在 Mac 上跑的宿主单测（androiddraw、poolahb_test …）登记在安卓源码里：场合不是苹果侧的那几个时，再加扫安卓目录
 APPLE_PLACES = ("host", "ios", "nvntest", "autoplay", "lab", "touchtest")   # 苹果 / 共用构建取放行参数的场合（runtime/build.mk、tests/build.mk、Mac 图形测试）
-ANDROID_DECL_GLOBS = ("android/native/nvn/*.c", "android/native/direct/*.c", "graphics/nvn/replay/*.c")   # direct/：W2 导出门 / 诊断的弱引用（11-06）；replay/：Vulkan 回放核心对后端可选件的弱引用（安卓 / 鸿蒙，iOS 不编，所以不进苹果侧场合）
+ANDROID_DECL_GLOBS = ("android/native/*.c", "android/native/nvn/*.c", "android/native/direct/*.c", "graphics/nvn/replay/*.c")   # direct/：W2 导出门 / 诊断的弱引用（11-06）；replay/：Vulkan 回放核心对后端可选件的弱引用（安卓 / 鸿蒙，iOS 不编，所以不进苹果侧场合）
 REG = re.compile(r"弱链接\[([^\]]*)\]：([A-Za-z0-9_]+)")
 SYSLIB = re.compile(r"系统库\[([^\]]*)\]：(-l[A-Za-z0-9_+.-]+|-framework [A-Za-z0-9_]+)")
 SYSLIB_EXTRA_GLOBS = ("graphics/nvn/gfx/*/*.inc",)   # 系统库登记另扫直连层的 .inc（被 .m / .c 收进来编的那几份，如贴图快照压缩 nvn_frame_rec.inc）；弱链接登记范围不变
@@ -90,6 +91,17 @@ def handwritten(root=ROOT):
     return bad
 
 
+TOOLCHAIN_WEAK = re.compile(r"__|_ITM_")   # crt / libc 自带的（保留名），不是我们的源码
+
+
+def weak_refs(nm, binary):
+    """ELF 产物里没有定义的弱引用（nm 的 w / v 行）。nm 读不了就抛错，不当成没有"""
+    import subprocess
+    out = subprocess.run([nm, str(binary)], capture_output=True, text=True, check=True).stdout
+    names = {f[1].split("@")[0] for f in map(str.split, out.splitlines()) if len(f) == 2 and f[0] in "wv"}
+    return {s for s in names if not TOOLCHAIN_WEAK.match(s)}
+
+
 def main(argv):
     if argv[1:2] == ["check"]:
         bad, hand = missing(), handwritten()
@@ -105,7 +117,19 @@ def main(argv):
     if argv[1:2] == ["flags"] and len(argv) == 3:
         print(" ".join(flags(argv[2])))
         return 0
-    print(__doc__ or "用法：weak_link_decl.py check | flags <场合>", file=sys.stderr)
+    if argv[1:2] == ["refs"] and len(argv) > 4:
+        place, nm, bins = argv[2], argv[3], argv[4:]
+        known, seen, bad = registered(place), set(), 0
+        for b in bins:
+            refs = weak_refs(nm, b)
+            seen |= refs
+            for sym in sorted(refs - known):
+                bad += 1
+                print(f"【红】{Path(b).name} 弱引用 {sym} 没有登记：Linux 链得过、macOS 链接会红；"
+                      f"在引用它的源文件里加一行「// 弱链接[{place}]：{sym}」")
+        print(f"弱引用核对：扫 {len(bins)} 个产物，弱引用 {len(seen)} 个，没登记 {bad} 处")
+        return 1 if bad else 0
+    print(__doc__ or "用法：weak_link_decl.py check | flags <场合> | refs <场合> <nm> <产物…>", file=sys.stderr)
     return 2
 
 

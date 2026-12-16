@@ -1,3 +1,4 @@
+<!-- 门禁手动：要私有游戏数据：GAL 录像（tests/visual/galcount/cov9.sh 跑九款语料） -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>

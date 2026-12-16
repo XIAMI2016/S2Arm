@@ -208,6 +208,48 @@ class BundleTests(unittest.TestCase):
         self.assertFalse((out / 'PlugIns').exists())
         self.assertFalse(widget_ext.strip(out))
 
+    def test_bgtask_identifiers_follow_main_bundle_id(self):
+        # 手机出包后台任务（BGContinuedProcessingTask）只认 <主包名>.xxx：换主包名时旧前缀条目跟着换，别家前缀不动
+        info = dict(self.info, BGTaskSchedulerPermittedIdentifiers=['local.s2arm.app.onphonepack.*', 'other.vendor.task'])
+        (self.app / 'Info.plist').write_bytes(plistlib.dumps(info))
+        bundle.update_metadata(self.app, {'CFBundleIdentifier': 'org.s2arm.library'})
+        self.assertEqual(self.read_info()['BGTaskSchedulerPermittedIdentifiers'],
+                         ['org.s2arm.library.onphonepack.*', 'other.vendor.task'])
+
+    def test_set_bundle_id_rules(self):
+        # 改主包名唯一入口的规则（期望手写）：旧包名 + '.' 开头的换前缀；形似前缀（旧包名后不是点）、别家条目不动；没有该键不新增；包名不变不动
+        got = bundle.set_bundle_id({'CFBundleIdentifier': 'local.s2arm.app', 'CFBundleName': 'S2Arm', 'BGTaskSchedulerPermittedIdentifiers':
+                                    ['local.s2arm.app.onphonepack.*', 'local.s2arm.appx.y', 'other.vendor.task']}, 'io.s2arm.games.abcde12345.c0ffee')
+        self.assertEqual(got, {'CFBundleIdentifier': 'io.s2arm.games.abcde12345.c0ffee', 'CFBundleName': 'S2Arm', 'BGTaskSchedulerPermittedIdentifiers':
+                               ['io.s2arm.games.abcde12345.c0ffee.onphonepack.*', 'local.s2arm.appx.y', 'other.vendor.task']})
+        self.assertEqual(bundle.set_bundle_id({'CFBundleIdentifier': 'a.b'}, 'c.d'), {'CFBundleIdentifier': 'c.d'})
+        same = {'CFBundleIdentifier': 'a.b', 'BGTaskSchedulerPermittedIdentifiers': ['a.b.t']}
+        self.assertEqual(bundle.set_bundle_id(dict(same), 'a.b'), same)
+
+    def test_ipa_exp_id_bgtask_prefix_follows_bundle_id(self):
+        # tools/ipa_exp_id.py 改实验身份 io.s2arm-exp.<款> 时后台任务标识前缀跟着换（期望手写）；进程内跑，第一次 dev_sign 子进程处截停读 Info.plist
+        import importlib.util, unittest.mock as um
+        spec = importlib.util.spec_from_file_location('ipa_exp_id_under_test', ROOT / 'tools/ipa_exp_id.py')
+        tool = importlib.util.module_from_spec(spec); spec.loader.exec_module(tool)
+        src = self.root / 'in.ipa'
+        with zipfile.ZipFile(src, 'w') as z:
+            z.writestr('Payload/S2Arm.app/Info.plist', plistlib.dumps({'CFBundleIdentifier': 'io.s2arm.demo', 'CFBundleExecutable': 'S2Arm', 'CFBundleDisplayName': 'Demo',
+                'BGTaskSchedulerPermittedIdentifiers': ['io.s2arm.demo.onphonepack.*', 'other.vendor.task', 'io.s2arm.demox.y']}))
+            z.writestr('Payload/S2Arm.app/S2Arm', b'bin')
+        seen = {}
+        class Stop(Exception): pass
+        def run(args, *a, **k):
+            if str(args[1]).endswith('dev_sign.py'):
+                seen['info'] = plistlib.loads((Path(args[2]) / 'Info.plist').read_bytes()); raise Stop
+            raise AssertionError(f'截停前不该有别的子进程：{args}')
+        with um.patch('sys.argv', ['ipa_exp_id.py', str(src), str(self.root / 'out.ipa'), 'demo', '--team', 'ABCDE12345']), \
+                um.patch.object(tool.subprocess, 'run', run), self.assertRaises(Stop):
+            tool.main()
+        got = seen['info']
+        self.assertEqual(got['CFBundleIdentifier'], 'io.s2arm-exp.demo')
+        self.assertEqual(got['BGTaskSchedulerPermittedIdentifiers'], ['io.s2arm-exp.demo.onphonepack.*', 'other.vendor.task', 'io.s2arm.demox.y'])
+        self.assertEqual((got['CFBundleExecutable'], got['CFBundleDisplayName']), ('S2Arm', 'Demo Exp'))
+
     def test_identity_cannot_be_overridden_by_optional_metadata(self):
         self.assemble(metadata={'CFBundleIdentifier': 'org.wrong.id', 'CFBundleDisplayName': 'wrong'})
         self.assertEqual(self.read_info(self.out)['CFBundleIdentifier'], 'org.s2arm.original')

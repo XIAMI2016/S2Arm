@@ -37,7 +37,7 @@ void s2a_load_first_frame(uint64_t now);
 void s2a_load_user_skip(void);
 // 页面读当前快照（主线程，约每 0.25 秒）
 void s2a_load_snapshot(uint64_t now, s2a_load_view *out);
-// 本包是否还没完整预热过：<Documents>/wire/warm_done 里记的出包指纹 ≠ pack_fp（或没有）= 1
+// 本包是否还没完整预热过：<Documents>/wire/warm_done 里记的「出包指纹<TAB>归档身份」与 pack_fp、本机归档身份（par_ident_lite）任一项不符（或没有、或旧格式只有指纹）= 1
 int s2a_load_first_run(const char *pack_fp);
 // 剩余时间文案（「约 1 分 20 秒」「约 40 秒」「不到 5 秒」「正在估算剩余时间」），写进 out
 void s2a_load_eta_text(int eta_s, char *out, size_t n);

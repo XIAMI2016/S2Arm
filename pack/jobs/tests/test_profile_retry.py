@@ -9,8 +9,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import unittest
 from unittest import mock
+import zipfile
 
 from jobcase import JobCase
 import install
@@ -58,7 +60,8 @@ class RetryOnReject(JobCase):
         work = self.root / "ipa"; (work / "Payload/S2Arm.app").mkdir(parents=True)
         (work / "Payload/S2Arm.app/Info.plist").write_bytes(__import__("plistlib").dumps({"CFBundleIdentifier": "x"}))
         self.ipa = self.root / "S2Arm.ipa"
-        subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", str(work / "Payload"), str(self.ipa)], check=True)
+        with zipfile.ZipFile(self.ipa, "w") as z:   # 夹具 IPA：只有一个 Info.plist，不涉及可执行位 / 软链，zipfile 就够（ditto 只有 macOS 有）
+            z.write(work / "Payload/S2Arm.app/Info.plist", "Payload/S2Arm.app/Info.plist")
         self.signs, self.installs = [], []
         prof = self.root / "used.mobileprovision"; prof.write_text("P"); self.prof = prof
         def sign(c, app, team, bid, ents, udid, log, steps, vision=False, widget=False):
@@ -75,6 +78,15 @@ class RetryOnReject(JobCase):
                   mock.patch.object(install, "check_shell_sdk", lambda c, app, dev: None), mock.patch.object(install, "widget_prepare", lambda c, app, bid, devcert=False: False),
                   mock.patch.object(install, "container_display_name", lambda app: ""), mock.patch.object(install.devcert, "active", lambda c: False)):
             p.start(); self.addCleanup(p.stop)
+        if sys.platform != "darwin":
+            # sign_and_install 用 macOS 的 /usr/bin/ditto 解 IPA（保留可执行位 / 软链）；别的系统上只把这一条换成 zipfile 解，测的是被拒后重签重装的流程
+            real_run = install.subprocess.run
+            def run(args, *a, **k):
+                if list(args[:3]) == ["/usr/bin/ditto", "-x", "-k"]:
+                    zipfile.ZipFile(args[3]).extractall(args[4])
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return real_run(args, *a, **k)
+            self.enterContext(mock.patch.object(install.subprocess, "run", run))
 
     def go(self):
         install.sign_and_install(self.c, self.ipa, dict(id="T", name="T", free=True), dict(id="D1", name="iPhone"), "U1", "io.b", [], steps=False)

@@ -175,4 +175,26 @@ else
   g19=$(python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import disk_admit as d;print(f"{d.du_gb(sys.argv[2]):.4f}")' "$H/tools" $T/c19/job); k19=$(du -sk $T/c19/job | cut -f1)
   ck "⑲ 克隆输入不计：实占 ${g19}G（期望 ≈0.002，< 0.01）；夹具表观 ${k19} KB（期望 ≥ 65536，按表观算就红）" 'awk "BEGIN{exit !($g19 >= 0.0015 && $g19 < 0.01)}" && [ $k19 -ge 65536 ]'
 fi
+# ㉑ 拿着 .lock 时不遍历目录：账内一单（本 shell 起的 sleep，实测目录 $T/c21/h），再排一单；du_gb 被调时另开描述符试非阻塞加锁，
+#   加不上 = 遍历发生在锁里。期望：量过账内那单的目录、且一次都不在锁里（反证：改前判余量在锁里逐文件量，这条红）
+mkdir -p $T/a21 $T/c21/h; for i in 1 2 3; do echo x > $T/c21/h/f$i; done
+sleep 30 & sp21=$!
+r21=$(S2A_DISK_DIR=$T/a21 python3 - "$H/tools" "$T" $sp21 <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, sys.argv[1]); import disk_admit as d
+T, pid = sys.argv[2], int(sys.argv[3])
+json.dump({"pid": pid, "lstart": d.lstart(pid), "gb": 5.0, "cat": "x", "name": "h", "measure": T + "/c21/h", "vol": "work"}, open(T + "/a21/use.%d.1" % pid, "w"))
+seen, real = [], d.du_gb
+def locked():
+    with open(T + "/a21/.lock", "a") as f:
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(f, fcntl.LOCK_UN); return False
+        except BlockingIOError: return True
+d.du_gb = lambda p: (seen.append((p, locked())) or real(p))
+p = d.reserve("真机局", "j21", gb=1.0, wait=False, measure=T + "/c21/j", log=lambda s: None)
+w = [x for x in seen if x[0] == T + "/c21/h"]
+print("ok" if p and w and not any(l for _, l in w) else "bad %s %s" % (bool(p), w))
+PY
+)
+kill $sp21 2> /dev/null; wait $sp21 2> /dev/null
+ck "㉑ 判余量量账内实测目录不在锁里：${r21}（期望 ok）" '[ "$r21" = ok ]'
 [ $bad = 0 ] && echo "disk_admit 单测全过"; exit $bad

@@ -37,6 +37,12 @@ import org.s2arm.android.pack.PackPayload;
  * 诊断包也带上它（DiagnosticExport → logs/unpack.log）。
  */
 public final class PackService extends Service {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
     private static final String CHANNEL = "pack";
     private static final int NOTE_ID = 0x5241;
     static final String LOG = "出包日志.txt";

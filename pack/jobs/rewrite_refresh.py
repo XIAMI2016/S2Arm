@@ -269,7 +269,7 @@ def own_table(p):
 
 def step_table(p):
     """实时步长表：帧率表只有 build / speed 行（至少一行 speed）——不放开帧率、不改指令，只让宿主每次出图把实测帧时写进键页槽，
-    缺省口径也随包（同 pack/orch/stages.py step_only_table、pack/stage_rewrite.sh FT）"""
+    缺省口径也随包（同 pack/fn_match.py step_only、pack/stage_rewrite.sh FT）"""
     rows = [l.split("#", 1)[0].split() for l in Path(p).read_text(encoding="utf-8", errors="replace").splitlines()]
     rows = [r for r in rows if r]
     return any(r[0] == "speed" for r in rows) and all(r[0] in ("build", "speed") for r in rows)

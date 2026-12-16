@@ -102,5 +102,12 @@ with tempfile.TemporaryDirectory() as t2:
     ck(f'vk_spv：按内容重算键去重、跳过非 SPIR-V，来源是文件取旁边的 vk_spv/（{sorted(got)}）', r.returncode == 0 and got == want and 'Vulkan 现编 SPIR-V 2' in r.stdout)
     r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'run_knowledge.py'), q('out2'), '0100abcd00000000', q('没有')], capture_output=True, text=True)
     ck('vk_spv 反证：来源都没有 vk_spv/ → 快照里没有 vk_spv/', r.returncode == 0 and not os.path.exists(q('out2', 'vk_spv')))
+# 开局标记 F 行（12-10，nvn_mtl.m warm_front_apply）：键同 R 行格式核（长度 = 2 × pso_skey 字节数的小写十六进制）、第 3 列帧号是数字，按首用序进 seen.tsv；长度不对、没帧号的不进
+with tempfile.TemporaryDirectory() as t:
+    q = lambda *a: os.path.join(t, *a)
+    F1 = 'F' + R1[1:] + '\t12'
+    open(q('f.tsv'), 'w').write(f'{F1}\n{R1}\nF\t00ff\t3\n{"F" + R1[1:]}\n{F1}\n')
+    r, kf = snap(q('kf'), '0100abcd00000000', q('f.tsv'))
+    ck(f'F 行进 seen.tsv：F1 / R1，坏长度、没帧号与重复不进（{data(kf.get("seen", b""))[:2] and len(data(kf.get("seen", b"")))} 行）', r.returncode == 0 and data(kf.get('seen', b'')) == [F1, R1])
 print(f't_run_knowledge：{n} 项，失败 {bad}')
 sys.exit(1 if bad else 0)

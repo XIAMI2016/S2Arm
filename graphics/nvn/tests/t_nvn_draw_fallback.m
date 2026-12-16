@@ -6,8 +6,9 @@
 //   ⑤ GPU 挂死 / 超时且出事前约 10 秒本进程大量写盘（≥ 1 GB）或缺页读入（≥ 10000 次）→ 不隔离（D-9R4S：3 GB / 10 s 写回下挂死，5 对无辜绘制被记住）；
 //      挂死但没在写回、或不是挂死的错误、或没有 ≥ 1 秒前的基准 → 照旧隔离。⑥ v2 文件（写回挂死也记过）读时作废重学
 //   ⑦ 系统不许后台提交（最里层每一条都是它，按错误域 + 码）→ 不隔离、文件不写；同时带着挂死 / 只有描述文字像 → 照旧隔离。⑧ v3 文件（后台拒绝也记过）读时作废重学
+//   ⑨ 挂死一次只在本局跳过，另一局再挂、两次提交里都有的才记成每局跳过；一局只算一次；v4 名单升级后作废（D-9NNQ）
 //   反证：改前的 nvn_mtl.m 没有 quar_* / pso_err_transient，本单测编不过；去掉 quar_blameless 那行 → ③ 红；去掉版本头判断 → ④ 红；去掉挂死写回豁免 → ⑤a/⑤d/⑤f 红；去掉 gpu_err_background 那行 → ⑦ 红；版本头改回 v3 → ⑧ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 static unsigned failures, checks;
@@ -22,7 +23,7 @@ static int case5(const char *k, double ago, uint64_t w0, uint64_t p0, uint64_t w
     char vk[24], fk[24]; snprintf(vk, sizeof vk, "%.15s5_b", k); snprintf(fk, sizeof fk, "%.15s6_b", k);
     NvShader *v = sh(vk), *f = sh(fk); quar_built(v, f); NSArray *s = quar_take();
     g_qio_n = 0; if (ago > 0) quar_io_note(now_ns() - (uint64_t)(ago * 1e9), w0, p0);
-    t_w = w1; t_p = p1; quar_fault(s, err); return quar_has(v, f);
+    t_w = w1; t_p = p1; quar_fault(NULL, s, err); return quar_has(v, f);
 }
 
 int main(void) {
@@ -32,11 +33,11 @@ int main(void) {
         NvShader *va = sh("aaaaaaaaaaaaaaaa_b"), *fa = sh("bbbbbbbbbbbbbbbb_b"), *vb = sh("cccccccccccccccc_b"), *fb = sh("dddddddddddddddd_b");
         quar_built(va, fa); NSArray *sus = quar_take();
         VERIFY(sus.count == 1 && !quar_has(va, fa), "① 提交前新建 1 对，报错前不隔离");
-        quar_fault(sus, [NSError errorWithDomain:@"t" code:1 userInfo:nil]);
+        quar_fault(NULL, sus, [NSError errorWithDomain:@"t" code:1 userInfo:nil]);
         VERIFY(quar_has(va, fa) && !quar_has(vb, fb), "① 报错后那一对隔离、别的不受影响");
         quar_built(vb, fb); VERIFY(quar_take().count == 1 && !quar_has(vb, fb), "① 隔离之后新建的不受影响，下一个提交照常收嫌疑");
         NSMutableArray *many = [NSMutableArray array]; for (int i = 0; i < 17; i++) [many addObject:[NSString stringWithFormat:@"%016x_b\t%016x_b", i, i]];
-        quar_fault(many, nil);
+        quar_fault(NULL, many, nil);
         VERIFY(![g_quar containsObject:many[0]], "① 嫌疑 17 对（> 16）：一个也不隔离");
         NSString *f = [NSString stringWithContentsOfFile:[@(dir) stringByAppendingPathComponent:@"gpu_quarantine.tsv"] encoding:NSUTF8StringEncoding error:nil];
         VERIFY([f isEqualToString:@QUAR_HEAD "\naaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbb\n"], "① 写进 gpu_quarantine.tsv（版本头 + 那一对，实得「%s」）", f.UTF8String);
@@ -47,9 +48,9 @@ int main(void) {
         // ③ GPU 内存用满不怪程序（#327 空之轨迹：显存满那次提交新建的程序对被隔离、以后每局开局就跳过 → 一进游戏就黑、开头 logo 残缺）：
         //   Metal 3 错误码 8 / Metal 4 描述里的 OutOfMemory → 不隔离；④ 旧版文件（没有版本头）→ 读的时候整份作废、隔离表空、文件删掉
         { NvShader *vc = sh("eeeeeeeeeeeeeeee_b"), *fc = sh("ffffffffffffffff_b"); quar_built(vc, fc); NSArray *s3 = quar_take();
-          quar_fault(s3, [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory userInfo:nil]);
+          quar_fault(NULL, s3, [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory userInfo:nil]);
           VERIFY(!quar_has(vc, fc), "③ Metal 3 显存不足（错误码 8）：不隔离");
-          quar_fault(s3, [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"}]);
+          quar_fault(NULL, s3, [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"}]);
           VERIFY(!quar_has(vc, fc), "③ Metal 4 显存不足（描述里 OutOfMemory）：不隔离"); }
         { NSString *qp = [@(dir) stringByAppendingPathComponent:@"gpu_quarantine.tsv"];
           [@"1111111111111111\t2222222222222222\n" writeToFile:qp atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -81,6 +82,7 @@ int main(void) {
             int s6 = 0; waitpid(c6, &s6, 0);
             VERIFY(WIFEXITED(s6) && !WEXITSTATUS(s6), "⑥ v2 隔离文件：作废重学、开局不跳过、文件删掉");
         }
+        g_quar = nil; g_quar_n = 0;   // 另起一局：一局只记一次挂死，⑤ 已经挂过
         {   // ⑦ 后台拒绝：错误结构照 D-B2XY 诊断原文（外层 MTL4 码 1 → 里层 MTL4 码 2，同一条挂在两个键上 → 最里层 IOGPU 码 6）
             NSError *(^iog)(long) = ^(long c) { return [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:c userInfo:nil]; };
             NSError *(^in4)(long, NSString *, NSError *) = ^(long c, NSString *d, NSError *u) { return [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:c userInfo:u ? @{NSLocalizedDescriptionKey: d, NSUnderlyingErrorKey: u} : @{NSLocalizedDescriptionKey: d}]; };
@@ -113,6 +115,32 @@ int main(void) {
                 _exit(!hit && g_quar_n == 0 && ![NSFileManager.defaultManager fileExistsAtPath:qp] ? 0 : 1); }
             int s8 = 0; waitpid(c8, &s8, 0);
             VERIFY(WIFEXITED(s8) && !WEXITSTATUS(s8), "⑧ v3 隔离文件：作废重学、开局不跳过、文件删掉");
+        }
+        {   // ⑨ 挂死一次不定罪（D-9NNQ）：期望按规则手写。一局 = 一个 fork 出的子进程，只靠文件传到下一局
+            NSString *qp = [@(dir) stringByAppendingPathComponent:@"gpu_quarantine.tsv"]; [NSFileManager.defaultManager removeItemAtPath:qp error:nil];
+            NSError *hang = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)"}];
+            NSError *fault = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Caused GPU Address Fault Error (0000000b:kIOGPUCommandBufferCallbackErrorPageFault)"}];
+            NSString *(^P)(int) = ^(int i) { return [NSString stringWithFormat:@"%016x\t%016x", 0x100 + i, 0x200 + i]; };   // 第 i 对
+            int (^skip)(int) = ^(int i) { return quar_has(sh([NSString stringWithFormat:@"%016x_b", 0x100 + i].UTF8String), sh([NSString stringWithFormat:@"%016x_b", 0x200 + i].UTF8String)); };
+            int (^skipped)(void) = ^{ int n = 0; for (int i = 0; i < 10; i++) if (skip(i)) n |= 1 << i; return n; };   // 哪几对被跳过（位图）
+            int (^run)(int (^)(void)) = ^(int (^body)(void)) { pid_t c = fork(); if (!c) { g_quar = nil; g_quar_n = 0; g_quar_disk_io = NULL; _exit(body()); } int st = 0; waitpid(c, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 255; };
+            [[@"# gpu_quarantine v4: program pairs whose first commit faulted (not GPU memory exhaustion, not a hang under heavy write-back / paging, not refused in the background)\n"
+                stringByAppendingString:[@[P(0), P(1), P(2), P(3), P(4)] componentsJoinedByString:@"\n"]] writeToFile:qp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            int r = run(^{ return skipped(); }); VERIFY(r == 0 && ![NSFileManager.defaultManager fileExistsAtPath:qp], "⑨a 旧版（v4）名单 5 对：升级后一对都不跳、文件删掉（跳过位图 %#x）", r);
+            r = run(^{ skipped(); quar_fault(NULL, @[P(0), P(1), P(2), P(3), P(4)], hang); quar_fault(NULL, @[P(0), P(5)], hang); return skipped(); });
+            VERIFY(r == 0x3f, "⑨b 第一局挂死：5 对本局跳过；同一局又报一次挂死，那次的嫌疑也只在本局跳过（位图 %#x，期望 0x3f）", r);
+            r = run(^{ return skipped(); }); VERIFY(r == 0, "⑨c 下一局：全画——挂过一次不跳，同一局里报两次也只算一次（位图 %#x）", r);
+            NSString *t1 = [NSString stringWithContentsOfFile:qp encoding:NSUTF8StringEncoding error:nil], *w1 = [NSString stringWithFormat:@"%s\nhang\t%@\nhang\t%@\nhang\t%@\nhang\t%@\nhang\t%@\n", QUAR_HEAD, P(0), P(1), P(2), P(3), P(4)];
+            VERIFY([t1 isEqualToString:w1], "⑨c 文件里只有这 5 对、都记成挂过一次（实得「%s」）", t1.UTF8String);
+            // 第二局挂死：新建的是 6、7；画到的（在飞表）是 3、8，另有一支计算 4（不是顶点 / 片元对）→ 交集只有 3
+            r = run(^{ qf_set *q = malloc(sizeof *q + 3 * sizeof q->e[0]); q->n = 3; q->e[0] = (qf_ent){0x103, 0x203, 0}; q->e[1] = (qf_ent){0x108, 0x208, 0}; q->e[2] = (qf_ent){0x104, 0x204, 5};
+                skipped(); quar_fault(q, @[P(6), P(7)], hang); return skipped() == (1 << 3 | 1 << 6 | 1 << 7) ? 1 : 0; });
+            VERIFY(r == 1, "⑨d 第二局挂死：跳过交集那 1 对，这次新嫌疑 2 对只在本局跳过");
+            r = run(^{ return skipped(); }); VERIFY(r == 1 << 3, "⑨e 再下一局：只跳两次都有的那 1 对（位图 %#x，期望 0x8）", r);
+            r = run(^{ skipped(); quar_fault(NULL, @[P(0)], fault); return 0; }); r = run(^{ return skipped(); });
+            VERIFY(r == (1 << 3 | 1), "⑨f 缺页（不是挂死）：一次就记成每局跳过（位图 %#x，期望 0x9）", r);
+            NSString *t2 = [NSString stringWithContentsOfFile:qp encoding:NSUTF8StringEncoding error:nil];
+            VERIFY(![t2 containsString:[@"hang\t" stringByAppendingString:P(0)]] && ![t2 containsString:[@"hang\t" stringByAppendingString:P(3)]] && [t2 containsString:[@"hang\t" stringByAppendingString:P(1)]], "⑨f 定了的不再留「挂过一次」，没定的还留着");
         }
         NSError *(^E)(NSString *) = ^(NSString *d) { return [NSError errorWithDomain:@"t" code:1 userInfo:@{NSLocalizedDescriptionKey: d}]; };
         VERIFY(pso_err_transient(E(@"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries.")), "② 巫师3 那条（XPC 连接中断）判暂时性");

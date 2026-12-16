@@ -32,7 +32,7 @@ def romfs_index_cmd(t):   # 同 tests/img_test.py
     if not dotnet: return None, '没有 dotnet'
     out = os.path.join(t, 'ri')
     r = subprocess.run([dotnet, 'build', str(R / 'services/romfs_index'), '-c', 'Release', '-o', out], capture_output=True, text=True)
-    if r.returncode: return None, '编 services/romfs_index 失败：' + r.stdout[-300:]
+    if r.returncode: sys.exit('【红】编 services/romfs_index 失败：' + r.stdout[-300:])   # 编不过 = 红，不是跳过（12-14：原先打「跳过」退 0，一条没跑也算绿）
     return f'{shlex.quote(dotnet)} {shlex.quote(os.path.join(out, "romfs_index.dll"))}', ''
 
 
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix='romfs tail ') as t:
     T = Path(t)
     cmd, why = romfs_index_cmd(t)
     if not cmd:
-        print(f'跳过：{why}'); sys.exit(0)
+        print(f'跳过：{why}'); sys.exit(75)   # 75 = 环境没就绪，不当绿
 
     def root(name, image):
         w = T / name; (w / 'exefs').mkdir(parents=True); (w / 'ctl').mkdir(); (w / 'ui_overlay/romfs/Pack').mkdir(parents=True)
@@ -178,11 +178,18 @@ with tempfile.TemporaryDirectory(prefix='romfs tail ') as t:
     r = run(R / 'pack/verify.py', pi / 'pack.files', '@' + str(srcs)); ck(f'核 3 个，{len(want)} 个与上次核对时源 / 包都没变' in r.stdout,
        f'③ 核对增量：源 / 包镜像都没变 → romfs {len(want)} 个都不重比，只比按全内容进包键的 npdm / nacp / s2aidx 3 个（实得 {r.stdout.strip()[:90]}）')
     off = RomfsImage(pi / 'pack.files/romfs.std').files()['d/e/f.bin'][0] + 5
-    with open(pi / 'pack.files/romfs.std', 'r+b') as f: f.seek(off); b = f.read(1); f.seek(off); f.write(bytes([b[0] ^ 0xFF]))
+    pf = pi / 'pack.files/romfs.std'
+    if os.path.samefile(I / 'romfs.std', pf):
+        # 没有块克隆的盘（Linux ext4 等）：包里那份与解包镜像共用一份数据、去写权限只读（pack.py clone，12-11 维护者定 A）——原地写进不去（root 无视权限位会写穿，
+        #   改坏一处等于改坏源）；包里那份坏了这里用「换掉这个名字」模拟（期望同下：源不被带着改、核对黄字、重打恢复绿）
+        ck(not (os.stat(pf).st_mode & 0o222), '③ 共用的镜像去了写权限（只读）')
+        data = bytearray(pf.read_bytes()); data[off] ^= 0xFF; pf.unlink(); pf.write_bytes(bytes(data))
+    else:
+        with open(pf, 'r+b') as f: f.seek(off); b = f.read(1); f.seek(off); f.write(bytes([b[0] ^ 0xFF]))
     r = run(R / 'pack/verify.py', pi / 'pack.files', '@' + str(srcs))
     ck(r.returncode == 0 and '🟡' in r.stdout and (pi / 'pack.files.verify_warn.txt').is_file() and 'romfs/d/e/f.bin（SHA 与 index 不符）' in (pi / 'pack.files.verify_warn.txt').read_text(encoding='utf-8'),
        '③ 包里那份镜像改一个字节 → 核对黄字照常继续、点名 romfs/d/e/f.bin')
-    ck(read(I / 'romfs.std') != read(pi / 'pack.files/romfs.std'), '③ 改的是包里那份（克隆独立），源镜像没被带着改')
+    ck(read(I / 'romfs.std') != read(pi / 'pack.files/romfs.std'), '③ 改的是包里那份（克隆独立 / 共用时换名），源镜像没被带着改')
     r = run(R / 'pack/pack.py', pi / 'pack.files', '@' + str(srcs)); r2 = run(R / 'pack/verify.py', pi / 'pack.files', '@' + str(srcs))
     ck(r2.returncode == 0 and '🟢' in r2.stdout and not (pi / 'pack.files.verify_warn.txt').exists(), '③ 不删状态表直接重打 → 核对恢复绿、黄字记录删掉')
 

@@ -16,6 +16,10 @@ with tempfile.TemporaryDirectory(prefix='s2a-threaded-python-') as tmp:
     asset_fixture = root / 'repo/graphics/vulkan/runtime/tests/asset_fixture.c'
     asset_fixture.parent.mkdir(parents=True)
     shutil.copyfile(Path(__file__).resolve().parents[2] / 'graphics/vulkan/runtime/tests/asset_fixture.c', asset_fixture)
+    # 12-15：套件 source 收尾行判据库（DirectAbi / DirectCompiler 退出 0 还要见到各自「ok (N checks)」）
+    verdict = root / 'repo/tests/lib/verdict.sh'
+    verdict.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[2] / 'tests/lib/verdict.sh', verdict)
     shutdown = root / 'repo/android/core-runtime/tests/run_shutdown_thread.sh'
     shutdown.parent.mkdir(parents=True)
     shutdown.write_text('#!/bin/sh\n[ "$#" -eq 2 ] || exit 1\nprintf "%s\\n" "$@" > "$SHUTDOWN_LOG"\n')
@@ -49,6 +53,11 @@ if [ "$1" = build ]; then
     [ "$prev" = -c ] && cfg=$(printf %s "$arg" | tr A-Z a-z); prev=$arg; done
   if [ -n "$flat" ]; then mkdir -p "$out" && : > "$out/$name.dll"; else mkdir -p "$out/bin/$name/$cfg" && : > "$out/bin/$name/$cfg/$name.dll"; fi
 fi
+# 跑测试 DLL：直连两支自测要自报收尾行（套件按收尾行判，12-15）；其余 DLL 不打
+case "$1" in
+  */DirectAbi.Tests.dll) echo 'direct-abi-cs: ok (1 checks)';;
+  */DirectCompiler.Tests.dll) echo 'direct-compiler: ok (1 checks)';;
+esac
 exit 0
 ''')
     for executable in (pinned, poison, dotnet):

@@ -82,5 +82,10 @@ expected={
 
 }
 matched = rc == 0 if not a.mutation else index == 1 and rc != 0 and expected[a.mutation] in (out/'command-1.log').read_text()
+# 12-15 门禁洞：缺省模式退出 0 还要有程序写出的 results.json、用例数 > 0、failed 为 0（0 用例 / Main 前退出原先判过）
+if matched and not a.mutation and not (a.late_interface or a.vtg_layer or a.spirv_layer):
+    try: summary = json.loads((out/'results'/'results.json').read_text()); matched = summary.get('failed') == 0 and len(summary.get('checks', [])) > 0
+    except (OSError, ValueError): matched = False
+    if not matched: print('【红】退出 0 但 results/results.json 缺失、0 个用例或 failed 非 0——用例没跑到或提前退出')
 (out/'receipt.json').write_text(json.dumps({'commands':commands,'exit_code':rc,'mutation':a.mutation,'expectation_matched':matched,'scope':'Host Release JIT; actual authored Maxwell/IR/codegen. No GPU/device execution.'},indent=2)+'\n')
 print(out,rc,'expectation_matched',matched);raise SystemExit(0 if matched else 1)

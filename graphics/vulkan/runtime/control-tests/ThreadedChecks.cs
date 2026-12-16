@@ -582,7 +582,9 @@ internal static unsafe class ThreadedChecks
         Check(session.Handle.Unmapped, "prepare must unmap old tracking");
         int barriersAtPrepare = session.Barriers;
         Check(barriersAtPrepare == 8, $"all earlier commands must execute before prepare completes (saw {barriersAtPrepare})");
-        Check(Queued(session) == 0, "the queue markers must leave the GAL queue empty while the transaction is open");
+        // 渲染线程执行完同步 marker 后先放开等待方（_invokeRun.Set），再减 _commandCount：prepare 返回那一刻偶发读到 1（门禁 12-15 时红时绿）。
+        //   等计数落定再判；若真有残留的 GAL 命令，空闲的渲染线程会执行它，下面的 Barriers == 8 会红
+        Check(SpinWait.SpinUntil(() => Queued(session) == 0, 2000), "the queue markers must leave the GAL queue empty while the transaction is open");
 
         // 事务期间：新推进来的条目不得被解码，渲染线程没有新命令。
         Push(session, 4);
@@ -656,7 +658,7 @@ internal static unsafe class ThreadedChecks
         Check(prepared.Wait(3000), "REGRESSION: backing change did not complete after backpressure released (deadlock)");
         Check(cpuError == null, "CPU preparation failed: " + cpuError);
         int atPrepare = session.Barriers;
-        Check(Queued(session) == 0, "the markers must drain everything queued under backpressure before prepare completes");
+        Check(SpinWait.SpinUntil(() => Queued(session) == 0, 2000), "the markers must drain everything queued under backpressure before prepare completes");   // 计数落定同上（Backing）
         Check(atPrepare >= cap && atPrepare < entries, $"prepare must land between entries (barriers {atPrepare})");
         Thread.Sleep(150);
         Check(session.Barriers == atPrepare, "REGRESSION: GAL work ran between prepare and native completion");
@@ -958,7 +960,7 @@ internal static unsafe class ThreadedChecks
         double took = Ms(requested);
         Check(cpuError == null, "REGRESSION: a slow but progressing drain must not time out the guest backing wait: " + cpuError);
         Check(took >= 3000, $"fixture: the backlog must outlast the 3 s budget to prove the extension (took {took:F0} ms)");
-        Check(session.Barriers == entries && Queued(session) == 0, "prepare must follow the whole backlog");
+        Check(session.Barriers == entries && SpinWait.SpinUntil(() => Queued(session) == 0, 2000), "prepare must follow the whole backlog");   // 计数落定同上（Backing）
         Check(session.BackingProgress >= 10,
             $"REGRESSION: guest must report native progress while draining ({session.BackingProgress} publications)");
         Check(session.Fatal == null, "a progressing render thread must not be judged stalled: " + session.Fatal);

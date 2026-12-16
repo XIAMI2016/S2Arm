@@ -106,6 +106,7 @@ namespace S2A.Services
         private const uint EntReq = 1, EntConnect = 2, EntFailed = 4, EntObjs = 5;
         [ThreadStatic] private static byte[] _pending;          // 本线程正在处理、要进日志的请求（开始时序列化，完成时追加）
         [ThreadStatic] private static List<int> _pendingIds;    // 它交出的域对象号
+        [ThreadStatic] private static List<int> _pendingRefs;   // 它作为入参递进来的域对象号（重放时要查得到，见 ReqTable.Ref）
         [ThreadStatic] private static bool _pendingTipc;        // 它是 TIPC 请求（应答的结果码是原始数据第 1 个字，没有 CMIF 应答头）
         private static readonly object _lock = new();
         // 请求日志 = 条目表（ReqTable）：大小跟此刻活着的服务对象走，不随游玩时长涨（真机大乱斗原先 8 分钟 128 MB）。存盘照旧分块压缩（ReqLog）
@@ -409,6 +410,7 @@ namespace S2A.Services
                 int seq = _seq++; _kept++;
                 _pending = Serialize(seq, num, cookie, cmd, n, msg, size); _pendingIds?.Clear(); _pendingTipc = size >= 4 && (*(uint*)msg & 0xFFFF) >= 0x10;
                 _pendingKey = TargetKey(cookie, msg, size, out _pendingClose); _pendingSessions?.Clear(); _pendingClone = false;
+                _pendingRefs?.Clear(); InObjects(msg, size, ref _pendingRefs);
                 // 消息里复制 / 移交的游戏句柄：这条要留着，重放它时句柄得建得出来——钉住建它的日志（移交的处理完就关了，所以在处理前钉）
                 _pendingUses?.Clear();
                 foreach (uint h in HandlesIn(msg, size)) { int cr = s2a_snap_handle_use(h, out uint uid); if (uid != 0 || cr >= 0) (_pendingUses ??= new()).Add((uid, cr)); }
@@ -612,6 +614,7 @@ namespace S2A.Services
                     else _tab.Add(seq, e, key);
                     if (_pendingSessions != null) foreach (ulong c in _pendingSessions) { _tab.Created(seq, new ReqTable.Key(c, 0)); if (_pendingClone) _tab.Cloned(c, key.Cookie); }
                     if (_pendingUses != null) foreach (var (uid, cr) in _pendingUses) _tab.Use(seq, uid, cr);
+                    if (_pendingRefs != null) foreach (int id in _pendingRefs) _tab.Ref(seq, new ReqTable.Key(key.Cookie, id));
                     NvMapped(_pendingNvMap);
                 }
                 else
@@ -685,6 +688,23 @@ namespace S2A.Services
             byte dt = msg[dh];
             if (dt == 1 || dt == 2) { if (dt == 2) close = 2; return new ReqTable.Key(cookie, *(int*)(msg + dh + 4)); }
             return new ReqTable.Key(cookie, 0);
+        }
+
+        // 域消息（类型 1 发消息）里作为入参递进来的域对象号：域头字节 1 = 个数、+2 = 数据段长（u16），对象号接在域头 16 字节 + 数据段之后（同 IpcService.CallCmifMethod 的读法）
+        //   D-V8KC：游戏建 IStorage、写好、PushInData 推给小程序、关掉 IStorage——关域对象把建它的那条收了，PushInData 留着，恢复重放时取不到入参（空，读 +0x58 崩）
+        internal static void InObjects(byte* msg, int size, ref List<int> ids)
+        {
+            if (size < 8) return;
+            uint w0 = *(uint*)msg, w1 = *(uint*)(msg + 4); int type = (int)(w0 & 0xFFFF);
+            if (type == 2 || type == 0xF || type >= 0x10) return;
+            int nx = (int)(w0 >> 16) & 0xF, na = (int)(w0 >> 20) & 0xF, nb = (int)(w0 >> 24) & 0xF, nw = (int)(w0 >> 28) & 0xF, off = 8;
+            if ((w1 >> 31) != 0) { uint sh = *(uint*)(msg + off); off += 4 + ((sh & 1) != 0 ? 8 : 0) + 4 * (int)(((sh >> 1) & 0xF) + ((sh >> 5) & 0xF)); }
+            off += nx * 8 + (na + nb + nw) * 12; int dh = (off + 15) & ~15;
+            if (dh + 16 > size || (w1 & 0x3FF) == 0 || msg[dh] != 1) return;
+            int n = msg[dh + 1], at = dh + 16 + *(ushort*)(msg + dh + 2);
+            if (n == 0 || at + 4 * n > size || at + 4 * n > off + (int)(w1 & 0x3FF) * 4) return;   // 对象号在原始数据段里
+            ids ??= new List<int>();
+            for (int i = 0; i < n; i++) ids.Add(*(int*)(msg + at + 4 * i));
         }
 
         // 服务层实际用的 Ryujinx 数据根（Exports.cs 起服务层时定：配置里的状态目录 / S2A_RYU_DATA / 缺省），快照按它找玩家存档树
@@ -1040,7 +1060,7 @@ namespace S2A.Services
                 else parts[seq] = (start, end, cmd, cookie, name);
             }
             var targets = new Dictionary<int, (ReqTable.Key T, List<ReqTable.Key> C)>(); var closed = new List<ReqTable.Key>();
-            var deps = new Dictionary<int, (List<uint> U, List<int> D)>();
+            var deps = new Dictionary<int, (List<uint> U, List<int> D)>(); List<(int Seq, ReqTable.Key Obj)> refs = null;
             if (metaAt >= 0)
             {
                 r.BaseStream.Position = metaAt; int ne = r.ReadInt32();
@@ -1055,6 +1075,7 @@ namespace S2A.Services
                 }
                 int ncl = r.ReadInt32(); for (int i = 0; i < ncl; i++) closed.Add(new ReqTable.Key(r.ReadUInt64(), r.ReadInt32()));
                 if (r.BaseStream.Position < r.BaseStream.Length) _tab.ReadClones(r); else inferClones = CloneInfer;
+                if (r.BaseStream.Position < r.BaseStream.Length) refs = ReqTable.ReadRefs(r);   // 入参引用（旧快照没有：照旧）
             }
             // 旧快照没存克隆关系：从还在日志里的克隆请求推出来（谁发的、建出了哪个会话）。要在放条目之前，域对象才归到同一个会话名下
             if (inferClones) foreach (var kv in parts)
@@ -1080,6 +1101,7 @@ namespace S2A.Services
             }
             foreach (var kv in targets) foreach (ReqTable.Key ck in kv.Value.C) _tab.Created(kv.Key, ck, true);
             foreach (var kv in deps) _tab.Restore(kv.Key, kv.Value.U, kv.Value.D);
+            if (refs != null) foreach (var (rs, ro) in refs) _tab.Ref(rs, ro);
             foreach (ReqTable.Key k in closed) { if (inferClones && k.Obj == 0) _tab.LeaveGroup(k.Cookie, out _); _tab.Close(k); }   // 推出来的组里去掉存档时已关的会话
         }
         // 序列化好的一条（EntReq）的目标（会话 + 域对象，同记录时 TargetKey）

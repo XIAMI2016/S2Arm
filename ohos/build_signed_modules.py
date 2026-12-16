@@ -14,9 +14,12 @@ PAGE=0x4000
 MAGIC=0x5332415349473031
 def up(n):return (n+PAGE-1)&-PAGE
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+# 每个兜底点 / 远跳一行的表行：键可重复、值是多列，由 runtime/src/loader.c 读，不是单值表头（同 android/native/module.c）
+TABLE_ROW=re.compile(r'# (TRAP|FAR)(\t[^\t]+)+')
 def read_layout(fixups,raw):
     fields={}
     for line in fixups.decode('utf-8').splitlines():
+        if TABLE_ROW.fullmatch(line):continue
         match=re.fullmatch(r'# ([A-Z0-9_]+)\t([^\t]+)',line)
         if not match or match[1] in fields:raise ValueError('Malformed or duplicate fixups header')
         fields[match[1]]=match[2]

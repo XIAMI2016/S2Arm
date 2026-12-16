@@ -99,7 +99,7 @@ def main():
     # direct_session.c 的 s2a_direct_lookup 引用 NVN 选择器（direct/selection.c 及其依赖），一并编入才链得上
     selection = [NATIVE / "direct" / name for name in
                  ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [ROOT / "runtime/src/s2a_sha256.c"]
-    run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c",
+    run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c", NATIVE / "direct_meta.c",
         NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
     def allocator_compile(name, asm=None, source=None):
         run(common + ["-DS2A_DIRECT_CALLBACK_TEST=1", source or bridge,

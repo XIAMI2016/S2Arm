@@ -11,7 +11,7 @@
 // 反证：改前的 tex_fit 用「源 = t、范围 0」建视图（② 读到 35 纯属 t 的起点本来就是 2 级 2 层），改后视图的
 //   parentRelativeLevel 才等于 t 的 parentRelativeLevel（2）；把 l0 去掉而源仍是父纹理 → ② 读到 1、断言失败。
 // 需要 GPU：要真 MTLTexture（共享存储的纹理用 getBytes 读回，不需要画）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

@@ -6,7 +6,7 @@
 //   ③ 新代码：调用方 END 后到 g_rest 坏记录结束（此时才该到 g_rest）；
 //   ④ 旧代码（fz_cursor {.p = g_exec_next}，ret_n = 0）：子列表第一条 DRAW；
 //   ⑤ 旧代码：子列表 END 后直跳 g_rest 坏记录（走出范围、漏走调用方续行）—— 反证旧代码走出范围。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

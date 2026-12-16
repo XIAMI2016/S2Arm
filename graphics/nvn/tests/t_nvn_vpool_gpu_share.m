@@ -148,11 +148,60 @@ static void zero_flags(void) {
     expect(&rd,0x41,"读端 = CPU 最后写的"); memset((uint8_t *)phys_storage+6*BLOCK,block_byte(6),BLOCK); cases++;
     API(nvnTextureFinalize)(&cw); gone(&v,&wr,&rd);
 }
+// #2433：纹理覆盖的物理范围与相邻分配共用首尾宿主页。两个描述符仅通道映射不同。
+static void partial_pages(void) {
+    const int off = 12 * 1024;
+    NVNmemoryPool v = {0};
+    pool_init(&v, NULL, 4 * BLOCK, NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
+    map_req map = {&phys, 9 * BLOCK, 0, BLOCK, 0, 0};
+    REQUIRE(API(nvnMemoryPoolMapVirtual)(&v, 1, (const NVNmappingRequest *)&map));
+    NVNtexture wr, rd;
+    swz(2,0,0,1); tex_init(&wr, &v, off, 0);
+    swz(1,1,1,2); tex_init(&rd, &v, off, 0); g_sw_on = 0;
+    volatile uint8_t *bytes = (uint8_t *)phys_storage + map.poff + off;
+    size_t n = ((tex_t *)&wr)->L.size;
+    REQUIRE(n == W * H && off + n < BLOCK);
+    phase = "⑨ 同页邻居的写入不能把绘制结果换回旧内容";
+    clear(&wr, 191);
+    bytes[-1] = 0x3c;
+    expect(&rd, 191, "改变首前一字节");
+    bytes[n] = 0x51;
+    expect(&rd, 191, "已读过，再改变尾后一字节");
+    clear(&wr, 117);
+    bytes[n] = 0x52;
+    expect(&rd, 117, "重画后只改变尾后一字节");
+    clear(&wr, 89);
+    bytes[-1] = 0x3c;
+    expect(&rd, 89, "邻居原值重写");
+    cases++;
+
+    phase = "⑩ 同页内的真实改写、完整页改写和重新映射仍然生效";
+    // 不重画：邻居已写过一次，再改同页里的纹理首字节，不能把这页永远当干净。
+    bytes[0] = 123;
+    int first, matches = count(&rd, 89, &first);
+    CHECK(first == 123 && !matches, "改首纹素后首值 %d，残存绘制值 %d", first, matches);
+    clear(&wr, 99);
+    bytes[n-1] = 65;
+    matches = count(&rd, 99, &first);
+    CHECK(!matches, "改末字节后残存绘制值 %d", matches);
+    clear(&wr, 104);
+    bytes[n/2] = 34;
+    matches = count(&rd, 104, &first);
+    CHECK(!matches, "改中间完整页后残存绘制值 %d", matches);
+    clear(&wr, 107);
+    map.poff = 10 * BLOCK;
+    REQUIRE(API(nvnMemoryPoolMapVirtual)(&v, 1, (const NVNmappingRequest *)&map));
+    expect(&rd, block_byte(10), "重映射读新物理块");
+    cases++;
+    gone(&v, &wr, &rd);
+}
+
 int main(void) { @autoreleasepool {
     setup();
     physical_control();
     virtual_pool();
     zero_flags();
+    partial_pages();
     printf("t_nvn_vpool_gpu_share：%u 例 %u 项，失败 %u\n",cases,checks,fails);
     return fails ? 1 : 0;
 } }

@@ -6,7 +6,7 @@
 //   ② 遮挡查询地址：rc_value 未知（返回 0）
 //   ③ N = 20000（超过旧遮挡表 4096 格）：最早那个遮挡地址仍认得出（未知），rec 仍已知为 0
 //   ④ 新提交（表清空）后 rec 读内存（CPU 写的 1）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, fails;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) fails++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 static uint64_t mem[40000][2];   // 每格 16 字节：报告记录（计数 64 位 + 时间 64 位）

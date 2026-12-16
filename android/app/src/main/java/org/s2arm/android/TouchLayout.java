@@ -59,11 +59,51 @@ final class TouchLayout {
         }
     }
 
+    /** One key's own look (iOS S2AVPadKeyStyle, same ranges): size factor, opacity, hidden. */
+    static final class KeyStyle {
+        static final double MIN_SCALE = 0.6, MAX_SCALE = 4, MIN_OPACITY = 0.2;
+        static final KeyStyle PLAIN = new KeyStyle(1, 1, false);
+        final double scale, opacity;
+        final boolean hidden;
+        KeyStyle(double scale, double opacity, boolean hidden) {
+            range(scale, MIN_SCALE, MAX_SCALE); range(opacity, MIN_OPACITY, 1);
+            this.scale = scale; this.opacity = opacity; this.hidden = hidden;
+        }
+        boolean plain() { return scale == 1 && opacity == 1 && !hidden; }
+    }
+
+    /**
+     * The optional F01 "keyStyles" object, the same one iOS exports and imports. Geometry stays in buttons / sticks.
+     * theme is iOS's key colour: kept so a file goes round both platforms unchanged, not drawn here.
+     */
+    static final class KeyStyles {
+        static final KeyStyles PLAIN = new KeyStyles(0, 1, 1, Collections.emptyMap());
+        final int theme;
+        final double globalScale, globalOpacity;   // on top of each key's own; also apply to the sticks
+        final Map<String, KeyStyle> keys;
+        private KeyStyles(int theme, double globalScale, double globalOpacity, Map<String, KeyStyle> keys) {
+            range(theme, 0, 4); range(globalScale, KeyStyle.MIN_SCALE, KeyStyle.MAX_SCALE);
+            range(globalOpacity, KeyStyle.MIN_OPACITY, 1);
+            for (String id : keys.keySet()) require(buttonId(id), "unknown styled button");
+            this.theme = theme; this.globalScale = globalScale; this.globalOpacity = globalOpacity;
+            this.keys = Collections.unmodifiableMap(new java.util.TreeMap<>(keys));
+        }
+        KeyStyle key(String id) {
+            KeyStyle own = keys.get(id);
+            return own != null ? own : KeyStyle.PLAIN;
+        }
+        private boolean plain() {
+            for (KeyStyle s : keys.values()) if (!s.plain()) return false;
+            return theme == 0 && globalScale == 1 && globalOpacity == 1;
+        }
+    }
+
     final String identifier, name;
     final List<Button> buttons;
     final List<Stick> sticks;
+    final KeyStyles styles;   // PLAIN when the file has no "keyStyles"
 
-    private TouchLayout(String identifier, String name, List<Button> buttons, List<Stick> sticks) {
+    private TouchLayout(String identifier, String name, List<Button> buttons, List<Stick> sticks, KeyStyles styles) {
         require(identifier.matches("[a-z0-9][a-z0-9._-]{0,63}"), "invalid identity");
         require(!name.isEmpty() && name.length() <= 64, "name must have 1..64 UTF-16 units");
         for (int i = 0; i < name.length(); i++) {
@@ -90,6 +130,7 @@ final class TouchLayout {
         this.identifier = identifier; this.name = name;
         this.buttons = Collections.unmodifiableList(new ArrayList<>(buttons));
         this.sticks = Collections.unmodifiableList(new ArrayList<>(sticks));
+        this.styles = styles;
     }
 
     /**
@@ -121,7 +162,7 @@ final class TouchLayout {
         List<Stick> sticks = new ArrayList<>();
         sticks.add(fixedStick("left", 0.13, 0.56, 0.145, unit, width, height));
         sticks.add(fixedStick("right", 0.73, 0.80, 0.12, unit, width, height));
-        return new TouchLayout("default", "default", buttons, sticks);
+        return new TouchLayout("default", "default", buttons, sticks, KeyStyles.PLAIN);
     }
 
     private static Stick fixedStick(String id, double cx, double cy, double radius,
@@ -159,6 +200,11 @@ final class TouchLayout {
     }
 
     static TouchLayout read(byte[] data) {
+        return fromDocument(document(data));
+    }
+
+    /** The parsed JSON object of an F01 file (size and UTF-8 checked); fields are not checked yet. */
+    static Map<String, Object> document(byte[] data) {
         require(data != null && data.length <= MAX_BYTES, "layout must be at most 64 KiB");
         String text;
         try {
@@ -167,7 +213,14 @@ final class TouchLayout {
         } catch (CharacterCodingException error) {
             throw new IllegalArgumentException("F01: invalid UTF-8", error);
         }
-        Map<String, Object> doc = fields(Json.parseStrict(text), "schemaVersion", "id", "name", "buttons", "sticks");
+        return Json.object(Json.parseStrict(text), "F01 document");
+    }
+
+    /** Exactly the F01 fields plus the optional "keyStyles", nothing else (iOS reads the same files and rejects unknown fields). */
+    static TouchLayout fromDocument(Map<String, Object> document) {
+        boolean styled = document.containsKey("keyStyles");
+        Map<String, Object> doc = styled ? fields(document, "schemaVersion", "id", "name", "buttons", "sticks", "keyStyles")
+                : fields(document, "schemaVersion", "id", "name", "buttons", "sticks");
         range(number(doc, "schemaVersion"), 1, 1);
         List<Button> buttons = new ArrayList<>();
         for (Object item : Json.array(doc.get("buttons"), "buttons")) {
@@ -182,8 +235,30 @@ final class TouchLayout {
             sticks.add(new Stick(string(s, "id"), number(a, "x"), number(a, "y"),
                     number(a, "width"), number(a, "height"), number(s, "radius")));
         }
-        return new TouchLayout(string(doc, "id"), string(doc, "name"), buttons, sticks);
+        return new TouchLayout(string(doc, "id"), string(doc, "name"), buttons, sticks,
+                styled ? keyStyles(doc.get("keyStyles")) : KeyStyles.PLAIN);
     }
+
+    private static KeyStyles keyStyles(Object value) {
+        Map<String, Object> doc = fields(value, "theme", "keys", "globalScale", "globalOpacity");
+        Map<String, KeyStyle> keys = new java.util.TreeMap<>();
+        for (Map.Entry<String, Object> e : Json.object(doc.get("keys"), "keys").entrySet()) {
+            Map<String, Object> s = fields(e.getValue(), "scale", "opacity", "hidden");
+            require(s.get("hidden") instanceof Boolean, "hidden must be true or false");
+            keys.put(e.getKey(), new KeyStyle(number(s, "scale"), number(s, "opacity"), (Boolean) s.get("hidden")));
+        }
+        double theme = number(doc, "theme");
+        require(theme == Math.rint(theme), "theme must be a whole number");
+        return new KeyStyles((int) theme, number(doc, "globalScale"), number(doc, "globalOpacity"), keys);
+    }
+
+    /** Validates one F01 key frame (same rules as a layout's buttons); used by preset behaviour pages. */
+    static void checkButton(String id, double x, double y, double width, double height, double cornerRadius) {
+        new Button(id, x, y, width, height, cornerRadius);
+    }
+
+    /** Whether id names an F01 key (the 14 required ones, LS or RS). */
+    static boolean buttonId(String id) { return REQUIRED.contains(id) || "LS".equals(id) || "RS".equals(id); }
 
     Button button(String id) {
         for (Button b : buttons) if (b.id.equals(id)) return b;
@@ -198,7 +273,18 @@ final class TouchLayout {
     TouchLayout withButton(String id, double x, double y, double width, double height, double cornerRadius) {
         List<Button> edited = new ArrayList<>(buttons);
         edited.set(edited.indexOf(button(id)), new Button(id, x, y, width, height, cornerRadius));
-        return new TouchLayout(identifier, name, edited, sticks);
+        return new TouchLayout(identifier, name, edited, sticks, styles);
+    }
+
+    /** Gives these keys one look of their own; every other key, the overall size / opacity and the geometry are kept. */
+    TouchLayout withKeyStyle(KeyStyle style, String... ids) {
+        Map<String, KeyStyle> keys = new java.util.TreeMap<>(styles.keys);
+        for (String id : ids) {
+            button(id);
+            if (style.plain()) keys.remove(id); else keys.put(id, style);
+        }
+        return new TouchLayout(identifier, name, buttons, sticks,
+                new KeyStyles(styles.theme, styles.globalScale, styles.globalOpacity, keys));
     }
 
     /** Scale button geometry uniformly, preserving centres, aspect ratios and F01 limits. */
@@ -218,20 +304,20 @@ final class TouchLayout {
             double corner = Math.min(Math.min(width, height) / 2, b.cornerRadius * factor);
             resized.add(new Button(b.id, b.x, b.y, width, height, corner));
         }
-        return new TouchLayout(identifier, name, resized, sticks);
+        return new TouchLayout(identifier, name, resized, sticks, styles);
     }
 
     TouchLayout withStick(String id, double x, double y, double width, double height, double radius) {
         List<Stick> edited = new ArrayList<>(sticks);
         edited.set(edited.indexOf(stick(id)), new Stick(id, x, y, width, height, radius));
-        return new TouchLayout(identifier, name, buttons, edited);
+        return new TouchLayout(identifier, name, buttons, edited, styles);
     }
 
     /** Exporting a built-in layout must use a fresh user identity. No file is overwritten here. */
     TouchLayout copyAs(String id, String displayName) {
         require(id != null && displayName != null, "identity and name are required");
         require(!"default".equals(id) && !"touch".equals(id), "reserved built-in identity");
-        return new TouchLayout(id, displayName, buttons, sticks);
+        return new TouchLayout(id, displayName, buttons, sticks, styles);
     }
 
     /** Button centres use width/height; sizes use the short side, as in iOS frameForButton. */
@@ -267,7 +353,7 @@ final class TouchLayout {
             edited.add(new Button(b.id, clamp01((p[0] - left) / width), clamp01((p[1] - top) / height),
                     b.width, b.height, b.cornerRadius));
         }
-        return new TouchLayout(identifier, name, edited, sticks).copyAs(id, displayName);
+        return new TouchLayout(identifier, name, edited, sticks, styles).copyAs(id, displayName);
     }
 
     /** Editor hit test (iOS buttonAt:safeRect:slop:): first button whose frame grown by slop contains the point. */
@@ -317,7 +403,20 @@ final class TouchLayout {
                     .append(",\"width\":").append(a.width).append(",\"height\":").append(a.height);
             json.append("},\"radius\":").append(s.radius).append('}');
         }
-        return json.append("]}").toString().getBytes(StandardCharsets.UTF_8);
+        json.append(']');
+        if (!styles.plain()) {
+            json.append(",\"keyStyles\":{\"theme\":").append(styles.theme).append(",\"globalScale\":").append(styles.globalScale)
+                    .append(",\"globalOpacity\":").append(styles.globalOpacity).append(",\"keys\":{");
+            String separator = "";
+            for (Map.Entry<String, KeyStyle> e : styles.keys.entrySet()) {
+                json.append(separator); separator = ",";
+                quote(json, e.getKey());
+                json.append(":{\"scale\":").append(e.getValue().scale).append(",\"opacity\":").append(e.getValue().opacity)
+                        .append(",\"hidden\":").append(e.getValue().hidden).append('}');
+            }
+            json.append("}}");
+        }
+        return json.append('}').toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private static void geometry(StringBuilder json, double x, double y, double width, double height) {

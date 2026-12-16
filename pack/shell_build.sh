@@ -14,6 +14,9 @@ set -u
 OUT=${1:?壳目录}
 H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd)
 [ -e "$OUT" ] && { echo "【红】$OUT 已存在，不覆盖"; exit 1; }
+# 手机出包暂存（实验，S2A_ONPHONE_STAGE）：pack/onphone/stage_ios.sh 全部走完才有完成标记，没有就不出（12-08：暂存半途失败仍出了 67 个文件的残壳、报绿）；
+#   暂存内容并进壳编号（pack/shell/manifest.py stage_key），内容不同的暂存出的壳编号必不同
+[ -z "${S2A_ONPHONE_STAGE:-}" ] || [ -f "$S2A_ONPHONE_STAGE/.stage_ok" ] || { echo "【红】手机出包暂存 $S2A_ONPHONE_STAGE 没走完（缺 .stage_ok），不出壳"; exit 1; }
 # 输入表「入」的文件有未提交改动就不出（壳编号按 HEAD 上的对象号算）；这一步必须在设旧访问时间之前：设旧会改文件状态时间，之后的 git status 会把全部文件重读一遍
 IN=$(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$R/pack/stage_inputs/shell.tsv" 2> /dev/null) && [ -n "$IN" ] || { echo "【红】读不到壳输入表 pack/stage_inputs/shell.tsv"; exit 1; }
 # shellcheck disable=SC2086
@@ -21,6 +24,8 @@ IN=$(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$R/pack/stage_inputs/shell.
 source "$R/tools/toolchain.sh" || exit 2
 # Apple TV（11-15）：S2A_APPLE_OS=tvos 出 tvOS 壳（同一套配方：顶层 Makefile 换 SDK / 三元组 / 下限，壳编号带 tvos，pack/shell/manifest.py）
 OS=${S2A_APPLE_OS:-ios}; export S2A_APPLE_OS=$OS
+# 手机出包暂存只进 iOS 壳（12-13 0.8.1：发版出壳起缺省带暂存，暂存是 iphoneos 的 framework，Apple TV 壳不收；壳编号同理不并，pack/shell/manifest.py）
+[ "$OS" = tvos ] && unset S2A_ONPHONE_STAGE
 case $OS in ios) SDKN=iphoneos; SDKK=IPHONEOS_SDK_MAJOR; GX=; ENT=$R/pack/app.entitlements ;; tvos) SDKN=appletvos; SDKK=TVOS_SDK_MAJOR; GX=-tvos; ENT=$R/pack/app_tvos.entitlements ;;
   *) echo "【红】S2A_APPLE_OS 只认 ios / tvos，给的是 $OS"; exit 1 ;; esac
 # 壳编号里记了 SDK 主版本（tools/toolchain.env，审计 P1-124）：实际 SDK 对不上就不出，免得同一个编号对应两种链接 SDK

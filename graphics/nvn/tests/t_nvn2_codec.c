@@ -995,9 +995,11 @@ int main(int argc, char **argv) {
         }
         // 追帧：6 帧片源时间相隔 1 ms（送完就全都到时），最后一包带流结束。关追帧：6 帧照交；开追帧：游戏取得慢时丢过时的帧，
         //   交出的时间戳照样递增、最后一帧（下一格是结束标记）不丢、结束标记照样到——游戏靠它知道片子放完
+        //   出图节奏（nvn_vpace）按解出来的帧计，追帧丢掉的帧也报：开 / 关两档报的帧数相同（只报交出的帧时，隔帧丢会让 60 帧片源看着像 30 帧、被封顶）
+        unsigned reported[2] = {0, 0};
         for (int on = 0; on < 2; on++) {
             setenv("S2A_VIDEO_CATCHUP", on ? "1" : "0", 1);
-            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id;
+            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id; const unsigned vf0 = atomic_load(&g_vframes);
             for (int i = 0; i < 6; i++) CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[i], ts_av1_n[i], (int64_t)i * 1000000, i == 5) == 0);
             usleep(300000);   // 解码线程把 6 帧都解进先解队列；出帧线程先填满两格缓冲
             int frames = 0, mono = 1, eos_seen = 0; int64_t last = -1;
@@ -1012,7 +1014,10 @@ int main(int argc, char **argv) {
             printf("AV1 追帧%s：交出 %d 帧（片源 6 帧），时间戳递增 %d，最后一帧片源 %.0f ms，结束标记 %d\n", on ? "开" : "关", frames, mono, last / 1e6, eos_seen);
             CHECK(eos_seen && mono && last == 5000000 && (on ? frames < 6 && frames >= 2 : frames == 6));
             rig_down(&r, &AV1);
+            reported[on] = atomic_load(&g_vframes) - vf0;
         }
+        printf("AV1 追帧报给出图节奏的帧数：关 %u、开 %u（期望相同：丢掉的帧也报）\n", reported[0], reported[1]);
+        CHECK(reported[0] == reported[1] && reported[0] >= 5);
         setenv("S2A_VIDEO_CATCHUP", "0", 1);
         unsetenv("S2A_AV1_SOFT");
     } else printf("AV1 强制软解 / 整条路径：宿主没链 dav1d 垫片（本机走 AV1 硬解路线），两段跳过\n");

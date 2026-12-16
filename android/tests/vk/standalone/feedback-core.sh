@@ -24,6 +24,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     -DS2A_NVK_POOL_HOST_TEST=1 "${inc[@]}" "${src[@]}" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 # run.sh 在调用此独立入口之后才开同步校验，不能依赖父进程或本地包装器。
 # 同计算写入负控一样同时打开 shader 访问启发式；仅加载 validation 层不够。
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
@@ -109,9 +110,10 @@ timeout 120 "$out/test-mut" "$out/shaders" 0 1 > "$out/rec-restore-neg.log" 2>&1
 mut_rc=$?
 set -e
 if [ "$mut_rc" -eq 0 ] || ! grep -qE 'feedback rec-restore .* case=20 .* dead-samples=[1-9][0-9]* .* dead-bad=1' "$out/rec-restore-neg.log"; then
-    echo '【红】feedback 整池组回收负控：补丁不还原没有被案例 20 判红' >&2; tail -n 12 "$out/rec-restore-neg.log" >&2; failed=1
+    echo '【负对照开始】' >&2; tail -n 12 "$out/rec-restore-neg.log" >&2; echo '【负对照结束】' >&2   # 变异后端原始输出（按设计带红）包进标记
+    echo '【红】feedback 整池组回收负控：补丁不还原没有被案例 20 判红' >&2; failed=1
 else
-    echo 'feedback rec-restore negative: PASS (补丁不还原 → 第 2 段采样到已销毁的快照视图，案例 20 判红)'
+    echo '【负对照开始】'; echo '负对照·预期：feedback 补丁不还原 → 第 2 段采样到已销毁的快照视图，案例 20 判红'; echo '【负对照结束】'
 fi
 # Negative control disables the whole snapshot path (copy + barriers + descriptor
 # substitution), with the same binary and real driver / validation configuration.
@@ -123,18 +125,19 @@ if [ "$negative_rc" -ne 1 ] ||
    ! grep -q 'case=3 draws=2 live-overlap=2 copies=0 copy-bad=1 begins=[0-9]* begins-bad=0 overlap-bad=1 pixel-bad=0' "$out/negative.log" ||
    ! grep -q "feedback cases=21 failures=" "$out/negative.log" ||
    ! grep -q 'SYNC-HAZARD-READ-AFTER-WRITE' "$out/negative.log"; then
-    echo '【红】feedback negative did not reach the expected alias failure' >&2
-    tail -n 40 "$out/negative.log";failed=1
+    echo '【负对照开始】'; tail -n 40 "$out/negative.log"; echo '【负对照结束】'
+    echo '【红】feedback negative did not reach the expected alias failure' >&2; failed=1
 else
-    echo 'feedback negative: PASS (same binary, copy off, live alias + VVL hazard detected)'
+    echo '【负对照开始】'; echo '负对照·预期：feedback 快照路径整条关掉 → 案例 3 别名重叠 + 校验层读后写冒险'; echo '【负对照结束】'
 fi
 # 白名单负控：同一份「快照整条路径关掉」的日志里，冒险出在案例 3 等白名单之外的案例，hazard_check 必须判红（返回非 0 并列出报错行）；
 # 判不红 = 白名单放得太宽，缺省档的同步校验形同虚设。
 if rep=$(hazard_check "$out/negative.log"); then
     echo '【红】feedback 白名单太宽：快照路径整条关掉后的冒险（案例 3 等）没有被判红' >&2; failed=1
 elif ! echo "$rep" | grep -q '^case=3: '; then
-    echo '【红】feedback 白名单负控：判红了，但报错行里没有案例 3' >&2; echo "$rep" | head -n 6 >&2; failed=1
+    echo '【负对照开始】' >&2; echo "$rep" | head -n 6 >&2; echo '【负对照结束】' >&2
+    echo '【红】feedback 白名单负控：判红了，但报错行里没有案例 3' >&2; failed=1
 else
-    echo "feedback whitelist negative: PASS ($(echo "$rep" | grep -c '^case=') 条白名单之外的冒险被判红，含案例 3)"
+    echo '【负对照开始】'; echo "负对照·预期：feedback 白名单之外的冒险 $(echo "$rep" | grep -c '^case=') 条被判红，含案例 3"; echo '【负对照结束】'
 fi
 exit "$failed"

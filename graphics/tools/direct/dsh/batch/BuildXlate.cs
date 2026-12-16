@@ -12,14 +12,10 @@ using S2A.Dsh;
 
 static partial class Build
 {
-    // 每个包只读、只切一次：GetOrAdd 的工厂不保证只跑一次，键摘要 16 路并行首次碰到同一个包时各线程都整份读进来再各切一份（马力欧派对起步 1 秒内峰值约 10–15 GB，
-    //   11-02 Spare-host 16 GB 实测）；Lazy 按「执行并发布」只让一个线程加载，其余等它
-    static List<byte[]> Records(string name) => Packs.GetOrAdd(name, n => new Lazy<List<byte[]>>(() =>
-    {
-        string path = Path.Combine(Pkg, n);
-        // 包超过一个数组放得下的长度就流式切（逐字节同整读）；其余照旧整读
-        return new FileInfo(path).Length > Array.MaxLength ? PkgRead.RecordsStream(path, 1 << 26) : PkgRead.Records(File.ReadAllBytes(path));
-    }, LazyThreadSafetyMode.ExecutionAndPublication)).Value;   // 切法与出包 Vulkan 库工具共用（PkgRead.cs，同进指纹）
+    // 每个包只建一次记录索引：GetOrAdd 的工厂不保证只跑一次，键摘要多路并行首次碰到同一个包时各线程会各扫一遍；Lazy 按「执行并发布」只让一个线程建，其余等它。
+    //   只存记录起止位置，记录按序号现读（PkgRead.Pack）：内存与包大小无关
+    static PkgRead.Pack Records(string name) => Packs.GetOrAdd(name, n => new Lazy<PkgRead.Pack>(() => PkgRead.Open(Path.Combine(Pkg, n)),
+        LazyThreadSafetyMode.ExecutionAndPublication)).Value;   // 切法与出包 Vulkan 库工具共用（PkgRead.cs，同进指纹）
 
     // 翻译前的全局开关：配对顶点读片元 _b.metal 从产物表读（片元在第一波收尾时已写进 Side，配对顶点在第二波才翻）：不再在 PackMsl 里另留全文（同 Python 写进 BO 目录、用时读）
     static ISpvCross XlateSetup()

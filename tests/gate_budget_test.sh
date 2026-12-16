@@ -14,6 +14,10 @@ ck "预算查询：打 A 自报的 1500（实为 ${b}）、A / B 都没真跑、
 o=$(GATE_HOOK_S=1 bash tools/gate.sh 2>&1)
 ck "正常跑：A 按自报上限跑完绿、B 撞缺省 1 秒上限 → 超时未判（11-04 起不算红）" 'grep -q "🟢 钩子 ha/gate.sh" <<< "$o" && grep -q "🟡 钩子 hb/gate.sh" <<< "$o"'
 ck "B 真撞上限：写「超时未判：跑满 1 秒上限被杀」" 'grep "🟡 钩子 hb/gate.sh" <<< "$o" | grep -q "超时未判：跑满 1 秒上限被杀"'
+# 跑绿但用时离上限不到两成 → 另打一行「临近上限」写明秒数（12-13）：上限 12 秒睡 10 秒 → 黄；同一棵树上限 60 秒 → 不黄；两次都是绿
+printf '#!/bin/bash\nsleep 10; echo "B 期望 → 真结果 绿"\n' > hb/gate.sh; git add -A; git commit -qm near; on=$(GATE_HOOK_S=12 bash tools/gate.sh 2>&1); of=$(GATE_HOOK_S=60 bash tools/gate.sh 2>&1)
+ck "临近上限：12 秒上限跑 10 秒 → 绿 + 黄字写明跑了几秒、上限 12 秒；60 秒上限 → 只有绿" 'grep -q "🟢 钩子 hb/gate.sh" <<< "$on" && grep -qE "🟡 临近上限：钩子 hb/gate.sh 跑了 1[0-2] 秒，上限 12 秒" <<< "$on" && grep -q "🟢 钩子 hb/gate.sh" <<< "$of" && ! grep -q 临近上限 <<< "$of"'
+printf '#!/bin/bash\ntouch %s/ranB; sleep 2; echo "B 期望 → 真结果 绿"\n' "$T" > hb/gate.sh; git add -A; git commit -qm near2
 # 单测自报上限（10-30 列车线：train_test 在 gate-host 上超缺省 600 秒）：文件头「# 门禁预算：<秒>」→ 本步上限用它、计入预算查询；不带的单测照缺省上限
 mkdir -p tests; printf '#!/bin/bash\n# 门禁预算：1700\nsleep 2; echo "U 期望 → 真结果 绿"\n' > tests/u_test.sh; printf '#!/bin/bash\nsleep 2; echo "V 期望 → 真结果 绿"\n' > tests/v_test.sh
 git add -A; git commit -qm u; b=$(GATE_BUDGET_Q=1 bash tools/gate.sh 2> /dev/null | tail -1); o=$(GATE_HOOK_S=1 bash tools/gate.sh 2>&1)

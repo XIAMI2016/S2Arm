@@ -48,6 +48,21 @@ int main(int argc,char **argv) {
          s2a_capacity_enter(1);
          s2a_capacity_leave(1);
          assert(mask == 0x81 && sets == writes);
+     } else if (!std::strcmp(argv[1], "oryon")) {
+         // 6+2 同构两档（同一种核只差主频：3.63 / 4.61 GHz，算力 1024×3.63/4.61≈806）：主线程进 6+2 计划，落在 cpu2-5
+         configured_cpus = 8;
+         for (int cpu=0; cpu<8; ++cpu) capacity(root,cpu,cpu<6 ? 806 : 1024);
+         mask = 0xff;
+         s2a_capacity_enter(0);
+         assert(mask == 0x3c && "6+2 same-core SoC: main thread must use cpu2-5");
+         s2a_capacity_leave(0);
+         assert(mask == 0xff);
+         // 2 大核 + 6 个小核（小核算力不到大核一半）：核数一样，但不是同构两档，主线程不许挪到小核上
+         for (int cpu=0; cpu<6; ++cpu) capacity(root,cpu,400);
+         s2a_capacity_enter(0);
+         assert((mask & 0x3f) == 0 && mask != 0 && "2 big + 6 little: main thread must stay on the big cores");
+         s2a_capacity_leave(0);
+         assert(mask == 0xff);
      } else if (!std::strcmp(argv[1], "topology")) {
          mask = 3;  // Highest-capacity CPU 2 is configured but currently unavailable.
          s2a_capacity_enter(1);

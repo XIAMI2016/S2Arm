@@ -137,7 +137,14 @@ public static partial class SaveTransfer
     private static bool Exported(string name, bool directory = false) =>
         Allowed(name, directory) && !name.Split('/').Any(p => p.StartsWith(".s2a_", StringComparison.Ordinal));
     private sealed record Snapshot(SortedDictionary<string, long> Files, List<string> Directories);
-    private static Snapshot Scan(string root)
+    // 扫哪些、限不限额（#3245：数据根里的着色器 / 管线缓存、日志曾整根计进 MaxFiles / MaxBytes，存档很小也报「存档数据超过上限」）
+    //   Saves：数据根里只进三处存档范围（Allowed）及其上级目录，其它不遍历、不计数；限额照旧（它们会进备份）
+    //   Local：本机数据根整根（恢复时整根拷到事务目录、落盘、估空间）：自家数据，不按备份上限拦
+    //   Tree：外来目录（社群存档、解出来的暂存）整树都算，限额照旧
+    private enum ScanMode { Tree, Saves, Local }
+    private static bool SaveAncestor(string name) =>
+        Trees.Any(t => t.StartsWith(name + "/", StringComparison.Ordinal)) || Profile.StartsWith(name + "/", StringComparison.Ordinal);
+    private static Snapshot Scan(string root, ScanMode mode = ScanMode.Tree)
     {
         CheckLinks(root);
         var files = new SortedDictionary<string, long>(StringComparer.Ordinal);
@@ -156,14 +163,17 @@ public static partial class SaveTransfer
             foreach (string path in Directory.EnumerateFileSystemEntries(pending.Pop()).Order(StringComparer.Ordinal))
             {
                 string name = Path.GetRelativePath(root, path);
+                var attr = File.GetAttributes(path);
+                bool isDir = (attr & FileAttributes.Directory) != 0;
+                if (mode == ScanMode.Saves && !Allowed(name, isDir) && !(isDir && SaveAncestor(name))) continue;
                 Name(name);
                 Require(names.Add(name), T("存档路径大小写冲突。", "Save paths conflict by letter case."));
-                var attr = File.GetAttributes(path);
                 Require((attr & FileAttributes.ReparsePoint) == 0, T("存档包含链接或特殊文件。", "The save contains links or special files."));
                 if ((attr & FileAttributes.Directory) != 0)
                 {
+                    if (mode == ScanMode.Saves && !Allowed(name, directory: true)) { pending.Push(path); continue; }   // 只是上级目录：进去、不记
                     dirs.Add(name);
-                    Require(dirs.Count <= MaxFiles, T("存档目录数量超过上限。", "Too many folders in the save."));
+                    Require(mode == ScanMode.Local || dirs.Count <= MaxFiles, T("存档目录数量超过上限。", "Too many folders in the save."));
                     pending.Push(path);
                 }
                 else
@@ -171,7 +181,7 @@ public static partial class SaveTransfer
                     using var file = ReadFile(path);
                     long size = file.Length;
                     total = checked(total + size);
-                    Require(files.Count < MaxFiles && total <= MaxBytes, T("存档数据超过上限。", "Save data exceeds the limit."));
+                    Require(mode == ScanMode.Local || files.Count < MaxFiles && total <= MaxBytes, T("存档数据超过上限。", "Save data exceeds the limit."));
                     files.Add(name, size);
                 }
             }
@@ -182,7 +192,7 @@ public static partial class SaveTransfer
     // 只哈希进备份的存档三处（审计 P2-175：原先整个数据根逐文件 SHA-256，着色器缓存一变导出就按「存档变化」失败，大缓存还多两遍哈希）
     private static string Fingerprint(string root)
     {
-        var scan = Scan(root);
+        var scan = Scan(root, ScanMode.Saves);
         var value = new JsonArray(Directory.Exists(root));
         value.Add((JsonNode)new JsonArray(scan.Directories.Where(d => Exported(d, directory: true)).Select(d => (JsonNode)JsonValue.Create(d)).ToArray()));
         var files = new JsonArray();

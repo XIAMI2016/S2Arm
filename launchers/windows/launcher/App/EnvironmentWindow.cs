@@ -39,6 +39,8 @@ public sealed partial class EnvironmentWindow : Window
 
     public EnvironmentWindow()
     {
+        // 窗口 / 任务栏图标：Windows 用 S2Arm.exe 自带的；Linux 不设就是通用齿轮图标（_NET_WM_ICON，12-07 玩家反馈）
+        if (OperatingSystem.IsLinux()) Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://S2Arm/Assets/AppIcon.png")));
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("S2Arm.experience.v1.json")
             ?? throw new FileNotFoundException("Shared experience resource is missing.");
         using var reader = new StreamReader(stream);
@@ -297,16 +299,31 @@ public sealed partial class EnvironmentWindow : Window
         addGameBtn.Click += (_, _) => OpenWelcomeGames();
         rightBar.Children.Add(addGameBtn);
 
-        // 设置（原「环境检查」：出包环境检查是设置页里的一组卡；圆点照旧表示环境检查结果）
-        var envDot = report?.Ready == true ? "● " : report is not null ? "○ " : "";
+        // 设置（原「环境检查」：出包环境检查是设置页里的一组卡）：对齐 Mac——就绪 / 检查中不挂点；
+        // 检查完成但有缺项时，在文字左边显示一个小红点（不用 ●/○ 字符）
+        var settingsNeedsAction = report is not null && report.Ready != true;
+        var settingsText = new TextBlock
+        {
+            Text = T("nav.settings"), VerticalAlignment = VerticalAlignment.Center,
+            Foreground = page == "settings" ? Canvas : Ink
+        };
+        var settingsContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        if (settingsNeedsAction)
+            settingsContent.Children.Add(new Border
+            {
+                Width = 6, Height = 6, CornerRadius = new CornerRadius(3),
+                Background = Brush.Parse("#FF453A"), VerticalAlignment = VerticalAlignment.Center
+            });
+        settingsContent.Children.Add(settingsText);
         var envCheckBtn = new Button
         {
-            Content = envDot + T("nav.settings"), IsEnabled = !busy && !libraryBusy,
+            Content = settingsContent, IsEnabled = !busy && !libraryBusy,
             Padding = new Thickness(14, 8),
             Background = page == "settings" ? Accent : Brush.Parse("#29292D"),
             Foreground = page == "settings" ? Canvas : Ink,
             CornerRadius = new CornerRadius(8)
         };
+        ToolTip.SetTip(envCheckBtn, settingsNeedsAction ? T("settings.env_missing") : T("nav.settings"));
         Avalonia.Automation.AutomationProperties.SetAutomationId(envCheckBtn, "top.settings");
         envCheckBtn.Click += (_, _) => { if (!libraryBusy) importDialog = null; Navigate(page == "settings" ? "library" : "settings"); };
         rightBar.Children.Add(envCheckBtn);
@@ -464,6 +481,7 @@ public sealed partial class EnvironmentWindow : Window
         locations.Children.Add(SettingRow(T("settings.locations.space"), libraryId is null ? T("settings.locations.not_set") : null,
             libraryId is null ? null : Action("storage.open", OpenStorage, !libraryBusy)));   // 没库时存储总览只有空页，先写「还没设置」，建好库再给按钮
         body.Children.Add(Card(locations));
+        if (OperatingSystem.IsLinux()) body.Children.Add(LinuxMetalCard());
 
         // 密钥（原在游戏库页状态卡）：状态 + 导入
         if (catalog is not null)
@@ -654,6 +672,7 @@ public sealed partial class EnvironmentWindow : Window
         finally
         {
             EndJob(job); Render();
+            ResumeAfterMetal();
         }
     }
 }

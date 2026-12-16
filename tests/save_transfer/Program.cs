@@ -103,6 +103,40 @@ if (args.Length == 1 && args[0] == "--export-unstarted")
     Console.WriteLine("✓ export unstarted: 4 checks");
     return;
 }
+if (args.Length == 1 && args[0] == "--cache-scope")
+{
+    // #3245：数据根里存档以外的东西（着色器 / 管线缓存、日志）不进存档的数量 / 大小上限。期望手写：
+    //   ① 存档外 20001 个缓存文件、没有存档：status 照常回 ok、hasSave=false（原先整根计数，报「存档数据超过上限」save_invalid）
+    //   ② 再放一个存档文件：export 走到下一道检查（没起过局 → save_user），不再卡在上限
+    //   ③ 上限对存档范围照旧：bis/user/save 下 20001 个文件 → status 回 save_invalid
+    if (OperatingSystem.IsLinux()) Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = new S2A.Android.SaveCommit.AndroidDirectoryTransaction();
+    string tmp = Directory.CreateDirectory(Path.Combine(OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(), "s2a-cache-scope-" + Guid.NewGuid().ToString("N"))).FullName,
+    root = Path.Combine(tmp, "data"), work = Path.Combine(tmp, "work");
+    JsonObject Req(string op, string name) => new() { ["operation"] = op, ["dataRoot"] = root, ["workRoot"] = work, ["path"] = Path.Combine(tmp, name),
+        ["game"] = new JsonObject { ["id"] = "0100000000010000", ["version"] = 0, ["contentIdentity"] = new string('a', 64), ["name"] = "t" } };
+    JsonNode Run(JsonObject r) => JsonNode.Parse(SaveTransfer.Execute(r.ToJsonString()));
+    string Code(JsonNode n) => n["ok"].GetValue<bool>() ? "ok" : n["error"]["code"].GetValue<string>();
+    var fails = new List<string>();
+    void Expect(bool ok, string what) { Console.WriteLine((ok ? "PASS " : "FAIL ") + what); if (!ok) fails.Add(what); }
+    void Many(string dir, int n) { Directory.CreateDirectory(dir); for (int i = 0; i < n; i++) File.WriteAllBytes(Path.Combine(dir, $"{i:D5}.bin"), new byte[] { 1 }); }
+    Many(Path.Combine(root, "games", "0100000000010000", "cache", "shader"), 20001);
+    File.WriteAllText(Path.Combine(root, "s2a.log"), "log");
+    var st = Run(Req("status", "a.s2asave"));
+    Expect(Code(st) == "ok", $"20001 cache files outside the save folders, no save: status ok (got {Code(st)})");
+    Expect(Code(st) != "ok" || st["result"]?["hasSave"]?.GetValue<bool>() == false || st["hasSave"]?.GetValue<bool>() == false, "status reports no save");
+    string save = Path.Combine(root, "bis", "user", "save", "0000000000000001", "0");
+    Directory.CreateDirectory(save); File.WriteAllText(Path.Combine(save, "slot.bin"), "progress");
+    var ex = Run(Req("export", "b.s2asave"));
+    Expect(Code(ex) == "save_user", $"one save file plus the cache: export reaches the profile check, save_user (got {Code(ex)})");
+    Directory.Delete(root, true);
+    Many(Path.Combine(root, "bis", "user", "save", "0000000000000001", "0"), 20001);
+    var big = Run(Req("status", "c.s2asave"));
+    Expect(Code(big) == "save_invalid", $"20001 files inside the save folders: status save_invalid (got {Code(big)})");
+    Directory.Delete(tmp, true);
+    if (fails.Count > 0) { Console.WriteLine($"✗ cache scope: {fails.Count} failed"); Environment.Exit(1); }
+    Console.WriteLine("✓ cache scope: 4 checks");
+    return;
+}
 if (args.Length == 1 && args[0] == "--previous")
 {
     // 回到上一份存档：previous 只读、游戏在跑也给；restorePrevious 把已提交版本 0/ 与 .s2a_prev 原子交换，再调一次换回；在跑拒、没有上一份拒
@@ -257,13 +291,20 @@ internal static class RealTests
             Pass("restore actual G05 archive into empty target");
             var wrong = Request(root, work, "inspect", archive); wrong["game"]["id"] = "0000000000000000"; Reject(wrong, "save_wrong_game");
             // 版本 / DLC 组合、账号归属对不上：手动检查照常通过并带一句提示；sync（iCloud 自动同步）照旧拒绝
-            foreach (var change in new Action<JsonObject>[] { r => r["game"]["version"] = game["version"].GetValue<long>() + 1, r => r["game"]["contentIdentity"] = new string('0', 64) })
+            foreach (var change in new Action<JsonObject>[] { r => r["game"]["version"] = game["version"].GetValue<long>() + 1, r => { r["game"]["contentIdentity"] = new string('0', 64); r["game"]["contents"] = new JsonArray(new JsonArray("0000000000000000", "dlc", 0)); } })
             {
                 wrong = Request(root, work, "inspect", archive); change(wrong);
                 var warned = Call(wrong); Assert(warned["warnings"].AsArray().Count == 1, "version mismatch warns once");
                 wrong = Request(root, work, "inspect", archive); change(wrong); wrong["sync"] = true; Reject(wrong, "save_version");
             }
             Assert(Call(Request(root, work, "inspect", archive))["warnings"].AsArray().Count == 0, "matching backup has no warnings");
+            // #3126：同一份原件的 contentIdentity 有两种算法。只有它不同（contents 相同，或本机身份是没带 contents 的旧包）→ sync 也认
+            foreach (bool legacy in new[] { false, true })
+            {
+                var same = Request(root, work, "inspect", archive); same["sync"] = true; same["game"]["contentIdentity"] = new string('0', 64);
+                if (legacy) same["game"].AsObject().Remove("contents");
+                Assert(Call(same)["warnings"].AsArray().Count == 0, "same contents, other hash kind");
+            }
             Pass("reject other game; version/contentIdentity mismatch warns (sync still rejects)");
             string other = Path.Combine(scratch, "other-owner"); Copy(source, other); OwnershipVariant.Change(other);
             Assert(Call(Request(other, work + "-other", "inspect", archive))["warnings"].AsArray().Count == 1, "owner mismatch warns once");

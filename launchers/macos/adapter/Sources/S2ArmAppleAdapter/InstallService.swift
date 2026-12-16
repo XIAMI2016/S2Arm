@@ -150,6 +150,8 @@ public struct InstallResult: Equatable {
     public var exportReused: Int = 0
     /// 只新写点的那款时，别的款里这次没写 .img 的（游戏名，作业结果 unwritten）：手机上已有照常能玩，没有要点那款再导出
     public var exportUnwritten: [String] = []
+    /// 导出成品的玩家提示（作业结果 notes，如没带上随包管线）：完成页主区逐条显示
+    public var exportNotes: [String] = []
     /// 签名证书名（作业结果 trustName，如「Apple Development: someone@example.com (ABCDE12345)」）：iPhone「VPN 与设备管理」里要点「信任」的那一项；读不到为空
     public var trustName: String = ""
     /// 独立 App（作业结果 layout = standalone，pack/jobs/install.py put_app / export_app）：主屏名、游戏文件夹里的 ipa / README、到期、下一步；通用壳为 nil
@@ -249,6 +251,7 @@ public final class InstallService {
                              skipped: r["skipped"] as? [String] ?? [],
                              exportFresh: r["fresh"] as? [String] ?? [], exportReused: (r["reused"] as? NSNumber)?.intValue ?? 0,
                              exportUnwritten: r["unwritten"] as? [String] ?? [],
+                             exportNotes: r["notes"] as? [String] ?? [],
                              trustName: r["trustName"] as? String ?? "",
                              app: r["layout"] as? String == "standalone" ? StandaloneApp(r) : nil)
     }

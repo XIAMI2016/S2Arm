@@ -19,6 +19,7 @@ import zipfile
 from jobcase import JobCase, JOBS, ROOT, ios_fixture
 from core import Context, Failure, Cancelled, atomic
 from errors import RECOVERY, WINDOWS_RECOVERY
+import errors
 import build
 import ipa
 import install
@@ -107,8 +108,11 @@ class PackageFailures(JobCase):
                 self.assertEqual(len(ds), 1)
                 self.assertEqual(ds[0]["exitCode"], 17)
                 self.assertEqual(ds[0]["code"], code)
-                # 11-07 维护者：阶段名 / 原因原文不上屏，只进 detail（复制错误摘要）
-                self.assertNotIn("synthetic reason", ds[0]["summary"])
+                # 阶段名不上屏；原因原文 12-15 起接在话术后面上屏（维护者：失败页要显示真实原因），detail 里照旧有
+                if code in errors.VAGUE:   # 只说得出哪一步没成的码才接原因；说得出为什么的（content_invalid 等）话术照旧
+                    self.assertTrue(ds[0]["summary"].endswith("原因：synthetic reason"), ds[0]["summary"])
+                else:
+                    self.assertNotIn("synthetic reason", ds[0]["summary"])
                 self.assertNotIn("（" + phase + "）", ds[0]["summary"])
                 self.assertIn("synthetic reason", ds[0]["detail"])
 
@@ -631,7 +635,7 @@ class LogCauses(JobCase):
         red = "【红】01007EF00011E000 直连库出库失败（rc=1，[直连库] 🔴 出库失败 rc=1：dsh_batch.py 退出码 1：%s ⏎ at S2A.Dsh.Batch.Build.Run()（/w/build.log））" % sig
         error, d = self.mac_refresh(["[直连库] 第 3/5 步 翻译 + 编库（8 路）", red, self.STOP])
         self.assertEqual(error.code, "package_failed")
-        self.assertEqual(str(error), "出包未完成。")   # 上屏那句照旧（11-07：原文不上屏）
+        self.assertTrue(str(error).startswith("出包未完成。原因：01007EF00011E000 直连库出库失败"), str(error))   # 12-15 起原因原文接在后面上屏（维护者）
         self.assertIn("失败原文：" + red[:60], d["detail"])
         self.assertIn("SIG_CS_FAIL_9d2e", d["detail"].split("失败原文：", 1)[1].splitlines()[0])
         import report

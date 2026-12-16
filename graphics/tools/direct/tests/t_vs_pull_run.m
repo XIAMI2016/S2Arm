@@ -94,6 +94,89 @@ static int one_byte_comp(MTLVertexFormat f) {   // 8 位分量的格式（可放
 static int is_half(MTLVertexFormat f) { return f == MTLVertexFormatHalf || f == MTLVertexFormatHalf2 || f == MTLVertexFormatHalf3 || f == MTLVertexFormatHalf4; }
 static int is_float(MTLVertexFormat f) { return f == MTLVertexFormatFloat || f == MTLVertexFormatFloat2 || f == MTLVertexFormatFloat3 || f == MTLVertexFormatFloat4; }
 
+// #2433：给 DEP 入口的仿射变换做逆变换，让参考线段落在已知屏幕像素。两条水平线之间插入重启索引。
+// 期望只依赖两个矩形的覆盖和输入颜色；若把重启索引当普通顶点，两条线中间会出现多余像素。
+static int wide_lines(id<MTLLibrary> library) {
+    enum { W = 128, H = 128, STEP = 32 };
+    struct {
+        dm_vlayout_c layout;
+        uint64_t indices;
+        uint32_t bytes, first;
+        int32_t base;
+        uint32_t count, strip, restart, cut;
+        float width, scale[2];
+        uint32_t limit[16];
+    } w = {0};
+    _Static_assert(sizeof w == 504, "wide vertex layout");
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:@"main0_wl"];
+    d.fragmentFunction = [library newFunctionWithName:@"t_dfrag"];
+    if (!d.vertexFunction || !d.fragmentFunction) return 0;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!ps) { fprintf(stderr, "wide pipeline: %s\n", err.localizedDescription.UTF8String); return 0; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> vb = [dev newBufferWithLength:6 * STEP options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ib = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (!vb || !ib || !target) return 0;
+    float *v = vb.contents;
+    // 每段从 x=16 到 x=112，第一条在中间加入共线点。坐标原点在左上。
+    const int x[] = {16,64,112,16,64,112};
+    for (int i = 0; i < 6; i++) {
+        float u = x[i] / 64.0f - 1.0f, z = i < 3 ? 0.5f : -0.5f;
+        float det = 0.875f * 0.9375f + 0.0625f * 0.03125f;
+        v[i*8] = (0.9375f * u - 0.0625f * z) / det;
+        v[i*8+1] = (0.03125f * u + 0.875f * z) / det;
+        v[i*8+2] = 0.4f; v[i*8+3] = 1;
+        v[i*8+4] = 0.0f; v[i*8+5] = 1.0f; v[i*8+6] = 0.0f; v[i*8+7] = 200.0f/255.0f;
+    }
+    w.layout.s[0].base = vb.gpuAddress; w.layout.s[0].stride = STEP;
+    w.layout.attr[0] = attr_word(0x2E,0,0); w.layout.attr[1] = attr_word(0x2E,16,0);
+    w.limit[0] = 6 * STEP; w.scale[0] = W/2; w.scale[1] = H/2;
+    const float widths[] = {4.5f,7.27425f,4,8,4.5f};
+    for (int j = 0; j < 5; j++) {
+        int bytes = (int[]){2,4,1,0,4}[j];
+        w.width = widths[j]; w.count = j == 4 ? 10 : bytes ? 7 : 2;
+        w.bytes = bytes; w.indices = bytes ? ib.gpuAddress : 0;
+        w.first = j == 3 ? 1 : 0; w.strip = bytes != 0; w.restart = bytes != 0; w.cut = 37;
+        w.base = bytes ? -1 : 0;
+        uint32_t indices[] = {1,2,3,37,4,5,6};
+        uint32_t repeated[] = {37,1,2,3,37,37,4,5,6,37};
+        for (unsigned i = 0; i < w.count; i++)
+            memcpy((uint8_t *)ib.contents + i * bytes, (j == 4 ? repeated : indices) + i, bytes);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:ps];
+        [en useResource:vb usage:MTLResourceUsageRead]; [en useResource:ib usage:MTLResourceUsageRead];
+        [en setVertexBytes:&w length:sizeof w atIndex:16];
+        [en drawPrimitives:w.strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle
+                vertexStart:0 vertexCount:w.strip ? 2 * w.count : 6];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+        uint8_t rgba[H][W][4];
+        [target getBytes:rgba bytesPerRow:4*W fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+        int diff = 0, covered = 0;
+        for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) {
+            int want = xx >= (bytes ? 16 : 64) && xx < 112 &&
+                (fabsf(y + 0.5f - 32) < w.width/2 || (bytes && fabsf(y + 0.5f - 96) < w.width/2));
+            uint8_t *p = rgba[y][xx];
+            if (p[1]) covered++;
+            if (p[0] || p[1] != (want ? 255 : 0) || p[2] || p[3] != (want ? 200 : 0)) diff++;
+        }
+        printf("CHECK wide width=%g indexBytes=%d covered=%d mismatch=%d\n", w.width, bytes, covered, diff);
+        EXPECT("wide lines: coverage, restart and color", 0, diff);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 4) { fprintf(stderr, "usage: t_vs_pull_run <prelude.metal> <original.metal> <variant.metal>\n"); return 2; }
     dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; NSError *err = nil;
@@ -251,6 +334,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (!lo) { fprintf(stderr, "depth original: %s\n", err.localizedDescription.UTF8String); return 1; }
         id<MTLLibrary> lv = [dev newLibraryWithSource:[dvar stringByAppendingString:frag] options:opts() error:&err];
         if (!lv) { fprintf(stderr, "depth variant: %s\n", err.localizedDescription.UTF8String); return 1; }
+        if (!wide_lines(lv)) { fprintf(stderr, "wide vertex stage unavailable or draw failed\n"); return 1; }
         printf("CHECK depth variant functions %s\n", [[lv.functionNames sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","].UTF8String);
         enum { W = 64, NT = 24, NVX = NT * 3, ST = 32 };
         id<MTLBuffer> vb = [dev newBufferWithLength:NVX * ST options:MTLResourceStorageModeShared]; float *fp = vb.contents;

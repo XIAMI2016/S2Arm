@@ -1,3 +1,4 @@
+<!-- 门禁手动：要真实音频输出：由 services/tests/audio_completion/test.py 编两份、在真实 CoreAudio 进程里各跑一遍 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <AudioSourceRoot Condition="'$(AudioSourceRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../..'))</AudioSourceRoot>

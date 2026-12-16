@@ -28,6 +28,7 @@ int mtl_shmap_known(const char *key) { (void)key; return known; }
 int mtl_shlib_has(const char *key) { (void)key; return inlib; }
 static char rt_stage[16];   // 最近一次 mtl_shmap_rt_add 的阶段名（32 / 33 核）
 void mtl_shmap_rt_add(const char *key, const char *stage) { (void)key; snprintf(rt_stage, sizeof rt_stage, "%s", stage); }
+void nvn_be_shader_prefetch(const uint8_t key[8]) { (void)key; }   // 后台预编翻译完重投预取（nvn_mtl.m）：本测不载库
 void mtl_se_stats(uint64_t out[2]) { out[0] = out[1] = 0; }   // 采样器模拟变体计数（nvn_mtl.m）：本测不建变体
 void mtl_vp_stats(uint64_t out[2]) { out[0] = out[1] = 0; }   // 顶点补齐变体计数（nvn_mtl.m）：本测不建变体
 void mtl_hybrid_pkg_stats(uint64_t out[7]) { for (int i = 0; i < 7; i++) out[i] = 0; }   // 随包拉取基础管线计数（nvn_hybrid.inc）：本测不建管线

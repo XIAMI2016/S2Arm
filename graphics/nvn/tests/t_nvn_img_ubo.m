@@ -13,7 +13,7 @@
 //   ⑤ 真走 dispatch：统一缓冲字节 32 = 纹理号 11（D，R32UI 全 100），图像槽 0 = 号 13（E，R32UI 全 200）；8 个线程各对 (0,0) atomic_fetch_add 1
 //      → D(0,0) = 108、D(1,0) = 100、E(0,0) = 200；D 的底层存储带原子用法（img_atomic_prepare 按 img_tid 取到 D 并升级）
 // 反证（11-07 修前）：④ 报「image atomics with the handle in a uniform buffer are not implemented」、⑤ 跑不起来；只撤 img_atomic_prepare 的 IMGU 分支 → ⑤ 底层原子用法 0
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

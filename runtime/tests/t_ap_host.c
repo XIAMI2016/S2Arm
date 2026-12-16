@@ -9,6 +9,10 @@
 //    不是接着开着之前的格数）；再停 7 格 → 1 份（关掉后真停住照样抓）。
 // ⑤ 标称帧率（s2a_nominal_fps_set → s2a_ap_nominal_fps）：没报过 = 0；报 0 / 负数不收仍 0、不打日志；报 60 → 60 并打一行「标称帧率：60 帧/秒」；
 //    再报 60 → 不重打；报 30 → 30 并打一行带「运行中变了」；报 -5 不收仍 30。期望按函数约定手写（读 fps 与日志行）。
+// ④b′ 同 ④b 的现场：宿主线程栈先于「上屏帧数停在」标题行打（卡点在日志层时标题行会卡住、栈得已落下，12-10 #2988）；
+//    栈的标题带进程实占 / 离上限 / 热状态 / 宿主焦点 / 客机冻结。负对照：把 hd 调用挪回标题行之后，先后这一项必红。
+// ④d 缺省阈值（不设 S2A_STALL_DUMP_S）= 5 秒 = 20 格：首帧后看门见帧变 1 格、再停 20 格打现场。等 17 格 → 0 份，再等 6 格（累计 ≥ 24）→ 1 份。
+//    负对照：缺省改回 10 秒（40 格）时第二个读数是 0，必红
 // ⑧ 开发设施开关：s2a_dev_on 桩 0（玩家口径）→ 首帧上屏后看门只救场（审计 P1-191）、停 1.6 秒现场 0 份；桩 1（开发包）→ 1 份。各在 fork 子进程里从零开始。
 // ⑦ 永久卡住（最该救的那种局：n 恒 1、idle 一直涨）：只打 1 份现场 → 屏幕提示 1 次 → 到 lim+4s 秒走 _exit(86)。
 //    在设 S2A_STALL_DUMP_S 之前 fork 出子进程（阈值是首次调用时缓存的 static），钩子把「退出码 + 现场份数 + 提示次数」带回父进程，
@@ -58,7 +62,7 @@ static _Atomic int g_applet;   // ④c 系统小程序开着的个数（os.c s2a
 int s2a_applet_open(void) { return atomic_load(&g_applet); }
 static _Atomic int g_nhost;
 static _Atomic int g_nshort;   // ⑨：只数短停顿现场打的份数（原 1 秒停住看门同进程也在跑，负载高时等待睡过 1 秒它也会打一份，共用 g_ndump 会多数）
-int s2a_dump_threads(const char *why) { if (why && strstr(why, "短停顿现场")) g_nshort++; g_nhost++; return 0; }   // 桩：宿主线程栈
+int s2a_dump_threads(const char *why) { if (why && strstr(why, "短停顿现场")) g_nshort++; g_nhost++; LOG("宿主栈桩：%s", why ? why : ""); return 0; }   // 桩：宿主线程栈（④b′ 按日志里它与标题行的先后判顺序）
 // 等看门线程在「现在」之后再走满 k 格（s2a_ap_stall_ticks 圈首计）：按看门自己的格数同步，不按墙钟睡（11-19：负载高时固定睡 1.6 秒格数不够，
 //   ④ ⑦ 份数对不上、测的是机器负载）。期望格数按看门规则手算：看到帧变 1 格 + 停满 lim=4 格打现场 → 取 7 格。60 秒兜底只防线程没起来，到了判红
 static int wait_ticks(int k) {
@@ -187,7 +191,7 @@ int main(void) {
             close(pid > 0 ? pfd[1] : pfd[0]);
         }
         if (pid > 0) {
-            char o[8192]; size_t k = 0; ssize_t r;
+            char o[16384]; size_t k = 0; ssize_t r;
             while (k < sizeof o - 1 && (r = read(pfd[0], o + k, sizeof o - 1 - k)) > 0) k += (size_t)r;
             o[k] = 0; close(pfd[0]);
             int st = 0; waitpid(pid, &st, 0);
@@ -195,6 +199,15 @@ int main(void) {
             int ok2 = strstr(o, "外因状态 宿主焦点=1 失焦暂停=1 宿主睡眠=0 客机冻结=0") != NULL;
             printf("%s ④b 停帧现场外因四态：第 1 份 焦点=0 %s、第 2 份 焦点=1 %s（期望都有）\n", ok1 && ok2 ? "✓" : "✗", ok1 ? "有" : "无", ok2 ? "有" : "无");
             bad += !(ok1 && ok2);
+            const char *hs = strstr(o, "宿主栈桩：出图停住看门：停在第 "), *hl = strstr(o, "出图停住看门：上屏帧数停在");
+            int ok3 = hs && hl && hs < hl;
+            printf("%s ④b′ 宿主线程栈先于标题行（栈在第 %ld 字节、标题在第 %ld 字节）\n", ok3 ? "✓" : "✗", hs ? (long)(hs - o) : -1L, hl ? (long)(hl - o) : -1L);
+            bad += !ok3;
+            const char *e = hs ? strchr(hs, '\n') : NULL;
+            #define IN_LINE(s_) (hs && e && strstr(hs, s_) && strstr(hs, s_) < e)
+            int ok4 = IN_LINE("进程实占 ") && IN_LINE("热状态 ") && IN_LINE("宿主焦点 0") && IN_LINE("客机冻结 0");
+            printf("%s ④b′ 栈标题带 进程实占 / 热状态 / 宿主焦点 0 / 客机冻结 0：%.*s\n", ok4 ? "✓" : "✗", hs && e ? (int)(e - hs) : 0, hs ? hs : "");
+            bad += !ok4;
         } else { printf("✗ ④b 起不了子进程（fork/pipe 失败）\n"); bad++; }
     }
     {   // ④c 系统小程序开着期间不计停住、关掉后重新计。期望手算（DUMP_S=1 → lim 4 格）：开着停 12 格 → 0 份（修前看门照计，12 ≥ 4 → 1 份）；
@@ -218,6 +231,25 @@ int main(void) {
             printf("%s ④c 系统小程序开着停 12 格现场 %d 份、关掉后 2 格 %d 份、再 7 格 %d 份（期望 0 / 0 / 1）\n", ok ? "✓" : "✗", rb[0], rb[1], rb[2]);
             bad += !ok;
         } else { printf("✗ ④c 起不了子进程（fork/pipe 失败）\n"); bad++; }
+    }
+    {   // ④d 缺省阈值 5 秒（见文件头）：同 ④b 在首帧上屏前 fork，子进程不设 S2A_STALL_DUMP_S
+        int pfd[2]; pid_t pid = -1;
+        if (!pipe(pfd)) {
+            pid = fork();
+            if (pid == 0) {
+                close(pfd[0]); unsetenv("S2A_STALL_DUMP_S"); atomic_store(&g_fz, 0); atomic_store(&g_host_focused, 1); atomic_store(&g_applet, 0);
+                s2a_frame_presented(); wait_ticks(17); char b[2]; b[0] = (char)atomic_load(&g_ndump);
+                wait_ticks(6); b[1] = (char)atomic_load(&g_ndump);
+                ssize_t w = write(pfd[1], b, 2); (void)w; _exit(0);
+            }
+            close(pid > 0 ? pfd[1] : pfd[0]);
+        }
+        if (pid > 0) {
+            char rb[2] = {-1, -1}; ssize_t k = read(pfd[0], rb, 2); close(pfd[0]); int st = 0; waitpid(pid, &st, 0);
+            int ok = k == 2 && rb[0] == 0 && rb[1] == 1;
+            printf("%s ④d 缺省阈值 5 秒：停 17 格现场 %d 份、累计 ≥ 24 格 %d 份（期望 0 / 1）\n", ok ? "✓" : "✗", rb[0], rb[1]);
+            bad += !ok;
+        } else { printf("✗ ④d 起不了子进程（fork/pipe 失败）\n"); bad++; }
     }
     setenv("S2A_STALL_DUMP_S", "1", 1);   // 首帧前设：看门在首帧起线程时读阈值
     for (int i = 0; i < 3; i++) s2a_frame_presented();

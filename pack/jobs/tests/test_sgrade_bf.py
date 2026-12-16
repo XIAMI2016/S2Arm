@@ -20,6 +20,10 @@ import sgrade_bf
 from core import Failure
 
 
+FULL_JSON = json.dumps(dict(built=115, merge=dict(direct=3, s2arm=115)))                        # 0.8.3 及以前的完整库（没有 extract_lost）
+LOST_JSON = json.dumps(dict(built=3, merge=dict(direct=3, s2arm=0)))                            # 同一款丢了一路抽取（12-14 实测的计数）
+
+
 def setUpModule():
     # 临时目录放哪（library.scratch_root，跟着游戏走）另在 test_space_measured 测；这里的合成作业没有游戏库，临时活放私有目录
     p = patch.object(sgrade_bf, "_scratch", lambda c, g: c.private); p.start(); unittest.addModuleCleanup(p.stop)
@@ -249,6 +253,75 @@ class IosInputsImage(unittest.TestCase):
             self.assertEqual((root / "aoc/1/data").read_bytes(), b"dlc payload")
 
 
+class CopyRangeDiskFull(unittest.TestCase):
+    """12-15：从 game.img 拷 RomFS 段写满盘 → 不预检、写满当场报缺多少 / 哪块盘 / 哪个文件，并删掉半截文件；
+    虚拟 IMG 的 romfs.std 克隆不了（exFAT）→ 软链源，不整份拷。期望手写"""
+    def test_enospc_reports_and_removes_partial(self):
+        class Zeros:   # 假 game.img：一段 20 GB 的 RomFS（读不完、不占盘）
+            def seek(self, n): pass
+            def read(self, n): return bytes(n)
+        with tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / "src" / "romfs.std"
+            real_open = open
+            class Full:   # 写进第一块 4 MiB 后盘满
+                def __init__(self, f): self.f, self.n = f, 0
+                def __enter__(self): return self
+                def __exit__(self, *a): self.f.close()
+                def write(self, b):
+                    self.n += 1
+                    if self.n > 1: raise OSError(28, "No space left on device", str(dst))
+                    self.f.write(b)
+            fake = lambda p, mode="r", *a, **k: Full(real_open(p, mode, *a, **k)) if "w" in mode else real_open(p, mode, *a, **k)
+            with patch.object(sgrade_bf, "open", fake, create=True), self.assertRaises(Failure) as cm:
+                sgrade_bf._copy_range(Zeros(), 0, 20 * 10**9, dst)
+            e, msg = cm.exception, str(cm.exception)
+            self.assertEqual(e.code, "disk_full")
+            self.assertIn("romfs.std", msg)
+            self.assertIn("共 20.0 GB", msg)
+            self.assertIn("还差约 20.0 GB", msg)   # 20e9 − 4 MiB
+            self.assertIn(f"所在的盘是 {sgrade_bf._mount_of(d)}", msg)
+            self.assertFalse(dst.exists(), "写了一半的文件要删掉")
+
+    def test_truncated_img_removes_partial(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "game.img"; src.write_bytes(b"x" * 100)
+            dst = Path(d) / "romfs.std"
+            with open(src, "rb") as f, self.assertRaises(Failure):
+                sgrade_bf._copy_range(f, 0, 200, dst)
+            self.assertFalse(dst.exists())
+
+    def test_clone_shares_std_instead_of_copying(self):
+        # 临时产物根克隆：romfs.std 不交给 clonedir（它跟随软链 / 克隆不了就整拷），走 share——卷不能克隆时是带身份记录的软链，不整份拷
+        import layout
+        c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+        share = layout.share_std(c)
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "src", Path(d) / "roots" / "g@sgbf"
+            (src / "exefs").mkdir(parents=True); (src / "exefs/main").write_bytes(b"m"); (src / "romfs.std").write_bytes(b"r" * 4096)
+            dst.parent.mkdir()
+            with patch.object(share, "_clone", lambda s_, d_: False):   # 模拟 exFAT：不能克隆
+                sgrade_bf._clone(c, src, dst)
+            std = dst / "romfs.std"
+            self.assertTrue(std.is_symlink()); self.assertEqual(os.readlink(std), os.path.realpath(src / "romfs.std"))
+            self.assertTrue((dst / share.REC).is_file()); self.assertIsNone(share.check(str(dst)))
+            self.assertEqual((dst / "exefs/main").read_bytes(), b"m")
+            # 源本身是软链（ios_inputs 建的）：照样只建软链到真实文件
+            dst2 = Path(d) / "roots" / "g@b"
+            with patch.object(share, "_clone", lambda s_, d_: False):
+                sgrade_bf._clone(c, dst, dst2)
+            self.assertEqual(os.readlink(dst2 / "romfs.std"), os.path.realpath(src / "romfs.std"))
+
+    def test_broken_std_link_is_red_not_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "r"; root.mkdir(); os.symlink(str(Path(d) / "gone.std"), root / "romfs.std")
+            with self.assertRaises(Failure) as cm:
+                sgrade_bf._has_romfs(root)
+            self.assertIn("断了的软链", str(cm.exception))
+            c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+            with self.assertRaises(Failure):
+                sgrade_bf._clone(c, root, Path(d) / "x")
+
+
 class IosInputsLoose(unittest.TestCase):
     """#1961：旧版出包留下的散文件形态（.pack/romfs/ + index.tsv，没有 game.img）也是原料——原先回 (None, 'none')，「更新这款」误报「游戏文件不在了」"""
 
@@ -326,7 +399,7 @@ class RechainIos(unittest.TestCase):
         (self.pack / "index.tsv").write_text("".join(r + "\n" for r in rows), encoding="utf-8")
         (self.pack / "manifest.json").write_text(json.dumps({"version": 2, "files": 3, "total": 10, "index_sha256": "pid0"}), encoding="utf-8")
         self.new = t / "built/shaders/direct"
-        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB"); (self.new / "keys.tsv").write_text("k2\n")
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
         import host_update
         self.info = {"ios": {"dmshChain": "old", "pack": "pid0", "bfGen": 0, "shellId": "S", "libGen": host_update.LIB_GEN}}
         self.c = types.SimpleNamespace(emit=lambda *a, **k: None, private=str(t), logs=str(t), task="t")
@@ -344,7 +417,7 @@ class RechainIos(unittest.TestCase):
         import contextlib
         with patch("host_update.engine_compat", lambda c: dict(hostAbi=1, dmshChain=chain)), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch("host_update.built_by", lambda c: self.BUILT), \
-                patch("core.release_version", lambda engine: cur), patch.object(self.c, "engine", None, create=True), \
+                patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), patch.object(self.c, "engine", None, create=True), \
                 patch.object(sgrade_bf.layout, "game_info", lambda c, g: self.info), patch.object(sgrade_bf.layout, "ios_pack", lambda c, g: self.pack), \
                 patch.object(sgrade_bf.layout, "update_info", lambda c, g, ios: self.info.update(ios=ios)), \
                 patch.object(sgrade_bf, "rebuild_background", lambda c, g: self.spawned.append(g) or True), \
@@ -356,7 +429,7 @@ class RechainIos(unittest.TestCase):
     def reasons(self, chain, ios_miss=0, cur="9.9.9"):
         """「建议更新」判据（host_update._game_hint + shader_hint，真实现）对这份记录给出的原因"""
         import host_update
-        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), \
+        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), \
                 patch.object(host_update.layout, "ios_pack", lambda c, g: self.pack), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch.object(self.c, "engine", None, create=True):
             why = host_update._game_hint(self.c, "0100AAAA00000000", None, dict(hostAbi=1, dmshChain=chain))
@@ -391,7 +464,7 @@ class RechainIos(unittest.TestCase):
         """重编出空库（runtime_only_lib 的形态）：runtime_only.txt + 空表 + b-<链>/lib.idx 0 条"""
         d = Path(self.tmp.name) / "empty/shaders/direct"
         (d / f"b-{cv}").mkdir(parents=True); (d / f"b-{cv}/lib.idx").write_bytes(self.libidx(cv, 0))
-        (d / "keys.tsv").write_text(""); (d / "shader_map.tsv").write_text(""); (d / "runtime_only.txt").write_text("直连库失败：离线翻译 0 支成功\n")
+        (d / "keys.tsv").write_text(""); (d / "shader_map.tsv").write_text(""); (d / "runtime_only.txt").write_text("本款离线直连库为空（离线 0 支），运行时首遇现编\n直连库失败：离线翻译 0 支成功\n")
         return d
 
     def test_empty_rebuild_keeps_valid_old_lib(self):
@@ -411,7 +484,7 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((self.pack / f"shaders/direct/b-{cv}/lib.idx").read_bytes(), before_idx)
         self.assertFalse((self.pack / "shaders/direct/runtime_only.txt").exists())
         self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before_index)
-        self.assertEqual([d[0] for d in diags], ["direct_kept_previous"]); self.assertIn("沿用手机上已有的", diags[0][1])
+        self.assertEqual([d[0] for d in diags], ["direct_kept_previous"]); self.assertIn("沿用手机上已有的", diags[0][1]); self.assertIn("离线翻译 0 支成功", diags[0][1])
         self.assertEqual((self.info["ios"]["builtBy"], self.info["ios"]["dmshChain"], self.info["ios"]["pack"]), (self.BUILT, cv, "pid0"))
         self.assertNotIn("shaderMiss", self.reasons(cv, ios_miss=3))
         # 反例：旧库头里链号不是本引擎的 → 照换
@@ -477,11 +550,16 @@ class RechainIos(unittest.TestCase):
         r, calls = self.run_rechain()
         self.assertEqual((r, calls), ("updated", ["ios"]))
         d = self.pack / "shaders/direct"
-        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "keys.tsv"], "旧库目录整份换掉")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "direct_lib.json", "keys.tsv", "updated_by.json"], "旧库目录整份换掉")
+        by = (d / "updated_by.json").read_bytes()
+        self.assertEqual(json.loads(by), {"title_id": "0100AAAA00000000", "packed_by_version": "v9.9.9", "packed_by_build": "abc123456"},
+                         "记下是哪一版启动器换上的，手机起局日志按它多打一行")
         self.assertEqual((d / "b-new/lib.idx").read_bytes(), b"NEWLIB")
         self.assertEqual((self.pack / "romfs/a").read_bytes(), b"12345", "资源本体不动")
         want_rows = ["romfs/a\t5\th1", f"shaders/direct/b-new/lib.idx\t6\t{hashlib.sha256(b'NEWLIB').hexdigest()}",
-                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}"]
+                     f"shaders/direct/direct_lib.json\t{len(FULL_JSON)}\t{hashlib.sha256(FULL_JSON.encode()).hexdigest()}",
+                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}",
+                     f"shaders/direct/updated_by.json\t{len(by)}\t{hashlib.sha256(by).hexdigest()}"]
         ix = (self.pack / "index.tsv").read_text(encoding="utf-8")
         self.assertEqual(ix, "".join(r + "\n" for r in want_rows))
         pid = hashlib.sha256(ix.encode()).hexdigest()
@@ -546,18 +624,58 @@ class RechainIos(unittest.TestCase):
             with self.subTest(mode):
                 self.reimport(snap); self.spawned = []
                 self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("cached", []))
-                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "keys.tsv"])
+                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "direct_lib.json", "keys.tsv", "updated_by.json"])
                 self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
                 self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"], self.spawned), (*first, []))
         self.reimport(snap)
         with patch.object(self, "BUILT", {"version": "9.9.9", "display": "9.9.9-dev+abc"}):
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push"), ("cached", []), "换树、出库三项没变：照用缓存")
         self.reimport(snap); self.new = Path(self.tmp.name) / "built2/shaders/direct"
-        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB2"); (self.new / "keys.tsv").write_text("k2\n")
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB2"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
         with patch.object(self, "ENGINE_ID", "xfp2 lock1 in1"):
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push")[0], "background", "翻译器指纹变了：缓存不认，推送转后台重编")
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3), ("updated", ["ios"]))
         self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB2")
+
+    def next_release(self, meta, only=None):
+        """旧版重编出一份计数为 meta 的库、留在缓存里（旧版不核就存）→ 重导同一份原包、换下一版启动器点「更新这款」，重编会得到 FULL2 → (结果, 换上的库)"""
+        self.setUp(); snap = Path(self.tmp.name) / "snap"; shutil.copytree(self.pack, snap / "pack")
+        self.stale_miss(); (snap / "ios.json").write_text(json.dumps(self.info["ios"]), encoding="utf-8")
+        (self.new / "direct_lib.json").write_text(meta)
+        if only:
+            (self.new / "runtime_only.txt").write_text("离线 0 支\n")
+        with patch.object(sgrade_bf, "extract_complete", lambda d: True):
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3, cur="0.8.2")[0], "updated")
+        self.assertTrue((Path(self.tmp.name) / sgrade_bf.CACHE / "0100AAAA00000000/key").is_file())
+        self.reimport(snap); self.new = Path(self.tmp.name) / "built2/shaders/direct"
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"FULL2"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
+        r, calls = self.run_rechain(chain="old", ios_miss=3, cur="0.8.4")
+        return r, calls, (self.pack / "shaders/direct/b-new/lib.idx").read_bytes()
+
+    def test_incomplete_cache_is_rebuilt_complete_one_kept(self):
+        """12-14 实测：0.8.2 重编出的残缺库（应有 115 支、只有 3 支）留在缓存里，0.8.3 点「更新这款」10 秒就报完成、换上的还是 3 支，再也不提示。
+        残缺的（丢一路、漏了几处、0 支、读不到计数）→ 不认、重编；完整的换一版启动器照样直接换上，不重编。期望手写"""
+        miss = ("updated", ["ios"], b"FULL2")
+        for what, meta in (("丢一路抽取", LOST_JSON), ("写明漏了 2 处", json.dumps(dict(built=113, extract_lost=2, merge=dict(direct=3, s2arm=113)))),
+                           ("0 支", json.dumps(dict(built=0, merge=dict(direct=0, s2arm=0)))), ("写明没漏但 0 支", json.dumps(dict(built=0, extract_lost=0, merge=dict(direct=0, s2arm=0)))), ("读不到计数", "")):
+            with self.subTest(what):
+                self.assertEqual(self.next_release(meta), miss)
+        hit = ("cached", [], b"NEWLIB")
+        for what, meta in (("旧版出的完整库", FULL_JSON), ("写明没漏、那一路本来就 0 支", json.dumps(dict(built=3, extract_lost=0, merge=dict(direct=3, s2arm=0))))):
+            with self.subTest(what):
+                self.assertEqual(self.next_release(meta), hit)
+        with patch("core.pkg_srcs", lambda: types.SimpleNamespace(keep_previous=lambda new, prev: False)):   # 运行时现编空库
+            self.assertEqual(self.next_release(FULL_JSON, only=True), miss)
+
+    def test_incomplete_rebuild_is_installed_not_cached(self):
+        """这次重编没抽全：照常换上（'updated'），不写缓存；抽全的那次写。期望手写"""
+        for meta, cached in ((LOST_JSON, False), (json.dumps(dict(built=113, extract_lost=2)), False), (FULL_JSON, True), (json.dumps(dict(built=115, extract_lost=0)), True)):
+            for mode in ("now", "bg"):
+                with self.subTest(meta, mode=mode):
+                    self.setUp(); self.stale_miss(); (self.new / "direct_lib.json").write_text(meta)
+                    self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("updated", ["ios"]))
+                    self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+                    self.assertEqual((Path(self.tmp.name) / sgrade_bf.CACHE / "0100AAAA00000000/key").is_file(), cached)
 
     def test_no_engine_id_rebuilds_without_cache(self):
         """引擎出库三项算不出（engine_lib_id → None）：照常重编换上（'updated'），不写缓存。期望手写"""
@@ -598,6 +716,51 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((r, calls), ("no_source", []))   # #1961：没原料与没装工具分开返回
         self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before)
         self.assertEqual(self.info["ios"]["dmshChain"], "old", "没重编就不记新链号（「建议更新」照旧提示）")
+
+    def lost_pipelines(self, version="0.8.3"):
+        """链号、代数都对、带配对表、一份随包基础管线都没有的包"""
+        d = self.pack / "shaders/direct"
+        (d / "shader_pairs.tsv").write_text("v\tf\n", encoding="utf-8")
+        self.info["ios"].update(dmshChain="new", builtBy={"version": version, "display": version})
+        return d
+
+    def test_only_pipelines_lost_fills_without_rebuild(self):
+        """期望手写：原因只有 basePipelines → 不重编库（rebuild 不被调）、库文件与别的清单行不变，只多出 pipelines.ios26 的两份；点完不再列。
+        反例：0.8.4 起出的包、已带管线的包、没有配对表的包都不列"""
+        d = self.lost_pipelines(); lib = (d / "b-old/lib.idx").read_bytes(); before = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        self.assertEqual(self.reasons("new"), ["basePipelines"])
+        def fake(c, gid, direct, work):
+            self.assertEqual((Path(direct) / "b-old/lib.idx").read_bytes(), lib)
+            out = Path(direct) / "pipelines.ios26"; out.mkdir()
+            (out / "p01.mtl4archive.lzfse").write_bytes(b"AAAA"); (out / "0a.metalarchive").write_bytes(b"BB")
+            return ["pipelines.ios26"]
+        with patch.object(sgrade_bf, "pipelines", fake), patch.object(sgrade_bf, "_metal_here", lambda c: True), patch.object(sgrade_bf, "_scratch", lambda c, g: self.tmp.name):
+            self.assertEqual(self.run_rechain(), ("updated", []))
+        self.assertEqual((d / "b-old/lib.idx").read_bytes(), lib)
+        after = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        self.assertTrue(after.startswith(before))
+        self.assertEqual([l.split("\t")[:2] for l in after[len(before):].splitlines()],
+                         [["shaders/direct/pipelines.ios26/0a.metalarchive", "2"], ["shaders/direct/pipelines.ios26/p01.mtl4archive.lzfse", "4"]])
+        self.assertEqual(self.info["ios"]["pack"], json.loads((self.pack / "manifest.json").read_text(encoding="utf-8"))["index_sha256"])
+        self.assertEqual(self.reasons("new"), [])
+        del self.info["ios"]["pipesTried"]
+        self.assertEqual(self.reasons("new"), [], "已带管线的包不列")
+        shutil.rmtree(d / "pipelines.ios26"); self.assertEqual(self.reasons("new"), ["basePipelines"])
+        self.lost_pipelines("0.8.4"); self.assertEqual(self.reasons("new"), [], "0.8.4 起出的包不列")
+        self.lost_pipelines(); (d / "shader_pairs.tsv").unlink(); self.assertEqual(self.reasons("new"), [], "没有配对表")
+
+    def test_pipelines_unavailable(self):
+        """工具没装 → no_tools、什么都不记（装好再补）；工具出不了 → kept、资源包不动、记过一次不再列；推送时先推现有的、后台补"""
+        self.lost_pipelines(); before = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        with patch.object(sgrade_bf, "pipelines", lambda *a: []), patch.object(sgrade_bf, "_scratch", lambda c, g: self.tmp.name):
+            self.assertEqual(self.run_rechain(mode="push"), ("background", []))
+            with patch.object(sgrade_bf, "_metal_here", lambda c: False):
+                self.assertEqual(self.run_rechain(), ("no_tools", []))
+            self.assertEqual(self.reasons("new"), ["basePipelines"])
+            with patch.object(sgrade_bf, "_metal_here", lambda c: True):
+                self.assertEqual(self.run_rechain(), ("kept", []))
+        self.assertEqual(self.reasons("new"), [])
+        self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before)
 
     def test_windows_without_metal_unavailable_and_untouched(self):
         # 期望手写：Windows 没装 Metal 开发工具时重出给 None（同 Windows 出包不带着色器库）→ 'unavailable'、资源包与链号都不动，推送照常（调用方记一行）
@@ -719,7 +882,7 @@ class WindowsRebuildTests(unittest.TestCase):
         self.seen = {}; self.metal = True
         def run(args, log, env, cwd=None, **k):
             root, work, tid = Path(args[-3]), Path(args[-2]), args[-1]
-            self.seen.update(code=args[4], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
+            self.seen.update(code=args[args.index("-c") + 1], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
             out = work / "direct"
             if self.metal:
                 (out / "b-new").mkdir(parents=True); (out / "b-new/lib.idx").write_bytes(b"L"); (out / "keys.tsv").write_text("k\n")
@@ -728,7 +891,8 @@ class WindowsRebuildTests(unittest.TestCase):
 
     def rebuild(self):
         with patch.object(sgrade_bf, "WIN", True), patch.object(sgrade_bf, "_win_profile", lambda c, root: self.seen.setdefault("profile", Path(root))), \
-                patch("library.direct_cache_dir", lambda c, g: Path(self.tmp.name) / "dcache" / g):
+                patch("library.direct_cache_dir", lambda c, g: Path(self.tmp.name) / "dcache" / g), \
+                patch.object(sgrade_bf, "pipelines", lambda c, g, direct, work: self.seen.update(pipelines=Path(direct))):
             return sgrade_bf.rebuild(self.c, "0100aaaa00000000", self.root, "ios", Path(self.tmp.name) / "w")
 
     def test_runs_windows_direct_step_in_job_env(self):
@@ -737,6 +901,7 @@ class WindowsRebuildTests(unittest.TestCase):
         self.assertIn("ow.direct(", self.seen["code"])
         self.assertEqual((self.seen["root"], self.seen["tid"], self.seen["cwd"]), (self.root, "0100AAAA00000000", self.c.engine))
         self.assertEqual(self.seen["profile"], self.root, "先补配置档")
+        self.assertEqual(self.seen["pipelines"], out, "新库要接着出随包管线（原先这条路没有，换上的库一份都没有）")
         self.assertEqual(self.seen["stale"], [], "旧库 / 旧抽取不带进重出")
         env = self.seen["env"]
         self.assertEqual((env["S2A_PREBUILT_TOOLS"], env["S2A_PACK_PLAT"], env["S2A_DIRECT_CACHE"]),
@@ -758,6 +923,51 @@ class WindowsRebuildTests(unittest.TestCase):
         self.assertIsNotNone(self.rebuild())
         kept = Path(self.c.logs) / "t" / "win-direct" / "direct_lib.log"
         self.assertIn("Unreal 着色器存档抽不出", kept.read_text(encoding="utf-8"))
+
+    def test_stalled_step_is_retried_once(self):
+        """#3170：重编卡住（看门狗停掉、日志里有它那句）→ 自动再试一次就成；两次都卡 → 上抛；不是卡住的失败 → 不重试。
+        第二次开跑前上一次的半截（工作目录、旧抽取）要清掉，第一次的日志另留一份"""
+        run0, red = self.c.run, "【红】无进展看门狗：direct_lib.py 600 秒没有任何进展\n"
+        for stalls, line, want in ((1, red, 2), (2, red, 2), (1, "🔴 出库失败 rc=1\n", 1)):
+            with self.subTest(stalls=stalls, line=line):
+                calls, said = [], []
+                def run(args, log, env, cwd=None, **k):
+                    root, work = Path(args[-3]), Path(args[-2])
+                    calls.append((str(args[3]).endswith("nostall.py"), (work / "half").exists(), (root / "extract").exists()))
+                    if len(calls) <= stalls:
+                        (work / "half").write_text("x"); (root / "extract").mkdir()
+                        (work / "direct_lib.log").write_text(line, encoding="utf-8")
+                        raise sgrade_bf.Failure("更新失败（退出码 1）")
+                    run0(args, log, env, cwd=cwd, **k)
+                self.c.run, self.c.emit = run, lambda *a, **k: said.append(a)
+                if stalls == 1 and want == 2:
+                    self.assertEqual(sgrade_bf.lib_dir(self.rebuild()).name, "b-new")
+                    self.assertIn("无进展看门狗", (Path(self.c.logs) / "t/sgbf_stalled_direct_lib.log").read_text(encoding="utf-8"))
+                else:
+                    with self.assertRaises(sgrade_bf.Failure):
+                        self.rebuild()
+                self.assertEqual(calls, [(True, False, False)] * want, "每次都套看门狗、都从干净目录开始")
+                self.assertEqual(len(said), want - 1)
+
+    def test_stalled_profile_step_is_retried_and_named(self):
+        """重编前读配置档那几步原先没有任何时限：卡住 → 停掉再试一次，还卡就报是哪个脚本。用真的看门狗跑真进程"""
+        eng = Path(self.tmp.name) / "eng"; (eng / "tools").mkdir(parents=True); (eng / "graphics/nvn/tools").mkdir(parents=True)
+        (eng / "tools/nostall.py").write_bytes((Path(sgrade_bf.__file__).resolve().parents[2] / "tools/nostall.py").read_bytes())
+        mark = Path(self.tmp.name) / "ran"
+        for hang, ok in ((1, True), (9, False)):
+            with self.subTest(hang=hang):
+                mark.write_text("")
+                (eng / "graphics/nvn/tools/gfx_api.py").write_text(
+                    f"import time, pathlib\np = pathlib.Path({str(mark)!r})\np.write_text(p.read_text() + 'x')\n"
+                    f"if len(p.read_text()) <= {hang}: time.sleep(600)\nprint('gl\\tx')\n", encoding="utf-8")
+                said = []; self.c.emit = lambda *a, **k: said.append(a); self.c.env = lambda: dict(os.environ, S2A_NOSTALL_POLL="0.5")
+                with patch.object(sgrade_bf, "STALL_S", 3):
+                    if ok:
+                        sgrade_bf._win_profile(self.c, self.root)
+                    else:
+                        with self.assertRaisesRegex(sgrade_bf.Failure, "gfx_api.py 退出 124"):
+                            sgrade_bf._win_profile(self.c, self.root)
+                self.assertEqual((len(mark.read_text()), len(said)), (2, 1), "一共跑两次、说一次")
 
     def test_failure_keeps_direct_lib_log(self):
         # D-Z2VA：直连库那一步失败时，它的日志 direct_lib.log 写在临时工作目录里（oneclick_win.Run.sh），随临时目录删掉、诊断包里没有，定不了崩因。
@@ -795,7 +1005,9 @@ class WinDirectTemp(unittest.TestCase):
         return json.loads((work / 'env.json').read_text())
 
     def test_work_temp_before_direct(self):
-        with tempfile.TemporaryDirectory() as t:
+        # 非 Windows 建在 /tmp 下（12-12）：沙箱临时目录很深时 <工作目录>/tmp 超过 unix 套接字路径上限，work_temp 有意改用 /tmp/s2a-t… 短路径，
+        #   期望「临时目录在工作目录下」就随跑它的机器的临时目录深浅变红（门禁沙箱下稳定红）；本例只验「设到工作目录」这一条，路径要短
+        with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as t:
             work = Path(t).resolve() / 'w'; work.mkdir(); (work / 'root').mkdir(); tmp0 = str(Path(t) / 'systemp')
             got = self.run_script(sgrade_bf.WIN_DIRECT, work, tmp0)
             want = str(work / 'tmp')
@@ -848,3 +1060,19 @@ class WinDirectDecoder(unittest.TestCase):
             self.assertEqual(self.run_script(old, work, root, exe), {"DM_OODLE_HOST": None, "DM_OODLE_MODULES": None, "glslc": []},
                              "负对照：改前的脚本不判游戏解码器，抽取读不了 Oodle pak")
             print("【负对照结束】")
+
+
+class BackgroundRequestTest(unittest.TestCase):
+    """后台重建请求（rebuild_background → lib_rebuild_bg.py）要带上作业环境找随包工具用的字段（#3091）。期望手写：
+    作业请求里有 resources（随包资源目录）→ 后台请求原样带上；作业自己的操作名不带；gameId 按本款大写"""
+    def test_request_carries_resources(self):
+        with tempfile.TemporaryDirectory() as t:
+            c = types.SimpleNamespace(r={"schema": 1, "resources": "D:/S2Arm/Launcher", "libraryId": "lib-1", "operation": "installUpdate"},
+                                      private=Path(t) / "priv", library=Path(t) / "lib", engine=Path(t) / "eng")
+            with patch("subprocess.Popen") as po:
+                sgrade_bf.rebuild_background(c, "0100aaaa00000000")
+            req = json.loads((Path(t) / "priv" / sgrade_bf.CACHE / "0100AAAA00000000.request.json").read_text(encoding="utf-8"))
+            self.assertEqual(req.get("resources"), "D:/S2Arm/Launcher", "后台请求带上随包资源目录（没带 Windows 找不到随包预编件）")
+            self.assertEqual(req["gameId"], "0100AAAA00000000")
+            self.assertNotIn("operation", req, "作业自己的操作名不带进后台请求")
+            self.assertTrue(po.called)

@@ -122,6 +122,51 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue q,const VkPresentInfoKH
     if(probe_active) probe_readback(q,probe_images[pi->pImageIndices[0]]);
     return fixture_QueuePresentKHR(q,pi);
 }
+// #3035 闲时省电「画面静止」的上屏画面签名（backend_vulkan_idle_sig.inc）：走生产呈现路径录、读回、散列。
+//   期望只用相等关系，不复述散列：同内容同签名（换一张贴图也同）、改 2×2 一小块签名就变；不要签名时一个都不交。
+static int sig_want; static uint64_t sig_got[16]; static int sig_ok[16]; static unsigned sig_n;
+int s2a_idle_sig_wanted(void) { return sig_want; }
+void s2a_idle_note_sig(uint64_t v, int ok) { if (sig_n < 16) { sig_got[sig_n] = v; sig_ok[sig_n] = ok; } sig_n++; }
+static void sig_present(nvn_gpu_surface sf, const uint8_t *px, uint64_t *ticket) {
+    nvn_gpu_err e = {0};
+    nvn_gpu_tex t = make_tex(64, 36, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd(); nvn_gpu_tex_upload(c, t, 0, 0, NULL, px, 64 * 4, 64 * 36 * 4);
+    CHECK(OK(nvn_gpu_cmd_commit(c, *ticket, on_done, NULL, &e)), "sig upload %s", e.why);
+    nvn_gpu_drawable dr = {0}; CHECK(OK(nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dr, &e)), "sig acquire %s", e.why);
+    nvn_gpu_present_desc pd = {0}; pd.src = v;
+    CHECK(OK(nvn_gpu_present(sf, &dr, &pd, *ticket, on_shown, NULL, &e)), "sig present %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait((*ticket)++, S2A_TEST_FENCE_NS, &e)), "sig wait %s", e.why);
+    // 完成线程按入队顺序处理段：上屏之后再交一段并等到它，上屏段的栅栏一定已被等到（签名可读）
+    c = begin_cmd(); CHECK(OK(nvn_gpu_cmd_commit(c, *ticket, on_done, NULL, &e)), "sig fence commit %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait((*ticket)++, S2A_TEST_FENCE_NS, &e)), "sig fence wait %s", e.why);
+    nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+}
+static void idle_sig_case(nvn_gpu_surface sf, uint64_t *ticket) {
+    static uint8_t a[64 * 36 * 4], b[64 * 36 * 4], c2[64 * 36 * 4];
+    for (unsigned y = 0; y < 36; y++) for (unsigned x = 0; x < 64; x++) {
+        uint8_t *p = a + 4 * (y * 64 + x); p[0] = (uint8_t)(x * 4); p[1] = (uint8_t)(y * 7); p[2] = 90; p[3] = 255;
+    }
+    memcpy(b, a, sizeof a); memcpy(c2, a, sizeof a);
+    for (unsigned y = 20; y < 22; y++) for (unsigned x = 30; x < 32; x++) b[4 * (y * 64 + x) + 2] = 250;    // 中间 2×2
+    for (unsigned y = 34; y < 36; y++) for (unsigned x = 62; x < 64; x++) c2[4 * (y * 64 + x) + 1] = 0;    // 右下角 2×2
+    (*ticket)++;   // 上一段（post rebuild）用当前 ticket 提交并上屏后没有自增：从下一个号起，提交号必须严格递增
+    sig_n = 0; sig_want = 1;
+    sig_present(sf, a, ticket); sig_present(sf, a, ticket); sig_present(sf, b, ticket);
+    sig_present(sf, a, ticket); sig_present(sf, c2, ticket);
+    sig_want = 0;
+    sig_present(sf, a, ticket);   // 不要签名的一帧：开头把上面最后一帧的签名收走，自己不录
+    sig_present(sf, b, ticket);
+    CHECK(sig_n == 5, "签名：要了 5 帧交 5 个，不要的 2 帧一个不交，实交 %u", sig_n);
+    int all_ok = 1; for (unsigned i = 0; i < 5 && i < sig_n; i++) all_ok &= sig_ok[i];
+    CHECK(all_ok, "签名：RGBA8 源都签得了");
+    CHECK(sig_got[0] == sig_got[1], "签名：同一画面两帧相同");
+    CHECK(sig_got[2] != sig_got[0], "签名：中间改 2×2 后变了");
+    CHECK(sig_got[3] == sig_got[0], "签名：换一张同内容的贴图回到原签名");
+    CHECK(sig_got[4] != sig_got[0] && sig_got[4] != sig_got[2], "签名：右下角改 2×2 也变、且和中间那次不同");
+    printf("IDLE_SIG reports=%u same=%d mid_diff=%d back=%d corner_diff=%d\n", sig_n, sig_got[0] == sig_got[1], sig_got[2] != sig_got[0],
+           sig_got[3] == sig_got[0], sig_got[4] != sig_got[0]);
+}
 int main(void) {
     const char *single_pass = getenv("S2A_TEST_PRESENT_SINGLE_PASS");
     force_two_pass = single_pass && !strcmp(single_pass, "0");
@@ -213,6 +258,7 @@ int main(void) {
     CHECK(encoded_created == total_encoded && encoded_destroyed == before_easu && !!encoded_image == (force_two_pass != 0),
           "encoding target after rebuild: expected %u/%u, got %u/%u", total_encoded, before_easu, encoded_created, encoded_destroyed);
     nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
+    idle_sig_case(sf, &ticket);
     // 不 detach：close 持 g_mu，仍须收掉带中间图的面，不能递归拿锁。
     CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close grayscale session");
     CHECK(!encoded_image && encoded_created == total_encoded && encoded_destroyed == total_encoded,

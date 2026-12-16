@@ -22,7 +22,7 @@
     <uses-feature android:name="android.hardware.vulkan.version"
         android:version="0x00401000" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:appCategory="game" android:label="${appLabel}" android:theme="@style/AppTheme"
+    <application android:name=".S2ArmApplication" android:appCategory="game" android:label="${appLabel}" android:theme="@style/AppTheme"
         android:isGame="true" android:resizeableActivity="false"
         android:icon="${appIcon}" android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true"

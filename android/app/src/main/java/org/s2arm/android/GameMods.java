@@ -34,7 +34,8 @@ import java.util.zip.ZipFile;
  *   · 家：这款起局用的 state 目录（安卓的 S2A_DOCS）下 mods/&lt;名字&gt;/romfs/**；服务层 RomFsMods.ApplyAtLaunch 起局时按文件夹名升序叠，
  *     后叠的覆盖先叠的，「.」开头的跳过。
  *   · 导入：zip 或文件夹，按常见发布结构找出每个 romfs/（atmosphere/contents/&lt;程序号&gt;/romfs、&lt;程序号&gt;/&lt;名字&gt;/romfs、
- *     &lt;名字&gt;/romfs、只有 romfs/），一个 romfs 一份 mod；路径上标了别的程序号的不收；exefs 代码补丁不收、只报一句；
+ *     &lt;名字&gt;/romfs、只有 romfs/），一个 romfs 一份 mod；这款 DLC 号下的存成 &lt;名字&gt;/romfs.&lt;DLC 完整号&gt;（#3093，服务层 Aoc.cs 挂载时叠）；
+ *     路径上标了别的程序号的不收；exefs 代码补丁不收、只报一句；
  *     符号链接、「..」逃逸、绝对路径不收；先解到 mods/.work-*，再经 .importing-&lt;名&gt; 改名落位，同名整份替换。
  *   · 关掉 = 改名为 .off-&lt;名字&gt;（服务层跳过「.」开头的）；删除 = 整份删。
  * 纯 Java（不碰 android.*）：宿主单测 android/tests/GameModsTest.java。
@@ -226,7 +227,9 @@ final class GameMods {
     static final class Found {
         final String label;
         final Path dir;
-        Found(String label, Path dir) { this.label = label; this.dir = dir; }
+        final String aoc;   // 这款 DLC 的完整号（存成 romfs.<号>），本体为 null
+        Found(String label, Path dir) { this(label, dir, null); }
+        Found(String label, Path dir, String aoc) { this.label = label; this.dir = dir; this.aoc = aoc; }
     }
 
     /** → 每个 romfs 目录与它的标签（mods.py _find）。romfs 大小写都认；套在别的 romfs 里的不算；路径上有别的程序号 = 不是这款。 */
@@ -255,20 +258,30 @@ final class GameMods {
             if (nested) continue;
             List<String> ids = new ArrayList<>();
             for (String p : above) if (GID.matcher(p).matches()) ids.add(p.toUpperCase(Locale.ROOT));
-            if (!ids.isEmpty() && !ids.contains(gid.toUpperCase(Locale.ROOT))) {
-                notes.add(new Message(Kind.OTHER_GAME, above.isEmpty() ? "romfs" : String.join("/", above), ids.get(ids.size() - 1)));
+            String last = ids.isEmpty() ? null : ids.get(ids.size() - 1);
+            String aoc = last != null && isAocOf(last, gid) ? last : null;   // 路径上最近的号是这款的 DLC
+            if (!ids.isEmpty() && aoc == null && !ids.contains(gid.toUpperCase(Locale.ROOT))) {
+                notes.add(new Message(Kind.OTHER_GAME, above.isEmpty() ? "romfs" : String.join("/", above), last));
                 continue;
             }
             List<String> label = new ArrayList<>();
             for (String p : above)
                 if (!GID.matcher(p).matches() && !Arrays.asList("atmosphere", "contents", "mods").contains(low(p))) label.add(p);
-            found.add(new Found(String.join("/", label.subList(Math.max(0, label.size() - 2), label.size())), d));
+            found.add(new Found(String.join("/", label.subList(Math.max(0, label.size() - 2), label.size())), d, aoc));
         }
         if (exefs) notes.add(new Message(Kind.EXEFS_SKIPPED));
         return found;
     }
 
     private static String low(String s) { return s.toLowerCase(Locale.ROOT); }
+
+    /** target 是不是 gid 这款的 DLC：DLC 号 = 应用号（低 12 位清零）+ 0x1000 + 序号（序号非 0），同 pack/jobs/mods.py is_aoc_of。 */
+    static boolean isAocOf(String target, String gid) {
+        long t = Long.parseUnsignedLong(target, 16), g = Long.parseUnsignedLong(gid, 16);
+        return (t & ~0xFFFL) == (g & ~0xFFFL) + 0x1000L && (t & 0xFFFL) != 0;
+    }
+
+    private static final Pattern ROMFS_DIR = Pattern.compile("(?i)romfs(\\.[0-9a-f]{16})?");
 
     private static int compareParts(Path a, Path b) {
         for (int i = 0; i < Math.min(a.getNameCount(), b.getNameCount()); i++) {
@@ -297,6 +310,7 @@ final class GameMods {
         if (found.isEmpty()) throw new Failure(Kind.NO_ROMFS, shown, gid.toUpperCase(Locale.ROOT));
         for (Found it : found) {
             String name = safeName(found.size() == 1 || it.label.isEmpty() ? base : base + " - " + it.label.replace("/", " - "));
+            if (it.aoc != null && !name.toUpperCase(Locale.ROOT).endsWith(it.aoc)) name = safeName(name.substring(0, Math.min(name.length(), 80 - 17)) + "-" + it.aoc);
             removeLinks(it.dir);
             if (count(it.dir)[0] == 0) {
                 r.notes.add(new Message(Kind.EMPTY_ROMFS, name));
@@ -305,7 +319,7 @@ final class GameMods {
             Path tmp = home.toPath().resolve(IMPORTING + name);
             deleteTree(tmp);
             Files.createDirectories(tmp);
-            Files.move(it.dir, tmp.resolve("romfs"));
+            Files.move(it.dir, tmp.resolve(it.aoc == null ? "romfs" : "romfs." + it.aoc));
             deleteTree(home.toPath().resolve(name));
             deleteTree(home.toPath().resolve(OFF + name));
             Files.move(tmp, home.toPath().resolve(name));
@@ -324,7 +338,13 @@ final class GameMods {
             if (!Files.isDirectory(d.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
             boolean on = !n.startsWith(".");
             if (!on && !(n.startsWith(OFF) && n.length() > OFF.length())) continue;
-            long[] c = count(d.toPath().resolve("romfs"));
+            long[] c = {0, 0};   // romfs/ 与 romfs.<完整号>/（DLC）合计
+            File[] roots = d.listFiles();
+            if (roots != null) for (File rt : roots)
+                if (ROMFS_DIR.matcher(rt.getName()).matches() && Files.isDirectory(rt.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    long[] k = count(rt.toPath());
+                    c[0] += k[0]; c[1] += k[1];
+                }
             out.add(new Mod(on ? n : n.substring(OFF.length()), on, (int) c[0], c[1]));
         }
         Collections.sort(out, (a, b) -> a.name.equals(b.name) ? Boolean.compare(b.enabled, a.enabled) : a.name.compareTo(b.name));

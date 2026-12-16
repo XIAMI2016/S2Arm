@@ -71,7 +71,7 @@ struct rp_rec {
     int sbo_n, sbo_wany;
     struct rp_lb lb[RP_PROG_STAGES];
     int bind_keep[RP_PROG_STAGES], pipe_set;
-    uint8_t ind_drv_ok[RP_PROG_STAGES];
+    uint8_t ind_drv_ok[RP_PROG_STAGES], pipe_late_depth;
     nvn_gpu_slice spill; uint64_t spill_len;   // 本次派发的共享内存溢出缓冲
 };
 

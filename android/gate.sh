@@ -9,7 +9,7 @@
 # 不在这里的（各有入口，不重复）：
 #   · 新图形层 NDK 交叉链接：android/native/gfx_plat/gate.sh；
 #   · 安卓 APK 单库链接核对：tests/android_apk_link_test.sh；Linux runtime CTest：android/linux_ctest.sh（要 aarch64 Linux / colima）；
-#   · nvn_gpu_* Vulkan 后端契约用例：tests/android_vk_test.sh。
+#   · nvn_gpu_* Vulkan 后端契约用例：tests/android_vk_test.sh、tests/android_vk_fixtures{0..7}_test.sh。
 # 门禁预算：--budget → 1800 秒（11-20 本机整套 1464 秒，基线 c11c831ed；整套串行时用。按子项键拆开后：逐步计时累加最长键约 6 分钟；与他线负载同机 9 键并行实测最长 784 秒）
 [ "${1:-}" = --budget ] && { echo 1800; exit 0; }
 set -euo pipefail
@@ -20,9 +20,9 @@ cd "$(cd "$(dirname "$0")/.." && pwd)"   # 仓库根
 #   三层以上深的取前两段目录；顶层目录下直接读的文件过半才取整个目录（按目录通配读），否则逐个列。少了这些，改 graphics/nvn 等不跑本钩子 = 假绿
 #   pack/jobs/ 不含 tests/（12-06：子项都不读 pack/jobs/tests/，只改出包单测时 8 键白跑；路由按 fnmatch 匹配、* 跨 /，故用字符类逐位排掉 tests/）
 #   GATE_HOOK_LIST=inputs：每键一行「键<TAB>触发前缀…」后退出（门禁据此给子步算输入）。不设键：整套照旧跑全部步
+#   12-12：replay 键（gate_keys.py DEPS_KEYS）不再用整个路由，用「子步脚本 + 钩子脚手架」，C / Python 依赖由门禁实读补学进键（见 gate_keys.py 文件头）
 if [ "${GATE_HOOK_LIST:-}" = inputs ]; then
-    route=$(sed -n 's/^# 门禁路由：//p' android/gate.sh | tr '\n' ' ' | sed 's/ $//')
-    python3 android/tools/gate_keys.py keys | while read -r k; do printf '%s\t%s\n' "$k" "$route"; done
+    python3 android/tools/gate_keys.py inputs
     exit 0
 fi
 if [ -n "${GATE_HOOK_ONLY:-}" ]; then

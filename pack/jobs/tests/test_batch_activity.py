@@ -43,6 +43,21 @@ class BatchActivity(JobCase):
         self.assertEqual(emit.call_count, 1)
         self.assertEqual((emit.call_args.kwargs['done'], emit.call_args.kwargs['total']), (1000, 4000))
 
+    def test_two_passes_over_the_files_are_named_for_players(self):
+        """#3185：同一批文件过两遍，两个计数各走一次 0–100%；名字要说清是先核对、再读一遍，整单进度仍按工具自己的计数名认"""
+        p = self.root / 'progress.tsv'
+        p.write_text('100\t游戏输入键\t180000\t180000\n101\t直连库·直连抽取\t50\t180000\n', encoding='utf-8')
+        with patch.object(self.c, 'emit') as emit:
+            self.c.stage_progress(p, 0)
+        event = emit.call_args.kwargs
+        self.assertEqual(event['message'], '再读一遍游戏文件，抽出着色器 50/180000')
+        self.assertEqual([c['name'] for c in event['counters']], ['再读一遍游戏文件，抽出着色器'])
+        self.assertEqual([u[0] for u in event['updates']], ['游戏输入键', '直连库·直连抽取'])
+        p.write_text('102\t游戏输入键\t90000\t180000\n', encoding='utf-8')
+        with patch.object(self.c, 'emit') as emit:
+            self.c.stage_progress(p, 0)
+        self.assertEqual(emit.call_args.kwargs['message'], '先核对一遍游戏文件 90000/180000')
+
     def test_long_batch_pulse_preserves_done_weights_and_progress_file(self):
         p, pos, _ = self.begin_activity()
         before = p.read_bytes()

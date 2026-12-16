@@ -16,6 +16,13 @@ import android.util.Log;
 
 /** Shares the game process and its accepted session's lifetime. All callbacks run on the main thread. */
 public final class GameSessionService extends Service {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
+
     private static final String CHANNEL = "game_session";
     private static final int NOTIFICATION = 1;
     private static boolean playing;

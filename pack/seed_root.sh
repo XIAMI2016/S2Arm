@@ -9,7 +9,7 @@ H=$(cd "$(dirname "$0")" && pwd); source "$H/roots.sh"
 [ -d "$SRC/exefs" ] || { echo "【红】$SRC 下没有 exefs/"; exit 1; }
 # Only private frontend roots opt in. The default dedicated stage_aoc.sh cache
 # and extraction path remain unchanged; that stage may replace these files later.
-SEED_DIRS=(exefs romfs systemdata upd rt_shaders)   # rt_shaders：真机转储的、游戏文件里抽不到的着色器（<键>.ctl / .code），抽取阶段并进直连库（translator/rt_dump_merge.py）
+SEED_DIRS=(exefs romfs systemdata upd rt_shaders html)   # html：离线网页（HtmlDocument，nx_unpack 解出；pack/pkg_srcs.py 带进资源包，services WebPage.cs 读）；rt_shaders：真机转储的、游戏文件里抽不到的着色器（<键>.ctl / .code），抽取阶段并进直连库（translator/rt_dump_merge.py）
 [ "${S2A_SEED_AOC:-0}" != 1 ] || SEED_DIRS+=(aoc)
 for d in "${SEED_DIRS[@]}"; do   # 子目录本身是软链没关系（先解析成实际目录再克隆），里面不许有软链
   [ -d "$SRC/$d" ] && find "$(cd -P "$SRC/$d" && pwd)" -mindepth 1 -type l -print -quit | grep -q . && { echo "【红】$SRC/$d 里有软链，不播（克隆后写入会顺链改到源）"; exit 1; }

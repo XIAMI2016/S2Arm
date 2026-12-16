@@ -4,7 +4,7 @@
 //   ② TILE_U：片元采样的合并句柄（贴图号 | 采样器号 << 20）的采样器横向重复寻址（NVN 1 重复 / 6 镜像重复）→ S2A_WIDEN_TEX_TILE_U，其余寻址 / 采样器号 0 /
 //      没登记的采样器号 → 0。旧实现标志恒 0：平铺的地面纹理恰好 16:9 也被核心当页面源。
 // 期望（手写，与被测实现无关）：见各条 REQUIRE / expect。旧代码反证：旧 widen_glue.inc 没有 wd_sh / wd_tex_flags，本单测编不过（红）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -3,6 +3,7 @@
 // Real single-slot worker with a gated compiler. The wait adapter delays only
 // reacquisition after a condition wait: this models legal scheduler delay.
 #define _GNU_SOURCE 1
+#include "../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 #include <errno.h>
 #include <stdint.h>
@@ -27,13 +28,13 @@ static int arm_old, old_paused, allow_old, arm_new, new_paused, allow_new;
 static uint8_t new_sha[32];
 
 static void deadline(struct timespec *t, int ms) {
-    clock_gettime(CLOCK_REALTIME, t); t->tv_sec += ms / 1000; t->tv_nsec += (long)(ms % 1000) * 1000000L;
+    clock_gettime(CLOCK_MONOTONIC, t); t->tv_sec += ms / 1000; t->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (t->tv_nsec >= 1000000000L) { t->tv_sec++; t->tv_nsec -= 1000000000L; }
 }
 static int wait_flag(int *p) {
     struct timespec t; deadline(&t, 4000);
     pthread_mutex_lock(&ctl_mu);
-    while (!*p) if (pthread_cond_timedwait(&ctl_cv, &ctl_mu, &t) == ETIMEDOUT) break;
+    while (!*p) if (s2a_cond_wait_mono(&ctl_cv, &ctl_mu, &t) == ETIMEDOUT) break;
     int ok = *p; pthread_mutex_unlock(&ctl_mu); return ok;
 }
 static void set_flag(int *p, int v) { pthread_mutex_lock(&ctl_mu); *p = v; pthread_cond_broadcast(&ctl_cv); pthread_mutex_unlock(&ctl_mu); }

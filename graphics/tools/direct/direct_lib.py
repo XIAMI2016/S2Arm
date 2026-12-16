@@ -25,7 +25,7 @@ S2A_DIRECT_TARGETS=android（#783，发布目标 S2A_DIRECT_PUBLISH=android）�
 环境变量：S2A_DIRECT_TARGETS / S2A_DIRECT_PUBLISH / S2A_DIRECT_CACHE / S2A_RUN_ROOT / J、S2A_CPU_BAKE、S2A_JOBS / S2A_DIRECT_KEEP / S2A_PSO_SEED_STAGE /
   S2A_RUN_KNOWLEDGE / S2A_NOSTALL_S / DSX_LIB / GLSLANG / S2A_PYTHON、S2A_PY（子工具用的 Python，缺省本解释器）/ S2A_PROGRESS / S2A_DISK_FREE_G（单测注入余量）
 """
-import ctypes, ctypes.util, collections, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, time
+import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, threading, time
 
 WIN = os.name == 'nt'
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +50,11 @@ def say(msg, tag='直连库'):
 
 class Exit(Exception):
     def __init__(self, code): super().__init__(code); self.code = code
+
+
+class MetalUnavailable(Exception):
+    """手机出包：Metal 库序列化（D 路，_MTLLibrary serializeToURL:error:）这次用不了。RUN_IMPL 在出库前探测到就抛，
+    调用方走运行时现编空直连库（同抽取缺口 / 一支都翻不了那条路），不挡出包"""
 
 
 def die(msg=None, code=1):
@@ -133,8 +138,25 @@ def rmtree(p):
         except OSError: pass
 
 
+def pkg_dropper(marker, dirs, period=2.0):
+    """出库进程读完着色器包记录（Build.cs 在 Packs.Clear 之后写 marker）就删掉本次的抽取输入 dirs：之后编库 / 发布都不再读它们，
+    原先留到整单结束、正压在编库峰值上（12-12 Windows 出 iOS 包中型款实测 work.stage 5.44 GiB，峰值超 O+L+2 的主因）。
+    → (stop, thread)：调用方出库结束后 stop.set()；没等到 marker（出库失败 / 旧程序不写）就什么都不删，收尾照原先整份清"""
+    stop = threading.Event()
+    def loop():
+        while not stop.is_set():
+            if os.path.exists(marker):
+                for d in dirs: rmtree(d)
+                say(f'着色器包记录已读完：放掉本次抽取输入 {len(dirs)} 处（{"、".join(os.path.basename(d.rstrip("/")) for d in dirs)}）')
+                return
+            stop.wait(period)
+    t = threading.Thread(target=loop, daemon=True); t.start()
+    return stop, t
+
+
 def rm_bg(p):
     """后台删（不等）：同原先 nohup rm -rf … &。起一个脱离本进程的 Python，本进程退出也删完"""
+    if BG_RM: BG_RM(p); return
     code = 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)'
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if WIN: kw['creationflags'] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
@@ -164,6 +186,8 @@ def alive(pid):
 
 def run(cmd, log=None, mode='w', env=None, cwd=None, capture=False, err=None):
     """起原生进程。log 给了：标准输出 + 错误都进它（同 > log 2>&1）；capture：取标准输出（同 $(…)，去掉末尾换行），返回 (rc, 文本)；否则继承本进程的输出"""
+    if RUN_IMPL is not None:   # 手机出包：进程内跑同一个脚本（inproc.run_py），签名与返回值不变
+        return RUN_IMPL(cmd, log=log, mode=mode, env=env, cwd=cwd, capture=capture, err=err)
     sys.stdout.flush(); sys.stderr.flush()
     cmd = [str(c) for c in cmd]
     try:
@@ -190,6 +214,10 @@ def run(cmd, log=None, mode='w', env=None, cwd=None, capture=False, err=None):
 
 
 run.err = ''
+# 起进程 / 拷贝 / 后台删三处可换实现（手机出包：嵌入 CPython 不能起子进程，换成进程内跑）
+#   RUN_IMPL(cmd, log=, mode=, env=, cwd=, capture=, err=) 与 run 同签名同返回；设了就由它跑命令，并自己写 run.err
+#   CLONE(a, b) = 文件或目录的拷贝（Mac 上是 cp -c，手机上是 clonefile）；BG_RM(p) = 不等删一个目录
+RUN_IMPL, CLONE, BG_RM = None, None, None
 
 
 def which(name):
@@ -278,11 +306,42 @@ def fail_why(log):
     return l.replace('\r', '')[:160]
 
 
+def keep_failed_logs(ms, w, tid):
+    """出库失败、删临时目录之前：看门狗停之前抓的调用栈写在第一个被盯目录里（Metal 编批是 ms，马上要删；安卓是 w/vk），挪进 w；
+    再把 w/build.log 和各份调用栈拷进产物根旁的 .failed/（诊断包收它，pack/jobs/library.py _keep_stage_logs）。没设 S2A_ROOTS（开发机单独跑）只挪不拷。→ 拷成的路径"""
+    for d in (ms, w + '/vk'):
+        for p in glob.glob(glob.escape(d) + '/nostall_stacks.*.log'):
+            try: shutil.move(p, w + '/' + os.path.basename(p))
+            except OSError as e: say(f'🟡 挂死时的调用栈没留住：{e}')
+    roots = os.environ.get('S2A_ROOTS'); out = []
+    if not roots: return out
+    for p in [w + '/build.log', *sorted(glob.glob(glob.escape(w) + '/nostall_stacks.*.log'))]:
+        if not os.path.isfile(p): continue
+        q = f'{roots}/.failed/{tid}_direct_{os.path.basename(p)}'
+        try: os.makedirs(os.path.dirname(q), exist_ok=True); shutil.copyfile(p, q); out.append(q)
+        except OSError as e: say(f'🟡 出库日志没留住：{e}')
+    return out
+
+
 # ---- 换进位（原 swap_out 里那段 Python；单测直接调 swap）----
 class SwapError(Exception): pass
 
 
-def swap(a, b, win=WIN):
+# 原子互换「这个卷不支持」的错误码 → 退三步改名（与 tools/clonedir.py NOREPLACE_UNSUPPORTED 同一口径）：macOS 只认 ENOTSUP / EOPNOTSUPP（EINVAL 在那里是真错）；
+#   Linux 另认 EINVAL / ENOSYS——WSL 的 v9fs（/mnt/<盘>）对 renameat2 RENAME_EXCHANGE 回 EINVAL（12-10 Linux 出包安卓直连库换进位失败、包里没有直连库）
+SWAP_UNSUPPORTED = {'darwin': (errno.ENOTSUP, errno.EOPNOTSUPP)}.get(sys.platform, (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP))
+
+
+def _atomic_swap(a, b):
+    """原子互换，返回 0 或 errno"""
+    c = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+    sw = getattr(c, 'renamex_np', None)
+    if (sw(os.fsencode(a), os.fsencode(b), ctypes.c_uint(2)) if sw else c.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2))):
+        return ctypes.get_errno()
+    return 0
+
+
+def swap(a, b, win=WIN, atomic=None, unsupported=None):
     """临时输出目录 a 与正式输出目录 b 原子互换（macOS renamex_np RENAME_SWAP，Linux renameat2 RENAME_EXCHANGE；正式的还没有就直接改名）；
     Windows / 不支持原子互换的卷（exFAT）三步改名：旧的先挪成 <正式>.swapold（不是临时目录的名字，起跑清扫不会当垃圾删），第二步失败把它改回正式名；
     换下的旧版本最后落在临时名、由退出时的清理删（审计 P1-173）"""
@@ -296,12 +355,10 @@ def swap(a, b, win=WIN):
             raise
         os.rename(old, a)
     if win: three(); return
-    c = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
-    sw = getattr(c, 'renamex_np', None)
-    if (sw(os.fsencode(a), os.fsencode(b), ctypes.c_uint(2)) if sw else c.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2))):
-        e = ctypes.get_errno()
-        if e not in (45, 95, 102): raise SwapError(f'{a} ⇄ {b}: {os.strerror(e)}')
-        three()   # exFAT 等外接盘不支持原子互换（ENOTSUP / EOPNOTSUPP）
+    e = (atomic or _atomic_swap)(a, b)
+    if e:
+        if e not in (SWAP_UNSUPPORTED if unsupported is None else unsupported): raise SwapError(f'{a} ⇄ {b}: {os.strerror(e)}')
+        three()   # exFAT 等外接盘 / WSL v9fs 不支持原子互换
 
 
 # 随库发布的配置档副本表（有就收进输出目录）：fps_l3_results.tsv = L3 判定结果表（名单线产出，宿主 host_adapt.m fps_l3_override 读）
@@ -466,8 +523,28 @@ class Lib:
     #   出包时用 vk_shaders.py（spirv-cross）离线翻成一个库：<输出目录>/vk/vk_shaders.metallib + vk_shaders.tsv（运行时 <DM_MSL_DIR>/vk/）。
     #   不要配置档，按魔数扫 RomFS + 追加内容；keys.tsv 列 SPIR-V 键；运行时生成 SPIR-V 的款（银河）出包不起局，只出表头、全部设备首遇现编
     def vulkan(self):
-        R, NX, PY, ROOT, OUT, TID = self.R, self.NX, self.PY, self.ROOT, self.OUT, self.TID
-        if not which('spirv-cross'): die('🔴 Vulkan 款要 spirv-cross（brew install spirv-cross）')
+        say(self.vk_lib(self.OUT, True)); raise Exit(0)
+
+    # NVN 款另带 Vulkan（12-10 D-EFMQ Mewgenics：main 导入 nvnBootstrapLoader、引擎 SDLGPU 实际走 Vulkan；原先只出 NVN 库，运行时 vk/ 表打不开、着色器全靠现编）：
+    #   同 Vulkan 款分支再出一份 vk/ 着色器库，写进临时输出目录 $OS/vk，随 NVN 库一起原子换进位（同 NVN 款另带 GL）。两种都出，运行时用到哪个读哪个。
+    #   出不来只打黄、不挡 NVN 库发布；keys.tsv 仍是 NVN 的键
+    def vk_also(self):
+        if os.environ.get('S2A_DIRECT_TARGETS', '') == 'android': return '', '0\t安卓目标：SPIR-V 由安卓运行时自己编'
+        rc, VKX = run([self.PY, self.NX + '/tools/gfx_api.py', '--vk-also', self.ROOT + '/exefs', self.ROOT + '/romfs'], capture=True)
+        if rc != 0: VKX = '0\t判不了（gfx_api.py --vk-also 出错）'
+        if VKX.split('\t', 1)[0] != '1': return '', VKX
+        rmtree(self.OS + '/vk')
+        if not which('spirv-cross'): return '🟡 另带 Vulkan 的着色器库没出：缺 spirv-cross（brew install spirv-cross）', VKX
+        return self.vk_lib(self.OS, False), VKX
+
+    # Vulkan 着色器库出进 OUT/vk/：main = 本款主类别就是 Vulkan（出不来报红、keys.tsv 列 SPIR-V 键）；否则是 NVN 款另带 Vulkan（出不来回黄字、不碰 keys.tsv）。回给人看的一行
+    def vk_lib(self, OUT, main):
+        R, NX, PY, ROOT, TID = self.R, self.NX, self.PY, self.ROOT, self.TID
+        what = 'Vulkan 款' if main else '另带 Vulkan'
+        def fail(msg, cmd=None, rc=None, text=None, log=None):
+            if main: red(msg, cmd, rc, text, log)
+            rmtree(OUT + '/vk'); return f'🟡 另带 Vulkan 的着色器库没出：{msg}（{log or ""}）'
+        if main and not which('spirv-cross'): die('🔴 Vulkan 款要 spirv-cross（brew install spirv-cross）')
         C = self.cache_dir(); os.makedirs(C, exist_ok=True); os.makedirs(OUT, exist_ok=True); s = secs()
         # 出库期间在缓存目录放占用标记 vk.stage.<本进程号>（清理器 stage_live 认：进程活着就不删这款缓存）
         mark = f'{C}/vk.stage.{os.getpid()}'; open(mark, 'w').close(); self.cleanup.append(lambda: rmtree(mark))
@@ -481,41 +558,40 @@ class Lib:
         if not KN:
             KN = C + '/knowledge'
             cmd = [PY, R + '/graphics/tools/direct/run_knowledge.py', KN, TID]; rc = run(cmd, log=C + '/run_knowledge.log')
-            if rc != 0: red('跑局知识快照出不来', cmd, rc, log_text(C + '/run_knowledge.log'), C + '/run_knowledge.log')
+            if rc != 0: return fail('跑局知识快照出不来', cmd, rc, log_text(C + '/run_knowledge.log'), C + '/run_knowledge.log')
         try: nrt = sum(1 for n in os.listdir(KN + '/vk_spv') if not n.startswith('.') and n.endswith('.spv'))
         except OSError: nrt = 0
         if nrt: DIRS.append(KN + '/vk_spv')
         vlog = C + '/vk_shaders.log'
         if nospv and not nrt:
-            # 出包不起局（11-05 维护者）：只出表头、没有库，keys.tsv 为空，全部交设备首遇现编（hle_vk.m → vk_rt.inc 后台编、编好持久化）
+            # 出包不起局（11-05 维护者）：只出表头、没有库，全部交设备首遇现编（hle_vk.m → vk_rt.inc 后台编、编好持久化）
             cmd = [PY, self.TR + '/vk_shaders.py', '--header-only', C + '/vkmac', '--ios', OUT]; rc = run(cmd, log=vlog)
-            if rc != 0: red('Vulkan 表头没写出', cmd, rc, log_text(vlog), vlog)
-            if not nonempty(OUT + '/vk/vk_shaders.tsv'): red(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
-            open(OUT + '/keys.tsv', 'w').close()
-            say(f'🟡 Vulkan 款 {TID}：RomFS / 追加内容里没有 SPIR-V（游戏运行时生成），跑局知识里也没有，出包不起局，只出表头、全部设备首遇现编（vk/vk_shaders.tsv），{secs() - s} 秒')
-            raise Exit(0)
-        if nrt: say(f'Vulkan 款 {TID}：跑局知识里有设备现编存下的 SPIR-V {nrt} 支，照 RomFS 一起翻进离线库')
+            if rc != 0: return fail('Vulkan 表头没写出', cmd, rc, log_text(vlog), vlog)
+            if not nonempty(OUT + '/vk/vk_shaders.tsv'): return fail(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
+            if main: open(OUT + '/keys.tsv', 'w').close()
+            return f'🟡 {what} {TID}：RomFS / 追加内容里没有 SPIR-V（游戏运行时生成），跑局知识里也没有，{"出包不起局，" if main else ""}只出表头、全部设备首遇现编（vk/vk_shaders.tsv），{secs() - s} 秒'
+        if nrt: say(f'{what} {TID}：跑局知识里有设备现编存下的 SPIR-V {nrt} 支，照 RomFS 一起翻进离线库')
         cmd = [PY, self.TR + '/vk_shaders.py', *DIRS, C + '/vkmac', '--ios', OUT]; vrc = self.nostall([C + '/vkmac', OUT], cmd, vlog)
         if vrc != 0:
-            if vrc == 1: gap(vlog, 'Vulkan 着色器')
-            red(f'Vulkan 着色器离线翻译失败 rc={vrc}', cmd, vrc, log_text(vlog), vlog)
+            if vrc == 1 and main: gap(vlog, 'Vulkan 着色器')
+            return fail(f'Vulkan 着色器离线翻译失败 rc={vrc}', cmd, vrc, log_text(vlog), vlog)
         # 单支翻不了 / Metal 编不过的已剔掉（vk_shaders.py，v0.3.1），汇总行「Vulkan 汇总：成功 N、失败 M」：M > 0 记降级；N = 0 只出表头、全部设备首遇现编
         ok, bad = summary(vlog, 'Vulkan')
         if bad is not None and bad > 0:
             self.deg('vk_failed', bad, f'这款有 {bad} 个着色器没能提前编好，用到时会现场编译、可能卡一下，遇到请反馈', f'Vulkan 离线翻译剔掉的支（{vlog}）')
         if ok == 0:
-            if not nonempty(OUT + '/vk/vk_shaders.tsv'): red(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
-            open(OUT + '/keys.tsv', 'w').close()
-            say(f'🟡 Vulkan 款 {TID}：离线一支没编成（失败 {"" if bad is None else bad}），只出表头、全部设备首遇现编，{secs() - s} 秒'); raise Exit(0)
+            if not nonempty(OUT + '/vk/vk_shaders.tsv'): return fail(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
+            if main: open(OUT + '/keys.tsv', 'w').close()
+            return f'🟡 {what} {TID}：离线一支没编成（失败 {"" if bad is None else bad}），只出表头、全部设备首遇现编，{secs() - s} 秒'
         # 两个目标各剔各的（审计 P1-176）：别的目标编成、这个目标一支不剩时只有表头没有库，照出、keys.tsv 空
-        n = self.keys_from(OUT + '/vk/vk_shaders.tsv')
-        if n and not nonempty(OUT + '/vk/vk_shaders.metallib'): red(f'表里有 {n} 支却没出 {OUT}/vk/vk_shaders.metallib', text=log_text(vlog), log=vlog)
-        say(f'Vulkan 款 {TID}：SPIR-V {n} 支 → vk/vk_shaders.metallib {du_h(OUT + "/vk/vk_shaders.metallib")}，{secs() - s} 秒（{last_line(vlog)[:120]}）')
-        raise Exit(0)
+        n = self.keys_from(OUT + '/vk/vk_shaders.tsv', write=main)
+        if n and not nonempty(OUT + '/vk/vk_shaders.metallib'): return fail(f'表里有 {n} 支却没出 {OUT}/vk/vk_shaders.metallib', text=log_text(vlog), log=vlog)
+        return f'{what} {TID}：SPIR-V {n} 支 → vk/vk_shaders.metallib {du_h(OUT + "/vk/vk_shaders.metallib")}，{secs() - s} 秒（{last_line(vlog)[:120]}）'
 
-    def keys_from(self, tsv):   # = grep -v '^#' <表> | cut -f1 | sort -u > keys.tsv；返回行数
+    def keys_from(self, tsv, write=True):   # = grep -v '^#' <表> | cut -f1 | sort -u > keys.tsv（write=False 只数不写：NVN 款另带的库）；返回行数
         ks = sorted({l.split('\t', 1)[0] for l in lines_of(tsv) or [] if not l.startswith('#')})
-        with open(self.OUT + '/keys.tsv', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(k + '\n' for k in ks))
+        if write:
+            with open(self.OUT + '/keys.tsv', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(k + '\n' for k in ks))
         return len(ks)
 
     # OpenGL 款（main 导入 eglCreateWindowSurface、取 glShaderSource、带 GLSL：数码宝贝物语）：直连走 GL 层（graphics/nvn/gfx/gl），着色器是游戏运行时编的 GLSL 源码，
@@ -605,6 +681,7 @@ class Lib:
         done = [False]; self.done = done; btx = []
         # 成功：临时目录换进来的是旧版本，删；失败：只删库，work 留着看日志（下次起跑时清）
         def fin():
+            if not done[0]: keep_failed_logs(MS, W, TID)
             rmtree(MS); rmtree(OS)
             for b in btx: rmtree(b)
             if done[0]: rmtree(W)
@@ -661,21 +738,25 @@ class Lib:
             xrc = self.extract(X, W + '/extract.log')
             # 退 3 = 只有直连用的那几份抽不出（运行时现编的 GLSL 没抓到输出、认不出着色器容器……）：出运行时现编空直连库、照常换进输出目录、退 0
             #   （11-06 Windows 出包机疯狂兔子 / 马力欧高尔夫）。一个 Python 进程做完清目录、出空库、换进位、拷日志
-            if xrc == 3:
+            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：各目标都同退 3 出空库、运行时现编兜底（11-05 维护者定：直连库编不出照出包；安卓运行时也有现场编译），
+            #   另打一行 🔴 写明工具出错（和合法缺口分得开），但不拦出包。12-10 起安卓目标在这里整单报红，Unreal + Oodle 存档这类款安卓出包全部失败（#2584），撤掉
+            if xrc in (3, 4):
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
                        '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
                 rc, o = run(cmd, capture=True)
                 if o: print(o, flush=True)
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
                 g = (lines_of(W + '/direct_gap.txt') or [''])[0].strip()
-                done[0] = True; say(f'🟡 {TID} 离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
+                why = '直连抽取工具出错（不是合法缺口，见 extract.log），' if xrc == 4 else ''
+                if xrc == 4: say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')   # 红行留着看得见，退出码照旧 0
+                done[0] = True; say(f'🟡 {TID} {why}离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
             if xrc != 0: red(f'抽取失败（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
         # 翻译编译开工前复核盘（pack/jobs/space_rule.py，#265）：预估不够只打黄、照常开编（space_rule.py 恒退 0，不许堵门）；真写满时写盘报 ENOSPC，那才是物理停（disk_full）
         src = run([PY, R + '/pack/jobs/space_rule.py', 'direct-check', ROOT, C, OUT])
         if src != 0: say(f'🟡 直连库开工前的空间复核没跑成（pack/jobs/space_rule.py 退 {src}），照常开编；真写满时会按盘满停')
         try:
             rmtree(W + '/pkg')
-            for n in ('pkg', 'split', 's2x'): copy_tree(X + '/' + n, W + '/' + n)
+            for n in ('pkg', 'split', 's2x'): link_tree(X + '/' + n, W + '/' + n)
             for n in ('split.log', 's2x.log'): copy_file(X + '/' + n, W + '/' + n)
         except OSError as e: red(f'抽取结果克隆进工作目录失败（{X} → {W}）', text=str(e))
         # 抽取的表写临时目录，不盖配置档：着色器表用抽取的；答案表 = 配置档 + 抽取里配置档没有的键；配对表 = 两边并集。配置档里有、本次抽不到的行只报 🟡 计数
@@ -815,7 +896,20 @@ class Lib:
         if BTX: st['btx'].append(BTX)
         os.makedirs(BT, exist_ok=True)
         log = W + '/build.log'
-        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]; brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
+        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]
+        # 出库读完包记录即放抽取输入（pkg_dropper）：本次的 x/（自己抽的；用抽取阶段的 <产物根>/extract 不在这里、不删）、pkg / split / s2x 硬链、merged/pkg
+        PKR = W + '/pkg.read'; rmtree(PKR)
+        drop_stop, drop_t = pkg_dropper(PKR, [W + '/x', W + '/pkg', W + '/split', W + '/s2x', W + '/merged/pkg'])
+        try: brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT, S2A_PKG_READ=PKR))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
+        except MetalUnavailable as e:   # 手机出包 D 路失效：库段字节一个也落不了盘，走空直连库（库种类 0 的段全缺），其余照常出
+            put(W + '/direct_gap.txt', f'直连库失败：Metal 库序列化不可用（{e}）；库段不写，运行时首遇现编\n')
+            cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', P + '/game.tsv',
+                   '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
+            rc, o = run(cmd, capture=True)
+            if o: print(o, flush=True)
+            if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
+            self.done[0] = True; raise Exit(0)
+        finally: drop_stop.set(); drop_t.join(timeout=60)
         DF = rc127_note(brc, log, [BT, C])
         if brc != 0:
             un = all_untranslatable(log) if brc == 1 else None
@@ -835,8 +929,8 @@ class Lib:
         #   dsh_batch 把自己的翻译器指纹 xfp 与 --lock 文件摘要写进库印章 inputs.tsv，这里拿本树算的逐项比，不等 / 印章没这两行（旧程序）报红
         sys.stdout.flush()
         cmd = [PY, 'dmsh_chain.py', '--check-stamp', f'{OS}/b-{V}']
-        p = subprocess.run(cmd, cwd=self.TR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if p.returncode != 0: red(f'直连库不是本树的翻译器出的（DSH_BATCH_CMD={os.environ.get("DSH_BATCH_CMD") or "未设"}）', cmd, p.returncode, p.stdout.decode('utf-8', 'replace'))
+        crc, cout = run(cmd, cwd=self.TR, capture=True)
+        if crc != 0: red(f'直连库不是本树的翻译器出的（DSH_BATCH_CMD={os.environ.get("DSH_BATCH_CMD") or "未设"}）', cmd, crc, run.err + '\n' + cout)   # 同原先 stderr 并进报红原文
         # 没出成的按类别计数（_b_build.json 的 st），末行黄行带上，普查按它归类；编不过的键清单（11-01 维护者）随 *.log 收进 $C/logs：出库成功就写（没有编不过的也写表头）
         GAPS = ''
         try:
@@ -868,9 +962,10 @@ class Lib:
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
-                                           'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
+                                           'extract_lost': extract_lost(self.W), 'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
                                            'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         GLMSG, GLX = self.gl_also()
+        VKMSG, VKX = self.vk_also()
         self.prog('换进位')
         # ⑥ 核验齐全、发布哪一份、反射 -sdk 与目标相符、打成 lib.NNN.pak + lib.idx 已在整份出库里从内存做完，这里只看结果
         for l in ('核验齐全', '发布 ', '打包：'):
@@ -888,6 +983,7 @@ class Lib:
         head = '🟢' if miss == 0 else f'🟡 直连缺口（部分出库）：{GAPS or f"没出成 {miss} 支"}（运行时走现编 / 兜底）；'
         say(f'{head} {TID} 直连库 b-{V}{"（只出 iOS）" if st["NOMAC"] else ""}：并集 {nu}，出库 {nk}，没出成 {miss}；{self.J} 路并行，用时 抽取 {st["ts"]}+{st["tx"]} / 合并 {st["tm"]} / 出库 {tb} / 合计 {secs() - st["T0"]} 秒（{last_line(C + "/logs/build.log")[:80]}）')
         if GLMSG: say(f'{GLMSG}（{GLX.split(chr(9), 1)[-1]}）')
+        if VKMSG: say(f'{VKMSG}（{VKX.split(chr(9), 1)[-1]}）')
         raise Exit(0)
     def gl_also(self):
         """NVN 款另带 GL → (给人看的一行或空串, gfx_api.py --gl-also 的输出)"""
@@ -926,6 +1022,13 @@ def put(p, text):
     with open(p, 'w', encoding='utf-8', newline='\n') as f: f.write(text)
 
 
+def extract_lost(w):
+    """这次抽取漏了几处（0 = 抽全了）：两路抽取的降级表处数合计（一路整步作废、读不了的文件、丢了的程序块）；「同键不同内容」不是漏。
+    随包记在 direct_lib.json：作业层按它判这份库抽全没有，没抽全的不进重编缓存（pack/jobs/sgrade_bf.py extract_complete）"""
+    rows = [l.split('\t') for t in ('s2x', 'split') for l in lines_of(f'{w}/{t}/degrade.tsv') or []]
+    return sum(int(r[2]) for r in rows if len(r) > 2 and r[2].isdigit() and r[1] != 'split:same_key')
+
+
 def put_json(p, obj):
     with open(p, 'w', encoding='utf-8', newline='\n') as f: json.dump(obj, f, ensure_ascii=False, indent=1)
 
@@ -951,10 +1054,27 @@ def summary(log, kind):
 
 def copy_tree(a, b):
     """抽取结果克隆进工作目录：macOS cp -c（APFS 克隆，瞬间、不占盘），Linux GNU cp，Windows 逐文件拷"""
+    if CLONE: CLONE(a, b); return
     if sys.platform == 'darwin': cmd = ['cp', '-c', '-R', a, b]
     elif not WIN: cmd = ['cp', '-R', a, b]
     else: shutil.copytree(a, b, dirs_exist_ok=True); return
     if subprocess.run(cmd).returncode != 0: raise OSError(f'{" ".join(cmd)} 失败')
+
+
+def link_tree(a, b):
+    """抽取结果（只读输入：之后只新增文件、不改已有的）进工作目录：能克隆就克隆（同 copy_tree）；没有克隆的盘（Windows NTFS、Linux ext4）
+    逐文件建硬链接，不实拷。12-11 Windows 出 iOS 包实测：抽取的包在 extract/ → work.stage/pkg → work.stage/merged/pkg 实拷三份，
+    一款 9.9 万键的游戏约 12 GB 白占。建不了硬链接（跨卷、FAT 类卷）的那个文件照旧实拷"""
+    if CLONE or sys.platform == 'darwin': copy_tree(a, b); return
+    for top, dirs, names in os.walk(a):
+        d = os.path.join(b, os.path.relpath(top, a)); os.makedirs(d, exist_ok=True)
+        for n in names: link_file(os.path.join(top, n), os.path.join(d, n))
+
+
+def link_file(s, d):
+    """单个只读输入文件：硬链接，建不了就实拷（不改源的属性：同一份数据）"""
+    try: os.link(s, d)
+    except OSError: shutil.copyfile(s, d)
 
 
 def copy_soft(a, b):   # 拷不成只记一句、照常往下（原先这几处 cp 不查退出码，行为不变）
@@ -963,6 +1083,7 @@ def copy_soft(a, b):   # 拷不成只记一句、照常往下（原先这几处 
 
 
 def copy_file(a, b):
+    if CLONE: CLONE(a, b); return
     if sys.platform == 'darwin':
         if subprocess.run(['cp', '-c', a, b]).returncode != 0: raise OSError(f'cp -c {a} {b} 失败')
     else: shutil.copy(a, b)

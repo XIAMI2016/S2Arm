@@ -59,6 +59,12 @@ CASES = {
                       'float shf(float x, uint id) { return subgroupShuffle(x, id); }\n'
                       'void main() { uint i = gl_LocalInvocationID.x; v[i] = shf(v[i], i ^ 1u) + shf(v[i], i ^ 2u); }\n',
                       1, 2, {54: -1, 57: -2, 83: +2, 345: +1}),
+    # 200 call sites in one caller (shipped compute shaders have up to 541): no bound on the number of sites.
+    'cs_shuffle_x200': ('comp', HEAD + CS +
+                        'float shf(float x, uint id) { float y = x; return subgroupShuffle(y, id); }\n'
+                        'void main() { uint i = gl_LocalInvocationID.x; float s = 0.0;\n' +
+                        ''.join('s += shf(v[i + %du], i ^ %du);\n' % (k, k % 32) for k in range(200)) + 'v[i] = s; }\n',
+                        1, 200, {54: -1, 57: -200, 83: +200, 345: +199}),
     # Three calls of a vote helper in a fragment shader.
     'fs_all_x3': ('frag', HEAD + FS +
                   'bool all3(float x) { return subgroupAll(x > 0.0); }\n'

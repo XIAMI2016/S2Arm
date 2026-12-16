@@ -33,7 +33,8 @@ int s2a_no_picture_decide(double secs, unsigned long long fails, unsigned long l
 }
 #if defined(__ANDROID__) || defined(__OHOS__)
 int s2a_no_picture_poll_at(double now) { (void)now; return 0; }
-int s2a_no_picture_poll(void) { return 0; }   // 横幅只在 iPhone 壳（ios/dprompt.m）；安卓的直连现编另有口径
+int s2a_no_picture_poll(void) { return 0; }
+int s2a_no_direct_lib_poll(void) { return 0; }   // 横幅只在 iPhone 壳（ios/dprompt.m）；安卓的直连现编另有口径
 #else
 #include "s2a_gfx_mode.h"
 #include "s2a_dguard.h"
@@ -58,4 +59,14 @@ int s2a_no_picture_poll_at(double now) {   // now：单调时钟秒（单测直�
     return 1;
 }
 int s2a_no_picture_poll(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return s2a_no_picture_poll_at((double)ts.tv_sec + ts.tv_nsec / 1e9); }
+// 包里没带直连库（接口与口径见 s2a_direct_prompt.h）
+int s2a_no_direct_lib_poll(void) {
+    static int done;
+    if (done || s2a_host_session_state() != S2A_SESSION_RUNNING || !s2a_gfx_mode_settled() || s2a_gfx_mode() != S2A_GFX_DIRECT) return 0;
+    done = 1;
+    const char *e = getenv("S2A_GFX");
+    if ((e && !strcmp(e, "direct")) || s2a_direct_packaged()) return 0;
+    LOG("【黄】图形模式：包里没带本宿主口径的直连着色器库，提示玩家重新出包（Windows 出包要先装 Metal 工具）");
+    return 1;
+}
 #endif

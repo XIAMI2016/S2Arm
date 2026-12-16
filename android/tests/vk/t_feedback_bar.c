@@ -55,8 +55,9 @@ static void begin_pass(nvn_gpu_cmd c,nvn_gpu_view view,int load) {
 enum { C_BORROW, C_BARRIER, C_CLEAR, C_THREE, C_REPASS, C_XCLEAR, C_CLEAR_OTHER, C_LOAD_CLEAR, C_PARTIAL, C_MIXED, C_DEPTH, C_ALT, C_CS, C_BAD_CLEAR, C_STENCIL, C_COLLIDE_ONE, C_EVICT_OLD, C_EVICT_UNKNOWN, C_EVICT_WRITTEN, C_N };
 static const char *const names[C_N]={"borrow","barrier","clear","three","repass","xclear","clear-other","load-clear","partial-clear","mixed-clear","depth-clear","snap-recopy","compute-write","invalid-clear","stencil-clear","collide-one","evict-old","evict-unknown","evict-written"};
 static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
-    observer_reset();begins=0;ncases++;
+    observer_stop();begins=0;ncases++;
     nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-bar";GPU(nvn_gpu_open(&od,&err));
+    observer_reset();
     printf("feedback-bar begin dq=%d case=%s\n",dq_mode,names[which]);
     const int mixed = which == C_MIXED;
     observed_expect_samples = mixed ? 2 : 1;

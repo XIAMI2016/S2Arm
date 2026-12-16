@@ -20,6 +20,7 @@ nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = rp_sub_serial(); return active; 
 
 // 此夹具只有计算和传输命令，始终处在渲染通道外。
 void rp_pass_flush(nvn_gpu_cmd c) { CHECK(c == active, "unexpected command stream"); }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static void finish(void) {
     nvn_gpu_err e = {0};

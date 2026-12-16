@@ -21,8 +21,8 @@
      Mac 上没工具 / 不知道 UDID / 这批流式写失败 → 这批打 tar + devicectl copy（同名覆盖半截包）
   ⑦ 每推完一批把「路径 \\t sha」追加进 .pushed 并推上机（中断续推 / 出包重叠早推后补差量）；开推先把机上 manifest.json 置空，最后推 index.tsv 与 manifest.json
   ⑧ 推之前核剩余空间：待推量 + 最大一批 + 每文件 4 KB + S2A_PUSH_SPARE_GB（缺省 1）GB（need_bytes）；读不到照推
-  ⑨ 压缩传输（v0.5.0）：game.img 按款量一次 zstd 压缩率，省到 15% 的款切成 1 GiB 一块、每块一个 zstd 帧推进 .incoming，App 解开时流式解回 game.img（zstd_plan / send_zst；
-     手机端 runtime/src/pack_apply.c img_unzst）；S2A_PUSH_ZSTD=0 一律原样直写。导出 / 推到「放这里导入」的 .img 不压（手机按文件头认领、原样挪位）
+  ⑨ game.img 原样推（12-09 起不压缩传输：USB 实测 AFC 单连接 112 MB/s，zstd -1 压 208 MB/s、资源只省 8–17%，压缩推要先整份量一遍压缩率，
+     首装反而更慢；原先 v0.5.0 的分块压缩推与手机端解压已删，手机端遇到旧版留下的压缩块只删不解，runtime/src/pack_apply.c）
   ⑩ 库内形态的镜像（包里只有 romfs.files/ 或 romfs.std，没有 romfs.img，#329）边拼边推（12-09）：pack/romfs_image.py stream_image 的输出直接喂
      s2a-devpush put - 的标准输入，电脑上不落整份镜像（原先现拼 26 GB 落在资源包目录、推完才删）；开推前在机上写 <镜像>.src（sha256 \t 长度），
      断了下次对得上就从机上已有长度（1 MiB 取整）接着推（put-at -）。推不了流（Mac 没有 s2a-devpush、工具太旧）才退回现拼落盘、推完删
@@ -68,6 +68,7 @@ def is_direct(rel): return bool(IMG.fullmatch(rel))   # 资源包里哪些文件
 #   CoreDeviceService 内存（#641 实测 12.2 GiB 的资源包：服务涨到约 20 GB、整机换页 10 GB 并卡死，下一次流式写在 0 字节就失败）。
 #   批次 tar（≤1 GB）照旧可以退回
 DC_FALLBACK_MAX = 2 << 30
+USB_MISSING = "USB 看不到手机（没插数据线，或手机只在无线连接上）"
 DENIED = "Permission denied"   # afc 打开写被拒的原文（s2a-devpush「打不开 <远端>：afc error: Permission denied」）
 REINSTALL_STEP = "先试这两步：①在 iPhone 上打开一次 S2Arm，等游戏库界面出来；②回电脑对这款游戏再点一次「装到 iPhone」，会接着已传的部分继续，不用从头来。还是写不进，就要删掉 iPhone 上的 S2Arm App 再重装：先在游戏菜单「存档管理」里导出存档，存到 S2Arm 文件夹以外（比如 iCloud 云盘）；再在 iPhone 桌面长按 S2Arm，删除 App；然后在电脑上的 S2Arm 里对这款游戏再点一次「装到 iPhone」；装好后在「存档管理」里导回存档。电脑上的游戏和 S2Arm 都不用删。"   # 机上目录 App 写不进时唯一走得通的下一步（同失败码 ios_install_dir_unwritable）
 
@@ -81,7 +82,7 @@ def push_reason(text):
     USB 看不到手机 / 手机锁屏 / 连接断了；认不出就空串（照原文报）。按 s2a-devpush 与 devicectl 的报错特征认，不看英文全文"""
     t = str(text or "")
     if nospace(t): return "手机空间写满了"
-    if "找不到设备" in t or "No device" in t or "usbmuxd" in t.lower() and "connect" in t.lower(): return "USB 看不到手机（没插数据线，或手机只在无线连接上）"
+    if "找不到设备" in t or "No device" in t or "usbmuxd" in t.lower() and "connect" in t.lower(): return USB_MISSING
     if DENIED in t: return "手机上这个文件 App 写不进（Permission denied）"
     if "锁屏" in t or "locked" in t.lower() or "passcode" in t.lower(): return "手机锁屏了"
     if "没有任何进展" in t or "socket io failed" in t or "Broken pipe" in t or "Connection reset" in t or "disconnected" in t.lower(): return "和手机的连接断了（数据线松了 / Wi-Fi 断开）"
@@ -136,6 +137,10 @@ NOT_FOUND = "找不到设备"   # s2a-devpush 的原话（pack/devpush/src/main.
 
 class Fail(Exception):
     """推包失败：reason 是给调用方 fin / 启动器看的一句话"""
+
+
+class DevicectlTooLarge(Fail):
+    """文件超过 devicectl 整份拷的内存上限。"""
 
 
 class NoStream(Fail):
@@ -490,8 +495,9 @@ class Devicectl:
         if tv(self.env): return   # Apple TV 没有数据线、没有流式工具，devicectl 是唯一的路：照旧整份推（大镜像改分块推之前不拦，否则装不上）
         mem = avail_mem(); cap = max(int((self.env or os.environ).get("S2A_DC_FALLBACK_MAX") or DC_FALLBACK_MAX), mem // 2)
         if size > cap:
-            raise Fail(f"{why}。{Path(rel).name} 有 {size / 2**30:.1f} GB，本机可用内存 {mem / 2**30:.1f} GB，"
-                       "交给 devicectl 会把整份读进内存、拖垮系统的设备服务（本机内存和磁盘被撑满，同时在推的别的手机也会一起超时），不改走 devicectl") from None
+            raise DevicectlTooLarge(
+                f"{why}。{Path(rel).name} 有 {size / 2**30:.1f} GB，本机可用内存 {mem / 2**30:.1f} GB，"
+                "交给 devicectl 会把整份读进内存、拖垮系统的设备服务（本机内存和磁盘被撑满，同时在推的别的手机也会一起超时），不改走 devicectl") from None
 
     def owner_note(self, rel):
         """写不进时读机上「文件所在目录」与文件本身的属主 / 权限（devicectl device info files --no-recurse --json-output，只列一层）→ 一句非玩家读数。
@@ -516,7 +522,7 @@ class Devicectl:
         return self.size(rel) if n == 0 else None
 
     def size(self, rel):   # 机上一个文件的长度（devicectl 列父目录一层，--json-output）→ (长度, b"") / 不在 (-1, b"") / 列不出 None。
-        #   Apple TV 没有 s2a-devpush（#1696 不走数据线通道）：原先 head 一律 None，压缩块断了每次整份重推、推完也核不了这一块（D-GZHR）
+        #   Apple TV 没有 s2a-devpush（#1696 不走数据线通道）：原先 head 一律 None，推完核不了机上长度（D-GZHR）
         d, name = rel.rsplit("/", 1) if "/" in rel else ("", rel)
         js = self.work / "size.json"; js.unlink(missing_ok=True)
         rc, _ = self.dcp(60, "device", "info", "files", *self.container(), *(["--subdirectory", d] if d else []), "--no-recurse", "--json-output", js)
@@ -860,126 +866,8 @@ def resume_offset(dev, src, rel, size):
     return min(got[0] // IMG_PAGE * IMG_PAGE, size)
 
 
-# 压缩传输（v0.5.0）：game.img 按 ZCHUNK 原始字节切块，每块一个独立 zstd 帧（带内容校验），推成 <资源包根>/.incoming/game.img.<资源包号前 16 位>.<块号 4 位>.zst（资源包号 = index.tsv 里 game.img 那行第三列，pack/img.py）；
-#   手机上的 App 解开时按块号顺序流式解进 game.img 的块号 × ZCHUNK 处、解完一块删一块（runtime/src/pack_apply.c img_unzst），机上仍存未压缩的 game.img，运行时零改动。
-#   机上峰值 ≤ 未压缩 game.img + 一块：推的时候压缩块总和 < 原大小，解的时候已解的部分 + 剩下的压缩块单调从压缩总量涨到原大小。
-#   只压 game.img：单一 IMG 形态里它占 99% 以上（11-16 丝之歌 6704 / 6728 MB），旁边的着色器库 / 覆盖层照旧按 tar 批推。
-#   按款判压不压：整份 game.img 按推送同一套参数（zstd 9 档多线程，同 pack/jobs/programs.py）逐块压一遍量出每块压缩后字节，省不到 ZSAVE 不压；
-#   量数按资源包号记在资源包目录旁的 <资源包目录名>.zstd.json（不放进资源包目录：导出按目录里全部文件算来源戳），同一份包只量一次
-ZCHUNK = 1 << 30
-ZLEVEL = 9
-ZSAVE = 0.15   # 维护者定：按款实测省不到 15% 的款原样推
-ZNAME = re.compile(r"game\.img\.([0-9a-f]{16})\.(\d{4})\.zst")
-
-
-# 流式压（D-DVFJ：7 GB 内存的 Windows 机器、此刻可用 0.1 GB，推第一块就 MemoryError）：原先每块 1 GiB 整块读进内存、整块压、压出的字节也整块攥着，
-#   再加 zstd 按核数开的工作线程各自的缓冲，一块峰值好几 GB。现在每块仍是一个独立 zstd 帧（块大小 ZCHUNK 与块名是两端契约，pack_apply.c img_unzst 按块号 × ZCHUNK 解回原处），
-#   但按 ZREAD 分段读、喂流式压缩器、压出的边写边丢（推送写进这块的临时文件，量数只累计长度）；帧头照写原文长度（pledged size），解压端本就流式解。
-#   工作线程固定 ZWORKERS 个（#1942：zstd 压出的帧随线程数变——Windows 随包 zstandard 0.25 实测 1 / 2 / 24 线程同一块差几个字节，
-#   量数与推送线程数不同块长度就对不上；固定 2 个，内存约 ZBASE_MB + 2 × ZWORKER_MB，1 GB 一块约 2 秒）。
-#   流式帧与原先一次性压的帧差几个头字节：量数缓存带 fmt，旧缓存作废重量，机上旧格式的块长度对不上就重推
-ZREAD = 8 << 20
-ZBASE_MB, ZWORKER_MB = 160, 80
-ZWORKERS = 2
-ZFMT = 3   # 3：固定线程数（#1942）后的帧，旧量数作废重量
-
-
-def zstd_workers():
-    """zstd 工作线程数：固定 ZWORKERS（#1942）。量压缩率时记下的每块大小要和推的时候压出来的逐字节一样长（续传判「这块推完了没」、
-    Apple TV 推完核对都比它），而 zstd 压出的帧随线程数变（Windows 随包 zstandard 0.25 实测 1 GB 一块：1 / 2 / 24 线程分别差几个字节），
-    原先线程数随此刻可用内存变（D-DVFJ），量和推之间一变就对不上。固定 2 线程：实测每 GB 约 2 秒，内存约 ZBASE_MB + 2 × ZWORKER_MB"""
-    return ZWORKERS
-
-
-def zstd_compressor():
-    """→ 压一块的函数 z(路径, 块号, out=None) → 压缩后字节数：把文件第 k 块（ZCHUNK 原始字节，末块到文件尾）压成一个 zstd 帧（带内容校验与原文长度），
-    out 给了就边压边写进去；本机 Python 两样都没有 → None（照原样推）。
-    Python 3.14 用 compression.zstd，随包 Python 3.12 用 zstandard（launchers/macos/requirements-runtime.txt、Windows 同钉版）"""
-    try:
-        from compression import zstd
-        P = zstd.CompressionParameter
-
-        def stream(raw):
-            c = zstd.ZstdCompressor(options={P.compression_level: ZLEVEL, P.nb_workers: zstd_workers(), P.checksum_flag: 1})
-            c.set_pledged_input_size(raw)
-            return c.compress, lambda: c.flush(zstd.ZstdCompressor.FLUSH_FRAME)
-    except ImportError:
-        try:
-            import zstandard
-        except ImportError:
-            return None
-
-        import io
-
-        class Sink(io.RawIOBase):   # 收 stream_writer 吐出的压缩字节，feed / finish 每次取走
-            def __init__(self): super().__init__(); self.parts = []
-            def writable(self): return True
-            def write(self, b): self.parts.append(bytes(b)); return len(b)
-            def take(self): out = b"".join(self.parts); self.parts.clear(); return out
-
-        # 用 stream_writer，不用 compressobj（#1942，Windows 随包 zstandard 0.25 实测 1 GB 一块：compressobj 1 线程 19.6 秒、24 线程 260 秒，
-        #   stream_writer 1 线程 4.5 秒、24 线程 1.7 秒，压出的字节数相同）。原先「测压缩率」一块就停十几分钟，界面一直 0%，玩家当成挂住
-        def stream(raw):
-            sink = Sink()
-            w = zstandard.ZstdCompressor(level=ZLEVEL, threads=zstd_workers(), write_checksum=True).stream_writer(sink, size=raw, closefd=False)
-            def feed(b): w.write(b); return sink.take()
-            def finish(): w.flush(zstandard.FLUSH_FRAME); return sink.take()
-            return feed, finish
-
-    def z(path, k, out=None, tick=None):   # tick(这块已读进的原始字节)：每读一段报一次（测压缩率按字节报进度，#1942）
-        with _img().open_img(str(path)) as f:   # 虚拟 game.img 现拼着读，不落盘
-            f.seek(0, 2); raw = max(0, min(ZCHUNK, f.tell() - k * ZCHUNK)); f.seek(k * ZCHUNK)
-            feed, finish = stream(raw); n, left = 0, raw
-            while left:
-                b = f.read(min(ZREAD, left))
-                if not b: raise OSError(f"{path} 第 {k} 块读到 {raw - left} 字节就到了文件尾（应 {raw}）")
-                left -= len(b); o = feed(b); n += len(o)
-                if out is not None and o: out.write(o)
-                if tick: tick(raw - left)
-            o = finish(); n += len(o)
-            if out is not None and o: out.write(o)
-        return n
-    return z
-
-
-def zname(sha, k): return f"game.img.{sha[:16]}.{k:04d}.zst"
-
-
-def zstd_plan(pack, row, say=print, stage=None, env=None, comp=None):
-    """这份 game.img（index.tsv 一行：路径、字节、sha256）压不压 → 每块压缩后字节的列表（压）或 None（原样推）"""
-    if row[0] != "game.img" or (env or os.environ).get("S2A_PUSH_ZSTD") == "0": return None
-    comp = comp or zstd_compressor()
-    if comp is None:
-        say("压缩传输：本机 Python 没有 zstd 模块（compression.zstd / zstandard），原样推"); return None
-    pack = Path(pack); raw, sha = int(row[1]), row[2]
-    cache = pack.parent / f"{pack.name}.zstd.json"
-    try:
-        c = json.loads(cache.read_text(encoding="utf-8"))
-        sizes = c["z"] if (c.get("sha"), c.get("level"), c.get("chunk"), c.get("fmt")) == (sha, ZLEVEL, ZCHUNK, ZFMT) else None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        sizes = None
-    if sizes is None:
-        t0, n, sizes = time.time(), (raw + ZCHUNK - 1) // ZCHUNK, []
-        for k in range(n):
-            if stage: stage(STAGE_ZSTD, k * ZCHUNK, raw)
-            # 块内按读进的字节报进度（#1942：原先只在每块 1 GB 开头报一次，Windows 上一块压十几分钟时界面一直 0%，玩家当成挂住）
-            tick = (lambda d, base=k * ZCHUNK: stage(STAGE_ZSTD, base + d, raw)) if stage else None
-            sizes.append(comp(pack / row[0], k, tick=tick) if tick else comp(pack / row[0], k))
-        try:
-            tmp = cache.with_name(cache.name + ".tmp")
-            tmp.write_text(json.dumps(dict(sha=sha, level=ZLEVEL, chunk=ZCHUNK, fmt=ZFMT, raw=raw, z=sizes)), encoding="utf-8"); os.replace(tmp, cache)
-        except OSError as e:
-            say(f"压缩传输：量数记不下（{e}），下次推还会再量")
-        say(f"压缩传输：量了 {row[0]} {n} 块，用时 {time.time() - t0:.0f} 秒")
-    z = sum(sizes); saved = 1 - z / max(raw, 1)
-    yes = saved >= ZSAVE
-    say(f"压缩传输：{row[0]} {raw / 1e9:.2f} GB → {z / 1e9:.2f} GB（省 {saved:.0%}）" + ("，压缩推" if yes else f"，省不到 {ZSAVE:.0%}，原样推"))
-    return sizes if yes else None
-
-
-def _send(dev, pack, work, say=print, progress=None, zp=None, stream=()):
+def _send(dev, pack, work, say=print, progress=None, stream=()):
     """推 plan 写好的批次 → 推了几批；每批写完才把它的文件记进 .pushed 并推上机；最后推索引与清单。
-    zp：{镜像相对路径: 每块压缩后字节}（zstd_plan 判要压的），这些镜像改推压缩块（send_zst），不直写。
     stream：库内形态、包里没有实体的镜像（stream_images 判的）：边拼边推（put_stream），推不了流时就地现拼一份、推完删。
     progress(已传字节, 本次待传总字节, 已完成批次, 总批次)：流式工具按秒报文件 / 批内进度，旧工具与 devicectl 退路仍按批报（#266）。
     计数和手机蒙版同一口径：分母 = 已在手机上的 + 本次待传（plan 算好的差量），首装就是本次待传量；批内最多报到 size-1，成功记账后才报满。"""
@@ -991,13 +879,12 @@ def _send(dev, pack, work, say=print, progress=None, zp=None, stream=()):
     direct = [l.split("\t") for l in dl.read_text(encoding="utf-8").splitlines() if l] if dl.is_file() else []
     batches = [[l.split("\t") for l in bf.read_text(encoding="utf-8").splitlines() if l] for bf in files]
     total, steps, step = sum(int(w[1]) for w in direct) + sum(int(w[1]) for b in batches for w in b), len(direct) + len(files), 0
-    zp = zp or {}
-    def transfer(method, *args, size, scale=1.0):   # scale：压缩块按已传压缩字节 × 原始 / 压缩折回原始字节报（计数口径仍是原始字节）
+    def transfer(method, *args, size):
         stream = getattr(dev, "dp", None) or dev
         old = getattr(stream, "progress", None); seen = 0
         def report(n):
             nonlocal seen
-            n = max(0, min(int(n * scale), size - 1))
+            n = max(0, min(int(n), size - 1))
             if n > seen:
                 seen = n
                 progress(done + n, total, step, steps)
@@ -1014,9 +901,8 @@ def _send(dev, pack, work, say=print, progress=None, zp=None, stream=()):
     if progress: progress(0, total, 0, steps)
     if direct or batches:   # 传输清单：手机上的游戏库按它画装机蒙版（各文件已到多少字节 / 本次总字节，S2ArmShellHostModel），只写这一次——
         #   手机自己看正在写的文件，不依赖电脑端上报，也不跟推包抢 USB
-        #   压缩推的镜像列它的各压缩块（手机上看的是块文件长到多少）
         tr = work / "transfer.json"
-        listed = [f for w in direct for f in ([[f".incoming/{zname(w[2], k)}", z] for k, z in enumerate(zp[w[0]])] if w[0] in zp else [[w[0], int(w[1])]])] + \
+        listed = [[w[0], int(w[1])] for w in direct] + \
                  [[f".incoming/{ts}_{k:03d}.tar", sum(int(w[1]) for w in b)] for k, b in enumerate(batches)]
         tr.write_text(json.dumps(dict(schema=1, total=sum(f[1] for f in listed), base=base, started=ts, files=listed)), encoding="utf-8")
         try: dev.put(tr, f"{rp(dev)}/.transfer")
@@ -1030,76 +916,7 @@ def _send(dev, pack, work, say=print, progress=None, zp=None, stream=()):
         e = work / "not_applied"; e.write_bytes(b"")
         try: dev.put(e, f"{rp(dev)}/.applied")
         finally: e.unlink(missing_ok=True)
-    def send_zst(w, sizes):
-        """一份镜像改推压缩块：机上旧镜像截空 → 别的版本留下的块删掉 → 机上已有、长度对的块不重推（续传）→ 其余边压边推（压下一块和推这一块并行）"""
-        nonlocal done
-        size, n = int(w[1]), len(sizes)
-        names = [zname(w[2], k) for k in range(n)]
-        e = work / "img_empty"; e.write_bytes(b"")   # 旧镜像要被块整份重写，留着白占机上空间（直写时 put 一上来同样截断旧文件）
-        try: dev.put(e, f"{rp(dev)}/{w[0]}")
-        finally: e.unlink(missing_ok=True)
-        seen = {m.group(0) for l in (dev.ls(inc(dev)) or []) for m in ZNAME.finditer(l)}
-        rm = getattr(dev, "rm", None) or getattr(getattr(dev, "dp", None), "rm", None)
-        for x in sorted(seen - set(names)):   # 别的版本的块：删掉；删不了（devicectl 没有删除）盖成空文件，App 解包时连同它删掉
-            if not (rm and rm(f"{inc(dev)}/{x}")[0]):
-                e.write_bytes(b"")
-                try: dev.put(e, f"{inc(dev)}/{x}")
-                finally: e.unlink(missing_ok=True)
-        todo = []
-        for k, x in enumerate(names):   # 续传：机上这块长度 = 这次量出的压缩字节才算传完（长度对、内容不同的块 App 按帧校验判坏、整份重推）
-            got = dev.head(f"{inc(dev)}/{x}", 0) if x in seen and hasattr(dev, "head") else None
-            if not (got and got[0] == sizes[k]):
-                todo.append(k)
-                if got and got[0] >= 0:   # 机上有这块、长度对不上：记一行（诊断里能数白重推了多少，#1942 线程数随内存变时会出现）
-                    say(f"  续传 {w[0]}：第 {k + 1}/{n} 块机上 {got[0]} 字节，量数记的是 {sizes[k]} 字节，对不上，这块重推")
-        if len(todo) < n:
-            say(f"  续传 {w[0]}：机上已有 {n - len(todo)}/{n} 个压缩块，接着推剩下的")
-            done += sum(min(ZCHUNK, size - k * ZCHUNK) for k in range(n) if k not in todo)
-        comp = zstd_compressor()
-        check = not getattr(dev, "dp", None) and hasattr(dev, "size")   # 只走 devicectl（Apple TV）：每块推完列一次长度核对；流式通道自己按字节写完才返回，不另核
-        def make(k):
-            p = work / f"zchunk_{k:04d}"
-            with open(p, "wb") as o: comp(pack / w[0], k, o)
-            return p
-        from concurrent.futures import ThreadPoolExecutor
-        try:
-            with ThreadPoolExecutor(1) as ex:
-                fut = ex.submit(make, todo[0]) if todo else None
-                for i, k in enumerate(todo):
-                    p = fut.result()
-                    fut = ex.submit(make, todo[i + 1]) if i + 1 < len(todo) else None
-                    raw = min(ZCHUNK, size - k * ZCHUNK)
-                    for attempt in (1, 2, 3):   # 一块断了原地再推（同直写）；三次都不成才停，已推完的块下次续传
-                        try:
-                            transfer(dev.put_big, p, f"{inc(dev)}/{names[k]}", size=raw, scale=raw / max(p.stat().st_size, 1))
-                            got = dev.head(f"{inc(dev)}/{names[k]}", 0) if check else None
-                            if got is not None and got[0] != sizes[k]:   # devicectl 报成功、机上这块却缺 / 短（D-GZHR：断一次重推后核对报 1/4 块不完整）
-                                raise Fail(f"推完核对：机上这块 {'没有' if got[0] < 0 else f'{got[0]} 字节'}，应为 {sizes[k]} 字节")
-                            break
-                        except Fail as e2:
-                            if dev.nospc() or attempt == 3: raise
-                            say(f"【黄】推 {w[0]} 第 {k + 1}/{n} 块没推成（{str(e2)[-200:]}），原地再试（第 {attempt + 1} 次）")
-                    p.unlink(missing_ok=True); done += raw
-        except OSError as e2:
-            raise Fail(f"读 {w[0]} 压缩失败：{e2}") from None
-        finally:
-            for p in work.glob("zchunk_*"): p.unlink(missing_ok=True)
     for w in direct:
-      if w[0] in zp:
-        t1 = time.time()
-        try:
-            send_zst(w, zp[w[0]])
-        except DirUnwritable:
-            raise
-        except Fail as e:
-            if dev.nospc(): raise Fail(f"测试设备空间不足（推 {w[0]} 时 POSIX 28）")
-            say(f"【红】传 {w[0]} 中断（{e}）；机上这份不完整，不会被当成可用，重新装机会接着已传的部分续传")
-            raise Fail(f"资源传输中断（{push_reason(e) or str(e)[-160:]}）：{w[0]} 没传完，重新装到 iPhone 会接着已传的部分续传")
-        nt += 1; ledger += f"{w[0]}\t{w[2]}\n"; led.write_text(ledger, encoding="utf-8"); dev.put(led, f"{rp(dev)}/.pushed")
-        say(f"  压缩推 {w[0]}：{int(w[1]) / 1e9:.2f} GB（压缩后 {sum(zp[w[0]]) / 1e9:.2f} GB），{time.time() - t1:.0f} 秒，折合 {int(w[1]) / 1e6 / max(time.time() - t1, 1e-3):.1f} MB/s")
-        step += 1
-        if progress: progress(done, total, step, steps)
-        continue
       for attempt in (1, 2):   # 直写失败先原地再试一次（线缆抖一下、隧道重连）：game.img 接着已传的续传，旧形态从头写；两次都不成才停
         t1 = time.time(); size, rel = int(w[1]), f"{rp(dev)}/{w[0]}"
         off = resume_offset(dev, pack / w[0], rel, size)
@@ -1141,6 +958,9 @@ def _send(dev, pack, work, say=print, progress=None, zp=None, stream=()):
             if attempt == 1:
                 say(f"【黄】传 {w[0]} 中断（{str(e)[-200:]}），原地再试一次"); done -= off; continue
             why = push_reason(e)
+            if w[0] == "game.img" and isinstance(e, DevicectlTooLarge) and why == USB_MISSING:
+                say(f"【红】传 {w[0]} 中断（{e}）；机上这份不完整，不会被当成可用")
+                raise Fail(f"资源传输中断（{why}）：{w[0]} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。")
             again = "接着已传的部分续传" if w[0] == "game.img" else "从头重传"
             say(f"【红】传 {w[0]} 中断（{e}）；机上这份不完整，不会被当成可用，重新装机会{again}")
             # 旧形态 romfs.img 没有 IMG 头，续传不了（resume_offset）；就地转 game.img 要原始 romfs（产物根），沿用的旧包一般已没有：说清新版能续传、怎么换。
@@ -1215,14 +1035,13 @@ def send(dev, pack, work, say=print, progress=None, stage=None):
     stream = stream_images(dev, pack, work)
     made = materialize_images(pack, work, say, stage, skip=stream)
     try:
-        dl = Path(work) / "direct_img.tsv"   # 压不压按款量（zstd_plan，同一份包只量一次）：在现拼之后，库内形态的镜像这时才有实体
+        dl = Path(work) / "direct_img.tsv"   # 整份直写的镜像（现拼之后，库内形态的镜像这时才有实体）
         rows = [l.split("\t") for l in dl.read_text(encoding="utf-8").splitlines() if l] if dl.is_file() else []
-        zp = {w[0]: z for w in rows for z in [zstd_plan(pack, w, say, stage)] if z}
         guard = getattr(dev, "dc_guard", None)
-        if guard and not getattr(dev, "dp", None):   # 没有流式工具：整份直写的镜像（不压缩的）只能交给 devicectl，超上限的在写任何机上文件之前就拒推
+        if guard and not getattr(dev, "dp", None):   # 没有流式工具：整份直写的镜像只能交给 devicectl，超上限的在写任何机上文件之前就拒推
             for w in rows:
-                if w[0] not in zp: guard(int(w[1]), w[0], f"没有流式工具 s2a-devpush（{getattr(dev, 'why', '没有 s2a-devpush')}）")
-        return _send(dev, pack, work, say, progress, zp, stream)
+                guard(int(w[1]), w[0], f"没有流式工具 s2a-devpush（{getattr(dev, 'why', '没有 s2a-devpush')}）")
+        return _send(dev, pack, work, say, progress, stream)
     finally:
         for f in made: Path(f).unlink(missing_ok=True)
 
@@ -1390,7 +1209,7 @@ def run(dev, pack, work, full=False, say=print, env=None, on_plan=None, progress
 
 
 CODE_PREFIX = "S2A_PUSH_CODE"   # 失败的机器读行：S2A_PUSH_CODE <码>\t<给玩家的话>（device_space_low / ios_install_no_space / device_locked / ios_install_dir_unwritable）
-STAGE_CHECK, STAGE_SPACE, STAGE_IMAGE, STAGE_ZSTD = "核对手机上的文件", "检查手机空间", "准备资源（拼镜像）", "准备资源（测压缩率）"   # 装机页的准备子阶段（作业层原样上屏）
+STAGE_CHECK, STAGE_SPACE, STAGE_IMAGE = "核对手机上的文件", "检查手机空间", "准备资源（拼镜像）"   # 装机页的准备子阶段（作业层原样上屏）
 STAGE_PREFIX = "S2A_PUSH_STAGE"   # --progress-lines 打的机器读行：S2A_PUSH_STAGE <名字>\t<已做字节>\t<总字节>（没有字节的两栏为空）
 
 

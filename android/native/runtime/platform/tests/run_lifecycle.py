@@ -117,9 +117,13 @@ def main():
         path = out / "dlsym-sesmark.c"
         path.write_text(absolute.replace(weak_hook,
             '    { void (*clr)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_sesmark_clear_home"); if (clr) clr(); }'))
-        mutant = build(path, "dlsym-sesmark")
-        d, m = sesmark_dir("reject-dlsym", b"end\n")
-        log, _ = command([mutant, "normal"], "reject-dlsym-sesmark", env=files_env(d))
+        print("【负对照开始】", flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        try:
+            mutant = build(path, "dlsym-sesmark")
+            d, m = sesmark_dir("reject-dlsym", b"end\n")
+            log, _ = command([mutant, "normal"], "reject-dlsym-sesmark", env=files_env(d))
+        finally:
+            print("【负对照结束】", flush=True)
         assert m.is_file() and m.read_bytes() == b"end\n" and "优雅退出完成" in log and "会话标记" not in log, ("dlsym mutant must miss the hook", log)
 
     def receipt(scope):
@@ -245,16 +249,24 @@ def main():
             mutant_source = mutant_source.replace("static int android_shutdown_writers_begin(void)",
                 "static __attribute__((unused)) int android_shutdown_writers_begin(void)")
         path.write_text(mutant_source)
-        mutant = build(path, name)
-        log, _ = command([mutant, "normal"], "reject-" + name, failure)
+        print("【负对照开始】", flush=True)
+        try:
+            mutant = build(path, name)
+            log, _ = command([mutant, "normal"], "reject-" + name, failure)
+        finally:
+            print("【负对照结束】", flush=True)
         assert "cs-shutdown" not in log and "优雅退出完成" not in log
     # 负控：拆线程也把地址余量留在收局前段（S2A_CancelWaits 之前）→ 读 maps 卡住时取消请求发不出去，1.5 s 兜底结束（124）
     before = '    if (!s2a_android_shutdown_threaded()) { void s2a_vm_low(const char *); s2a_vm_low("收局"); }\n'
     assert absolute.count(before) == 1
     path = out / "vm-low-before-cancel.c"
     path.write_text(absolute.replace(before, '    { void s2a_vm_low(const char *); s2a_vm_low("收局"); }\n'))
-    mutant = build(path, "vm-low-before-cancel")
-    log, _ = command([mutant, "maps-stuck-threaded"], "reject-vm-low-before-cancel", 124)
+    print("【负对照开始】", flush=True)
+    try:
+        mutant = build(path, "vm-low-before-cancel")
+        log, _ = command([mutant, "maps-stuck-threaded"], "reject-vm-low-before-cancel", 124)
+    finally:
+        print("【负对照结束】", flush=True)
     assert "cancel" not in marks(log) and "cs-shutdown" not in log and "优雅退出完成" not in log, log
     session_marker()
 

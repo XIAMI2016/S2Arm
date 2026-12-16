@@ -7,7 +7,7 @@
 //   ② 同一段第 40 MB + 5 字节写一个非 0 字节：判为非 0
 //   ③ 另一段 64 MB 只往第 3 页写 0（碰过、内容仍是 0）：判为全 0，且只有那 1 页常驻
 //   ④ 判断区段不从页首开始、也不到页尾（贴图存储 512 字节对齐）：区段外同页里的非 0 字节不算
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <mach/mach.h>
 
 static unsigned checks, failures;

@@ -1,0 +1,15 @@
+<!-- 门禁手动：dotnet run，工程目录 tests/split_inflate_fixed；要 .NET SDK 与 NuGet 包（ZstdSharp.Port），由 tests/split_inflate_fixed_test.sh 起 -->
+<!-- 单测：直连抽取的 zlib 解码（split/Codecs.cs Inflater）解固定霍夫曼块里的长度 / 距离对（12-09 固定距离码表建成 null，手机扫旧版 pak 内联着色器 51 个作业空引用）。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>split_inflate_fixed</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../pack/onphone/native_extract/S2A.ShaderSplit.csproj" />
+  </ItemGroup>
+</Project>

@@ -100,6 +100,23 @@ BOOL s2a_diag_collect(NSString *D, NSString *W, NSUInteger cap, BOOL slim, NSStr
     }
     NSArray *extra = slim ? @[@"unpack.log"] : @[@"frames.tsv", @"threads.txt", @"unpack.log"];
     for (NSString *f in extra) { NSString *src = [D stringByAppendingPathComponent:f]; if ([fm fileExistsAtPath:src]) add(src, [@"logs/" stringByAppendingString:f], cap); }
+    // 手机出包的日志（12-12：原先一份不收，出包失败的诊断包里只有宿主日志那一行「退出码 1」）：本单 / 上一单的 pack.log、py.log，
+    //   与留下的子步日志 logs.last / logs.prev（ios/onphone_pack.m keep_job_logs：出好、取消、失败都留）。都是本机文本日志，同其他日志一样过脱敏
+    {   NSString *op = [[D.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Library/Application Support/S2Arm"] stringByAppendingPathComponent:@"onphone_pack"];
+        [fm createDirectoryAtPath:[W stringByAppendingPathComponent:@"logs/onphone_pack"] withIntermediateDirectories:YES attributes:nil error:nil];
+        // 包内成员名都以 .log 结尾（收件契约 tools/diag_contract 按扩展名收：.prev 会整包被拒），上一单的改名 *.prev.log
+        for (NSArray *f in @[@[@"pack.log", @"pack.log"], @[@"pack.log.prev", @"pack.prev.log"], @[@"py.log", @"py.log"], @[@"py.log.prev", @"py.prev.log"]]) {
+            NSString *src = [op stringByAppendingPathComponent:f[0]]; if ([fm fileExistsAtPath:src]) add(src, [@"logs/onphone_pack/" stringByAppendingString:f[1]], cap); }
+        for (NSString *k in @[@"logs.last", @"logs.prev"]) {
+            NSString *base = [op stringByAppendingPathComponent:k]; NSDirectoryEnumerator *en = [fm enumeratorAtPath:base]; NSString *rel;
+            while ((rel = en.nextObject)) {
+                BOOL dir = NO; NSString *src = [base stringByAppendingPathComponent:rel];
+                if (![fm fileExistsAtPath:src isDirectory:&dir] || dir || !([rel.pathExtension isEqualToString:@"log"] || [rel.pathExtension isEqualToString:@"tsv"])) continue;
+                [fm createDirectoryAtPath:[W stringByAppendingPathComponent:[[@"logs/onphone_pack/" stringByAppendingPathComponent:k] stringByAppendingPathComponent:rel.stringByDeletingLastPathComponent]] withIntermediateDirectories:YES attributes:nil error:nil];
+                add(src, [[@"logs/onphone_pack/" stringByAppendingPathComponent:k] stringByAppendingPathComponent:rel], cap);
+            }
+        }
+    }
     // 远端缺页点表（runtime/src/far.c 收局 / 崩溃时写在本款文档根，多款容器 = Documents/games/<游戏号>/far_sites.tsv；原先只在 Documents/ 下找、只进完整包，
     //   诊断库里一份都没有）：精简包也带，按次数取前 FAR_TOP 个点（只有模块名、偏移、次数，不含个人信息），定「热点访存点改写成翻译跳板」值不值
     {   NSMutableArray *srcs = [NSMutableArray array]; NSString *G = [D stringByAppendingPathComponent:@"games"];

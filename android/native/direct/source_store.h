@@ -99,6 +99,17 @@ struct s2a_source_pin_stats {
 void s2a_source_pin_stats(struct s2a_source_pin_stats *out);
 // 内容/磁盘身份用：唯一命中返回 0 并给出完整摘要与真实长度；缺源返回 -1（调用方准确失败）。
 int s2a_source_identity(const uint8_t key[8], uint8_t sha[32], uint32_t *code_bytes, uint32_t *control_bytes);
+
+struct s2a_source_stamp {
+    uint8_t sha[32];
+    uint32_t code_bytes, control_bytes;
+    uint64_t version;
+};
+// 紧排的激活阶段，一次锁内取全部内容身份与源条目版本。缺源/歧义返回 -1。
+int s2a_source_stamp_read(const uint8_t keys[][8], unsigned count, struct s2a_source_stamp *out, uint64_t *epoch);
+// 用同一锁窗口复核完整身份，含重新入表的版本。成功给出这一窗口的全局代号。
+int s2a_source_stamp_verify(const struct s2a_source_stamp *stamps, unsigned count, uint64_t *epoch);
+
 // 快照内容代际：keep 成功/淘汰/清空时推进。身份备忘用它证明“key→内容”的映射没变，
 // 不能拿“上一次也命中”当证明。
 uint64_t s2a_source_epoch(void);

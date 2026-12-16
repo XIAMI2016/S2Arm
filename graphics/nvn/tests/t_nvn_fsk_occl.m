@@ -10,7 +10,7 @@
 //   ⑥ 重置（vis_clear）后补值清零：真实累计 5 → 报告读 5
 //   ⑦ zskip_vis_dead（零源跳过仍按它判）：下一条是报告 → 0，下一条是重置 → 1
 // 旧代码：② 的 skip_safe 为 0（红）；③ 读 0（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define CHECK(c, ...) do { checks++; int ok = !!(c); failures += !ok; printf("%s ", ok ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

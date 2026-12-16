@@ -5,11 +5,12 @@
 #   → 0x34f3c）都调它；设备线程所有权（[main+0x7e63e78]）整局属于渲染线程，主线程这条路不取所有权。两线程同读 end、各自追加 → 末元素没构造（全 0），
 #   下一次 insert 拷末元素崩。Mac 写监视实测：同一槽位被两线程在 3–14 µs 内各写一次（pc 0x3de5c / lr 0x35854）；每局 2 次争用，基线 1/16 局崩。
 # 修法：0x2d1c0 的全部 5 个调用点改成跳板，用本模块映像结尾可写空余的最后 16 字节（键页前 0x10，pack/cpatch.py FIX_LOCK_TAIL）做客体自旋锁
-#   （ldaxr / stxr 取、stlr 放，等的时候 wfe），锁里原样调 0x2d1c0 再回下一条。x9 / x16 / x17 是调用点上的临时寄存器（调用约定里被调方可改、不传参），
-#   0x2d1c0 不递归回到这些调用点（直接调用链 105 个函数可达不到；Mac 实测锁里同线程重入 0 次）。不改任何功能，只让两线程依次登记。
+#   （+0 持有者线程指针、+8 重入层数；ldaxr / stxr 取、stlr 放，等的时候 wfe），锁里原样调 0x2d1c0 再回下一条。x9 / x10 / x16 / x17 是调用点上的临时寄存器
+#   （调用约定里被调方可改、不传参）。锁可重入（12-10）：同线程再进来只加层数、不自锁，所以正确性不靠「0x2d1c0 够不着这些调用点」
+#   （1.1.0 直接调用链 105 个函数可达不到、Mac 实测锁里同线程重入 0 次；别的版本无从核）。不改任何功能，只让两线程依次登记。
 # 验证（Mac，同写监视配置）：不加锁 5/5 开局崩 → 加锁 0/5，每局锁争用 2 次、出帧正常
-c	main	24410	veneer	9400236c	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d1c0	adrp:x16	d1004210	889ffe1f	# bl 0x2d1c0 加锁：调用方一
-c	main	24bb0	veneer	94002184	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d1c0	adrp:x16	d1004210	889ffe1f	# bl 0x2d1c0 加锁：渲染线程命令流（nx-94）
-c	main	2cebc	veneer	940000c1	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d1c0	adrp:x16	d1004210	889ffe1f	# bl 0x2d1c0 加锁：调用方三
-c	main	34f3c	veneer	97ffe0a1	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d1c0	adrp:x16	d1004210	889ffe1f	# bl 0x2d1c0 加锁：主线程加载（nx-81）
-c	main	352e4	veneer	97ffdfb7	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d1c0	adrp:x16	d1004210	889ffe1f	# bl 0x2d1c0 加锁：调用方五
+c	main	24410	veneer	9400236c	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:2d1c0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方一
+c	main	24bb0	veneer	94002184	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:2d1c0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：渲染线程命令流（nx-94）
+c	main	2cebc	veneer	940000c1	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:2d1c0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方三
+c	main	34f3c	veneer	97ffe0a1	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:2d1c0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：主线程加载（nx-81）
+c	main	352e4	veneer	97ffdfb7	adrp:x16	d1004210	tid:x17	f9400209	eb11013f	540000a1	b9400a09	11000529	b9000a09	b40000ff	d50320bf	d503205f	c85ffe09	b5ffffc9	c80a7e11	35ffffaa	bl:2d1c0	adrp:x16	d1004210	b9400a09	34000089	51000529	b9000a09	b400005f	c89ffe1f	# bl 0x2d1c0 加锁：调用方五

@@ -8,7 +8,7 @@
 //   ⑤ C 当 2D 取面 5（5 + 1 = 6 <= 6）→ 建得出           ⑥ C 取面 6 → nil（6 + 1 = 7 > 6）
 //   ⑦ 带通道重排的同一组：A 层 0+2 建得出、层 1+2 → nil
 //   ⑧ 越界只打红字、不 abort：本程序跑完 = 反证（不经出口直接 newTextureView 同一越界范围，在 Metal 校验下整进程 abort，见文件尾 S2A_VIEW_RANGE_RAW）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 int main(void) { @autoreleasepool {

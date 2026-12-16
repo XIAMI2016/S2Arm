@@ -12,7 +12,7 @@ namespace S2A.Services.Tests
         //   夹具：手拼一条 HIPC 消息，X 描述符地址 0x7282400010、A 描述符地址 0x7282550a73，都按老 SDK 只写 32–35 位（36–38 位为 0）；
         //   补回挂一个替身：不是 0 且小于 2^36 就或上 0x7000000000（36 位款窗口在 0x7000000000 那一块）。期望按输入手算：
         //   ① X 地址 0x7282400010、长度 0x40；② A 地址 0x7282550a73、长度 0x10；③ 没挂补回（单测 / 宿主没导出）时原样：0x282400010 / 0x282550a73
-        [UnmanagedCallersOnly] private static ulong FakeAddr36(ulong a) => a != 0 && a < (1UL << 36) ? a | 0x7000000000UL : a;
+        private static ulong FakeAddr36(ulong a) => a != 0 && a < (1UL << 36) ? a | 0x7000000000UL : a;
 
         [SoloTest("--snap-descs-addr")]
         private static int SnapDescAddr()

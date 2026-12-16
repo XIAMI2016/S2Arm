@@ -8,7 +8,9 @@
 #   S2A_DIRECT_J  直连库编译路数（pack/refresh.sh 出直连库用；11-04 玩家路径 J）= min(S2A_JOBS, 1 + (本单可用内存 − dsh 主进程 − 1 个 metal 最大峰值) ÷ metal p90)，下限 1。
 #                 原先直连库也用 S2A_CPU_BAKE（每路按 1.5 GB），8 GB 玩家机只开 4 路；实测直连库编译内存 = dsh 主进程 1.7 GB + 每个 metal 编译进程
 #                 p90 0.41 GB / 最大 1.04 GB（11-04 Sifu J=2 冷编 667 个 metal 进程），留一个最大峰值、其余按 p90 → 8 GB / 8 核开满 8 路。
-#                 Sifu 直连库 J=2 → 18：3186 → 851 秒（11-04 本机）。三个量可用 S2A_DIRECT_MAIN_MB / S2A_DIRECT_METAL_PEAK_MB / S2A_DIRECT_METAL_P90_MB 覆盖
+#                 Sifu 直连库 J=2 → 18：3186 → 851 秒（11-04 本机）。metal 两个数 12-10 重量后改为峰值 256 / p90 128 MB：11-04 那次编批库只按键数切批、
+#                 一批源码可到几十 MB；11-05 起每批源码封顶 0.5 MB（DMSH_UNITY_BATCH_MB），同一款 Sifu 重量 1508 个进程 RSS 最大 103、p90 88，
+#                 另一款 1512 个进程最大 189、p90 102（单个 metal 内存跟一批源码字节走，与游戏大小无关），向上取整。三个量可用 S2A_DIRECT_MAIN_MB / S2A_DIRECT_METAL_PEAK_MB / S2A_DIRECT_METAL_P90_MB 覆盖
 # 出包链进程的 malloc 不留大块空闲缓存（10-30 Spare-host 16 GB 实测：Python 已释放的大块被 libmalloc 留着不还，4 路抽取整树 14.6 GB；
 #   MallocLargeCache=0 后 2.2 GB、产物逐文件相同、墙钟在噪声内）
 export MallocLargeCache=${MallocLargeCache:-0}
@@ -43,7 +45,7 @@ s2a_avail_mb() {   # 此刻可用内存（MB）：macOS vm_stat 的空闲 + 非�
 s2a_direct_mb() {   # 直连库编译 J 路的内存（MB）= dsh 主进程 + 1 个 metal 最大峰值 + (J − 1) × metal p90（11-04 实测，见文件头 S2A_DIRECT_J）。
   #   s2a_cores 按它反推 S2A_DIRECT_J；内存准入（tools/mem_admit.sh）给没实测过的直连库按它预留，两边同一组数
   local j=${1:-1}; [ "$j" -ge 1 ] 2> /dev/null || j=1
-  echo $(( ${S2A_DIRECT_MAIN_MB:-1740} + ${S2A_DIRECT_METAL_PEAK_MB:-1065} + (j - 1) * ${S2A_DIRECT_METAL_P90_MB:-420} ))
+  echo $(( ${S2A_DIRECT_MAIN_MB:-1740} + ${S2A_DIRECT_METAL_PEAK_MB:-256} + (j - 1) * ${S2A_DIRECT_METAL_P90_MB:-128} ))
 }
 s2a_cores() {
   local nc gb ln mj live
@@ -76,7 +78,7 @@ s2a_cores() {
   fi
   if [ -z "${S2A_DIRECT_J:-}" ]; then
     local dj
-    dj=$(( 1 + (am - $(s2a_direct_mb 1)) / ${S2A_DIRECT_METAL_P90_MB:-420} ))
+    dj=$(( 1 + (am - $(s2a_direct_mb 1)) / ${S2A_DIRECT_METAL_P90_MB:-128} ))
     [ "$dj" -gt "$S2A_JOBS" ] && dj=$S2A_JOBS; [ "$dj" -ge 1 ] || dj=1
     export S2A_DIRECT_J=$dj
   fi

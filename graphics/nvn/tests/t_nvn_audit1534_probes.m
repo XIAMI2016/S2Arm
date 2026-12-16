@@ -7,7 +7,7 @@
 //   P1-23 等待：⑧ QueueWaitSync 等没打栅栏的同步对象 → 未打栅栏 1；打过栅栏的 → 0（GPU 等事件强放计数随 main ca7f9b478 撤销一并去掉）
 //   P1-20 纹理类型：⑨ 声明 2D、实绑 2D RGBA8 → 0；⑩ 声明 2D、实绑 3D → 类型不符 1；⑪ 同 ⑩ 且该槽库元数据记「缺类型按 2D」→ 其中缺省 2D 1；
 //     ⑫ 声明 uint、实绑 RGBA8Unorm → 像素类不符 1；声明 float 实绑深度格式 → 0（Metal 合法）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <sys/mman.h>
 extern void *h_nvnBootstrapLoader(const char *name);

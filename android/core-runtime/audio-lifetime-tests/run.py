@@ -4,6 +4,10 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--out', type=Path, required=True)
@@ -20,7 +24,7 @@ config.write_text('<configuration><packageSources><clear /></packageSources></co
 rows = []
 
 def run(name, command, red=False, contains=None):
-    p = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(command, cwd=root, capture_output=True, text=True, **dotnet_timeout.kw(command, 120))
     text = p.stdout + p.stderr
     (out / (name + '.log')).write_text(text)
     good = (p.returncode != 0 if red else p.returncode == 0) and (not contains or contains in text)

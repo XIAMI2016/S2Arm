@@ -21,6 +21,10 @@ class Contract(unittest.TestCase):
     def test_duplicate_header(self):
         v,b=fixture()
         with self.assertRaises(ValueError):module.read_layout(encoded(v)+b'# TARGET\tohos\n',b)
+    def test_repeated_table_rows(self):
+        v,b=fixture()
+        for rows in (b'# TRAP\t0x100\tw1\t3\t0xd503201f\n# TRAP\t0x104\tw1\t4\t0xd503201f\n',b'# FAR\t0x200\t-0x20000\tE\n# FAR\t-0x20004\t0x204\tX\n'):
+            with self.subTest(rows=rows):self.assertEqual(module.read_layout(rows+encoded(v),b),module.read_layout(encoded(v),b))
     def test_prepopulated_keypage(self):
         v,b=fixture();b=bytearray(b);b[0x8000]=1
         with self.assertRaises(ValueError):module.read_layout(encoded(v),b)

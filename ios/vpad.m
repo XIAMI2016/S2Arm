@@ -307,7 +307,6 @@ void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString
     UILabel *_hud;                          // 触屏真值那一行（见 g_hud_on）
     S2AScreenLockView *_screenLock;
     _Atomic int _screenLocked;   // HID 线程也读，遮罩本身只在主线程操作
-    NSTimer *_warmTick;   // 齿轮菜单开着、预热行在时每秒刷新那一行；菜单收起或编完即停
     UIButton *_gear; NSTimer *_gearFade;    // 游戏内设置入口：屏幕左上角常驻，闲置时淡到看得见但不抢画面
     UIButton *_reportBtn;                   // 故障报修：左上角齿轮右边一颗（11-19 维护者定：从齿轮菜单里拿出来，玩家更容易提交），同样式、同淡出
     UIButton *_snapBtn; NSString *_snapDir; // 0.6.0 快照：右上角和齿轮对称的存档按钮（同样式、同淡出）；单击存、长按出「回到这一刻」。起局没开快照就不建
@@ -322,6 +321,7 @@ void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString
     NSDictionary *_scales;                      // 取键用的每键倍率
     UITouch *_ringDrag[2];                      // 固定摇杆：编辑时拖位置
     UILabel *_selected; UIView *_keyPanel; UILabel *_keyTitle; UISlider *_sizeSlider, *_alphaSlider; UISwitch *_hideSwitch;
+    BOOL _askingMotor;   // 试震后「手柄震了吗」已经排上，别连点几档弹几次
     NSMutableDictionary<NSString *, NSArray *> *_menuLive;   // 齿轮菜单改值条目：标识 → @[该不该打勾, 该不该变灰]（查询块不持有条目，不成环）
     UIView *_card; BOOL _panelHidden; UISlider *_gSize, *_gAlpha, *_gIdle; UILabel *_gSizeValue, *_gAlphaValue, *_gIdleValue, *_sizeValue, *_alphaValue; NSArray<UIButton *> *_swatches;   // B 方案编辑卡片
 }
@@ -436,6 +436,8 @@ static UIMenu *vp_sub(NSString *title, NSString *icon, NSArray<UIMenuElement *> 
 static UIMenu *vp_inline(NSArray<UIMenuElement *> *children) { return [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:children]; }
 void s2a_rumble_apply_settings(void);   // controller.m：游戏震动开关 / 强度改完立即生效
 void s2a_rumble_preview(void);          // controller.m：按当前档位试震 0.3 秒
+int s2a_pad_motor_state(void);          // controller.m：1 = 试震后要问手柄震没震；2 = 这只手柄的震动由手机代劳
+void s2a_pad_motor_set(int shakes);
 - (UIMenu *)gearMenu {
     __weak S2AVPadView *ws = self;
     UIDeferredMenuElement *body = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
@@ -449,6 +451,26 @@ void s2a_rumble_preview(void);          // controller.m：按当前档位试震 
     NSError *error;
     if (![_layoutStore selectIdentifier:identifier error:&error]) { [self menuError:S2AL(@"vpad.error.layoutNotSwitched") error:error]; return NO; }
     [_layoutStore markManual:nil]; _autoTouch = 0; [self reloadLayout]; return YES;
+}
+// 试震后问一句手柄震没震（#1974）：有的夹持手柄没有马达，系统却说它能震，只有手里拿着的人知道。每只手柄答一次就记住
+- (void)rumblePreviewAsk {
+    s2a_rumble_preview();
+    if (s2a_pad_motor_state() != 1 || _askingMotor) return;
+    _askingMotor = YES; __weak S2AVPadView *ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        S2AVPadView *v = ws; if (!v) return;
+        [v->_gear.contextMenuInteraction dismissMenu];   // 菜单开着时提示框弹不出来
+        [v afterMenu:^{ [ws askPadMotor]; }]; });
+}
+- (void)askPadMotor {
+    _askingMotor = NO;
+    UIViewController *c = self.window.rootViewController; if (!c || s2a_pad_motor_state() != 1) return;
+    c = s2a_top_presenter(c); __weak S2AVPadView *ws = self;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"vpad.padMotor.title") message:S2AL(@"vpad.padMotor.message") preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.yes") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) { s2a_pad_motor_set(1); }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.no") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) { s2a_pad_motor_set(0); s2a_rumble_preview(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.again") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *x) { [ws rumblePreviewAsk]; }]];
+    [c presentViewController:a animated:YES completion:nil];
 }
 - (void)menuError:(NSString *)title error:(NSError *)error {
     LOG("【红】齿轮菜单：%s：%s", title.UTF8String, error.localizedDescription.UTF8String);
@@ -492,25 +514,6 @@ static NSString *vp_warm_line(void) {
 static UIAction *vp_warm_action(NSString *title) {
     UIAction *a = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"hourglass"] identifier:@"vpad.warm" handler:^(__unused UIAction *x) {}];
     a.attributes = UIMenuElementAttributesDisabled; return a;
-}
-- (void)startWarmTick {
-    if (_warmTick) return;
-    __weak S2AVPadView *ws = self;
-    _warmTick = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { S2AVPadView *v = ws; if (!v) { [t invalidate]; return; } [v warmTicked]; }];
-}
-- (void)warmTicked {   // 只换预热那一行：编完就删掉；回调没被调到 = 菜单已收起，停表（下次打开菜单再起）
-    NSString *warm = vp_warm_line(); __block BOOL shown = NO; __weak S2AVPadView *ws = self;
-    [_gear.contextMenuInteraction updateVisibleMenuWithBlock:^UIMenu *(UIMenu *visible) { shown = YES; S2AVPadView *v = ws; return v ? [v menu:visible withWarm:warm] : visible; }];
-    if (!shown || !warm) { [_warmTick invalidate]; _warmTick = nil; }
-}
-- (UIMenu *)menu:(UIMenu *)m withWarm:(NSString *)warm {
-    NSMutableArray<UIMenuElement *> *kids = [NSMutableArray arrayWithCapacity:m.children.count];
-    for (UIMenuElement *e in m.children) {
-        if ([e isKindOfClass:UIMenu.class]) { UIMenu *c = [self menu:(UIMenu *)e withWarm:warm]; if (c.children.count || ((UIMenu *)e).children.count == 0) [kids addObject:c]; }
-        else if ([e isKindOfClass:UIAction.class] && [((UIAction *)e).identifier isEqual:@"vpad.warm"]) { if (warm) [kids addObject:vp_warm_action(warm)]; }
-        else [kids addObject:e];
-    }
-    return [m menuByReplacingChildren:kids];
 }
 - (void)refreshMenu {
     __weak S2AVPadView *ws = self;
@@ -596,9 +599,11 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     __weak S2AVPadView *ws = self; S2AVPadLayoutStore *st = _layoutStore; NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     _menuLive = [NSMutableDictionary dictionary];
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
-    // 后台预热行（#502）：清单没编完或首遇还在编才有，置灰不可点；编完自动消失。菜单开着时每秒刷新数字（warmTick）
+    // 后台预热行（#502）：清单没编完或首遇还在编才有，置灰不可点；编完自动消失。读数按打开菜单那一刻（不随开着刷新，见下）
     NSString *warm = vp_warm_line();
-    if (warm) { [items addObject:vp_inline(@[vp_warm_action(warm)])]; [self startWarmTick]; }
+    // 预热行按打开菜单那一刻的读数显示，菜单开着时不再刷新（#3031：原先每秒 updateVisibleMenuWithBlock 换这一行，UIKit 整个重建可见菜单——
+    //   文字跟着闪、往下拉的滚动位置被重置回顶部）；下次打开菜单再取新读数
+    if (warm) [items addObject:vp_inline(@[vp_warm_action(warm)])];
     // 显示 / 隐藏按键：第一层第一项，回按键不用进「按键布局」子菜单找。玩家显式选择 = 手动保存（同设置页），清掉本局覆盖（提示条 / 自动切）
     BOOL touch = _touchOnly;
     [items addObject:vp_inline(@[vp_act(touch ? S2AL(@"vpad.menu.showKeys") : S2AL(@"vpad.menu.hideKeys"), touch ? @"eye" : @"eye.slash", NO, ^{
@@ -673,18 +678,23 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     VPFlag rumbleOn = ^BOOL{ id o = [d objectForKey:@"S2ARumbleOn"]; return o ? [o boolValue] : YES; };
     NSInteger (^level)(void) = ^NSInteger{ id o = [d objectForKey:@"S2ARumbleLevel"]; return o ? MAX(0, MIN(5, [o integerValue])) : 2; };
     UIAction *game = [self live:@"vp.rumble.on" title:S2AL(@"vpad.rumble") note:S2AL(@"vpad.menu.rumble.note") on:rumbleOn disabled:nil run:^{
-        [d setBool:!rumbleOn() forKey:@"S2ARumbleOn"]; s2a_rumble_apply_settings(); s2a_rumble_preview(); }];
+        [d setBool:!rumbleOn() forKey:@"S2ARumbleOn"]; s2a_rumble_apply_settings(); if (rumbleOn()) [ws rumblePreviewAsk]; }];
     NSMutableArray<UIMenuElement *> *levels = [NSMutableArray array]; NSArray *names = @[S2AL(@"vpad.rumble.level.0"), S2AL(@"vpad.rumble.level.1"), S2AL(@"vpad.rumble.level.2"), S2AL(@"vpad.rumble.level.3"), S2AL(@"vpad.rumble.level.4"), S2AL(@"vpad.rumble.level.5")];
     for (NSInteger i = 0; i < 5; i++)
         [levels addObject:[self live:[NSString stringWithFormat:@"vp.rumble.level.%ld", (long)i] title:names[i] note:nil on:^BOOL{ return rumbleOn() && level() == i; }
-                            disabled:^BOOL{ return !rumbleOn(); } run:^{ [d setInteger:i forKey:@"S2ARumbleLevel"]; s2a_rumble_apply_settings(); s2a_rumble_preview(); }]];
+                            disabled:^BOOL{ return !rumbleOn(); } run:^{ [d setInteger:i forKey:@"S2ARumbleLevel"]; s2a_rumble_apply_settings(); [ws rumblePreviewAsk]; }]];
     UIAction *tap = [self live:@"vp.haptic.keys" title:S2AL(@"vpad.haptic.keys") note:S2AL(@"vpad.menu.haptic.note") on:^BOOL{ return st.hapticFeedbackEnabled; } disabled:nil run:^{ NSError *e;
         if (![st setHapticFeedbackEnabled:!st.hapticFeedbackEnabled error:&e]) [ws menuError:S2AL(@"vpad.error.hapticNotSaved") error:e]; }];
     // 手机马达（phone_motion.m S2APhoneHaptics，缺省开）：关掉后只在手柄上震；11-14 从整页设置挪来，震动相关都在这一处
     VPFlag phoneMotor = ^BOOL{ id o = [d objectForKey:@"S2APhoneHaptics"]; return o ? [o boolValue] : YES; };
     UIAction *motor = [self live:@"vp.rumble.phone" title:S2AL(@"settings.toggle.phoneHaptics") note:nil on:phoneMotor disabled:^BOOL{ return !rumbleOn(); }
                              run:^{ [d setBool:!phoneMotor() forKey:@"S2APhoneHaptics"]; }];
-    [items addObject:vp_sub(S2AL(@"vpad.menu.rumble"), @"iphone.radiowaves.left.and.right", @[game, vp_inline(levels), motor, tap])];
+    NSMutableArray<UIMenuElement *> *rumble = [NSMutableArray arrayWithArray:@[game, vp_inline(levels), motor, tap]];
+    if (s2a_pad_motor_state() == 2) {   // 这只手柄的震动由手机代劳：答错了 / 型号认错了从这里改回去
+        UIAction *back = vp_act(S2AL(@"vpad.padMotor.back"), @"gamecontroller", NO, ^{ s2a_pad_motor_set(1); s2a_rumble_preview(); });
+        back.subtitle = S2AL(@"vpad.padMotor.back.note"); [rumble addObject:back];
+    }
+    [items addObject:vp_sub(S2AL(@"vpad.menu.rumble"), @"iphone.radiowaves.left.and.right", rumble)];
     // 游戏音量（#1186：边听歌边玩时单独压低游戏声，不动系统音量、不影响别的 App）：一行五档、按游戏记、当场生效；静音就是 0 那一档，不另设开关。
     //   系统菜单放不了滑条，照震动强度一行几档。存 S2AGameVolume（0–100，没设过 = 100；s2a_ios_per_game_keys 按游戏分层）
     {
@@ -1760,12 +1770,17 @@ __attribute__((visibility("default"), used)) int s2a_vpad_touch_only(void) { ret
 __attribute__((visibility("default"), used)) int s2a_vpad_touch_user_chose(void) { return atomic_load(&g_user_chose); }
 
 void s2a_vpad_attach(UIView *root) {
-    S2AVPadView *v = [[S2AVPadView alloc] initWithFrame:root.bounds];
+    // 真机手柄回放可单独关掉这一局的触摸输入及虚拟按键。仅隐藏按键会让触点直通游戏；
+    // 不建触屏层时 read_touch 和 pointer_touch 都没有输入源，仍保留控制器与补帧的正常初始化。
+    const char *ap = getenv("S2A_AUTOPLAY"), *off = getenv("S2A_AP_NO_TOUCH");
+    BOOL replayOnly = ap && !strcmp(ap, "1") && off && !strcmp(off, "1");
+    S2AVPadView *v = replayOnly ? nil : [[S2AVPadView alloc] initWithFrame:root.bounds];
     g_vpad = v;
-    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [root addSubview:v];
+    if (v) { v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [root addSubview:v]; }
     if (s2a_fi_set_live) s2a_fi_set_live(s2a_ios_fi_on());   // 补帧开关按游戏记住（起局即按设置，局中由齿轮菜单切）
     if (s2a_hud_brief_show && [NSUserDefaults.standardUserDefaults boolForKey:@"S2APerfHUD"]) s2a_hud_brief_show(root, YES);   // 简版性能浮层（齿轮菜单「性能浮层」）跨局记住
     s2a_controller_attach(root, ^(BOOL enabled) { [v setInputEnabled:enabled]; });
+    if (replayOnly) { LOG("自动玩家：本局不接收屏幕触摸，不显示虚拟按键（S2A_AP_NO_TOUCH）"); return; }
     { int cw0 = 1280, ch0 = 720; if (s2a_game_canvas) s2a_game_canvas(&cw0, &ch0);
     LOG("虚拟手柄：已挂到根视图（布局方案：完整 Switch 按键 + 左右浮动摇杆；触点空间取渲染层出图尺寸，未出图时按游戏画布 %d×%d）", cw0, ch0); }
 }

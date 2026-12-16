@@ -292,6 +292,78 @@ static class Program
         if (!ok) bad = 1;
     }
 
+    static void CheckHmmaVectorLoads(string val, string root)
+    {
+        // Synthetic Ampere program: load eight fragment words from c0, run
+        // HMMA.16816.F16, then store both packed destination registers.
+        byte[] code = new byte[0x100];
+        for (int i = 0; i < 8; i++)
+        {
+            BitConverter.TryWriteBytes(code.AsSpan(i * 16), 0x00c00000ff047a02UL | (ulong)i << 16 | (ulong)i << 40);
+            BitConverter.TryWriteBytes(code.AsSpan(i * 16 + 8), 0x000fc20000000f00UL);
+        }
+        ulong[] tail =
+        [
+            0x000000080400723cUL, 0x000fc2000000080aUL,
+            0x00000400ff0c7b82UL, 0x000fc20000000a00UL,
+            0x000000000c007386UL, 0x000fc20000000900UL,
+            0x000004010c007386UL, 0x000fc20000000900UL,
+            0x000000000000794dUL, 0x000fc20003800000UL,
+        ];
+        for (int i = 0; i < tail.Length; i++)
+            BitConverter.TryWriteBytes(code.AsSpan(0x80 + i * 8), tail[i]);
+
+        byte[] ctl = new byte[0x880];
+        BitConverter.TryWriteBytes(ctl.AsSpan(0x00), 0x98761234u);
+        BitConverter.TryWriteBytes(ctl.AsSpan(0x04), 0xc9);
+        foreach (int offset in new[] { 0x38, 0x40, 0x44 })
+            BitConverter.TryWriteBytes(ctl.AsSpan(offset), code.Length);
+        ctl[0x56] = 5;
+        ctl[0xb2] = 1;
+        ctl[0xba] = 0x20;
+        ctl[0x748] = 128;
+        ctl[0x74c] = 1;
+        ctl[0x750] = 1;
+
+        var (_, spirv, _, _) = DshCompiler.TranslateForVulkan("cs", code, ctl);
+        var (_, baseline, _, _) = DshCompiler.TranslateForVulkan("cs", code, ctl, orderedHmma: false);
+
+        static (int RowLoads, int Barriers, int Fmas) Inspect(byte[] bytes)
+        {
+            uint[] words = new uint[bytes.Length / 4];
+            Buffer.BlockCopy(bytes, 0, words, 0, bytes.Length);
+            HashSet<uint> unsignedTypes = [], rowTypes = [];
+            int rowLoads = 0, barriers = 0, fmas = 0;
+            for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+            {
+                uint op = words[i] & 0xffff;
+                if (op == 21 && words[i + 2] == 32 && words[i + 3] == 0) unsignedTypes.Add(words[i + 1]);
+                if (op == 23 && words[i + 3] == 4 && unsignedTypes.Contains(words[i + 2])) rowTypes.Add(words[i + 1]);
+                if (op == 61 && rowTypes.Contains(words[i + 1])) rowLoads++; // OpLoad uvec4
+                if (op == 224) barriers++;                                    // OpControlBarrier
+                if (op == 12 && words[i + 4] == 50) fmas++;                   // GLSL.std.450 Fma
+            }
+            return (rowLoads, barriers, fmas);
+        }
+
+        var before = Inspect(baseline);
+        var after = Inspect(spirv);
+        Check("HMMA: original lowering loads scalar fragments",
+              before == (0, 2, 64), $"vector loads/barriers/FMA={before}");
+        Check("HMMA: eight four-word loads, two barriers and 64 ordered FP32 FMAs",
+              after == (8, 2, 64), $"vector loads/barriers/FMA={after}");
+
+        string path = Path.Combine(root, "hmma-vector.spv");
+        File.WriteAllBytes(path, spirv);
+        File.WriteAllBytes(Path.Combine(root, "hmma-original.spv"), baseline);
+        var start = new ProcessStartInfo(val) { RedirectStandardError = true };
+        foreach (string arg in new[] { "--target-env", "vulkan1.1", path }) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start);
+        string error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Check("HMMA: Vulkan 1.1 SPIR-V validation", process.ExitCode == 0, error.Trim());
+    }
+
     static int Main(string[] args)
     {
         if (!((args.Length == 5 || (args.Length == 7 && args[5] == "--emit")) && args[3] == "--dsx")) { Console.Error.WriteLine("用法：dsh_vk_test <spirv-cross> <spirv-val> <工作目录> --dsx <libdsx> [--emit <目录>]"); return 2; }
@@ -299,6 +371,7 @@ static class Program
         NativeLibrary.SetDllImportResolver(typeof(NxgalSpvCross).Assembly, (name, asm, path) => name == "dsx" ? NativeLibrary.Load(dsx) : IntPtr.Zero);
         Directory.CreateDirectory(tables); Directory.CreateDirectory(outDir);
         File.WriteAllText(Path.Combine(tables, "shader_facts.tsv"), ""); File.WriteAllText(Path.Combine(tables, "shader_pairs.tsv"), "");
+        CheckHmmaVectorLoads(val, root);
         var xc = new CliSpvCross(args[0], root);
         var keys = new List<(string Key, string Stage, byte[] Code, byte[] Ctl)>();
         foreach (var (stage, code, ctl) in Fixtures())

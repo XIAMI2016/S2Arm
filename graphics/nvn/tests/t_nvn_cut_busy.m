@@ -15,7 +15,7 @@
 //      旧代码编码线程开时不建计数器堆（ts_on 要求 !rec_on()），「忙就只留边界」进不去，每 64 笔真提交一次（照上游 3304d6a0）→ ① 红
 // 「GPU 忙」用在途计数 g_seg_inflight 直接置 1 模拟（真实在途的命令缓冲回报时间不可控）；其余都是真 Metal 4 设备、真提交、真时间戳。
 // 反证：去掉 sub_cut 里「忙就只留边界」那段 → ① 红（忙时也提交 1 次、只留边界 0 个）；② ③ 照绿（提交的切段点同样记边界时间戳）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 // GPU 完成等待上限 30 秒（原 10 秒：负载高时只会更慢，等不到 REQUIRE 判红）
 

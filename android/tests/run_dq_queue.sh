@@ -116,10 +116,10 @@ neg() {   # $1 = 变异名，$2 = 日志里必须出现的红（正则），$3 =
         if printf '%s' "$phase_at" | grep -qE "$3"; then ok=1; fi
     fi
     if [ "$ok" -ne 1 ]; then
-        cat "$out/log_$1" >&2
-        echo "【红】负控 $1 没有红在预期处：rc=${rc}，第一条红 [${first_red}]，当时阶段 [${phase_at}]，预期红 /${2}/、阶段 /${3}/" >&2; exit 1
+        echo '【负对照开始】' >&2; cat "$out/log_$1" >&2; echo '【负对照结束】' >&2   # 变异用例的原始输出（按设计带【红】）包进标记；真失败那句留在段外
+        echo "【红】负控 $1 没有红在预期处：rc=${rc}，当时阶段 [${phase_at}]，预期红 /${2}/、阶段 /${3}/（第一条红行见上面标记段内）" >&2; exit 1
     fi
-    echo "负控 ${1}：红在预期处（rc=${rc}，${first_red}，${phase_at}）"
+    echo '【负对照开始】'; echo "负对照·预期：负控 ${1} 红在预期处（rc=${rc}，${first_red}，${phase_at}）"; echo '【负对照结束】'
 }
 mutate M1 'h->op = op; h->size = (uint32_t)need; h->cb = cb;' 'h->op = op; h->size = (uint32_t)need; h->cb = cb; atomic_store(&g_dq_pub, g_dq_w + need);   /* M1：没写完就发布 */'
 neg M1 '【红】(C1 .*(条数不符|序列哈希不符|没登记)|C[1-4] 超时|超时)' 'C1' 1

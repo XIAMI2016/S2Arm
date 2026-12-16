@@ -1,6 +1,6 @@
 // GPU error attribution step 1 (nvn_mtl.m qf_put / qf_note / qf_take): the program sets a commit ran, listed once each, kept across the table's growth, emptied at commit.
 // The expected sets are built here from the draw sequences the test feeds (a plain array and a linear search), not by the code under test. Also prints the per-draw cost.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

@@ -520,22 +520,92 @@ namespace S2A.Services
             return ResultFs.HostFileDataCorrupted.Value;
         }
 
+        // 镜像文件里一段（IMG 的 RomFS 段 / 整个 .std）。≤ 64 KB 且不跨 128 KB 块的读先把整块读进 64 个槽之一（按块号取模，最多 8 MB，用到才分配）再拷：
+        //   安卓 .std 在共享存储（FUSE）上，每次读一趟进程间往返，游戏成串的小读改成一块一趟（#3038）。跨块或更大的读照原样直读进目标。
+        //   拷进目标前按游戏地址报一次写（同 Application.ReadViaBounce：目标页可能被写跟踪保护，读盘直写会 EFAULT，这里改成用户态拷贝，先报写再拷）。
+        //   单测 --romfs-read-cache
         private sealed class HandleRange : IStorage
         {
+            private const int BlkShift = 17;              // 128 KB aligned read-ahead blocks
+            private const int BlkSize = 1 << BlkShift;
+            private const int BlkMask = BlkSize - 1;
+            private const int Slots = 64;                 // 64 x 128 KB = 8 MB max (lazily allocated)
+            private const int SlotMask = Slots - 1;
+            private const int CacheMaxRead = 65536;       // cache small/medium reads <= 64 KB to slash Android FUSE IPC
+
             private readonly Microsoft.Win32.SafeHandles.SafeFileHandle _h; private readonly long _off, _len;
-            public HandleRange(Microsoft.Win32.SafeHandles.SafeFileHandle h, long off, long len) { _h = h; _off = off; _len = len; }
+            private readonly object[] _locks = new object[Slots];
+            private readonly long[] _slotBlk = new long[Slots];
+            private readonly int[] _slotLen = new int[Slots];
+            private readonly byte[][] _slotBuf = new byte[Slots][];
+
+            public HandleRange(Microsoft.Win32.SafeHandles.SafeFileHandle h, long off, long len)
+            {
+                _h = h; _off = off; _len = len;
+                for (int i = 0; i < Slots; i++) { _locks[i] = new object(); _slotBlk[i] = -1; }
+            }
+
+            private static unsafe void NotifyGuestWrite(Span<byte> destination)
+            {
+                if (GuestMemory.WriteHook != null && !destination.IsEmpty)
+                {
+                    ulong host = (ulong)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(destination));
+                    if (GuestMemory.TryGuestAddress(host, (ulong)destination.Length, out ulong va))
+                        GuestMemory.WriteHook(va, (ulong)destination.Length);
+                }
+            }
+
             public override Result Read(long offset, Span<byte> destination)
             {
                 if (offset < 0 || offset + destination.Length > _len) return ResultFs.OutOfRange.Value;
-                for (int got = 0; got < destination.Length;)
+                int len = destination.Length;
+                if (len == 0) return Result.Success;
+                long abs = _off + offset;
+                int inBlk = (int)(abs & BlkMask);
+                if (len <= CacheMaxRead && inBlk + len <= BlkSize)
+                {
+                    long blk = abs >> BlkShift;
+                    int slot = (int)(blk & SlotMask);
+                    lock (_locks[slot])
+                    {
+                        byte[] buf = _slotBuf[slot];
+                        if (_slotBlk[slot] != blk || buf == null)
+                        {
+                            buf ??= (_slotBuf[slot] = new byte[BlkSize]);
+                            long blkFileOff = blk << BlkShift;
+                            long avail = (_off + _len) - blkFileOff;
+                            int want = (int)Math.Min(BlkSize, avail);
+                            int got = 0;
+                            while (got < want)
+                            {
+                                int n;
+                                try { n = RandomAccess.Read(_h, buf.AsSpan(got, want - got), blkFileOff + got); }
+                                catch (IOException e) { _slotBlk[slot] = -1; return SourceLost(e, "RomFS 镜像"); }
+                                if (n <= 0) break;
+                                got += n;
+                            }
+                            if (got < inBlk + len) { _slotBlk[slot] = -1; return ResultFs.OutOfRange.Value; }
+                            _slotBlk[slot] = blk;
+                            _slotLen[slot] = got;
+                        }
+                        else if (_slotLen[slot] < inBlk + len)
+                        {
+                            return ResultFs.OutOfRange.Value;
+                        }
+                        NotifyGuestWrite(destination);
+                        buf.AsSpan(inBlk, len).CopyTo(destination);
+                        return Result.Success;
+                    }
+                }
+                for (int got = 0; got < len;)
                 {
                     int n;
-                    try { n = RandomAccess.Read(_h, destination[got..], _off + offset + got); }
+                    try { n = RandomAccess.Read(_h, destination[got..], abs + got); }
                     catch (IOException e) when (e.HResult == LazyHostFile.EFault)
                     {
                         // 目标是游戏内存、读盘期间页被写保护（#602，同 IndexedStorage 读镜像那条）：剩下的部分经宿主中转缓冲读、报一次写再拷
                         Span<byte> left = destination[got..];
-                        return LazyHostFile.ReadViaBounce(_h, left, _off + offset + got, "RomFS 镜像", out long bounced) && bounced == left.Length
+                        return LazyHostFile.ReadViaBounce(_h, left, abs + got, "RomFS 镜像", out long bounced) && bounced == left.Length
                             ? Result.Success : ResultFs.HostFileDataCorrupted.Value;
                     }
                     catch (IOException e) { return SourceLost(e, "RomFS 镜像"); }

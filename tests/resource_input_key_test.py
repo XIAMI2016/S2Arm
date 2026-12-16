@@ -14,6 +14,7 @@
 """
 import os, shutil, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pack'))
@@ -101,7 +102,10 @@ class ChangedWhileHashing(unittest.TestCase):
         rik.read_digest = touching
         import io, contextlib
         err = io.StringIO()
-        with contextlib.redirect_stderr(err): key = rik.resource_key(self.root)
+        handoff = self.base / 'resource-input.key'
+        with contextlib.redirect_stderr(err), patch.dict(os.environ, {'S2A_RESOURCE_KEY_ONCE_FILE': str(handoff)}):
+            key = rik.resource_key(self.root, handoff=True)
+        self.assertFalse(handoff.exists(), '读数不稳，没有可交接的缓存快照')
         return key, err.getvalue()
 
     def test_changed_once(self):

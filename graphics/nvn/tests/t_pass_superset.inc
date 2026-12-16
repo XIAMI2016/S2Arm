@@ -122,8 +122,8 @@ static void t_pass_superset(void) {
         CHECK(g_pd[0].color[0].view && !g_pd[0].color[1].view);
         CHECK(nvn_unimpl_kinds() == 0);
     }
-    //   P2：中间同一组目标再设一次（换目标类命令：规划在这里停，通道本身照旧续接），之后一笔只写槽 1 →
-    //   第一个通道只挂槽 0；这一笔要写没挂的槽 → 收通道，新通道按它往后的规划只挂槽 1
+    //   P2：中间同一组目标再设一次（回放续接、不收通道，规划也接着看），之后一笔只写槽 1 →
+    //   一个通道、两槽都挂（12-15 前规划停在这里：第一个通道只挂槽 0，写槽 1 那笔收通道重开）
     {
         pass_fresh(); g_resolve_rc = g_cresolve_rc = 0;
         stream s = {0}; q_env(&s); zm_targets(&s, &g_qrt, &b, NULL);
@@ -132,9 +132,8 @@ static void t_pass_superset(void) {
         zm_targets(&s, &g_qrt, &b, NULL);
         zm_mask(&s, 0xf0); q_draw(&s);
         end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
-        CHECK(g_gdraws == draws + 2 && g_npd == 2);
-        CHECK(g_pd[0].color[0].view && !g_pd[0].color[1].view);
-        CHECK(!g_pd[1].color[0].view && g_pd[1].color[1].view);
+        CHECK(g_gdraws == draws + 2 && g_npd == 1);
+        CHECK(g_pd[0].color[0].view && g_pd[0].color[1].view);
         CHECK(nvn_unimpl_kinds() == 0);
     }
     // ④ 同一笔在两种通道里的键（预热派生「不挂」变体的依据，nvk_warm_detach）：
@@ -163,4 +162,30 @@ static void t_pass_superset(void) {
     }
     pass_fresh();
     printf("superset pass replay: checks=%d failures=%d\n", g_checks - checks, g_fail - fails);
+}
+
+// 前瞻跟进子列表与同目标重设（plan_writes）：开通道那一笔只写槽 0，槽 1 要到子列表里 / 同一组目标重设之后才写 →
+//   一个通道、两槽都挂（修前：前瞻停在 OP_CALL / OP_SET_RT，只挂槽 0，写槽 1 那笔收通道重开，两个通道）。
+//   负对照：中间换到别的目标（回放必收通道），前瞻照旧停，第二笔所在通道是重开的，与修前相同。
+static void t_pass_plan_follow(void) {
+    tex_t b = mk_tex(15021, 0x4000, NVN_FORMAT_RGBA8, 64, 36, 1, 0), o = mk_tex(15022, 0x8000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    for (int kind = 0; kind < 3; kind++) {   // 0 子列表；1 同目标重设；2 换到别的目标再换回（负对照）
+        pass_fresh(); g_resolve_rc = g_cresolve_rc = 0;
+        stream sub = {0}, s = {0};
+        q_env(&s); zm_targets(&s, &g_qrt, &b, NULL);
+        const int draws = g_gdraws;
+        zm_mask(&s, 0xf); q_draw(&s);
+        if (kind == 0) { zm_mask(&sub, 0xf0); q_draw(&sub); end(&sub);
+                         uint64_t h = (uint64_t)(uintptr_t)sub.b; memcpy(put(&s, OP_CALL, 8), &h, 8); }
+        else {
+            if (kind == 2) put_set_rt(&s, &o, NULL);
+            zm_targets(&s, &g_qrt, &b, NULL); zm_mask(&s, 0xf0); q_draw(&s);
+        }
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        printf("PLAN_FOLLOW kind=%d draws=%d passes=%d ends=%d slot1_first=%d\n", kind, g_gdraws - draws, g_npd, g_pass_ends, g_pd[0].color[1].view != NULL);
+        CHECK(g_gdraws == draws + 2 && g_npd == g_pass_ends);
+        if (kind < 2) CHECK(g_npd == 1 && g_pd[0].color[0].view && g_pd[0].color[1].view);
+        else CHECK(g_npd == 2 && !g_pd[0].color[1].view);   // 负对照：前瞻停在换目标，第一个通道只挂槽 0
+    }
+    pass_fresh();
 }

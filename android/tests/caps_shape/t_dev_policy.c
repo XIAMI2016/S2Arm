@@ -28,7 +28,7 @@ static unsigned checks, failures;
 /* The existing fixture allows GS when the device can execute it. The new
  * report still cannot interpret that verdict from M0's raw facts alone. */
 const char *s2a_capprobe_gs_occ_state(void) { return "caps-shape-test:supported"; }
-const char *s2a_android_gpu_driver_files_dir(void) { return NULL; }
+const char *s2a_app_files_dir(void) { return NULL; }
 
 static int restore_archive_facts(struct s2a_dev_facts *facts) {
     for (size_t i = 0; i < sizeof policy_archives / sizeof policy_archives[0]; i++) {

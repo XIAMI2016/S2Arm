@@ -35,6 +35,7 @@ pathlib.Path(dst).write_text(s.replace(a, b))
 PY
 }
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 run() {   # $1 产物名 → 设 rc，日志 $out/$1.log
     set +e
@@ -53,9 +54,10 @@ fi
 neg() {   # $1 名字，$2 期望命中的断言
     build "$out/rp_draw_$1.c" "neg-$1"; run "neg-$1"
     if [ "$rc" -eq 0 ] || ! grep -q "$2" "$out/neg-$1.log" || grep -qE 'Validation Error|VUID-' "$out/neg-$1.log"; then
-        tail -n 20 "$out/neg-$1.log"; echo "【红】负控 $1 未命中「$2」（rc=${rc}）" >&2; exit 1
+        echo '【负对照开始】'; tail -n 20 "$out/neg-$1.log"; echo '【负对照结束】'   # 撤路径后的原始输出（按设计带红）包进标记
+        echo "【红】负控 $1 未命中「$2」（rc=${rc}）" >&2; exit 1
     fi
-    echo "负控 $1：rc=${rc}，命中「$2」"
+    echo '【负对照开始】'; echo "负对照·预期：负控 $1 rc=${rc}，命中「$2」"; echo '【负对照结束】'
 }
 mutate route 'if (e->src_kind == NVN_RB_IMG && e->cls == NVN_GPU_RES_IMAGE_TBUF) {   // 计算 imageBuffer' 'if (0) {   // 计算 imageBuffer'
 neg route 'image_tbuf_rmw.comp @256: dispatch skipped'

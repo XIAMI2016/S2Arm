@@ -10,6 +10,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -120,11 +123,11 @@ def compile_and_run(dotnet, directory, method):
     env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
     env["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "1"
     restore = [str(dotnet), "restore", str(project), "--configfile", str(config), "--verbosity", "quiet", "-p:NuGetAudit=false"]
-    restored = subprocess.run(restore, capture_output=True, text=True, timeout=90, env=env)
+    restored = subprocess.run(restore, capture_output=True, text=True, **dotnet_timeout.kw(restore, 90, env))
     if restored.returncode:
         return restore, restored.stdout + restored.stderr, restored.returncode, None
     build = [str(dotnet), "build", str(project), "--no-restore", "--disable-build-servers", "--verbosity", "quiet"]
-    built = subprocess.run(build, capture_output=True, text=True, timeout=90, env=env)
+    built = subprocess.run(build, capture_output=True, text=True, **dotnet_timeout.kw(build, 90, env))
     if built.returncode:
         return build, built.stdout + built.stderr, built.returncode, None
     command = [str(dotnet), str(directory / "bin/Debug/net10.0/Proof.dll")]

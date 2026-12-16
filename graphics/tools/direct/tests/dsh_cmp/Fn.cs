@@ -72,7 +72,9 @@ static class Fn
                     "fs_fout" => DshCompiler.FsFout(S(0)),
                     "fs_uvx" => DshCompiler.FsUvx(S(0)),
                     "fs_lb" => DshCompiler.FsLb(S(0)),
+                    "native_lod" => DshCompiler.NativeLod(S(0)),
                     "fs_rd" => DshCompiler.FsRd(S(0)),
+                    "fs_se" => DshCompiler.FsSe(S(0)),   // 采样模拟并进主入口、由函数常量 S2A_SE 开关（12-10）：期望由 fs_rd 金样推出（t_dsh_fn.py）
                     "helper_samples" => DshCompiler.HelperSamples(S(0)),
                     // #1204 T1：同一支 SPIR-V 不加固 / 加固（生产 NxgalSpvCross.Harden）各出一份 MSL（设备那条 SPIRV-Cross，选项同出库 XC）
                     "msl_raw" => nx.Msl(H(0), out var e0) ?? throw new InvalidOperationException(e0),
@@ -106,6 +108,7 @@ static class Fn
                     // 11-01 dsh 收敛：离线链 Python reflect / tex_scales 删了，tests/dmsh_reflect_test.sh、dmsh_tex_scales_test.sh 改测这里（经 dshfn.py）
                     "wide_loads" => DshCompiler.WideLoads(S(0)),   // 存储缓冲逐字读合并（tests/t_dsh_wide.py）
                     "mul_extended" => DshCompiler.MulExtended(S(0)),   // 标量宽乘法离开 optnone 模板（tests/t_dsh_mulext.py）
+                    "share_fma_inputs" => DshCompiler.ShareFmaInputs(S(0)),   // NoContraction 防折叠读（tests/t_dsh_fma.py）
                     "pool_arrays" => ((Func<object>)(() => { try { return DshCompiler.PoolArrays(S(0)); } catch (DshError de) { return new PyDict { ["err"] = de.Status, ["detail"] = de.Detail }; } }))(),   // 池数组改池指针（PoolArrays）；失败带原因原文
                     "reflect_detail" => ((Func<object>)(() => { try { return DshCompiler.Reflect(S(0), S(1), a[2].AsObject()); } catch (DshError de) { return new PyDict { ["err"] = de.Status, ["detail"] = de.Detail }; } }))(),   // 失败带原因原文（上面 reflect 只回类名）
                     "tex_scales" => typeof(DshCompiler).GetMethod("TexScales", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)

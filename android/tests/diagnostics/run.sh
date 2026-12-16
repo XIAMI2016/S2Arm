@@ -11,12 +11,14 @@ javac -encoding UTF-8 -Xlint:all -Werror -d "$out" \
     "$root/android/app/src/main/java/org/s2arm/android/DiagnosticBundleWriter.java" \
     "$root/android/app/src/main/java/org/s2arm/android/DiagnosticExits.java" \
     "$root/android/app/src/main/java/org/s2arm/android/LastSession.java" \
+    "$root/android/app/src/main/java/org/s2arm/android/GuestDisk.java" \
     "$root/android/app/src/main/java/org/s2arm/android/Json.java" \
     "$root/android/app/src/main/java/org/s2arm/android/DiagReport.java" \
     "$root/android/tests/diagnostics/DiagnosticBundlePolicyTest.java" \
     "$root/android/tests/diagnostics/DiagnosticRedactorTest.java" \
     "$root/android/tests/diagnostics/DiagnosticBundleWriterTest.java" \
     "$root/android/tests/diagnostics/LastSessionTest.java" \
+    "$root/android/tests/diagnostics/GuestDiskTest.java" \
     "$root/android/tests/diagnostics/DiagReportTest.java"
 java -ea -cp "$out" org.s2arm.android.DiagnosticBundlePolicyTest
 # 对拍语料：期望值由 tools/redact.py（共用的 Python 实现）算，不跑被测的 Java 类；不读任何密钥文件。
@@ -29,6 +31,8 @@ cmp -s "$out/profile-out/exported.json" "$root/android/tests/devprofiles/mali-g7
 echo "PASS: 诊断包里的设备档案原样、过 lint，导出工具取出后与原档案逐字节相同"
 # #528 第 15 项：上一局异常结束提示的会话标记（期望按 iOS sesdiag.c 与 ApplicationExitInfo.REASON_* 手写）
 java -ea -cp "$out" org.s2arm.android.LastSessionTest
+# #3088：游戏内存后备选择（上一局前台被低内存结束的那款改用文件后备并沿用；期望按规则手写）
+java -ea -cp "$out" org.s2arm.android.GuestDiskTest
 # 故障报修（DiagReport）：必填、短码、结果判断、请求构造与失败分类（本机 127.0.0.1 假服务器，不连外网）、总时限、取消、发帖链接；
 #   带玩家那一句的包再过收件契约（tools/diag_contract/diag_contract.py，与 diag.s2arm.com 收件 Worker 同一份规则）
 java -ea -cp "$out" org.s2arm.android.DiagReportTest "$out/report.zip"

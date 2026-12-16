@@ -111,6 +111,40 @@ namespace S2A.Services.Tests
                 }
                 finally { Ryujinx.HLE.S2AHooks.SnapForceDomainIds = null; }
             }
+            // ⑮ 随机序列对照直白模型：域对象建 / 发请求（有的建出活句柄）/ 句柄关 / 对象关，关闭可以迟到（号先被重新分走、记账后到）。
+            //   判据（不看被测实现）：此刻开着的每个对象，建它那条和发给它的每一条都得还在日志里——少一条，恢复时重放就找不到对象
+            {
+                int lost = 0, late = 0, steps = 0; string lostAt = "";
+                for (int seed = 1; seed <= 200; seed++)
+                {
+                    var rnd = new Random(seed); var handles = new HashSet<int>(); var t = new ReqTable { HasLiveHandles = handles.Contains }; int seq = 0;
+                    t.Add(seq, new byte[1], new ReqTable.Key(1, 0)); t.Created(seq++, new ReqTable.Key(7, 0));
+                    var open = new Dictionary<int, List<int>>(); var lateCloses = new List<(int Id, int Seq)>(); const int Ids = 4;
+                    for (int i = 0; i < 400; i++, steps++)
+                    {
+                        int id = 2 + rnd.Next(Ids); var k = new ReqTable.Key(7, id);
+                        switch (rnd.Next(6))
+                        {
+                            case 0: if (!open.ContainsKey(id)) { t.Add(seq, new byte[1], new ReqTable.Key(7, 1)); t.Created(seq, k); open[id] = new List<int> { seq++ }; } break;
+                            case 1: case 2: if (open.TryGetValue(id, out var l)) { if (rnd.Next(3) == 0) handles.Add(seq); t.Add(seq, new byte[1], k); l.Add(seq++); } break;
+                            case 3: if (handles.Count > 0) { var hs = new List<int>(handles); handles.Remove(hs[rnd.Next(hs.Count)]); } break;
+                            case 4:
+                                if (!open.Remove(id)) break;
+                                int cs = seq++;
+                                if (rnd.Next(2) == 0)
+                                {   // 迟到：号放出来马上被另一条线程分走并先记账，关闭的记账后到
+                                    t.Add(seq, new byte[1], new ReqTable.Key(7, 1)); t.Created(seq, k); open[id] = new List<int> { seq++ }; lateCloses.Add((id, cs)); late++;
+                                }
+                                else { t.Add(cs, new byte[1], k); t.Close(k, cs); }
+                                break;
+                            case 5: break;
+                        }
+                        if (lateCloses.Count > 0 && rnd.Next(2) == 0) { var (lid, ls) = lateCloses[0]; lateCloses.RemoveAt(0); var lk = new ReqTable.Key(7, lid); t.Add(ls, new byte[1], lk); t.Close(lk, ls); }
+                        foreach (var kv in open) foreach (int s in kv.Value) if (!t.Has(s)) { lost++; if (lostAt == "") lostAt = $"种子 {seed} 第 {i} 步 对象 {kv.Key} 少第 {s} 条（建它的是 {kv.Value[0]}）"; }
+                    }
+                }
+                rows.Add(($"⑮ 随机 200 组 {steps} 步（迟到的关闭 {(late > 1000 ? "超过 1000" : late.ToString())} 次）：开着的对象缺的请求", "0", lost == 0 ? "0" : $"{lost}；{lostAt}"));
+            }
             // ⑪ 会话号关了会分给别的会话：克隆 8 先关、号 8 给了无关会话 → 它的域对象 3 与会话 7 的域对象 3 是两个，7 的建立（3）和 8 的建立（6）都留着；
             //   会话 7（域的最早会话）先关、克隆 8 还在、号 7 给了无关会话 → 8 的域对象 3 的建立（3）与 7 的（6）都留着，从 8 关掉只收它自己
             foreach (bool rootFirst in new[] { false, true })
@@ -188,6 +222,72 @@ namespace S2A.Services.Tests
                 t.Add(5, new byte[Bytes], new ReqTable.Key(1, 0)); t.Created(5, new ReqTable.Key(8, 0));
                 t.Add(6, new byte[Bytes], new ReqTable.Key(8, 1)); t.Created(6, new ReqTable.Key(8, 3));
                 rows.Add(($"⑬ 恢复局刚关的号 8 马上再用（元数据{(stale ? "残留已关的克隆" : "正常")}）：旧域对象 3 的建立 / 新的建立", "是 / 是", $"{(t.Has(3) ? "是" : "否")} / {(t.Has(6) ? "是" : "否")}"));
+            }
+            // ⑯ 入参递的域对象（D-V8KC：建 IStorage → 写 → PushInData 推给小程序 → 关 IStorage；恢复重放 PushInData 时入参取不到、空指针崩）。
+            //   会话 7：第 1 条建小程序访问器 A=(7,5)，第 2 条建 S=(7,6)，第 3 条写 S，第 4 条发给 A、入参递 S，第 5 条关 S。
+            //   期望（手算）：S 关了但第 4 条还在 → 建 S 的 2、写的 3、关的 5 都留着；负对照（不登记入参）建 S 的 2 被收。之后关 A（第 9 条）→ 只剩建会话的 0
+            foreach (bool pin in new[] { true, false })
+            {
+                var t = new ReqTable(); var s7 = new ReqTable.Key(7, 0); var c1 = new ReqTable.Key(7, 1); var A = new ReqTable.Key(7, 5); var S = new ReqTable.Key(7, 6);
+                t.Add(0, new byte[Bytes], new ReqTable.Key(1, 0)); t.Created(0, s7);
+                t.Add(1, new byte[Bytes], c1); t.Created(1, A); t.Add(2, new byte[Bytes], c1); t.Created(2, S); t.Add(3, new byte[Bytes], S);
+                t.Add(4, new byte[Bytes], A); if (pin) t.Ref(4, S);
+                t.Add(5, new byte[Bytes], S); t.Close(S, 5);
+                string kept = $"{(t.Has(2) ? "是" : "否")} / {(t.Has(3) ? "是" : "否")} / {(t.Has(5) ? "是" : "否")}";
+                if (!pin) { rows.Add(("⑯ 负对照：不登记入参，关 S 后建 S 的那条", "否", t.Has(2) ? "是" : "否")); continue; }
+                rows.Add(("⑯ 关 S、PushInData 还在：建 S / 写 S / 关 S 还在不在", "是 / 是 / 是", kept));
+                t.Add(9, new byte[Bytes], A); t.Close(A, 9);
+                rows.Add(("⑯ 再关 A（PushInData 跟着收）：S 跟着收，剩建会话 1 条", "1", $"{t.Count}"));
+            }
+            // ⑯ 号被重新分走：S 关了还被第 4 条递着，第 6 条又建出新的 (7,6)、第 7 条写它、第 8 条关它 → 新的那三条收掉，旧 S 的 2 / 3 / 5 照样留着；
+            //   关 A 之后全收（剩 1 条）
+            {
+                var t = new ReqTable(); var s7 = new ReqTable.Key(7, 0); var c1 = new ReqTable.Key(7, 1); var A = new ReqTable.Key(7, 5); var S = new ReqTable.Key(7, 6);
+                t.Add(0, new byte[Bytes], new ReqTable.Key(1, 0)); t.Created(0, s7);
+                t.Add(1, new byte[Bytes], c1); t.Created(1, A); t.Add(2, new byte[Bytes], c1); t.Created(2, S); t.Add(3, new byte[Bytes], S);
+                t.Add(4, new byte[Bytes], A); t.Ref(4, S); t.Add(5, new byte[Bytes], S); t.Close(S, 5);
+                t.Add(6, new byte[Bytes], c1); t.Created(6, S); t.Add(7, new byte[Bytes], S); t.Add(8, new byte[Bytes], S); t.Close(S, 8);
+                rows.Add(("⑯ 同号重建再关：旧 S 的 2/3/5 ｜ 新的 6/7/8", "是是是 ｜ 否否否",
+                    $"{(t.Has(2) ? "是" : "否")}{(t.Has(3) ? "是" : "否")}{(t.Has(5) ? "是" : "否")} ｜ {(t.Has(6) ? "是" : "否")}{(t.Has(7) ? "是" : "否")}{(t.Has(8) ? "是" : "否")}"));
+                t.Add(9, new byte[Bytes], A); t.Close(A, 9);
+                rows.Add(("⑯ 同号重建后关 A：剩 1 条", "1", $"{t.Count}"));
+            }
+            // ⑯ 存档 → 恢复：元数据带上入参引用，恢复局里 S 照样被第 4 条钉着（建 S 的 2 在）；之后关 A 全收（剩 1 条）。负对照：元数据截掉入参那段（旧快照形态）→ 2 被收
+            foreach (bool withRefs in new[] { true, false })
+            {
+                byte[] Req(int seq, ulong cookie)
+                {
+                    var m = new System.IO.MemoryStream(); var w = new System.IO.BinaryWriter(m);
+                    w.Write(1u); w.Write(seq); w.Write(0u); w.Write(cookie); w.Write(0L); w.Write("svc"); w.Write(0x20);
+                    var msg = new byte[0x20]; BitConverter.TryWriteBytes(msg, 4u); w.Write(msg); w.Write(0); w.Flush(); return m.ToArray();
+                }
+                var a0 = new ReqTable(); var s7 = new ReqTable.Key(7, 0); var c1 = new ReqTable.Key(7, 1); var A = new ReqTable.Key(7, 5); var S = new ReqTable.Key(7, 6);
+                a0.Add(0, new byte[1], new ReqTable.Key(1, 0)); a0.Created(0, s7);
+                a0.Add(1, new byte[1], c1); a0.Created(1, A); a0.Add(2, new byte[1], c1); a0.Created(2, S); a0.Add(3, new byte[1], S);
+                a0.Add(4, new byte[1], A); a0.Ref(4, S); a0.Add(5, new byte[1], S); a0.Close(S, 5);
+                var log = new System.IO.MemoryStream(); var lw = new System.IO.BinaryWriter(log);
+                foreach (int q in new[] { 0, 1, 2, 3, 4, 5 }) lw.Write(Req(q, q == 0 ? 1ul : 7ul));
+                lw.Write(7u); lw.Write(0); lw.Flush();
+                var meta = new System.IO.MemoryStream(); var mw = new System.IO.BinaryWriter(meta); a0.WriteMeta(mw); mw.Flush();
+                byte[] full = meta.ToArray(); int refLen = 4 + 4 + 4 + 12;   // 入参段在元数据最末：条数 1、序号、个数 1、（会话 8 字节、对象号 4 字节）
+                byte[] body = withRefs ? full : full[..^refLen];
+                lw.Write(body); lw.Flush();
+                var t = SnapLog.Table; t.HasLiveHandles = _ => false; t.Unuse = _ => { }; t.Forget = _ => { };
+                SnapLog.RebuildTable(log.ToArray());
+                bool had = t.Has(2);
+                if (!withRefs) { rows.Add(("⑯ 负对照：元数据没有入参段（旧快照），恢复后建 S 的那条", "否", had ? "是" : "否")); continue; }
+                rows.Add(("⑯ 存档 → 恢复：恢复局里建 S 的那条还在", "是", had ? "是" : "否"));
+                t.Add(9, new byte[Bytes], A); t.Close(A, 9);
+                rows.Add(("⑯ 恢复局关 A：剩 1 条", "1", $"{t.Count}"));
+            }
+            // ⑯ 认入参：CMIF 域消息（类型 4、无描述符、原始数据 16 字）域头 类型 1 / 入参 1 个 / 数据段 0x10 / 目标对象 5，入参对象号 6 接在域头 + 数据段之后
+            //   期望 [6]；负对照 入参个数写 0 → []；关域对象（域头类型 2）→ []
+            foreach ((byte dt, byte cnt, string expIds, string what) in new[] { ((byte)1, (byte)1, "6", "入参 1 个"), ((byte)1, (byte)0, "", "负对照：入参 0 个"), ((byte)2, (byte)1, "", "关域对象") })
+            {
+                var msg = new byte[0x50]; BitConverter.TryWriteBytes(msg.AsSpan(0), 4u); BitConverter.TryWriteBytes(msg.AsSpan(4), 16u);
+                msg[16] = dt; msg[17] = cnt; BitConverter.TryWriteBytes(msg.AsSpan(18), (ushort)0x10); BitConverter.TryWriteBytes(msg.AsSpan(20), 5); BitConverter.TryWriteBytes(msg.AsSpan(48), 6);
+                List<int> ids = null; unsafe { fixed (byte* m = msg) SnapLog.InObjects(m, msg.Length, ref ids); }
+                rows.Add(($"⑯ 认入参（{what}）", expIds, ids == null ? "" : string.Join(",", ids)));
             }
             int failures = 0;
             foreach ((string n, string e, string ac) in rows) { bool ok = e == ac; if (!ok) failures++; Console.WriteLine($"{(ok ? "✓" : "✗")} {n}：{e} → {ac}"); }

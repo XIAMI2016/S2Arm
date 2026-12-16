@@ -5,7 +5,7 @@
 alias region out first; 0 otherwise. 普通堆MB is always the application pool, the bound SetHeapSize can never exceed.
 """
 import argparse
-import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '.')); from nso_plain import plain as _nso_plain   # ZBIC（NSO 标志 0x80）先经 nx_unpack 规整成不压缩段，不各写一份解码（tools/nso_plain.py）
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', 'graphics', 'nvn', 'tools'))   # NSO 映像共用加载器 nso_image.py（按段现读；ZBIC 在那里经 tools/nso_plain.py 规整）
 import hashlib
 from pathlib import Path
 import re
@@ -49,21 +49,13 @@ def npdm_program(path):
 
 
 def _nso_image(path):
-    import lz4.block
-    raw = Path(path).read_bytes()
-    if raw[:4] != b"NSO0":
-        raise ValueError("不是 NSO：" + str(path))
-    raw = _nso_plain(raw, str(path))
-    flags, image, segments = struct.unpack_from("<I", raw, 0xC)[0], bytearray(), []
-    for k, (header, csize) in enumerate(((0x10, 0x60), (0x20, 0x64), (0x30, 0x68))):
-        offset, memory, size = struct.unpack_from("<III", raw, header)
-        data = raw[offset:offset + struct.unpack_from("<I", raw, csize)[0]]
-        data = lz4.block.decompress(data, uncompressed_size=size) if flags & (1 << k) else data
-        if len(image) < memory + size:
-            image.extend(bytes(memory + size - len(image)))
-        image[memory:memory + size] = data
-        segments.append((memory, size))
-    return image, segments
+    """原版 NSO → (映像 bytearray, [(内存偏移, 大小)]×3)；按段现读的共用加载器（graphics/nvn/tools/nso_image.py，ZBIC 也在那里规整）"""
+    import nso_image
+    try:
+        image, h = nso_image.load(path)
+    except nso_image.NotNso:
+        raise ValueError("不是 NSO：" + str(path)) from None
+    return image, [(memory, size) for _, memory, size, _ in h.segs]
 
 
 def _import_stubs(image, text, name):
@@ -145,19 +137,41 @@ def _register_constants(block):
             yield value
 
 
+class _Callers:
+    """B / BL 反查：目标地址 → 调用点（升序）。全部分支打包成 array('Q')（目标 << 32 | 调用点）排序一次、按目标二分取，
+    不建「每个目标一个 int 键 + 一个 list」的字典（几百万条分支时字典常驻几百 MB）。get 的口径同原字典：没有调用者回 default。"""
+
+    def __init__(self, words, lo):
+        import array
+        pairs = array.array("Q")
+        for i, word in enumerate(words):
+            if (word & 0x7C000000) == 0x14000000:   # B / BL
+                offset = word & 0x3FFFFFF
+                offset -= (1 << 26) if offset & (1 << 25) else 0
+                target = lo + 4 * (i + offset)
+                if 0 <= target < 1 << 32:   # 跳出 32 位映像的不可能是映像里的函数起点（原字典收了也永远查不到）
+                    pairs.append(target << 32 | (lo + 4 * i))
+        self.pairs = array.array("Q", sorted(pairs))
+
+    def get(self, target, default=None):
+        import bisect
+        p, k = self.pairs, target << 32
+        i = bisect.bisect_left(p, k)
+        out = []
+        while i < len(p) and p[i] >> 32 == target:
+            out.append(p[i] & 0xFFFFFFFF); i += 1
+        return out if out else default
+
+
 class _Code:
     """main 的代码段：按地址取字、B / BL 反查调用者、函数起点（序言 / 尾调用小桩）。识别大区与判上限共用。"""
 
     def __init__(self, main):
         self.image, self.segments = _nso_image(main)
         self.lo, size = self.segments[0]
-        self.words = struct.unpack_from("<%dI" % (size // 4), self.image, self.lo)
-        self.callers = {}
-        for i, word in enumerate(self.words):
-            if (word & 0x7C000000) == 0x14000000:   # B / BL
-                offset = word & 0x3FFFFFF
-                offset -= (1 << 26) if offset & (1 << 25) else 0
-                self.callers.setdefault(self.lo + 4 * (i + offset), []).append(self.lo + 4 * i)
+        # 代码段按字取的零拷贝视图（不展开成元组：一款 100 MB 代码段的元组是 2500 万个 int 对象、约 1 GB，手机改写段峰值 1639 MB 就是它）
+        self.words = memoryview(self.image)[self.lo:self.lo + size // 4 * 4].cast("I")
+        self.callers = _Callers(self.words, self.lo)
 
     def word_at(self, address):
         return self.words[(address - self.lo) // 4]

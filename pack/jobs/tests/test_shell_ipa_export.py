@@ -185,7 +185,7 @@ class ShellIpaExport(unittest.TestCase):
         order = []
         self.c.r.update(gameId="0100000000010000", mode="export")
         import downstream
-        with patch.object(downstream, "requested", lambda c, g: None), patch.object(install, "ios_pack", lambda c, g: None), \
+        with patch.object(downstream, "requested", lambda c, g, plat=None: None), patch.object(install, "ios_pack", lambda c, g: None), \
                 patch.object(install, "chosen_layout", lambda c, g=None: "shell"), \
                 patch.object(install, "ensure_shell_ipa", lambda c: order.append("ipa") or Path("/x/S2Arm.ipa")), \
                 patch.object(install, "export_s2arm", lambda c, g: order.append("s2arm") or dict(exported=True)):
@@ -199,7 +199,7 @@ class ShellIpaExport(unittest.TestCase):
         self.c.r.update(gameId="0100000000010000")
         self.c.r.pop("mode", None)
         import downstream
-        with patch.object(downstream, "requested", lambda c, g: None), patch.object(install, "ios_pack", lambda c, g: None), \
+        with patch.object(downstream, "requested", lambda c, g, plat=None: None), patch.object(install, "ios_pack", lambda c, g: None), \
                 patch.object(install, "chosen_layout", lambda c, g=None: "shell"), patch.object(install, "push_phone", lambda c: "PH"), \
                 patch.object(install, "push_game", lambda c, g, ph: dict(games=[g], bundleId="io.s2arm.games.x")), \
                 patch.object(packer, "assemble_shell", self.fake_shell), patch.object(packer, "current_shell_id", lambda c: "SHELL1"), \

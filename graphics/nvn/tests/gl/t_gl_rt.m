@@ -10,10 +10,18 @@
 //     元素偏移错（第 1 个元素写进第 0 个的位置）会读成 0 128 0 128 一类的值；翻不过（修前「类型 / 数组尚未接入运行时」）则链接失败
 //   G D-TTP7 / #852：顶点里 uniform float 减 const int（ES 不许 int 隐式转 float，NVIDIA 放过，Darkest Dungeon 一支顶点因此编不过）：
 //     api_conv.vert + api_es300.frag 现编（片元已缓存，只新翻顶点 1 支）→ 编译 / 链接成；z = uZero − K = 0，画面同 tri：左红、右蓝
+//   M varying 按名配对矩阵 / 一维数组 / 结构体 / 带矩阵的接口块（D-RHP9 var_tng_vew_mtx、D-R5PY VS_OUT_tbn；修前整支「数组 / 接口块 / 矩阵尚未接入按名链接」、链接失败）：
+//     api_vmat.* 两支现编（首遇 +2），片元里四样的声明次序与顶点不同、接口块实例名不同（vs_out / fs_in）。aCol = (1, 0, 0)：
+//     g = (vM · vCol).g，vM 第 0 列 (0, 1, 0) → 1；r = vA[1].y = 0.5（取第 1 个元素，元素错位读成 vA[0].y = 0）；
+//     b = vS.c.b × vS.k × tbn[1][1] = 0.25 × 2 × 0.5 = 0.25（矩阵列错位读成 tbn[0][0] = 0）→ 左 128 255 64 255（±1）、右蓝
 //   C 翻译失败照旧报红：调未声明函数的片元 → 编译状态 0、日志以「翻译失败」开头、链接失败、坏计数 +1、直连异常计数 gl_bad_err +1；同一源码再编一次不重翻（坏计数不变）
 //   V 命名统一块反射（#2283）：api_ubo.* 两支现编（首遇 +2），gl_xlate.c 出的 m: 字段走 t_gl_ubo.inc 同一组查询与画（期望见该文件头，同 t_gl_api 离线库那一份）
 // 第 2 遍（T_GL_RT_PASS=2，同一缓存目录、新进程）：
-//   D 第二次命中缓存：开机预编上次 8 支（B 的 4 支 + F 的片元 1 支 + G 的顶点 1 支 + V 的 2 支），api_es300 / texture100 编译状态 1，首遇计数 0、读缓存计数 4；两个程序画出同第 1 遍的颜色
+//   D 第二次命中缓存：开机预编上次 10 支（B 的 4 支 + F 的片元 1 支 + G 的顶点 1 支 + M 的 2 支 + V 的 2 支），api_es300 / texture100 编译状态 1，首遇计数 0、读缓存计数 4；两个程序画出同第 1 遍的颜色
+//   D 读计数前先等开机预编那批编完（12-12 门禁机满载：画完两张图就读，后台 10 支只编完 8 支，读缓存 8 假红）：等「读缓存 + 坏」到 10——每支编完 / 编坏
+//     的那一刻计数就加（gl_prog.m rt_metal），计数到齐就是全部完成；总上限 30 秒，超时报红并打出已编 / 期望。
+//     T_GL_SLOW_MS=N（+ T_GL_SLOW_SUB=逗号分隔的子串）：测试进程里源码含其中任一子串的 Metal 编译先等 N 毫秒——人为拖慢「这一遍不画」的那几支，
+//     画要等的 4 支不拖（预编是并发队列，全拖一样慢时画等到的那一刻其余也编完了，分不出来）；T_GL_NO_WAIT=1：不等（负对照：拖慢时必红）
 // 两遍都核 E 直连就绪判定（s2a_gl_lib_ready，gfxmode 选直连靠它）：只有表头（gl_shaders.py 离线 0 支的产物，第 3 行工具版本超 256 字节）→ 1；
 //   离线库（tri 两行 + metallib）→ 1；同一张两行表、拿走 metallib → 0（11-03 AM2R 真机：长表头后半截被数成 1 行、判「有行没库」走了通用）
 // 期望都按着色器写法与 GL 规范手算（纯色四边形、1×1 贴图），不跑被测实现。
@@ -21,6 +29,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include "t_gl_stubs.inc"
+#include <objc/runtime.h>
 
 void dm_gl_rt_stats(uint64_t *miss, uint64_t *ok, uint64_t *bad, uint64_t *disk);   // gl_prog.m
 int s2a_gl_lib_ready(const char *game_data);   // gl_prog.m
@@ -61,6 +70,26 @@ static GLuint program(const char *v, const char *f, GLint *vok, GLint *fok, GLin
 }
 static uint64_t st[4];   // 首遇 / 编好 / 坏 / 读缓存
 static void stats(void) { dm_gl_rt_stats(&st[0], &st[1], &st[2], &st[3]); }
+// 等开机预编的 want 支都有了结局（编好 = 读缓存计数、编坏 = 坏计数，各在那一支完成时加）：1 = 到齐；0 = 30 秒没到齐（已打红行）
+static int wait_preload(uint64_t want) {
+    if (getenv("T_GL_NO_WAIT")) { stats(); return 1; }
+    for (int i = 0;; i++) {
+        stats(); if (st[3] + st[2] >= want) return 1;
+        if (i >= 15000) { printf("  败 开机预编 30 秒没编完：读缓存 %llu + 坏 %llu / 期望 %llu\n", (unsigned long long)st[3], (unsigned long long)st[2], (unsigned long long)want); return 0; }
+        usleep(2000);
+    }
+}
+// T_GL_SLOW_MS：把设备类的 newLibraryWithSource:options:error: 换成先等再调原实现（只在本测试进程里）
+static void slow_metal(void) {
+    const char *e = getenv("T_GL_SLOW_MS"), *sub = getenv("T_GL_SLOW_SUB"); int ms = e ? atoi(e) : 0; if (ms <= 0) return;
+    NSArray<NSString *> *subs = sub && *sub ? [@(sub) componentsSeparatedByString:@","] : nil;
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); Class c = object_getClass(d); SEL sel = @selector(newLibraryWithSource:options:error:);
+    Method m = class_getInstanceMethod(c, sel); IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^id(id self_, NSString *src, MTLCompileOptions *o, NSError **err) {
+        int hit = !subs; for (NSString *x in subs) if ([src containsString:x]) { hit = 1; break; }
+        if (hit) usleep((useconds_t)ms * 1000); return ((id (*)(id, SEL, NSString *, MTLCompileOptions *, NSError **))orig)(self_, sel, src, o, err); }));
+    printf("（测试拖慢：%s的 Metal 源码编译先等 %d ms）\n", sub && *sub ? [NSString stringWithFormat:@"源码含 %s ", sub].UTF8String : "每次", ms);
+}
 #define QUAD(x0, y0, x1, y1, r, g, b) x0, y0, r, g, b,  x1, y0, r, g, b,  x0, y1, r, g, b,  x1, y0, r, g, b,  x1, y1, r, g, b,  x0, y1, r, g, b
 static GLuint g_vao, g_vbo;
 // tri / api_es300（aPos vec2 + aCol vec3，uOff、uTint）：左半四边形 (1, 0, 0)，读回左 / 右
@@ -90,6 +119,7 @@ static int count_cache(const char *ext) {
 
 #include "t_gl_ubo.inc"
 int main(void) { alarm(120); @autoreleasepool {
+    slow_metal();
 #define LOAD(name, ret, ...) name = (ret (*)(__VA_ARGS__))gpa(#name); if (!name) { printf("✗ 取不到入口 %s\n", #name); return 1; }
     BASE(LOAD)
     EGLDisplay (*eglGetDisplay)(void *) = gpa("eglGetDisplay"); EGLBoolean (*eglInitialize)(EGLDisplay, EGLint *, EGLint *) = gpa("eglInitialize");
@@ -149,6 +179,10 @@ int main(void) { alarm(120); @autoreleasepool {
         uint64_t g0 = st[0]; GLuint cv = program("api_conv.vert", "api_es300.frag", &vok, &fok, &lok); stats();
         CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == g0 + 1, "编译 %d / %d、链接 %d、首遇 +%llu（期望 1）", vok, fok, lok, (unsigned long long)(st[0] - g0));
         draw_left_red(cv, l, r, ls, rs); CHECK(is(l, 255, 0, 0, 255) && is(r, 0, 0, 255, 255) && !glGetError(), "左红（%s）、右蓝（%s）", ls, rs);
+        printf("M varying 矩阵 / 数组 / 结构体 / 接口块按名配对\n");
+        uint64_t x0 = st[0]; GLuint vm = program("api_vmat.vert", "api_vmat.frag", &vok, &fok, &lok); stats();
+        CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == x0 + 2, "编译 %d / %d、链接 %d、首遇 +%llu（期望 2）", vok, fok, lok, (unsigned long long)(st[0] - x0));
+        draw_left_red(vm, l, r, ls, rs); CHECK(is(l, 128, 255, 64, 255) && is(r, 0, 0, 255, 255) && !glGetError(), "左 (0.5, 1, 0.25, 1)（%s）、右蓝（%s）", ls, rs);
         uint64_t v0 = st[0]; GLuint ubo = program("api_ubo.vert", "api_ubo.frag", &vok, &fok, &lok); stats();
         CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == v0 + 2, "api_ubo 现编：编译 %d / %d、链接 %d、首遇 +%llu（期望 2）", vok, fok, lok, (unsigned long long)(st[0] - v0));
         if (lok == 1) t_ubo_reflect(ubo);
@@ -156,9 +190,9 @@ int main(void) { alarm(120); @autoreleasepool {
         printf("D 第二次命中缓存\n");
         GLuint es3 = program("api_es300.vert", "api_es300.frag", &vok, &fok, &lok); GLint vok1 = 0, fok1 = 0, lok1 = 0;
         GLuint es1 = program("texture100.vs", "texture100.fs", &vok1, &fok1, &lok1);
-        draw_left_red(es3, l, r, ls, rs); draw_tex_green(es1, m, ms); stats();
-        CHECK(vok == 1 && fok == 1 && vok1 == 1 && fok1 == 1 && lok == 1 && lok1 == 1 && st[0] == 0 && st[3] == 8 && st[1] == 0,
-              "编译 / 链接全成；首遇 %llu（期望 0）、读缓存 %llu（期望 8）、新翻 %llu（期望 0）", (unsigned long long)st[0], (unsigned long long)st[3], (unsigned long long)st[1]);
+        draw_left_red(es3, l, r, ls, rs); draw_tex_green(es1, m, ms); int bg = wait_preload(10);
+        CHECK(bg && vok == 1 && fok == 1 && vok1 == 1 && fok1 == 1 && lok == 1 && lok1 == 1 && st[0] == 0 && st[3] == 10 && st[1] == 0,
+              "编译 / 链接全成；首遇 %llu（期望 0）、读缓存 %llu（期望 10）、新翻 %llu（期望 0）", (unsigned long long)st[0], (unsigned long long)st[3], (unsigned long long)st[1]);
         CHECK(is(l, 255, 0, 0, 255) && is(r, 0, 0, 255, 255) && is(m, 0, 255, 0, 255) && !glGetError(), "ES 3.00 左红（%s）右蓝（%s）；ES 1.00 中心绿（%s）", ls, rs, ms);
     }
     printf("E 直连就绪判定\n");

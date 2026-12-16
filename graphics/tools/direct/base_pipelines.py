@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, tt_command, tt_suffix, run_tt, clone, sdk_tool, run_tool, WIN, win_tool   # 同一套库读法与 metal-tt 调法
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_env, run_tt, clone, put_same, sdk_tool, win_args, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -106,15 +106,36 @@ def declares_constants(b):
     return out
 
 
-def table_pairs(direct):
-    """离线配对表 shader_pairs.tsv：每行「顶点键\t片元键」（空行 / # 注释跳过）；没有这个文件 = 空"""
-    f = direct / 'shader_pairs.tsv'
-    if not f.is_file(): return []
-    out = []
+# 单阶段程序的来源标记：同 translator/shader_split.py SINGLE_STAGE 与 pack/onphone/native_extract/split/Readers2.cs SINGLE_STAGE（单测 t_base_pipelines ⓪b 核三处一致）
+SINGLE_STAGE = ('#GLSLC@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#DNBC@', '#LZ4UE3@')
+
+
+def single_stage_vertices(direct):
+    """shader_map.tsv（包 / 序号 / 阶段 / 键 / 来源）里来源是单阶段程序的顶点着色器键；没有这个文件 = 空"""
+    f = direct / 'shader_map.tsv'
+    if not f.is_file(): return set()
+    out = set()
     for line in f.read_text(encoding='utf-8').splitlines():
         c = line.split('\t')
-        if len(c) >= 2 and not line.startswith('#') and len(c[0]) == 16 and len(c[1]) == 16: out.append((c[0], c[1]))
+        if len(c) >= 5 and c[2] == 'vertex' and any(m in c[4] for m in SINGLE_STAGE): out.add(c[3])
     return out
+
+
+def table_pairs(direct):
+    """离线配对表 shader_pairs.tsv：每行「顶点键\t片元键」（空行 / # 注释跳过）；没有这个文件 = 空。→ ([(顶点键, 片元键)], 跳过的覆盖对数)
+    单阶段程序的顶点着色器在表里配的是「覆盖」片元（shader_split separable_pairs：读位置并集等于全体片元的最少几个片元，给翻译器 vs_pad 定补齐位），
+    不是绘制时的真实配对——设备按「顶点键 + 片元键 + 拉取入口」取随包归档（nvn_hybrid.inc hybrid_pkg_name），真实绘制用的是别的片元，查不中
+    （12-10 一款大型 3D 游戏：配对表 4685 行全配同一个覆盖片元，手机 5 局随包命中 0 / 未命中 290–351，全是「包里没有这一对」；后台编 4021 对 2031 秒白编）。
+    这些行不出；单阶段程序的款靠种子表（真跑见过的对）"""
+    f = direct / 'shader_pairs.tsv'
+    if not f.is_file(): return [], 0
+    single, out, cover = single_stage_vertices(direct), [], 0
+    for line in f.read_text(encoding='utf-8').splitlines():
+        c = line.split('\t')
+        if len(c) >= 2 and not line.startswith('#') and len(c[0]) == 16 and len(c[1]) == 16:
+            if c[0] in single: cover += 1
+            else: out.append((c[0], c[1]))
+    return out, cover
 
 
 def seed_pairs(direct):
@@ -138,12 +159,14 @@ def read_pairs(direct):
     """要出的对 = 离线配对表 ∪ 管线种子表，去重保序（配对表在前）→ ([(顶点键, 片元键)], {来源: 对数})。
     11-19 维护者定「全对」：BNSH 系游戏的配对表是离线认出的真对；Unity 系的配对表几乎是空的，先靠种子（真跑见过的对）。两边并起来。
     体积靠 iPhone 逐对 lzfse 压（真实基础管线约 53%：全对动森约 320 MB、王国之泪约 1.04 GB，单架构）；Mac 不压"""
-    t, s = table_pairs(direct), seed_pairs(direct)
+    (t, cover), s = table_pairs(direct), seed_pairs(direct)
     ts, ss = set(t), set(s)
     seen, out = set(), []
     for pr in t + s:
         if pr not in seen: seen.add(pr); out.append(pr)
-    return out, {'只在配对表': len(ts - ss), '只在种子': len(ss - ts), '两边都有': len(ts & ss)}
+    src = {'只在配对表': len(ts - ss), '只在种子': len(ss - ts), '两边都有': len(ts & ss)}
+    if cover: src['覆盖对（单阶段程序，不出）'] = cover
+    return out, src
 
 
 _LC = None
@@ -197,6 +220,7 @@ def main():
     ap.add_argument('--plat', choices=('ios', 'macos'), required=True); ap.add_argument('--os', type=int, required=True)
     ap.add_argument('--arch', action='append', required=True); ap.add_argument('--cache', type=Path)
     ap.add_argument('-j', type=int, default=cores())
+    ap.add_argument('--count', type=Path, help='往这个文件追加一行「输出目录名 \\t 出 \\t 共」（出包阶段写在产物根、不进包；出包完成页读它报「只出了 x / y」）')
     a = ap.parse_args()
     archs = sorted(set(a.arch))
     lib = container(a.direct)
@@ -212,7 +236,7 @@ def main():
     used, warm = 0, '没出（0 对）'
     if jobs:
         argv0, ttpath, ttver = tt_command(a.plat)
-        env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath)) if ttver != 'fake' else dict(os.environ)
+        env = tt_env(ttpath, ttver)
     work = Path(tempfile.mkdtemp(prefix='base_pipelines.', dir=a.out.parent))
     try:
         sdk = 'iphoneos' if a.plat == 'ios' else 'macosx'
@@ -244,13 +268,11 @@ def main():
             h, o, sz = fns[fn]; mod = data[o:o + sz]
             if mod and hashlib.sha256(mod).hexdigest() == h:
                 ml = work / f'm{h}.metallib'
-                if not ml.is_file():   # 两路同时包同一个模块：各写各的临时件、结果相同，后改名的覆盖先的
-                    t = f'm{h}.{threading.get_ident()}'; air, tmp = work / f'{t}.air', work / f'{t}.metallib'
-                    air.write_bytes(mod)
-                    p = run_tool(sdk_tool(sdk, 'metallib') + [str(air), '-o', str(tmp)])
-                    try: ok = not p.returncode and lib_functions(tmp.read_bytes()).get(fn, ('',))[0] == h
-                    except (OSError, ValueError, struct.error): ok = False
-                    if ok: os.replace(tmp, ml)
+                if not ml.is_file():   # 两路同时切同一个模块：各写各的临时件、结果相同，后改名的覆盖先的。逐字节切（single_fn_lib），不经 metallib 重包（会改写 HASH）
+                    try:
+                        one_lib = single_fn_lib(data, fn); ok = lib_functions(one_lib).get(fn, ('',))[0] == h
+                    except (ValueError, struct.error): ok = False
+                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); put_same(tmp, ml)
                 if ml.is_file(): return ml, 'm' + h, consts[fn], False
             sp = work / f's{sh}.metallib'
             with smu:
@@ -282,7 +304,7 @@ def main():
             stem = dst.name.split('.')[0]
             script = work / f'{stem}.mtl4-json'
             script.write_text(json.dumps({'version': {'major': 0, 'minor': 1, 'sub_minor': 0}, 'generator': 'MetalFramework',
-                                          'libraries': [{'label': 'LV', 'path': str(vl[0])}, {'label': 'LF', 'path': str(fl[0])}],
+                                          'libraries': [{'label': n, 'path': x[0].name if WIN else str(x[0])} for n, x in (('LV', vl), ('LF', fl))],
                                           'function_descriptors': fdd, 'pipeline_descriptors': {'render_pipeline_descriptors': [pipe]}}))
             tmp = work / f'{stem}.bin'
             for n in range(6):
@@ -295,11 +317,13 @@ def main():
                 try: tmp.write_bytes(lzfse(tmp.read_bytes()))
                 except (OSError, ValueError) as e: return ('-', 'lzfse', str(e)[:160])
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); return 'built'
 
         def one(job):
             v, f, entry, fname = job
+            # 拉取入口的真名：_bp 按批合编（12-09 起）时批库里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；随包文件名照旧按入口本名（path → bkey）
+            entry = (lambda b: b if b in seg(v, K_BP)[2][0] else entry)(f's{v[:16]}_{entry}')
             vi, fi = fn_id(v, K_BP, entry), fn_id(f, K_B, fname)
             cf = cached(vi[0], entry, vi[1], fi[0], fname, fi[1]) if vi and fi else None
             if cf and cf.is_file() and cf.stat().st_size:   # 先查缓存：命中就不包单函数库（包不成按整段的，键同样能算出、同样先查）
@@ -314,9 +338,10 @@ def main():
         if jobs:   # 首查预热对先出（本工具现编小库，与目标同 SDK、同最低系统版本，库与归档一起随包）
             wm = work / f'{WARM}.metal'; wm.write_text(WARM_SRC); wair, wlib = work / f'{WARM}.air', work / f'{WARM}.metallib'
             mc = [str(win_tool('metal')), '-target', f'air64-apple-{a.plat}{a.os}.0'] if WIN else ['xcrun', '-sdk', sdk, 'metal', f'-m{a.plat}-version-min={a.os}.0']
-            p = subprocess.run(mc + ['-c', str(wm), '-o', str(wair)], capture_output=True, text=True)
+            run = lambda argv: subprocess.run(win_args(argv, work) if WIN else argv, cwd=work if WIN else None, env=env if WIN else None, capture_output=True, text=True)
+            p = run(mc + ['-c', str(wm), '-o', str(wair)])
             if not p.returncode:
-                p = subprocess.run(sdk_tool(sdk, 'metallib') + [str(wair), '-o', str(wlib)], capture_output=True, text=True)
+                p = run(sdk_tool(sdk, 'metallib') + [str(wair), '-o', str(wlib)])
             if p.returncode:
                 r = (p.returncode, 'metal', (p.stderr.strip().splitlines() or ['无输出'])[-1][:160])
             else:
@@ -343,7 +368,9 @@ def main():
         if isinstance(r, tuple): fail.append(job[:2] + r)
         else: stat[r] += 1
     ok = len(jobs) - len(fail)
-    for v, f, rc, who, why in fail[:8]:
+    if TOOL_STOP.is_set():   # 工具级（cs_pipelines.TOOL_LEVEL）：只报一句，不逐对列
+        print(f'【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余对没再试', file=sys.stderr)
+    for v, f, rc, who, why in ([] if TOOL_STOP.is_set() else fail[:8]):
         print(f'【黄】拉取基础管线 {v} × {f} 没编成（{who}，退出 {rc}）：{why}', file=sys.stderr)
     how = '逐对 lzfse 压缩' if pack else '原样不压'
     pair_bytes = sum(path(job).stat().st_size for job in jobs if path(job).is_file())
@@ -351,6 +378,8 @@ def main():
     print(f'{head}，出 {ok} 对（缓存命中 {stat["hit"]}、现编 {stat["built"]}，'
           f'其中按整段库带函数 {stat["whole"]} 次）、失败 {len(fail)} 对；首查预热对 {warm}；'
           f'{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；{how}，随包共 {used} 字节（含预热对），每对 {pair_bytes // ok if ok else 0} 字节')
+    if a.count:   # 出 / 共：出缺时完成页明说「随包管线只出了 x / y」（12-09 一款 23 对只出 2 对、只在日志里打黄）；不写进输出目录（那里整个随包）
+        with open(a.count, 'a', encoding='utf-8') as f: f.write(f'{a.out.name}\t{ok}\t{len(jobs)}\n')
     return 3 if fail or warm == '没编成' else 0
 
 

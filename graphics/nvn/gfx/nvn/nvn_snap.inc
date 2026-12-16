@@ -5,8 +5,8 @@
 uint64_t nvn_serial_now(void);   // hle_nvn.c
 void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) __attribute__((weak));   // runtime/src/vawin.c
 void s2a_snap_arena_set(uint64_t used, uint64_t vused) __attribute__((weak));
-static int (*nvn2_snap_codec_save)(FILE *f), (*nvn2_snap_codec_restore)(FILE *f);   // nvn2_codec.c 开局时登记进来（不直接引用：图形单测不链视频解码模块和它要的宿主符号）
-void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *)) { nvn2_snap_codec_save = save; nvn2_snap_codec_restore = restore; }
+static int (*g_snap_codec_save)(FILE *f), (*g_snap_codec_restore)(FILE *f);   // nvn2_codec.c 开局时登记进来（不直接引用：图形单测不链视频解码模块和它要的宿主符号）
+void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *)) { g_snap_codec_save = save; g_snap_codec_restore = restore; }
 void s2a_gl_first_use(void) __attribute__((weak));
 int hle_snap_save(FILE *f); int hle_snap_restore(FILE *f); int hle_snap_ft_restore(const void *(*lookup)(uint64_t ser));   // hle_nvn.c
 int nvn2_snap_gs_save(FILE *f) __attribute__((weak)); int nvn2_snap_gs_restore(FILE *f) __attribute__((weak));   // nvn2.c   // host_adapt.m：着色器库路径（正常局在游戏第一次进 NVN 时定）
@@ -114,6 +114,8 @@ static int snap_drop_dead_pools(int *ids) {
     free(pool); free(dead);
     return nd;
 }
+#include "nvn_snap_gpu.inc"   // gfx_gpu 只存读档那头会写回的 GPU 私有贴图（判定 snap_gpu_addr_ok 存读两头共用）
+#include "nvn_snap_src.inc"   // 预排布贴图恢复时内容从哪来（存档时游戏改了还没传的不拿旧显卡内容盖回去）
 static int snap_all_zero(const uint8_t *p, uint64_t n) { return n && !p[0] && !memcmp(p, p + 1, n - 1); }
 static int g_snap_pkg_zero;   // 上一次 snap_put_pkg 里这样处理的张数（日志）
 // 分批写回（iPhone 恢复局在这一层被系统按内存收掉：原先整个文件 655 MB 先全部读进暂存缓冲、建完全部贴图才开始拷，暂存缓冲与 Metal 自动释放对象同时常驻）：
@@ -149,6 +151,7 @@ static void snap_put_pkg(const char *path, nvn_hmap *addr, int *put, int *miss) 
         if (!t || t->serial != hd.ser || !snap_tex_live(t) || !tex_mtl(t)) { fr_skip_tex(f, &hd); (*miss)++; continue; }
         __unsafe_unretained id o = tex_get(hd.ser); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? (NvPkg *)o : nil; id<MTLTexture> mt = pk ? pk->tex : nil;
         if (!mt || mt.width != hd.w || mt.height != hd.h || (uint32_t)mt.pixelFormat != hd.fmt || mt.mipmapLevelCount != hd.levels) { fr_skip_tex(f, &hd); (*miss)++; continue; }
+        if (snap_src_take(hd.ser, t, pk) == SNAP_SRC_GUEST) { fr_skip_tex(f, &hd); continue; }   // 这张的内容以游戏内存为准（上面 tex_mtl 已从游戏内存建好）：不写回、不标「GPU 写过」
         id<MTLBuffer> b = [g_dev newBufferWithLength:hd.bytes options:MTLResourceStorageModeShared];
         if (!b || !fr_r_tex(f, &hd, b.contents)) { (*miss)++; break; }
         if (g_snap_pkg_old && snap_all_zero(b.contents, hd.bytes)) { g_snap_pkg_zero++; continue; }
@@ -160,6 +163,7 @@ static void snap_put_pkg(const char *path, nvn_hmap *addr, int *put, int *miss) 
     fclose(f);
     snap_put_pkg_flush(keep, pv, &np, &synced, put, miss);
     free(pv);
+    snap_src_rects(addr);   // 显卡写过、之后游戏又改了几页还没传的：写回之后把那几页从游戏内存补传
 }
 
 // ---------- 后端跨提交延续的状态（报告 15 节 4、5、8、10、12、13）----------
@@ -418,6 +422,7 @@ void nvn_snap_fps(snap_fp_cb cb) {
     if (gl_snap_fps) gl_snap_fps(cb);   // GL 出图层（egl.m）
     if (vk_snap_fps) vk_snap_fps(cb);   // Vulkan 出图层（vk_snap.inc）
 }
+#include "nvn_snap_rb.inc"   // 贴图成批读回、成批压缩（下面四处 snap_rb_on() 选它；S2A_SNAP_RB=0 走原来的逐张存法）
 void s2a_snap_progress(const char *layer) __attribute__((weak));
 #define SNAP_AT(s) do { if (s2a_snap_progress) s2a_snap_progress(s); } while (0)
 static int nvn_snap_save_body(const char *dir);
@@ -472,27 +477,29 @@ static int nvn_snap_save_body(const char *dir) {
       free(ta); if (f) ok &= fclose(f) == 0;
       MLOG("即时存档：活着的贴图对象 %u 个（表里 %u 项；对象内存已不可读 %u 个、已换成别的对象 %u 个，已从表里删）", n, tot, nfree, nstale); }
     SNAP_AT("图形 gfx_gpu");
-    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); int ng = fr_dump_gpu(p, &gb, &skipped); ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }
+    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); const char *ga = getenv("S2A_SNAP_GPU_ALL"); g_snap_gpu_pick = !ok ? 0 : ga && *ga == '1' ? 2 : 1;   // nvn_snap_gpu.inc；前面已有失败（含上面清地址表时表分不出、没清成）就不挑：挑要读地址表里的对象，没清过的表里可能有已还掉的内存
+      int ng = snap_rb_on() ? fr_dump_gpu_rb(p, &gb, &skipped) : fr_dump_gpu(p, &gb, &skipped); g_snap_gpu_pick = 0; ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }   // 成批（#3014）/ 逐张存法都按挑选开关（#3016）
     SNAP_AT("图形 gfx_plain");
-    { uint64_t pb = 0; int sk = 0; snprintf(p, sizeof p, "%s/gfx_plain.bin", dir); int np = snap_dump_plain(p, &pb, &sk); ok &= np >= 0; MLOG("即时存档：只读的显卡私有普通贴图 %d 张 %.0f MB（不存 %d 张）", np, pb / 1048576.0, sk); }
+    { uint64_t pb = 0; int sk = 0; snprintf(p, sizeof p, "%s/gfx_plain.bin", dir); int np = snap_rb_on() ? snap_dump_plain_rb(p, &pb, &sk) : snap_dump_plain(p, &pb, &sk); ok &= np >= 0; MLOG("即时存档：只读的显卡私有普通贴图 %d 张 %.0f MB（不存 %d 张）", np, pb / 1048576.0, sk); }
     SNAP_AT("图形 gfx_pkg");
-    { uint64_t pb = 0; snprintf(p, sizeof p, "%s/gfx_pkg.bin", dir); int np = snap_dump_pkg(p, &pb); ok &= np >= 0; MLOG("即时存档：GPU 写过的预排布贴图 %d 张 %.0f MB", np, pb / 1048576.0);
+    { uint64_t pb = 0; snprintf(p, sizeof p, "%s/gfx_pkg.bin", dir); int np = snap_rb_on() ? snap_dump_pkg_rb(p, &pb) : snap_dump_pkg(p, &pb); ok &= np >= 0; MLOG("即时存档：GPU 写过的预排布贴图 %d 张 %.0f MB", np, pb / 1048576.0);
+      { int ng = 0, npg = 0; ok &= snap_src_save(dir, &ng, &npg) == 0; MLOG("即时存档：预排布贴图来源表 以游戏内存为准 %d 张、写回后按页补传 %d 张", ng, npg); }   // 见 nvn_snap_src.inc
       if (g_snap_pkg_gone) MLOG("即时存档：预排布贴图 %d 张的显卡内容已经没了（系统在后台清掉，或上传被丢）、还没重传，不存（恢复后第一次取用从客体内存上传）", g_snap_pkg_gone); }
     SNAP_AT("图形 gfx_alias");
-    { snprintf(p, sizeof p, "%s/gfx_alias.bin", dir); ok &= snap_alias_save(p) == 0; }
+    { snprintf(p, sizeof p, "%s/gfx_alias.bin", dir); ok &= (snap_rb_on() ? snap_alias_save_rb(p) : snap_alias_save(p)) == 0; }
     { const char *t = getenv("DM_TEST_SNAP_READ_LOST"); if (t && atoi(t)) fr_read_lost("测试开关 DM_TEST_SNAP_READ_LOST"); }
     if (g_fr_read_lost) { MLOG("【红】 即时存档：读回显卡内容没读成（%d 次），这份不算存成，上一份原样保留", g_fr_read_lost); ok = 0; }
     SNAP_AT("图形 gfx_mtl");
     { snprintf(p, sizeof p, "%s/gfx_mtl.bin", dir); FILE *f = fopen(p, "wb"); ok &= f && snap_mtl_save(f) == 0; if (f) ok &= fclose(f) == 0; }
     SNAP_AT("图形 gfx_codec");
-    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "wb"); int nc = f && nvn2_snap_codec_save ? nvn2_snap_codec_save(f) : 0; ok &= f && nc >= 0; if (f) ok &= fclose(f) == 0; if (nc > 0) MLOG("即时存档：视频解码器 %d 个", nc); }
+    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "wb"); int nc = f && g_snap_codec_save ? g_snap_codec_save(f) : 0; ok &= f && nc >= 0; if (f) ok &= fclose(f) == 0; if (nc > 0) MLOG("即时存档：视频解码器 %d 个", nc); }
     MLOG("%s即时存档：图形 栅栏 %llu/%llu、出图序号 %llu、对象序号 %llu、帧 %llu、命令记录宿主块 %d 段（区已用 %llu MB）", ok ? "" : "【红】", (unsigned long long)lv.fence, (unsigned long long)lv.done,
          (unsigned long long)lv.pq_in, (unsigned long long)lv.serial, (unsigned long long)lv.frame, nseg, (unsigned long long)(cu >> 20));
     return ok ? 0 : -1;
 }
-// 恢复把栅栏号 / 出图票号倒回快照里的数。「这份分配器占用到几号」的两张表（g_alloc_fence / g_present_alloc_fence）记的是旧局的大号，
-//   进程内恢复时不清就等不到：显示链接回调在 present_now 里等 g_pq_done 追上旧票号，画面停在恢复那一帧，追上后下一槽等的正是自己这张票，永久停。
-//   走到这里时旧局的提交与上屏都已排空（session_wait_backend / nvn_be_present_shutdown），两张表清零即「全部空闲」；冷启动恢复本来就是零
+// 恢复把栅栏号 / 出图票号倒回快照里的数。「这份分配器占用到几号」的表（g_alloc_fence）记的是旧局的大号，
+//   进程内恢复时不清就等不到。走到这里时旧局的提交与上屏都已排空（session_wait_backend / nvn_be_present_shutdown），清零即「全部空闲」；冷启动恢复本来就是零。
+//   上屏分配器不按票号记（g_present_alloc_busy：GPU 做完那次提交就清），票号倒回不用动它
 static void snap_seq_rewind(uint64_t fence, uint64_t pq_in) {
     pthread_mutex_lock(&g_mu); g_fence = g_done = fence; memset(g_alloc_fence, 0, sizeof g_alloc_fence); pthread_mutex_unlock(&g_mu);
     // 同理「这段内存的 GPU 写入到几号栅栏才落地」的表：会话清理只清 g_gw / g_gw_all，大范围写入表与在途内联常量更新表的旧号留着，
@@ -501,7 +508,7 @@ static void snap_seq_rewind(uint64_t fence, uint64_t pq_in) {
     g_ifw_nfb = 0; g_ifw_spill = (ifw_fbox){0};   // ifw 在途外包随桶头一起清（旧局大号栅栏留着会让查询一直走桶链）
     g_reclaim_next = 0;   // 低内存贴图回收「下一次到几号栅栏」：留着旧的大号，追上之前不回收
     g_ev.signaledValue = fence;
-    pthread_mutex_lock(&g_pq_mu); g_pq_in = g_pq_done = g_pq_read = pq_in; memset(g_present_alloc_fence, 0, sizeof g_present_alloc_fence); pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu); g_pq_in = g_pq_done = g_pq_read = pq_in; pthread_mutex_unlock(&g_pq_mu);
 }
 static nvn_hmap *g_snap_addr_lk;
 static const void *snap_addr_lookup(uint64_t ser) { return g_snap_addr_lk ? nvn_hm_get(g_snap_addr_lk, &ser) : NULL; }
@@ -565,7 +572,7 @@ static int nvn_snap_restore_body(const char *dir) {
         if (f) fclose(f);
         snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); f = fopen(p, "rb"); uint32_t mg = 0;
         if (f && fr_r(f, &mg, 4) && mg == FR_GPU_MAGIC) { fr_tex_hd hd;
-            while (snap_fread(&hd, sizeof hd, 1, f, "mtl.tex_hd")) { const tex_t *t = nvn_hm_get(&addr, &hd.ser); if (t && t->serial == hd.ser && snap_tex_live(t) && tex_mtl(t)) made++; fr_skip_tex(f, &hd); } }
+            while (snap_fread(&hd, sizeof hd, 1, f, "mtl.tex_hd")) { const tex_t *t = nvn_hm_get(&addr, &hd.ser); if (snap_gpu_addr_ok(t, hd.ser) && tex_mtl(t)) made++; fr_skip_tex(f, &hd); } }   // 判定与存档时挑的同一句（nvn_snap_gpu.inc）
         if (f) fclose(f);
         snap_up_sync();
         fr_restore_gpu(p, &put, &miss);
@@ -585,15 +592,18 @@ static int nvn_snap_restore_body(const char *dir) {
             MLOG("即时存档恢复：只读的显卡私有普通贴图 按地址建 %d 张，写回 %d 张、没写回 %d 张", qmade, qp, qm); }
         SNAP_TG();
         g_snap_addr_lk = &addr; hle_snap_ft_restore(snap_addr_lookup); g_snap_addr_lk = NULL;
+        snap_src_load(dir);   // 见 nvn_snap_src.inc
         int pp = 0, pm = 0; snprintf(p, sizeof p, "%s/gfx_pkg.bin", dir); snap_put_pkg(p, &addr, &pp, &pm);
         MLOG("即时存档恢复：GPU 写过的预排布贴图 写回 %d 张、没写回 %d 张", pp, pm);
+        MLOG("%s即时存档恢复：预排布贴图来源表 %s；以游戏内存为准（不写回）%d 张、写回后按页补传 %d 张、补传没成 %d 张", g_snap_src_bad ? "【红】" : "", g_snap_src_has ? "有" : "没有（加这张表之前存的快照，全部照旧写回）", g_snap_src_guest, g_snap_src_pages, g_snap_src_bad);
+        snap_src_done();
         if (g_snap_dead_tex) MLOG("即时存档恢复：存档里记下的贴图有 %d 张的内存池已被游戏释放（池对象不可读或已收尾），跳过不建（游戏不会再用它们；原先照建，读池对象 SIGBUS，D-S68N）", g_snap_dead_tex);
         if (g_snap_pkg_zero) MLOG("即时存档恢复：旧快照里预排布贴图 %d 张的记录内容全零（存的时候显卡内容已被系统清掉），不写回，用按客体内存建的那张", g_snap_pkg_zero);
     }
     SNAP_TG();
     { snprintf(p, sizeof p, "%s/gfx_mtl.bin", dir); FILE *f = fopen(p, "rb"); int r = f ? snap_mtl_restore(f) : -1; if (f) fclose(f);
       if (r) { MLOG("【红】 即时存档恢复：后端延续状态读不了"); return -1; } }
-    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "rb"); int nc = f && nvn2_snap_codec_restore ? nvn2_snap_codec_restore(f) : -1; if (f) fclose(f);
+    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "rb"); int nc = f && g_snap_codec_restore ? g_snap_codec_restore(f) : -1; if (f) fclose(f);
       if (nc < 0) { MLOG("【红】 即时存档恢复：视频解码器表读不了"); return -1; } if (nc) MLOG("即时存档恢复：视频解码器 %d 个按原参数重建", nc); }
     { snprintf(p, sizeof p, "%s/gfx_gl.bin", dir); if (!access(p, F_OK)) { if (!gl_snap_restore || gl_snap_restore(p)) { MLOG("【红】 即时存档恢复：GL 出图层状态没恢复"); return -1; } } }
     { snprintf(p, sizeof p, "%s/gfx_vk.bin", dir); if (!access(p, F_OK)) { if (!vk_snap_restore || vk_snap_restore(p)) { MLOG("【红】 即时存档恢复：Vulkan 出图层状态没恢复"); return -1; } } }

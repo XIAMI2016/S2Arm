@@ -9,7 +9,7 @@
 //   ⑤ 上限不是人为卡在 Metal 之下（11-02 马力欧派对 超级巨星 64 支片元编号到 198–207 被整支丢弃，上限原是 192）：
 //      照它的真实参数块（39 个单项 + 5 个 32 项数组 + 4 个单项，编号到 202）→ 可用、长度 8 × 203 = 1624；Metal 编出同布局的函数、自己算的长度也是 1624、能建管线；
 //      编号顶满上限（NVN_REFL_MAXARG - 1 项纹理数组 + 编号 NVN_REFL_MAXARG - 1 的指针）→ 可用、长度 8 × NVN_REFL_MAXARG，Metal 同样编得出、长度相同、能建管线
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 #include <spawn.h>
 extern char **environ;

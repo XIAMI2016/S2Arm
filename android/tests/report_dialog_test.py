@@ -258,11 +258,12 @@ class ReportDialogTest(unittest.TestCase):
             for name in COMPILE:
                 path = JAVA / f'{name}.java'
                 if mutate and name == 'DiagReport':
-                    old, new = mutate
                     text = path.read_text(encoding='utf-8')
-                    self.assertEqual(text.count(old), 1, old)
+                    for old, new in (mutate if isinstance(mutate, list) else [mutate]):   # 一条负对照可同时改几处（同一保证由几道机制共同提供时）
+                        self.assertEqual(text.count(old), 1, old)
+                        text = text.replace(old, new)
                     path = base / 'DiagReport.java'
-                    path.write_text(text.replace(old, new), encoding='utf-8')
+                    path.write_text(text, encoding='utf-8')
                 srcs.append(str(path))
             compiled = subprocess.run(['javac', '-encoding', 'UTF-8', '-d', str(base / 'classes'), *srcs, str(DIAG / 'DiagReportTest.java')],
                                       capture_output=True, text=True)
@@ -281,14 +282,18 @@ class ReportDialogTest(unittest.TestCase):
             ('if (attempt == 0 && (netError || status >= 500)) return Verdict.RETRY;', '', '5xx 后重试成功'),
             ('if (attempt == 0 && (netError || status >= 500)) return Verdict.RETRY;',
              'if (attempt == 0 && (netError || status >= 429)) return Verdict.RETRY;', '429 不重试'),
-            ('if (System.nanoTime() >= deadline) { r.timedOut = true; throw new IOException("total time limit"); }\n        }', '}',
+            # 总时限由两道机制一起保证（DiagReport.java 注释）：读回应的循环里查截止时刻、看门线程到点断开连接。只去掉一道，另一道常常照样截住，
+            #   去不去得住取决于看门线程的断开有没有及时打断阻塞的读（12-12 门禁 d4af8c9f 变异没红、复跑红），所以两道一起去掉：滴灌读满 9 秒、回的不是 JSON
+            ([('if (System.nanoTime() >= deadline) { r.timedOut = true; throw new IOException("total time limit"); }\n        }', '}'),
+              ('                    r.timedOut = true;\n                    conn.disconnect();\n', '')],
              '总时限：回应滴灌'),
             ('                : r.status == 400 || r.status == 413 ? Kind.REJECTED\n', '', '413 被拒带原因'),
         ]
-        for old, new, expected in cases:
-            result = self.run_report_test((old, new))
-            self.assertNotEqual(result.returncode, 0, (old, result.stdout))
-            self.assertIn('【红】' + expected, result.stderr, (old, result.stderr))
+        for case in cases:
+            mutate, expected = (case[0], case[1]) if len(case) == 2 else ((case[0], case[1]), case[2])
+            result = self.run_report_test(mutate)
+            self.assertNotEqual(result.returncode, 0, (mutate, result.stdout))
+            self.assertIn('【红】' + expected, result.stderr, (mutate, result.stderr))
         print(f'report behaviour negative controls: {len(cases)}')
 
 

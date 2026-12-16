@@ -30,6 +30,8 @@ namespace Ryujinx.Graphics.GAL
         public readonly bool RequiresLinkedVaryingInterface;
         public readonly int MaximumVertexOutputComponents;
         public readonly int MaximumFragmentInputComponents;
+        // S2A：一个计算工作组的线程上限，只在小于 1024 时填（IGpuAccessor.QueryHostMaximumComputeWorkGroupInvocations），0 = 够用
+        public readonly int S2AMaximumComputeWorkGroupInvocations;
         public readonly bool SupportsSnormBufferTextureFormat;
         public readonly bool SupportsSparseBuffer;
         public readonly bool Supports5BitComponentFormat;
@@ -186,8 +188,10 @@ namespace Ryujinx.Graphics.GAL
             bool supportsImageStoreFormatted = false,
             bool s2aSpirv15 = false,
             bool s2aSpirvLayerExt = false,
-            bool s2aSpirvLayerNv = false)
+            bool s2aSpirvLayerNv = false,
+            int s2aMaximumComputeWorkGroupInvocations = 0)
         {
+            S2AMaximumComputeWorkGroupInvocations = s2aMaximumComputeWorkGroupInvocations;
             S2ASpirv15 = s2aSpirv15;
             S2ASpirvLayerExt = s2aSpirvLayerExt;
             S2ASpirvLayerNv = s2aSpirvLayerNv;

@@ -54,3 +54,14 @@ static tex_extent tex_extent_grow(const tex_t *t, id<MTLTexture> storage, NSUInt
     if (storage && rs_state(storage) == RS_SCALED) e.physical = (tex_size){rs_up(e.canvas.width, rs_of(storage)), rs_up(e.canvas.height, rs_of(storage))};   // S2Arm internal resolution: a scaled storage grows scaled
     return e;
 }
+// Exactly the request (zero keeps that axis), smaller included: after a runtime screen change (widen_glue.inc wd_reaspect_to) the core
+//   draws and maps at the new request only, so capacity left over from the old aspect is stale picture that copies and sampling read.
+static tex_extent tex_extent_fit(const tex_t *t, id<MTLTexture> storage, NSUInteger w, NSUInteger h) {
+    tex_extent e = tex_extent_at(t, storage, 0, 0);
+    e.requested = (tex_size){w ? w : e.canvas.width, h ? h : e.canvas.height};
+    e.requested_known = 1;
+    e.canvas = e.requested;
+    e.physical = e.canvas;
+    if (storage && rs_state(storage) == RS_SCALED) e.physical = (tex_size){rs_up(e.canvas.width, rs_of(storage)), rs_up(e.canvas.height, rs_of(storage))};
+    return e;
+}

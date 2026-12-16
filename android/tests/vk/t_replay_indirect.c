@@ -106,11 +106,15 @@ void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_dr
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 static int cut_count_on;static unsigned cuts;   // run_hoist：绘制序列里开着的通道被收了几次
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;if(cut_count_on)cuts++;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 int rp_pass_is_open(void){return pass_open;}
 static void pixels(const uint8_t *p,int drew){for(unsigned y=2;y<62;y++)for(unsigned r=0;r<4;r++)for(unsigned x=2;x<14;x++){const uint8_t *v=p+(y*64+r*16+x)*4;int red=drew&&r==0;if(v[0]!=(red?255:0)||v[1]||v[2]||v[3]!=255)failures++;}}
 static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-indirect";GPU(nvn_gpu_open(&od,&err));
  const int neg=mdi>=10;const char *reason=NULL;
+ const int u8=index==3, index_type=u8?0:index;
+ // 24 indices next to the end of the registered pool, starting at a byte-only alignment.
+ const size_t index_offset=u8?4071:2052;
  const int drv=mdi==3;memset(&prog,0,sizeof prog);nvn_gpu_layout graphics_layout[2]={{0}};
  if(drv)for(int st=0;st<2;st++){prog.nent[st]=1;nvn_gpu_layout_ent *e=&prog.ent[st][0];e->set=0;e->binding=(uint16_t)st;e->cls=NVN_GPU_RES_UBO;e->src_kind=NVN_RB_DRV0;e->count=1;e->access=NVN_GPU_ACC_R;e->stages=1u<<(st?NVN_GPU_SH_FS:NVN_GPU_SH_VS);graphics_layout[st].ent=e;graphics_layout[st].nent=1;}
  prog.sh[0]=shader(dir,drv?"replay_drv0.vert":"quad.vert",NVN_GPU_SH_VS,drv?&graphics_layout[0]:NULL);prog.sh[1]=shader(dir,drv?"replay_drv0.frag":"quad.frag",NVN_GPU_SH_FS,drv?&graphics_layout[1]:NULL);prog.attr_mask=drv?1:3;prog.color_out_mask=15;
@@ -120,7 +124,11 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  for(unsigned i=0;i<5;i++){unsigned b=8+i*8;args[b]=6;args[b+1]=1;args[b+2]=18;args[b+3]=args[b+4]=0;}
  float (*v)[8]=(float(*)[8])(void*)(guest+256);const unsigned corners[6]={0,1,2,2,1,3};
  for(unsigned r=0;r<4;r++)for(unsigned j=0;j<6;j++){unsigned k=corners[j];float *w=v[r*6+j];memset(w,0,32);w[0]=-1+r*.5f+((k&2)?.5f:0);w[1]=(k&1)?1:-1;w[3]=w[7]=1;w[4+(r<3?r:2)]=1;}
- for(unsigned i=0;i<24;i++){if(index==1)((uint16_t*)(void*)(guest+2052))[i]=(uint16_t)i;else ((uint32_t*)(void*)(guest+2052))[i]=i;}
+ for(unsigned i=0;i<24;i++){
+  if(u8)guest[index_offset+i]=(uint8_t)i;
+  else if(index==1)((uint16_t*)(void*)(guest+index_offset))[i]=(uint16_t)i;
+  else ((uint32_t*)(void*)(guest+index_offset))[i]=i;
+ }
  nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=64;td.d.depth=td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER;nvn_gpu_tex tex=NULL;GPU(nvn_gpu_tex_create(&td,&tex,&err));GPU(nvn_gpu_view_create(tex,NULL,&target_view,&err));nvn_gpu_buf rb=buffer(16384,NULL);
  memset(&target_tex,0,sizeof target_tex);target_tex.d=td.d;target_tex.serial=1;memset(&target,0,sizeof target);target.n=1;target.color[0]=&target_tex;
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();rp_S.nattr=2;rp_S.nstream=1;rp_S.attr[0].fmt=rp_S.attr[1].fmt=NVN_FORMAT_RGBA32F;rp_S.attr[1].offset=16;rp_S.stream[0].stride=32;rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=768;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
@@ -138,7 +146,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
    expect_no_draw=0;REQUIRE(emitted==saved);REQUIRE(nvn_unimpl_count("draw","indirect_buffer_unresolved")==1);
   }
 
-  uint64_t badind=0,badidx=0;int badtype=index,badprim=4;
+  uint64_t badind=0,badidx=0;int badtype=index_type,badprim=4;
   if(neg){
    reason="indirect_buffer_unresolved";
    if(mdi==10)badind=(uint64_t)(uintptr_t)(guest+4096);
@@ -146,12 +154,15 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
    if(mdi==12)badind=(uint64_t)(uintptr_t)(guest+33);
    if(mdi==13||mdi==14){badtype=mdi==13?-1:3;reason="index_type_invalid";}
    if(mdi==15){badtype=0;reason="indirect_topology_or_index_conversion";}
-   if(mdi>=16&&mdi<=19){const int ps[]={2,7,8,9};badprim=ps[mdi-16];reason="indirect_topology_or_index_conversion";}
-   if(mdi>=20){reason="index_buffer_unresolved";badidx=(uint64_t)(uintptr_t)(guest+(mdi==20?4096:mdi==21?4095:2053));}
+   if(mdi==16){badprim=2;reason="indirect_topology_or_index_conversion";}
+   if(mdi==17){badprim=7;reason="indirect_indexed_quads";}
+   if(mdi>=20&&mdi<=22){reason="index_buffer_unresolved";badidx=(uint64_t)(uintptr_t)(guest+(mdi==20?4096:mdi==21?4095:2053));}
+   // 32 would be an undefined shift. Diagnose the bad index type even if topology also needs conversion.
+   if(mdi==23){badtype=32;badprim=2;reason="index_type_invalid";}
    expect_no_draw=1;
   }
 
-  if(index){p_draw_idx a={0};a.prim=4;a.itype=index;a.ibuf=(uint64_t)(uintptr_t)(guest+2052);a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.instances=direct?1:0;a.base_vertex=direct?0:INT32_MAX;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;a.itype=badtype;if(badind)a.ind=badind;if(badidx)a.ibuf=badidx;}rp_draw(active,NULL,&a,&a);}
+  if(index){p_draw_idx a={0};a.prim=4;a.itype=index_type;a.ibuf=(uint64_t)(uintptr_t)(guest+index_offset);a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.instances=direct?1:0;a.base_vertex=direct?0:INT32_MAX;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;a.itype=badtype;if(badind)a.ind=badind;if(badidx)a.ibuf=badidx;}rp_draw(active,NULL,&a,&a);}
   else{p_draw a={0};a.prim=4;a.ind=direct?0:(uint64_t)(uintptr_t)(guest+32);a.count=direct?6:0;a.first=direct?0:INT32_MAX;a.instances=direct?1:0;a.base_instance=direct?0:INT32_MAX;if(mdi==2||mdi==4){a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);a.mdi_i=mdi==4?2:0;}if(neg){a.prim=badprim;if(badind)a.ind=badind;}rp_draw(active,&a,NULL,&a);}
   if(neg){expect_no_draw=0;REQUIRE(emitted==before);REQUIRE(nvn_unimpl_count("draw",reason)==1);REQUIRE(nvn_unimpl_count("buf","address_outside_pools")== (unsigned)(mdi==10||mdi==11));REQUIRE(nvn_unimpl_kinds()==((mdi==10||mdi==11)?2:1));}
  }
@@ -159,6 +170,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  if(drv){const uint8_t *out=nvn_gpu_buf_cpu(rb);const uint8_t expected[3][4]={{255,0,255,255},{0,255,0,255},{255,255,255,255}};for(unsigned y=2;y<62;y++)for(unsigned x=2;x<62;x++){if(x==20||x==21||x==41||x==42)continue;unsigned k=x<21?0:x<42?1:2;if(memcmp(out+(y*64+x)*4,expected[k],4))failures++;}}
  else if(neg){const uint8_t *q=nvn_gpu_buf_cpu(rb);for(unsigned i=0;i<4096;i++)if(q[i*4]||q[i*4+1]||q[i*4+2]||q[i*4+3]!=255)failures++;}
  else pixels(nvn_gpu_buf_cpu(rb),!mdi);
+ if(u8)fprintf(stderr,"u8 replay: expected one native indexed indirect draw at odd offset, emitted=%u\n",emitted-before);
  REQUIRE(emitted-before==(unsigned)(drv?3:!mdi));
  if(neg)printf("boundary index=%d mode=%d reason=%s no-draw clear-unchanged\n",index,mdi,reason);
  // 带计数的记录由命令循环按已解码记录成组（#658，rp_exec.c count_feed → rp_draw_count_batch），rp_draw 不往后读命令流：
@@ -304,6 +316,65 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
  if(id)rp_buf_gpu_write_land(key,id,0);
  g_track=0;hz_flag=2;rp_R.has_sc=0;rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
 }
+// 间接绘制的四边形（7）、四边形带（8）、多边形（9）：记录由计算派发写（CPU 那份是毒值 0xa5，读了就整屏乱），一个通道里 4 笔，第 i 笔画第 i 列、
+// 绿、透明度 = 40 (i+1)。顶点数带零头，列外另放一个顶点：零头没丢就会多出跨列的三角形。真 rp_draw / rp_buf / 后端。
+//   mode 0：从命令流画，前瞻一次换完，期望 0 次收通道；
+//   mode 1：第 1、2 笔之间命令流里有派发，把记录 2 的顶点数改成 0：前瞻停在派发前，第 2 列不画；
+//   mode 2：不给命令流，逐笔换（收通道 3 次），像素同 mode 0；多边形不用换，收 0 次；
+//   mode 3：一组 4 条记录按 GPU 计数画（计数写成 3）：前 3 列画、第 3 列不画。
+static void run_quads(struct s2a_vk_device *d,const char *dir,int prim,int indexed,int mode){
+ nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-replay-indirect-quads";GPU(nvn_gpu_open(&od,&err));
+ memset(&prog,0,sizeof prog);prog.sh[0]=shader(dir,"quad.vert",NVN_GPU_SH_VS,NULL);prog.sh[1]=shader(dir,"quad.frag",NVN_GPU_SH_FS,NULL);prog.attr_mask=3;prog.color_out_mask=15;
+ nvn_gpu_layout_ent ent={0};ent.cls=NVN_GPU_RES_SSBO;ent.access=NVN_GPU_ACC_RW;ent.count=1;ent.stages=1u<<NVN_GPU_SH_CS;
+ nvn_gpu_layout lay={0};lay.ent=&ent;lay.nent=1;lay.push_bytes=8;nvn_gpu_stage_desc sd={0};nvn_gpu_pipe mk=NULL,ed=NULL;
+ nvn_gpu_shader cs=shader(dir,"quad_args.comp",NVN_GPU_SH_CS,&lay);sd.sh=cs;GPU(nvn_gpu_cpipe_get(&sd,NVN_GPU_PIPE_SYNC,&mk,&err));nvn_gpu_shader_release(cs);
+ cs=shader(dir,"replay_binst_args.comp",NVN_GPU_SH_CS,&lay);sd.sh=cs;GPU(nvn_gpu_cpipe_get(&sd,NVN_GPU_PIPE_SYNC,&ed,&err));nvn_gpu_shader_release(cs);
+ memset(guest,0xa5,sizeof guest);
+ static const float corner[2][4][2]={{{0,0},{0,1},{1,1},{1,0}},{{0,0},{0,1},{1,0},{1,1}}};   // 四边形 / 多边形绕一圈；带是之字
+ for(unsigned i=0;i<18;i++){float *w=(float*)(void*)(guest+256+32*i);memset(w,0,32);w[3]=w[7]=1;   // 片元：绿，透明度原样写出
+  if(i>=16){w[0]=w[1]=1;w[4]=1;continue;}
+  const float *k=corner[prim==8][i%4];w[0]=-1+.5f*(float)(i/4)+.5f*k[0];w[1]=-1+2*k[1];w[7]=(float)(40*(i/4+1))/255.f;}
+ for(unsigned i=0;i<18;i++)((uint32_t*)(void*)(guest+2052))[i]=i;
+ nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=64;td.d.depth=td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER;nvn_gpu_tex tex=NULL;GPU(nvn_gpu_tex_create(&td,&tex,&err));GPU(nvn_gpu_view_create(tex,NULL,&target_view,&err));nvn_gpu_buf rb=buffer(16384,NULL);
+ memset(&target_tex,0,sizeof target_tex);target_tex.d=td.d;target_tex.serial=1;memset(&target,0,sizeof target);target.n=1;target.color[0]=&target_tex;
+ rp_state_reset();rp_draw_reset();nvn_unimpl_reset();rp_S.nattr=2;rp_S.nstream=1;rp_S.attr[0].fmt=rp_S.attr[1].fmt=NVN_FORMAT_RGBA32F;rp_S.attr[1].offset=16;rp_S.stream[0].stride=32;rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=576;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
+ GPU(nvn_gpu_cmd_begin(NULL,&active,&err));serial++;
+ nvn_gpu_buf mirror=NULL;uint64_t off=0,key=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,192,&mirror,&off));
+ uint64_t id=rp_buf_gpu_write_note((uint64_t)(uintptr_t)guest,192,&key);REQUIRE(id);
+ nvn_gpu_binding ssbo={0};ssbo.cls=NVN_GPU_RES_SSBO;ssbo.u.b.buf=mirror;ssbo.u.b.off=off;ssbo.u.b.len=192;
+#define EDIT(p,x,y) do{uint32_t pc[2]={(x),(y)};nvn_gpu_set_pipe(active,p);nvn_gpu_bind(active,NVN_GPU_SH_CS,&ssbo,1);nvn_gpu_push(active,NVN_GPU_SH_CS,0,pc,8);nvn_gpu_dispatch(active,p,1,1,1,NULL,0);nvn_gpu_barrier(active,NVN_BARRIER_ORDER_INDIRECT_DATA_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT);rp_dirty_all();}while(0)
+ EDIT(mk,(uint32_t)indexed,prim==8);
+ if(prim==9)for(uint32_t i=0;i<4;i++)EDIT(ed,8+5*i,4);   // 多边形没有零头
+ if(mode==3)EDIT(ed,4,3);
+ pass(active,1);rp_pass_flush(active);
+ static alignas(8) uint8_t cmd[1024];uint8_t *at=cmd,*rec[4];
+ for(unsigned i=0;i<4;i++){
+  if(mode==1&&i==2)at+=((op_hdr*)(void*)hz_put(at,OP_DISPATCH,sizeof(p_dispatch)))->size;
+  const uint64_t ind=(uint64_t)(uintptr_t)(guest+32+20*i);
+  if(indexed){rec[i]=hz_put(at,OP_DRAW_IDX,sizeof(p_draw_idx));p_draw_idx *a=(p_draw_idx*)(void*)(rec[i]+8);a->prim=prim;a->itype=2;a->ibuf=(uint64_t)(uintptr_t)(guest+2052);a->ind=ind;}
+  else{rec[i]=hz_put(at,OP_DRAW,sizeof(p_draw));p_draw *a=(p_draw*)(void*)(rec[i]+8);a->prim=prim;a->ind=ind;}
+  at+=((op_hdr*)(void*)rec[i])->size;
+ }
+ hz_put(at,OP_END,0);
+ const unsigned before=emitted;cuts=0;cut_count_on=1;
+ if(mode==3){p_draw a={0};a.prim=prim;a.ind=(uint64_t)(uintptr_t)(guest+32);a.mdi_cnt=(uint64_t)(uintptr_t)(guest+16);rp_draw_count_batch(active,&a,NULL,&a,4,20);}
+ else for(unsigned i=0;i<4;i++){
+  if(mode==1&&i==2){cut_count_on=0;rp_pass_flush(active);EDIT(ed,8+5*2,0);cut_count_on=1;}
+  if(mode!=2)rp_draw_stream=rec[i];
+  if(indexed)rp_draw(active,NULL,(const p_draw_idx*)(const void*)(rec[i]+8),rec[i]);else rp_draw(active,(const p_draw*)(const void*)(rec[i]+8),NULL,rec[i]);
+  rp_draw_stream=NULL;
+ }
+#undef EDIT
+ cut_count_on=0;const unsigned draws=emitted-before;
+ rp_pass_flush(active);nvn_gpu_copy_tex_buf(active,tex,0,0,NULL,rb,0,256,16384);GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
+ const uint8_t *out=nvn_gpu_buf_cpu(rb);unsigned bad=0;
+ for(unsigned y=0;y<64;y++)for(unsigned x=0;x<64;x++){const unsigned c=x/16;const int hit=!((mode==1&&c==2)||(mode==3&&c==3));const uint8_t *v=out+(y*64+x)*4;if(v[0]||v[1]!=(hit?255:0)||v[2]||v[3]!=(hit?40*(c+1):255))bad++;}
+ const unsigned want_cuts=mode==2&&prim!=9?3:0,want_draws=mode==3?1:4;
+ printf("indirect-quads prim=%d indexed=%d mode=%d draws=%u cuts=%u(expect %u) wrong-pixels=%u unimpl=%u\n",prim,indexed,mode,draws,cuts,want_cuts,bad,nvn_unimpl_kinds());
+ if(bad||cuts!=want_cuts||draws!=want_draws||nvn_unimpl_kinds())failures++;
+ rp_buf_gpu_write_land(key,id,0);
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+}
 // The GPU supplies an entire tracked page before draw. A new CPU generation
 // makes the page look stale, but the retained GPU registration owns every byte.
 static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enabled) {
@@ -361,30 +432,47 @@ static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enab
  GPU(nvn_gpu_close(5000000000ull,&err));
 }
 #include "mirror_blit_test.h"
+#include "t2t_msaa_test.h"
 int main(int argc,char **argv) {
  int depth_only=argc==3&&!strcmp(argv[2],"--depth-only");
  int hoist_only=(argc==3&&!strcmp(argv[2],"--hoist-only"))||(argc==2&&getenv("S2A_REPLAY_INDIRECT_HOIST_ONLY"));   // 只跑通道级批量拷五例（变异负控用）
  int mirror_only=argc==3&&!strcmp(argv[2],"--mirror-only");
+ int msaa_only=argc==2&&getenv("S2A_REPLAY_T2T_MSAA_ONLY");
  if(argc!=2&&!depth_only&&!mirror_only&&!hoist_only)return 2;
  struct s2a_vk_device d;char why[256];
  if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
  if(hoist_only){for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);REQUIRE(!s2a_vk_device_destroy(&d,1));printf("binst-hoist only: pixel-failures%u\n",failures);return failures?1:0;}
  if(mirror_only){run_color_mirror(&d);REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
+ if(msaa_only){
+  run_t2t_msaa(&d,argv[1]);
+  REQUIRE(!s2a_vk_device_destroy(&d,1));return failures?1:0;
+ }
  if(!depth_only){
   for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],enabled);
   for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
   for(int index=0;index<3;index++){run_case(&d,argv[1],index,0);run_case(&d,argv[1],index,2);run_case(&d,argv[1],index,4);run_case(&d,argv[1],index,3);}
-  for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){if(!index&&((mode>=13&&mode<=15)||mode>=20))continue;run_case(&d,argv[1],index,mode);}
+  for(int index=0;index<3;index++)for(int mode=10;mode<=22;mode++){
+   if((!index&&((mode>=13&&mode<=15)||mode==17||mode>=20))||mode==15||mode==18||mode==19)continue;   // 四边形带、多边形与不带索引的四边形能画：见 run_quads
+   run_case(&d,argv[1],index,mode);
+  }
+  run_case(&d,argv[1],1,23);
+  for(int mode=0;mode<4;mode++){run_quads(&d,argv[1],7,0,mode);run_quads(&d,argv[1],8,0,mode);}
+  for(int mode=0;mode<3;mode++){run_quads(&d,argv[1],8,1,mode);run_quads(&d,argv[1],9,0,mode);run_quads(&d,argv[1],9,1,mode);}
+  struct s2a_vk_device no_u8=d;
+  no_u8.index_type_uint8_enabled=0;
+  run_case(&no_u8,argv[1],1,15);
+  run_case(&no_u8,argv[1],2,15);
+  if(d.index_type_uint8_enabled)run_case(&d,argv[1],3,0);
   run_null_storage(&d,argv[1]);run_null_storage(&d,argv[1]);
   run_depth_state_restore(&d,argv[1]);
   run_front_origin(&d,argv[1]);
  }
  run_depth_copy(&d);
- if(!depth_only)run_color_mirror(&d);
+ if(!depth_only){run_color_mirror(&d);run_t2t_msaa(&d,argv[1]);}
  uint64_t dq=nvn_vk_dbg_dq_recs();REQUIRE(getenv("S2A_REPLAY_INDIRECT_DQ")?dq>0:dq==0);
  printf("DQ records=%llu\n",(unsigned long long)dq);REQUIRE(!s2a_vk_device_destroy(&d,1));
  if(depth_only)puts("real depth-copy only: 4 format/subresource cases passed");
- else printf("real rp_draw/rp_buf ordinary-indirect+DRV0 cases12 plus-boundaries33 pixel-failures%u\n",failures);
+ else printf("real rp_draw/rp_buf ordinary-indirect+DRV0 cases12 plus-boundaries27 indirect-quads17 pixel-failures%u\n",failures);
  return failures?1:0;
 }
 

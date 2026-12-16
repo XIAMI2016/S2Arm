@@ -51,7 +51,7 @@ import sgrade
 import sizes
 import target
 import toolchain
-from core import (make_dirs, KEEP_DAYS, KEEP_FAILED_PER_OPERATION, KEEP_PER_OPERATION, KEEP_TOTAL, Cancelled, Context, Failure, Paused, TERMINAL_STATES, cancel, describe, journal, pid_alive, prune_jobs,
+from core import (make_dirs, library_offline, offline_library_root, KEEP_DAYS, KEEP_FAILED_PER_OPERATION, KEEP_PER_OPERATION, KEEP_TOTAL, Cancelled, Context, Failure, Paused, TERMINAL_STATES, cancel, describe, journal, pid_alive, prune_jobs,
                   read_events, request_path, status)
 
 import build
@@ -199,6 +199,10 @@ def _run_request(request_path, *, context_class=Context, operation_overrides=Non
                 layout.heal_folder_names(c)
             except (OSError, ValueError) as error:
                 print(f"[s2a] 游戏文件夹改英文名没做成，下次导入 / 出包再试：{error}", file=sys.stderr, flush=True)
+            try:   # 出包刚解出 control.nacp：补各语言标题（游戏库按界面语言选名）
+                layout.heal_title_names(c)
+            except (OSError, ValueError) as error:
+                print(f"[s2a] 游戏各语言标题没补成，下次再试：{error}", file=sys.stderr, flush=True)
         # A completed save-directory swap is the commit point. A later cancel
         # signal cannot turn a committed restore into a misleading cancelled job.
         if not (c.operation == "saveRestore" and result.get("committed")):
@@ -226,6 +230,10 @@ def _run_request(request_path, *, context_class=Context, operation_overrides=Non
         #   前端只能报「工作进程已退出」（11-12 Mac 出包页设备探测：xcrun 被 TERM，退出码 -15）。原错误已在上面的日志里
         if c.cancelled:
             return _finish_cancelled(c)
+        # D-4X8S：库盘掉线时读库里任何文件都报 WinError 433 / 55（普通 OSError，不是「文件不存在」），哪一步先碰库就从哪一步整个失败，
+        #   玩家只看到通用读写错。读写错碰的路径在库根里、且这个根不在 → 报 library_offline（插上盘 / 重新选库）；原回溯已写进上面的日志
+        if isinstance(error, OSError) and (root := offline_library_root(error)) is not None:
+            error = library_offline(root)
         kept = len(c.job["diagnostics"])
         try:
             diagnostic = c.report_failure(error)

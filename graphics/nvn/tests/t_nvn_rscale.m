@@ -5,7 +5,8 @@
 //   19 放大后超过贴图上限的不放大；20 方形：缩小时深度 / 单通道照缩、多通道不缩（Ryujinx 规则），放大时一律不放大；21 以上各项的原因计数；
 //   22 换存储失败（退回原尺寸时新存储建不出）后记录与实际存储尺寸一致（四种模式都跑）；23 读第 1 级（宽 65：各级存储 ÷ 画布的比例不等于设定比例）；
 //   24 存储图像槽上的缩放图退不回原尺寸：每次派发报红，同一份存储换存储只试 3 次。
-//   35 换存储后，按贴图 ID / 视图参数缓存的视图不再拉住换下的旧存储（D-P64B）。
+//   35 换存储后，按贴图 ID / 视图参数缓存的视图不再拉住换下的旧存储（D-P64B）。38 非整倍存储（画布 27x30）：满幅视口 / 剪刀盖满整张存储（#2560）。
+//   39 非整倍存储：片元坐标倍率按轴是存储 ÷ 画布，最后一列 / 一行换回的游戏坐标不出画布（#2560 右缘竖条 / 底边色块）。
 // 25–29 组——放大时窗口贴图（上屏标志；真机读到的标志是 0xd = 上屏 | 存储图像 | 可压缩）也按倍率建存储，上屏那一段跟着对；缩小 / 关照旧是原尺寸（对照）：
 //   25 第一次当目标时的存储尺寸（2 → 128x96、1.5 → 96x72、0.5 / 1 → 64x48）与内容；26 上屏抓图（mtl_grab_next_present，无窗口）：对外尺寸是游戏尺寸、
 //   内容 = 游戏尺寸期望，带裁剪（偶数 / 奇数坐标）时裁剪按画布 → 存储换算（Ryujinx Window.Present：左上向下、右下向上取整），满屏判据拿到的画面尺寸是游戏尺寸；
@@ -24,7 +25,7 @@
 //   15 覆盖面读数的计数与汇总行（按本文件的步骤手数 / 手写）；16 待退回队列装满时不丢。手写 MSL 的读写位置都是常数纹素坐标，期望图照样手算。
 // 第 8 组起（带存储图像标志的渲染目标：当目标时缩、真被当存储图像用才退回）要真着色器走计算派发 / 片元图像槽，所以把 nvn_mtl.m 编进本单元
 //   （同 t_nvn_size_abi / t_nvn_pkg_gpu_write 的搭法）：录制、提交、读回照旧走公开 NVN，程序对象经 serial_put 挂手写 MSL（没有替换任何生产函数）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);
@@ -128,7 +129,11 @@ static NSString *const shader_source = @"#include <metal_stdlib>\nusing namespac
 "  return float4(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1); }\n"
 "fragment float4 fs_self(constant ImgR &a [[buffer(0)]]) { return float4(0, 0, 1, 1) + a.img.read(uint2(0, 0)) * 0.0; }\n"
 // 第 18 组：按真实（存储）像素列的奇偶出红 / 绿——手写 MSL 的 [[position]] 是存储像素坐标，不经游戏着色器的片元坐标倍率
-"fragment float4 fs_stripe(float4 p [[position]]) { return (uint(p.x) & 1u) ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1); }\n";
+"fragment float4 fs_stripe(float4 p [[position]]) { return (uint(p.x) & 1u) ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1); }\n"
+// 第 39 组：同游戏着色器的写法——片元位置 ÷ 支持缓冲的片元坐标倍率（render_scale[0] 在 192、render_scale_y[0] 在 1440）= 游戏坐标；落在画布 27x30 里出绿、出界出红
+"struct Sup { constant float *s [[id(0)]]; };\n"
+"fragment float4 fs_fsc(constant Sup &a [[buffer(0)]], float4 p [[position]]) { float2 g = p.xy / float2(a.s[48], a.s[360]);\n"
+"  return (g.x < 27.0 && g.y < 30.0) ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1); }\n";
 #define RED_IMG_HITS g_red_once[191]   // 第 24 组：RED_ONCE 191 的命中数
 static NVNtexturePool descriptors;
 enum { DESC_OFFSET = 3 << 20, IMG_NONE = 0, IMG_READ = 1, IMG_WRITE = 2 };
@@ -230,6 +235,10 @@ int main(int argc, char **argv) {
     REQUIRE(lib != nil);
     NvShader *vs = make_shader(lib, @"vs_tri", 0, "aaaaaaaaaaaaaaaa_b", IMG_NONE);
     NVNprogram *p_green = make_program(vs, make_shader(lib, @"fs_green", 1, "bbbbbbbbbbbbbbbb_b", IMG_NONE), nil);
+    NvShader *fs_fsc = make_shader(lib, @"fs_fsc", 1, "ffffffffffffffff_b", IMG_NONE);   // 第 39 组：参数缓冲 id(0) = 支持缓冲（手填反射，同生产的 NVN_RB_SUPPORT）
+    fs_fsc->rf.nb = 1; fs_fsc->rf.b = calloc(1, sizeof *fs_fsc->rf.b); REQUIRE(fs_fsc->rf.b != NULL); fs_fsc->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SUPPORT, .reg = 0, .aid = 0};
+    fs_fsc->ae = [fs_fsc->fn newArgumentEncoderWithBufferIndex:0]; REQUIRE(fs_fsc->ae != nil); fs_fsc->arg_len = fs_fsc->ae.encodedLength;
+    NVNprogram *p_fsc = make_program(vs, fs_fsc, nil);
     NVNprogram *p_read = make_program(vs, make_shader(lib, @"fs_read", 1, "cccccccccccccccc_b", IMG_READ), nil);
     NVNprogram *p_write = make_program(vs, make_shader(lib, @"fs_write", 1, "dddddddddddddddd_b", IMG_WRITE), nil);
     NVNprogram *p_self = make_program(vs, make_shader(lib, @"fs_self", 1, "eeeeeeeeeeeeeeee_b", IMG_READ), nil);
@@ -936,6 +945,39 @@ int main(int argc, char **argv) {
       compare(got37, want, W, H, r37, 1, on ? 1 : 0, "落回客体内存后按块线性解开");
       printf("  从内部分辨率存储缩回再落 %llu 次、缩回失败 %llu 次（期望 on 1 / off 0、0）\n", (unsigned long long)(g_land_scaled - ls0), (unsigned long long)(g_land_scaled_bad - lb0));
       REQUIRE(g_land_scaled - ls0 == (uint64_t)on); REQUIRE(g_land_scaled_bad == lb0); }
+    done();
+
+    // 38. 非整倍存储（#2560）：画布 27x30 → 存储 ⌈27·s⌉ x ⌈30·s⌉（1.5 → 41x45、2 → 54x60、0.5 → 14x15、1 → 27x30）。先整张清红，再用游戏的满幅视口 / 剪刀
+    //     （0,0,27,30）画整屏绿三角形：画布的整条边要落在存储的整条边上，原样存储每个纹素都是绿。反证（修前按设定比例乘）：1.5 → 视口宽 40.5、高 45，
+    //     第 40 列像素中心 40.5 正在视口右边上、不画，留着红；0.5 → 视口 13.5 x 15，第 13 列同理；2 / 1 是整倍，修前修后都过
+    phase = "38 非整倍存储：满幅视口 / 剪刀盖满整张存储";
+    { NVNtexture N; TW = 27; TH = 30; make_tex(&N, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE); TW = W; TH = H;
+      int nw = (27 * NUM + DEN - 1) / DEN, nh = (30 * NUM + DEN - 1) / DEN;
+      begin(); clear_rt(&N, NULL, 0, RED); submit();
+      begin(); draw_setup(&N); API(nvnCommandBufferSetViewport)(&commands, 0, 0, 27, 30); API(nvnCommandBufferSetScissor)(&commands, 0, 0, 27, 30); draw_tri(p_green); submit();
+      storage_is(&N, SCALED_ST, nw, nh);
+      nvn_be_tex_storage_read(&N, raw, (size_t)nw * 4);
+      int bad = 0, bx = -1, by = -1; for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) if (memcmp(raw + 4 * (y * nw + x), GREEN, 4)) { if (!bad++) { bx = x; by = y; } }
+      printf("  原样存储 %dx%d 不是绿的纹素 %d 个（期望 0；第一个在 (%d,%d)）\n", nw, nh, bad, bx, by); REQUIRE(bad == 0);
+      static uint8_t g38[27 * 30 * 4]; NVNcopyRegion r = {0, 0, 0, 27, 30, 1}; memset(g38, 0xA5, sizeof g38); API(nvnTextureReadTexels)(&N, NULL, &r, g38);
+      int gbad = 0; for (int i = 0; i < 27 * 30; i++) gbad += memcmp(g38 + 4 * i, GREEN, 4) != 0;
+      printf("  ReadTexels 游戏尺寸 27x30 不是绿的 %d 个（期望 0）\n", gbad); REQUIRE(gbad == 0); }
+    done();
+
+    // 39. 非整倍存储的片元坐标倍率（#2560）：同 38 的 27x30 画布，满幅画 fs_fsc（片元位置 ÷ 支持缓冲倍率 = 游戏坐标，出画布出红）。期望每个存储纹素都是绿：
+    //     存储第 i 列像素中心 i + 0.5 换回游戏坐标 (i + 0.5) × 27 ÷ 存储宽 < 27。反证（修前倍率按设定比例）：1.5 → 存储 41 列，第 40 列 40.5 ÷ 1.5 = 27 出界、整列红；
+    //     0.5 → 存储 14 列，第 13 列 13.5 ÷ 0.5 = 27 同理；2 / 1 是整倍，修前修后都过
+    phase = "39 非整倍存储：片元坐标倍率按轴真实比例";
+    { NVNtexture N; TW = 27; TH = 30; make_tex(&N, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE); TW = W; TH = H;
+      int nw = (27 * NUM + DEN - 1) / DEN, nh = (30 * NUM + DEN - 1) / DEN;
+      begin(); clear_rt(&N, NULL, 0, BLUE); submit();
+      begin(); draw_setup(&N); API(nvnCommandBufferSetViewport)(&commands, 0, 0, 27, 30); API(nvnCommandBufferSetScissor)(&commands, 0, 0, 27, 30); draw_tri(p_fsc); submit();
+      storage_is(&N, SCALED_ST, nw, nh);
+      nvn_be_tex_storage_read(&N, raw, (size_t)nw * 4);
+      int red = 0, other = 0, rx = -1, ry = -1;
+      for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) { const uint8_t *t = raw + 4 * (y * nw + x);
+        if (!memcmp(t, RED, 4)) { if (!red++) { rx = x; ry = y; } } else if (memcmp(t, GREEN, 4)) other++; }
+      printf("  存储 %dx%d 出界（红）%d 个、既不红也不绿 %d 个（期望 0、0；第一个红在 (%d,%d)）\n", nw, nh, red, other, rx, ry); REQUIRE(red == 0 && other == 0); }
     done();
     unlink(map); unlink(user);
     if (fails) { printf("t_nvn_rscale %s：%u 组、%u 项里 %u 项不通\n", argv[1], cases, checks, fails); return 1; }

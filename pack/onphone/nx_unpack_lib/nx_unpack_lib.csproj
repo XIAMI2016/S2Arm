@@ -1,0 +1,63 @@
+<!-- nx_unpack 的进程内库形态（App 内出包实验，pack/onphone）：源码就是 pack/nx_unpack/*.cs 原样编进来，外加 CApi.cs 导出 C 入口 s2a_nx_unpack_main；
+     NativeAOT 出共享库（macOS dylib / iOS dylib），App 里的 Python 用 ctypes 调，代替「起一个 nx_unpack 进程」（iOS 不能 fork / exec）。
+     编法：dotnet publish -c Release -r osx-arm64|ios-arm64（iOS 走 NuGet 的 NativeAOT 运行时包，同 services/aot/S2A.Aot.csproj）。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>s2a_nx_unpack</AssemblyName>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <PublishAotUsingRuntimePack Condition="'$(RuntimeIdentifier)' == 'ios-arm64'">true</PublishAotUsingRuntimePack>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS7022;IL2026;IL2072;IL2075;IL2080;IL3050;IL2104;IL3053</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../nx_unpack/*.cs" />
+    <Compile Include="CApi.cs" />
+    <!-- 手机出包的进程内着色器抽取入口（s2a_nx_extract_main）：编排 + 三个抽取器都在这一个库里，不再起第三份 .NET 运行时 -->
+    <Compile Include="ExtractApi.cs" />
+    <!-- 出包库的 .NET 运行时初始化入口（s2a_nx_init，空函数）：宿主按出包余量选好 GC 上限后调它一次，让这份运行时在那组变量下初始化 -->
+    <Compile Include="InitApi.cs" />
+    <!-- 手机出包的进程内直连出库入口（s2a_dsh_build_main / s2a_dsh_lib_set_metal_cb，P2-b）：dsh 翻译器 + 出库调度编进本库，
+         Metal 编译经宿主回调（D 路）而不是 xcrun / 子进程 -->
+    <Compile Include="DshApi.cs" />
+  </ItemGroup>
+  <!-- 三个抽取器目录各有同名类型（RomfsImage / UePak / PakCrypto / Py / IReader），不能编进同一个程序集：按目录编成类库、这里给别名引用，
+       最终静态链接进同一个 NativeAOT 库（一份运行时）。Mac 对拍的三个控制台编的是同一批 .cs。 -->
+  <ItemGroup>
+    <ProjectReference Include="../native_extract/S2A.UeOrch.csproj" Aliases="orch" />
+    <ProjectReference Include="../native_extract/S2A.NxshExtract.csproj" Aliases="nxsh" />
+    <ProjectReference Include="../native_extract/S2A.ShaderSplit.csproj" Aliases="spl" />
+    <!-- 直连出库编排（graphics/tools/direct/dsh/batch）：手机出包时与命令行 dsh_batch 编译同一份源码，只换 Metal 编译那一步（MetalBackend.cs）。
+         引用的是那个 Exe 工程本身（源码与编译约定零分叉），InternalsVisibleTo 只放开内部类型；它带的翻译器（S2A.Dsh）随之进本库 -->
+    <ProjectReference Include="../../../graphics/tools/direct/dsh/batch/dsh_batch.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Ryujinx.LibHac" Version="0.21.0-alpha.133" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+  <!-- 仓库文件访问记录（只记不拦，audit_open.c）：S2A_AUDIT_LIST 设了才接上；编成目标平台的对象文件随本库一起链接（NativeLibrary 在 SetupOSSpecificProps 里进链接参数） -->
+  <Target Name="S2AAuditObject" BeforeTargets="SetupOSSpecificProps" Condition="'$(PublishAot)' == 'true'">
+    <PropertyGroup>
+      <_S2AAuditSdk>macosx</_S2AAuditSdk>
+      <_S2AAuditMin>-mmacosx-version-min=12.0</_S2AAuditMin>
+      <_S2AAuditSdk Condition="'$(RuntimeIdentifier)' == 'ios-arm64'">iphoneos</_S2AAuditSdk>
+      <_S2AAuditMin Condition="'$(RuntimeIdentifier)' == 'ios-arm64'">-miphoneos-version-min=12.2</_S2AAuditMin>
+      <_S2AAuditObj>$(IntermediateOutputPath)s2a_audit_open.o</_S2AAuditObj>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="xcrun -sdk $(_S2AAuditSdk) clang -arch arm64 $(_S2AAuditMin) -O2 -Wall -Werror -fvisibility=hidden -c &quot;$(MSBuildThisFileDirectory)audit_open.c&quot; -o &quot;$(_S2AAuditObj)&quot;" />
+    <ItemGroup>
+      <NativeLibrary Include="$(_S2AAuditObj)" />
+    </ItemGroup>
+  </Target>
+  <!-- 链接调试映射里的 .o 路径去掉输出目录前缀（pack/onphone/build_native.sh 传 S2AOsoPrefix）：不去时链接 UUID 随输出目录变，同源码出两次字节不同 -->
+  <ItemGroup Condition="'$(S2AOsoPrefix)' != ''">
+    <LinkerArg Include="-Wl,-oso_prefix,$(S2AOsoPrefix)" />
+  </ItemGroup>
+</Project>

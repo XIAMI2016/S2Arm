@@ -35,6 +35,16 @@ def valid_output(status, text, expected_exit=0, contains=None):
             and (expected_exit!=0 or not re.search(r"\bFAIL\b",text)))
 
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+class ColimaGone(Exception):
+    """程序没进虚拟机就失败：回显里没有 S2A_EXIT 标记、且 colima ssh 报虚拟机不在（中途被停）。环境未就绪，不是被测代码的结论。"""
+COLIMA_GONE=re.compile(r'colima (is )?not running')
+def colima_gone(stdout):
+    return not re.search(r'^S2A_EXIT=\d+$',stdout,re.M) and bool(COLIMA_GONE.search(stdout))
+# colima ssh 自己报 ssh 以 255 退出（ssh 的传输错误码）且没有 S2A_EXIT 标记：虚拟机里的 sh 没跑完，连接断了，这个变体没有结论。
+#   12-14 门禁 runtime-host 先红后绿 3 次都是这样（程序首行已打出、随后 level=fatal msg="exit status 255"）；同版本在一台 Mac 实机上 12 次全过。
+SSH_DROPPED=re.compile(r'level=fatal msg="exit status 255"')
+def ssh_dropped(stdout):
+    return not re.search(r'^S2A_EXIT=\d+$',stdout,re.M) and bool(SSH_DROPPED.search(stdout))
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--cc',default=None);args=ap.parse_args()
     final=args.out.resolve()
@@ -46,8 +56,12 @@ def main():
         # colima 只挂载真实家目录（门禁里 HOME 可能是假家目录、--out 在 TMPDIR）：编译产物与日志放真实家目录下的临时目录，跑完把 results.json 拷回 --out
         real=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         cenv={**os.environ,'HOME':str(real)}   # colima 按 HOME 找实例配置：门禁的假家目录下找不到
-        if subprocess.run(['colima','status'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=cenv).returncode:
-            print('🟡 线程联合单测：本机 colima 没在跑（bash tools/colima_setup.sh；环境未就绪）');sys.exit(75)
+        # 按需拉起（同 android/linux_ctest.sh、tests/vulkan/run.sh）：本机巡查闲置 15 分钟会停 colima，这里没起就现起、在跑就刷新闲置标记。
+        #   12-10：原先只查 colima status、没起就退 75，巡查一停这步在 Mac 门禁机上整段报环境未就绪
+        up=subprocess.run(['bash','-c','source "$1"; s2a_colima_up; rc=$?; [ $rc = 0 ] || echo "$S2A_COLIMA_WHY"; exit $rc','_',str(ROOT/'tools/colima_up.sh')],
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=cenv)
+        if up.returncode:
+            print(f'🟡 线程联合单测：colima 起不来（{up.stdout.strip()[-300:]}；环境未就绪）');sys.exit(75)
         sys.path.insert(0,str(ROOT/'android/core-link'));import link_symbols   # 与同目录 run_xstack_link.py 同一固定 NDK 29.0.14206865
         ndk=link_symbols.find_ndk()
         if args.cc is None:
@@ -72,7 +86,16 @@ def main():
         if guest and colima:cmd=['colima','ssh','--','sh','-c',shlex.join(['env',*(f'{k}={v}' for k,v in env.items()),*map(str,cmd)])+'; echo "S2A_EXIT=$?"']
         p=subprocess.run([str(x) for x in cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30,env={**(cenv if guest and colima else os.environ),**env})
         status=p.returncode
+        if guest and colima and ssh_dropped(p.stdout):   # 传输断了：这次没有结论，重跑一次；再断就按环境未就绪退 75
+            (out/(name+'.ssh-dropped.log')).write_text(p.stdout)
+            print(f'🟡 线程联合单测 {name}：colima ssh 连接中途断了（没有 S2A_EXIT 标记），重跑一次',flush=True)
+            p=subprocess.run([str(x) for x in cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30,env={**(cenv if guest and colima else os.environ),**env})
+            status=p.returncode
+            if ssh_dropped(p.stdout):
+                (out/(name+'.log')).write_text(p.stdout);raise ColimaGone(f'{name}：连续两次 ssh 连接中途断开')
         if guest and colima:
+            if colima_gone(p.stdout):
+                (out/(name+'.log')).write_text(p.stdout);raise ColimaGone(f'{name}：'+p.stdout.strip().splitlines()[-1][:200])
             m=re.search(r'^S2A_EXIT=(\d+)$',p.stdout,re.M);status=int(m.group(1)) if m else -1
         (out/(name+'.log')).write_text(p.stdout);ok=valid_output(status,p.stdout,code,contains)
         result['commands'].append({'argv':[str(x) for x in cmd],'exit':status,'expected_exit':code,'pass':ok,'log':name+'.log'})
@@ -145,6 +168,8 @@ def main():
         result['pass']=result['source_unchanged'] and all(c['pass'] for c in result['commands'])
         (out/'results.json').write_text(json.dumps(result,indent=2)+'\n')
         if not result['pass']:raise RuntimeError('source changed')
+    except ColimaGone as gone:   # 中途 colima 被停：整步按环境未就绪退 75，不记成某个变体退出码不符的红（列车会据此把无关的支判成「弄红的」退回）
+        print(f'🟡 线程联合单测：跑到一半 colima 虚拟机不在了（{gone}；环境未就绪）',flush=True);sys.exit(75)
     finally:   # 成败都把日志与 results.json 拷回 --out，再删真实家目录下的临时目录（门禁反复红也不在家目录攒变异体副本）
         if scratch:
             final.mkdir(parents=True,exist_ok=True)

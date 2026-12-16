@@ -97,4 +97,20 @@ ck "系统库：撤掉登记 → -lcompression 消失" '! (cd "$T/c" && python3 
 sed -i.bak '1a\
 // 系统库[nvntest]：-lz（单测探针）' "$T/c/graphics/nvn/gfx/nvn/hle_nvn.c"; rm -f "$T/c/graphics/nvn/gfx/nvn/hle_nvn.c.bak"
 ck "系统库：在 hle_nvn.c 登记 -lz → 出现" '(cd "$T/c" && python3 tools/weak_link_decl.py flags nvntest) | grep -q -- "-lz"'
+# 弱引用核对（12-14：nvk_longframe_test 在 Linux 绿、macOS 链接红连着两次）：假 nm 给出一个产物的符号表，期望手写——
+#   登记过的弱引用与 crt 自带的不报；没登记的退出 1 并点名产物与符号；nm 失败不当成「没有弱引用」
+cat > "$T/nm" <<'EOF'
+#!/bin/bash
+[ "$(basename "$1")" = broken ] && exit 1
+echo "                 w __gmon_start__"; echo "                 w _ITM_registerTMCloneTable"; echo "0000000000001139 T main"; echo "                 U puts@GLIBC_2.2.5"
+echo "                 w s2a_zz_weak_ok"; [ "$(basename "$1")" = bad ] && echo "                 w s2a_zz_weak_miss"; exit 0
+EOF
+chmod +x "$T/nm"; printf '// 弱链接[androiddraw]：s2a_zz_weak_ok\n' >> "$T/c/android/native/plat_android.c"
+refs() { (cd "$T/c" && python3 tools/weak_link_decl.py refs androiddraw "$T/nm" "$@" 2>&1); }
+o=$(refs good); r=$?
+ck "弱引用核对：登记过的与 crt 自带的不报（rc=${r}：${o}）" '[ $r = 0 ] && [[ "$o" == *"扫 1 个产物，弱引用 1 个，没登记 0 处"* ]]'
+o=$(refs good bad); r=$?
+ck "弱引用核对：没登记的退出 1 并点名产物与符号（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"bad 弱引用 s2a_zz_weak_miss 没有登记"* && "$o" == *"没登记 1 处"* ]]'
+o=$(refs broken); r=$?
+ck "弱引用核对：nm 读不了要红（rc=${r}）" '[ $r != 0 ]'
 [ $bad = 0 ] && echo "弱链接登记单测全过" || { echo "弱链接登记单测有不通"; exit 1; }

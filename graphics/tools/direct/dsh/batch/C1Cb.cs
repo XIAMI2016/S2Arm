@@ -740,24 +740,31 @@ static class C1Cb
             { tk = new Ticker(argv[i + 1], int.Parse(argv[i + 3], CultureInfo.InvariantCulture), int.Parse(argv[i + 2], CultureInfo.InvariantCulture), activity: false); i += 3; }
             else { Console.Error.WriteLine($"C1Cb：不认识的参数 {argv[i]}"); return 2; }
         }
+        var (jobs, res, err) = Compute(dir, nj, tk);
+        tk?.Dispose();
+        var outw = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), 1 << 20) { NewLine = "\n" };
+        for (int i = 0; i < jobs.Length; i++) outw.Write(jobs[i] + "\t" + (err[i] ?? res[i].C1 ?? "") + "\t" + (err[i] != null ? "" : res[i].Row ?? "") + "\n");
+        outw.Flush();
+        if (err.Any(e => e != null)) { Console.Error.WriteLine($"C1Cb：{err.Count(e => e != null)} 个文件抛异常，不写表"); return 1; }
+        if (tables != null) foreach (var s in WriteTables(res, tables[2], tables[0], tables[1])) Console.Error.WriteLine(s);
+        Console.Error.WriteLine($"C1Cb：{jobs.Length} 个 .metal，Interval 最深 {MaxFrames} 帧（进程池里 Python 上限约 {PyLimit - PyBaseC1}～{PyLimit - PyBaseCb}）");
+        return 0;
+    }
+
+    /// <summary>一批的两张表在进程内算完（手机出包没有子进程：iOS 不能 fork / exec，Build.C1CbChunk 的 `--c1cb` 子进程那条路做不下去）：
+    /// 读法、并行度、异常记法与 Cli 同一份（Cli 也走这里），只是结果直接交回调用方、不打到标准输出。</summary>
+    internal static (string[] Names, (string C1, string Row)[] Res, string[] Err) Compute(string dir, int nj, Ticker tk)
+    {
         // 逐支读（11-02 出包内存）：原先先把目录里全部 .metal / .json 读进字典、再一次性建出全部任务（每个带整段 MSL），8 万键款子进程 13 GB；现在只列名字，并行循环里每支才读自己的两份
-        var metals = Directory.GetFiles(dir).Select(Path.GetFileName).Where(n => n.EndsWith(".metal", StringComparison.Ordinal) && !n.StartsWith("._", StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal).ToList();
-        var jobs = metals;
+        var jobs = Directory.GetFiles(dir).Select(Path.GetFileName).Where(n => n.EndsWith(".metal", StringComparison.Ordinal) && !n.StartsWith("._", StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal).ToArray();
         Job Load(string n) { var j = Path.Combine(dir, KeyOf(n) + "_b.json"); return JobOf(n, File.ReadAllBytes(Path.Combine(dir, n)), File.Exists(j) ? File.ReadAllBytes(j) : null); }
         // 逐文件接住异常（Python 同样会抛的情形：<< 位数过大等）记成「!异常」行，对拍两边都这样记；出库路径（BothAll）照常抛
-        var res = new (string C1, string Row)[jobs.Count]; var err = new string[jobs.Count];
-        Parallel.For(0, jobs.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, nj) }, i =>
+        var res = new (string C1, string Row)[jobs.Length]; var err = new string[jobs.Length];
+        Parallel.For(0, jobs.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, nj) }, i =>
         {
             try { res[i] = BothOf(Load(jobs[i])); } catch (Exception e) when (e is OverflowException || e is OutOfMemoryException) { err[i] = "!" + e.GetType().Name; }
             tk?.Step();
         });
-        tk?.Dispose();
-        var outw = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), 1 << 20) { NewLine = "\n" };
-        for (int i = 0; i < jobs.Count; i++) outw.Write(jobs[i] + "\t" + (err[i] ?? res[i].C1 ?? "") + "\t" + (err[i] != null ? "" : res[i].Row ?? "") + "\n");
-        outw.Flush();
-        if (err.Any(e => e != null)) { Console.Error.WriteLine($"C1Cb：{err.Count(e => e != null)} 个文件抛异常，不写表"); return 1; }
-        if (tables != null) foreach (var s in WriteTables(res, tables[2], tables[0], tables[1])) Console.Error.WriteLine(s);
-        Console.Error.WriteLine($"C1Cb：{jobs.Count} 个 .metal，Interval 最深 {MaxFrames} 帧（进程池里 Python 上限约 {PyLimit - PyBaseC1}～{PyLimit - PyBaseCb}）");
-        return 0;
+        return (jobs, res, err);
     }
 }

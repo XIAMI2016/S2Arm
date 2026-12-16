@@ -13,7 +13,7 @@
 //      没有像素中心落在边上 → 白像素 = #{(i, j) ∈ [0, 7]² : i + j ≤ 6} = 1 + 2 + … + 7 = 28；用错核（等值线核）或跳过都是 0。三角域画出数 +1、跳过数不变、不报红、等值线那份管线不建
 //   ⑧ 统计行（tess_stat_line）：打出画出 / 跳过的总数与分域数
 //   反证：改前代码 ① 拿 allValues.firstObject 的 flags 与 hs->fn 继续画；只跳过不载入的版本 ⑦ 跳过（0 个白像素）；两版 ⑥ 都按三角画、不报红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

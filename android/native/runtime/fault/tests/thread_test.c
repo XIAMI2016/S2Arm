@@ -6,6 +6,7 @@
 #ifndef S2A_UNIT_TEST
 #define S2A_UNIT_TEST
 #endif
+#include "../../../../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 static int pw_pthread_cond_signal(pthread_cond_t *);
 static int pw_pthread_mutex_lock(pthread_mutex_t *);
@@ -98,9 +99,9 @@ static struct s2a_managed_monitor g_mm = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_CO
 static _Atomic int g_mm_go, g_mm_in, g_mm_out;
 void __real_SystemNative_LowLevelMonitor_Wait(struct s2a_managed_monitor *m) { pthread_cond_wait(&m->cv, &m->mu); }
 int32_t __real_SystemNative_LowLevelMonitor_TimedWait(struct s2a_managed_monitor *m, int32_t ms) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += ms / 1000; ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += ms / 1000; ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    return pthread_cond_timedwait(&m->cv, &m->mu, &ts) == 0;
+    return s2a_cond_wait_mono(&m->cv, &m->mu, &ts) == 0;
 }
 void SystemNative_LowLevelMonitor_Acquire(struct s2a_managed_monitor *m) { pthread_mutex_lock(&m->mu); }
 void SystemNative_LowLevelMonitor_Release(struct s2a_managed_monitor *m) { pthread_mutex_unlock(&m->mu); }
@@ -141,7 +142,17 @@ static void *worker(void *arg){job=arg;thr_t*t=calloc(1,sizeof*t);job->thread=t;
     //   有的 C 库（如 musl）信号后自动续等不返回；屏蔽后只剩「登记安全等待」这一道，用例专测它
     else if(job->mode==12){atomic_store(&t->off_guest,1);sigset_t urg,old;sigemptyset(&urg);sigaddset(&urg,SIGURG);pthread_sigmask(SIG_BLOCK,&urg,&old);pthread_mutex_lock(&g_mm.mu);atomic_store(&g_mm_in,1);while(!atomic_load(&g_mm_go))__wrap_SystemNative_LowLevelMonitor_Wait(&g_mm);atomic_store(&g_mm_out,1);pthread_mutex_unlock(&g_mm.mu);pthread_sigmask(SIG_SETMASK,&old,NULL);s2a_core_enter();}
     else if(job->mode==6){while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint();atomic_fetch_add(&job->count,1);}} // 宿主侧长工作：每圈过一次自愿安全点
-    else if(job->mode==7){while(!atomic_load(&job->release)){atomic_store(&g_rd_go,1);usleep(200);s2a_android_guest_host_safepoint_quiesce(quiesce_reader);atomic_fetch_add(&job->count,1);}atomic_store(&g_rd_go,0);} // 每圈交出一段读，过带收尾的安全点
+    else if (job->mode == 7) {
+        const _Atomic unsigned *epoch = s2a_android_guest_host_safepoint_epoch_ptr();
+        while (!atomic_load(&job->release)) {
+            atomic_store(&g_rd_go, 1);
+            usleep(200);
+            if (atomic_load_explicit(epoch, memory_order_relaxed))
+                s2a_android_guest_host_safepoint_quiesce(quiesce_reader);
+            atomic_fetch_add(&job->count, 1);
+        }
+        atomic_store(&g_rd_go, 0);
+    }
     else if(job->mode==8){while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint_quiesce(quiesce_stuck);atomic_fetch_add(&job->count,1);usleep(100);}} // 收尾卡住
     else if(job->mode==9){pthread_mutex_lock(&g_tm);atomic_store(&g_tm_held,1);while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint();atomic_fetch_add(&job->count,1);usleep(100);}atomic_store(&g_tm_held,0);pthread_mutex_unlock(&g_tm);}
     else if(job->mode==10){if(pthread_mutex_trylock(&g_tm)){s2a_android_guest_host_wait_begin();pthread_mutex_lock(&g_tm);s2a_android_guest_host_wait_end();}atomic_store(&g_tm_got,1);pthread_mutex_unlock(&g_tm);}
@@ -154,6 +165,10 @@ static void *worker(void *arg){job=arg;thr_t*t=calloc(1,sizeof*t);job->thread=t;
     svc_exit(t);atomic_store(&job->phase,3);size_t n=1<<20;void*stack=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);s2a_fault_test_guest_stack(guest_body,(char*)stack+n);munmap(stack,n);if(job->page)munmap(job->page,job->page_size);
     core_release(t);s2a_tlr_free(t->tlr);t->tlr=NULL;s2a_android_fault_thread_fini();sw_xstack_thread_fini();s2a_android_altstack_free();glock();t->exited=1;t->closed=1;pthread_setspecific(g_keythr,NULL);thr_free(t);pthread_mutex_unlock(&G);atomic_store(&job->phase,4);return NULL;}
 static void until(_Atomic int*s,int want){uint64_t end=plat_now_ns()+3000000000ull;while(atomic_load(s)!=want){if(plat_now_ns()>end){fprintf(stderr,"timeout phase %d expected %d\n",atomic_load(s),want);exit(1);}usleep(100);}}
+// 「还在跑 / 恢复了」按「上限内等到计数前进」判，不按固定睡几毫秒：门禁机多槽并行时线程几毫秒不被调度很常见，
+//   固定窗口会把「慢」误判成「停」（12-11 一台 Mac 门禁机上 runtime-host 4 红 5 绿：host loop keeps running in serial-only epoch）。
+//   真停住的永远不前进，等满 3 秒照样红（同 until 的上限）；负对照 serial-epoch-parks 等变体仍红在同一句。
+static int advances(_Atomic uint64_t *c, uint64_t before){uint64_t end=plat_now_ns()+3000000000ull;while(atomic_load(c)<=before){if(plat_now_ns()>end)return 0;usleep(200);}return 1;}
 static pthread_t start(struct job*j,int mode){memset(j,0,sizeof*j);j->mode=mode;pthread_t p;check(!pthread_create(&p,NULL,worker,j),"create worker");until(&j->phase,mode==3||mode==4?2:mode?1:3);return p;}
 static void stop(struct job*j,pthread_t p){atomic_store(&j->stop,1);check(!pthread_join(p,NULL),"worker joins");}
 static void *release_later(void*a){struct job*j=a;usleep(50000);atomic_store(&j->release,1);return NULL;}
@@ -370,7 +385,7 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
     if(argc>1&&!strcmp(argv[1],"pause-vm-orders")) {s2a_thread_main_init();return pw_vm_orders_suite();}
     struct job spinning;pthread_t spin=start(&spinning,0);uint64_t before;
     for(int i=0;i<16;i++){check(!s2a_android_guest_writers_begin(),"guest PC quiesces");before=atomic_load(&spinning.count);usleep(2000);check(before==atomic_load(&spinning.count),"guest writes stopped");check(s2a_android_guest_writers_begin()==EDEADLK,"nested rejected");s2a_android_guest_writers_end();}
-    before=atomic_load(&spinning.count);usleep(10000);check(atomic_load(&spinning.count)>before,"guest resumes");
+    before=atomic_load(&spinning.count);check(advances(&spinning.count,before),"guest resumes");
     check(!thr_pause(spinning.thread),"actual SetThreadActivity pause");before=atomic_load(&spinning.count);usleep(2000);check(before==atomic_load(&spinning.count),"paused guest stopped");
     uint8_t context[0x320];thr_context3(spinning.thread,context);uint64_t pc;memcpy(&pc,context+0x100,8);check(pc>=(uintptr_t)s2a_thread_test_guest_start&&pc<(uintptr_t)s2a_thread_test_guest_end,"actual paused context PC");for(int repeat=0;repeat<1000;repeat++){check(!thr_unpause(spinning.thread),"rapid resume");check(!thr_pause(spinning.thread),"rapid pause");check(spinning.thread->pmach==1,"rapid resume/pause keeps async context");thr_context3(spinning.thread,context);memcpy(&pc,context+0x100,8);check(pc>=(uintptr_t)s2a_thread_test_guest_start&&pc<(uintptr_t)s2a_thread_test_guest_end,"rapid pause exports actual guest PC");}check(!thr_unpause(spinning.thread),"resume activity");
     s2a_android_guest_writers_describe(described,sizeof described);check(!strcmp(described,"没有进行中的 writer epoch"),"describe without epoch");
@@ -378,14 +393,14 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
     struct job touching;pthread_t touch=start(&touching,4);check(atomic_load(&touching.touch_active),"real Touch began");check(!pthread_create(&releaser,NULL,release_later,&touching),"touch release helper");begin=plat_now_ns();check(!s2a_android_guest_writers_begin(),"actual fault Touch drains");check(plat_now_ns()-begin>=30000000&&!atomic_load(&touching.touch_active),"no active Touch at quiescence");check(atomic_load(&touching.phase)==2,"Touch retry cannot escape epoch");s2a_android_guest_writers_end();pthread_join(releaser,NULL);until(&touching.phase,3);stop(&touching,touch);
     struct job waiter;pthread_t wait=start(&waiter,2);usleep(10000);check(!s2a_android_guest_writers_begin(),"condition wait safe");atomic_store(&waiter.release,1);glock();pthread_cond_signal(&waiter.thread->cv);pthread_mutex_unlock(&G);usleep(5000);check(atomic_load(&waiter.phase)==1,"woken waiter cannot escape");s2a_android_guest_writers_end();until(&waiter.phase,3);stop(&waiter,wait);
     // 宿主侧长工作（图形回放一次提交）不回客体也能被停世界越过：安全点停驻 → 事务期间不前进 → 结束后继续
-    struct job hostloop;pthread_t host=start(&hostloop,6);usleep(2000);check(!s2a_android_guest_writers_begin(),"host safepoint quiesces");before=atomic_load(&hostloop.count);usleep(5000);check(before==atomic_load(&hostloop.count),"host loop parked in epoch");s2a_android_guest_writers_end();usleep(5000);check(atomic_load(&hostloop.count)>before,"host loop resumes after epoch");atomic_store(&hostloop.release,1);until(&hostloop.phase,3);stop(&hostloop,host);
+    struct job hostloop;pthread_t host=start(&hostloop,6);usleep(2000);check(!s2a_android_guest_writers_begin(),"host safepoint quiesces");before=atomic_load(&hostloop.count);usleep(5000);check(before==atomic_load(&hostloop.count),"host loop parked in epoch");s2a_android_guest_writers_end();check(advances(&hostloop.count,before),"host loop resumes after epoch");atomic_store(&hostloop.release,1);until(&hostloop.phase,3);stop(&hostloop,host);
     // 以下停世界判返回码：成功 = 0（census 齐了）、到点放弃 = ETIMEDOUT（返回它本身就是有界）。不再卡「0.5 s / 2.5 s 内」的墙钟上限
     //   （进程被停顿几秒就假红）；真卡死由 main 的 alarm(30) 与 run_thread.py 的 30 秒上限收场。
     // 只串行事务（0x02 / 0x2C 空页增页 / 0x2D 无引用解除）发起方不等任何线程确认：宿主安全点直接过、不白等这笔事务；
     //   升级成全体停稳（writers_quiesce）后照常停驻，点名在预算内等齐，事务结束后继续。
-    {struct job sl;pthread_t slt=start(&sl,6);usleep(2000);check(!s2a_android_guest_writers_begin_serial(),"serial-only epoch begins");usleep(5000);before=atomic_load(&sl.count);usleep(5000);check(atomic_load(&sl.count)>before,"host loop keeps running in serial-only epoch");   // 先等 5 ms 再取基准：发布时恰好刚过安全点的那一圈还会再加一次计数，不能算「没停」
+    {struct job sl;pthread_t slt=start(&sl,6);usleep(2000);check(!s2a_android_guest_writers_begin_serial(),"serial-only epoch begins");usleep(5000);before=atomic_load(&sl.count);check(advances(&sl.count,before),"host loop keeps running in serial-only epoch");   // 先等 5 ms 再取基准：发布时恰好刚过安全点的那一圈还会再加一次计数，不能算「没停」
      int up=s2a_android_guest_writers_quiesce();check(!up,"serial-only epoch upgrades to full quiesce");
-     if(!up){before=atomic_load(&sl.count);usleep(5000);check(before==atomic_load(&sl.count),"host loop parked after upgrade");s2a_android_guest_writers_end();usleep(5000);check(atomic_load(&sl.count)>before,"host loop resumes after upgraded epoch");}
+     if(!up){before=atomic_load(&sl.count);usleep(5000);check(before==atomic_load(&sl.count),"host loop parked after upgrade");s2a_android_guest_writers_end();check(advances(&sl.count,before),"host loop resumes after upgraded epoch");}
      atomic_store(&sl.release,1);until(&sl.phase,3);stop(&sl,slt);}
     // 宿主回调里的客体线程卡在托管等待（WaitHandle.WaitOne）上：已登记安全等待，全体停稳不等它；事务期间被唤醒先放监视器锁再停驻（别的线程此刻能拿到锁），事务结束后出锁继续。
     {struct job mw;pthread_t mwt=start(&mw,12);until(&g_mm_in,1);usleep(2000);int bw=s2a_android_guest_writers_begin();check(!bw,"managed wait quiesces");
@@ -412,7 +427,8 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
      atomic_store(&cb.release,1);WAITC(atomic_load(&g_cb_out),"unregistered compile finishes");until(&cb.phase,3);stop(&cb,cbt);}
     // 停驻前收尾：① 不带收尾的安全点停驻时，交出去的宿主读者照样在读（现有窗口：录制线程拷常量缓冲）；② 带收尾时停世界期间没有读者在读、事务结束后恢复；
     //   ③ 收尾卡住：本线程不确认，停世界按预算超时（不死锁），放开后线程照常前进。
-    {pthread_t rd;check(!pthread_create(&rd,NULL,async_reader,NULL),"async reader");
+    {check(s2a_android_guest_host_safepoint_epoch_ptr()==&android_vm_epoch,"safepoint poll observes the real writer epoch");
+     pthread_t rd;check(!pthread_create(&rd,NULL,async_reader,NULL),"async reader");
      struct job plain;pthread_t pl=start(&plain,6);atomic_store(&g_rd_go,1);WAITC(atomic_load(&g_rd_busy)==1,"async reader started");check(!s2a_android_guest_writers_begin(),"plain safepoint quiesces");usleep(3000);check(atomic_load(&g_rd_busy)==1,"plain safepoint leaves the async reader reading during the epoch");s2a_android_guest_writers_end();atomic_store(&g_rd_go,0);atomic_store(&plain.release,1);until(&plain.phase,3);stop(&plain,pl);
      struct job q;pthread_t qt=start(&q,7);usleep(3000);check(!s2a_android_guest_writers_begin(),"quiesce safepoint quiesces");for(int i=0;i<20;i++){check(atomic_load(&g_rd_busy)==0,"no async reader during the epoch");usleep(250);}before=atomic_load(&q.count);s2a_android_guest_writers_end();WAITC(atomic_load(&q.count)>before,"quiesce loop resumes after epoch");atomic_store(&q.release,1);until(&q.phase,3);stop(&q,qt);
      atomic_store(&g_q_release,0);struct job sq;pthread_t st=start(&sq,8);usleep(2000);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"stuck quiesce times out the epoch");check(!atomic_load(&android_vm_epoch),"stuck quiesce cancel clears epoch");atomic_store(&g_q_release,1);before=atomic_load(&sq.count);WAITC(atomic_load(&sq.count)>before,"released quiesce loop continues");atomic_store(&sq.release,1);until(&sq.phase,3);stop(&sq,st);
@@ -430,7 +446,7 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
     check(!s2a_android_guest_writers_begin(),"epoch before entry");struct job newborn={0};pthread_t child;check(!pthread_create(&child,NULL,worker,&newborn),"spawn during epoch");usleep(10000);check(!atomic_load(&newborn.phase),"new entry stopped");s2a_android_guest_writers_end();until(&newborn.phase,3);stop(&newborn,child);
     struct job exiting;pthread_t exiting_thread=start(&exiting,5);check(!pthread_create(&releaser,NULL,release_later,&exiting),"exit release helper");check(!s2a_android_guest_writers_begin(),"exit drains pinned roster");check(exiting.thread->exited&&exiting.thread->closed&&exiting.thread->pins==1,"exit metadata pinned until epoch end");s2a_android_guest_writers_end();pthread_join(releaser,NULL);check(!pthread_join(exiting_thread,NULL),"actual ExitThread joins");
     struct job locked;pthread_t lock=start(&locked,3);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"native G holder cancels");atomic_store(&locked.release,1);until(&locked.phase,3);stop(&locked,lock);
-    struct job inflight;pthread_t flight=start(&inflight,1);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"inflight callback cancels");check(!atomic_load(&android_vm_epoch),"cancel clears epoch");before=atomic_load(&spinning.count);usleep(10000);check(atomic_load(&spinning.count)>before,"cancel resumes guest");atomic_store(&inflight.release,1);until(&inflight.phase,3);stop(&inflight,flight);
+    struct job inflight;pthread_t flight=start(&inflight,1);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"inflight callback cancels");check(!atomic_load(&android_vm_epoch),"cancel clears epoch");before=atomic_load(&spinning.count);check(advances(&spinning.count,before),"cancel resumes guest");atomic_store(&inflight.release,1);until(&inflight.phase,3);stop(&inflight,flight);
     check(!s2a_android_guest_writers_begin(),"later epoch succeeds");s2a_android_guest_writers_end();stop(&spinning,spin);check(!s2a_android_guest_writers_begin(),"zero guest admission");s2a_android_guest_writers_end();printf("PASS %d real thread-owner checks\n",checks);return 0;}
 
 int main(int argc,char **argv) {

@@ -9,7 +9,7 @@
 //   期望整张贴图 16 个像素 = (100,110,120,230)：RGB 来自 0 号（130 被掩掉），A 来自 1 号（200,210,220 被掩掉）。
 // 反证：改前 1 号槽不挂（rp_begin_ex 里 `if (rt_dup_slot(&R.rt, i)) continue;`），透明度保持初值 40 → 读回 (100,110,120,40)，① 失败。
 //   Metal 3 / Metal 4 两种后端都跑（runtime/tests/mk/nvn_rt_dup.mk：NXGAL_BE=mtl4 / mtl3）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

@@ -56,9 +56,13 @@ class ToolchainMessageTests(JobCase):
     def test_missing_xcode_with_empty_developer_dir_is_not_found(self):
         # 只装命令行工具、没装 Xcode：启动器找不到 Xcode 时 developerDir 传空串；从 Finder 打开的 App 工作目录是 /，
         # Path("") 拼出相对路径 usr/bin/xcodebuild，会落到系统自带的 /usr/bin/xcodebuild 空壳上，不能算装了 Xcode（#109）
-        self.assertTrue(Path("/usr/bin/xcodebuild").is_file(), "前提：系统自带 /usr/bin/xcodebuild")
+        #   机理是「相对路径落到当前工作目录下的同名文件」：工作目录换成夹具搭的根、里面放一个 usr/bin/xcodebuild 空壳（同 macOS 的 /usr/bin/xcodebuild），
+        #   不依赖跑测这台机器真有 /usr/bin/xcodebuild（Linux 门禁没有）
+        fake_root = self.root / "fake-root"
+        (fake_root / "usr/bin").mkdir(parents=True)
+        (fake_root / "usr/bin/xcodebuild").touch()
         cwd = os.getcwd()
-        os.chdir("/")
+        os.chdir(fake_root)
         self.addCleanup(os.chdir, cwd)
         rows = self.preflight(developer_dir="",
                               metal=(True, "xcode-select: error: tool 'metal' requires Xcode, but active developer directory "

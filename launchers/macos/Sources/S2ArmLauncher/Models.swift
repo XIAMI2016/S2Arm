@@ -29,10 +29,18 @@ struct Game: Codable, Identifiable {
 }
 /// 下游深度方案（pack/downstream/schemes.json）：方案、能不能选与原因、确认页文案（按界面语言挑）、玩家上次的选择（nil = 没选过；"" = 仍用原版）
 struct Downstream: Codable {
-    struct Copy: Codable { var title: String; var body: String; var points: [String]; var recommend: String; var original: String }
-    var id: String; var name: String; var eligible: Bool; var reason: [String:String]; var copy: [String:Copy]; var choice: String?
-    var text: Copy? { copy[Localization.language] ?? copy["zh"] }
-    var why: String { reason[Localization.language] ?? reason["zh"] ?? "" }
+    /// 确认页文案：points = 各平台共用，targetPoints = 某个平台专属（ios / android）；界面按玩家这次勾的平台拼
+    struct Copy: Codable {
+        var title: String; var body: String; var points: [String]; var targetPoints: [String: [String]]?; var recommend: String; var original: String
+        func points(for picked: [BuildPlatform]) -> [String] {
+            points + BuildPlatform.allCases.filter { picked.contains($0) }.flatMap { (targetPoints ?? [:])[$0.rawValue] ?? [] }
+        }
+    }
+    var id: String; var name: String; var eligible: Bool; var targets: [String]?; var reason: [String:String]; var copy: [String:Copy]; var choice: String?
+    /// 方案登记了哪些平台的专属方案（ios / android）：勾了其中任何一个才弹确认页
+    var registered: [String] { targets ?? [] }
+    var text: Copy? { copy[Localization.language] ?? copy[String(Localization.language.prefix(2))] ?? copy["zh"] }
+    var why: String { reason[Localization.language] ?? reason[String(Localization.language.prefix(2))] ?? reason["zh"] ?? "" }
 }
 /// 里程碑与它的时间推算在适配层（S2ArmAppleAdapter Milestones.swift），新旧两个前端共用一份
 typealias Milestone = S2ArmAppleAdapter.Milestone

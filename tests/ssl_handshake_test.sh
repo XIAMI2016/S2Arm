@@ -8,9 +8,10 @@
 # The test itself restores only from the normal NuGet cache and repository packages; no downloads.
 # Run an explicit serial build, then that exact DLL. Never run a stale binary after a failed build.
 set -euo pipefail
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/verdict.sh"   # need_verdict：退出 0 还要见到收尾行
 H=$(cd "$(dirname "$0")/.." && pwd)
 P="$H/tests/ssl_handshake/SslHandshakeTest.csproj"
 export MSBUILDDISABLENODEREUSE=1
 dotnet restore "$P" -m:1 --configfile "$H/tests/ssl_handshake/nuget.config" -p:NuGetAudit=false --nologo
 dotnet build "$P" -c Release -m:1 --no-restore --nologo
-exec dotnet "$H/tests/ssl_handshake/bin/Release/net10.0/SslHandshakeTest.dll" "$@"
+need_verdict '^SSL handshake: passed=[1-9][0-9]*, failed=0$' dotnet "$H/tests/ssl_handshake/bin/Release/net10.0/SslHandshakeTest.dll" "$@"

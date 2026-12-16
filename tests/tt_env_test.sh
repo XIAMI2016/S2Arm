@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：tools/
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # metal-tt 查询缓存后缀入口单测（tools/tt_env.sh，约 1 秒）：bash tests/tt_env_test.sh
 # 门禁只看：tools/tt_env.sh
 # 期望按基础设施线 10-29 约定手写（不跑实现推）：后缀 = s2a-tt-<版本>，只留 [A-Za-z0-9._-]、截 80 字节；版本 = metal-tt 真实路径里 MetalToolchain-v<数字和点>（不带挂载随机后缀），

@@ -82,8 +82,19 @@ def clean(text):
 
 
 def declared(text):
-    """→ 文件头第一行声明的 {"TID": …, "BID": …}（没写的不在里面；BID 取前 16 位）"""
-    return {k.upper(): (v[:16] if k.upper() == "BID" else v).upper() for k, v in DECLARED.findall(clean(text).split("\n", 1)[0])}
+    """→ 文件头声明的 {"TID": …, "BID": …}（没写的不在里面；BID 取前 16 位，同一项写了几次取第一处）。
+    文件头 = 第一行代码之前的全部方括号 / 花括号行：有的导出把标题、TID、BID 各写一行（D-EPVQ：1.0.28324 的文件第 3 行才写 BID，
+    只看首行认不出，按 1.1.33182 收进包，主代码把旧版指令写进新版代码，读空指针崩）"""
+    head = []
+    for line in clean(text).split("\n"):
+        s = line.strip()
+        if s and s[0] not in "[{":
+            break
+        head.append(s)
+    out = {}
+    for k, v in DECLARED.findall("\n".join(head)):
+        out.setdefault(k.upper(), (v[:16] if k.upper() == "BID" else v).upper())
+    return out
 
 
 def other_game(text, gid):

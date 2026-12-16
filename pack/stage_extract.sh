@@ -93,10 +93,11 @@ fi
 #   11-05 维护者定「直连库编不出也照出包、运行时由宿主现翻兜底」——不再作废本阶段，把原因写进 extract/direct_gap.txt 照常提交、退 0，
 #   直连库阶段（stage_direct.sh）见到它出一个合法的空库（离线 0 支），运行时每支着色器在 ProgramSetShaders 首遇现编（nvn_mtl.m s2a_dsh_compile）。
 #   原先这里退 3、refresh 报「直连单轨停在 抽取阶段」整款出不了包（c1104_r2 直连缺口 11 款）。其余非 0 照旧是出包内部出错
+XTOOL=; [ $xrc = 4 ] && { xrc=3; XTOOL=1; }   # 退 4 = 直连用的工具出错（extract.py 头注释）：本阶段同退 3（缺口写进 direct_gap.txt），另留 direct_gap.tool 标记，安卓目标的直连库阶段见它报红
 if [ $xrc = 3 ]; then
   gap=$(grep -a '直连库失败：' "$W/extract.log" 2> /dev/null | tail -1 | sed 's/^.*\(直连库失败：\)/\1/' | cut -c1-260)
   mkdir -p "$S2A_ROOTS/.failed" && cp "$W/extract.log" "$S2A_ROOTS/.failed/${G}_extract.log"
-  mkdir -p "$W/extract" && printf '%s\n' "${gap:-直连库失败：extract.py 退 3 没写原因}" > "$W/extract/direct_gap.txt" || { root_abort "$G" "$TAG"; exit 1; }
+  mkdir -p "$W/extract" && printf '%s\n' "${gap:-直连库失败：extract.py 退 3 没写原因}" > "$W/extract/direct_gap.txt" && { [ -z "$XTOOL" ] || : > "$W/extract/direct_gap.tool"; } || { root_abort "$G" "$TAG"; exit 1; }
   echo "【黄】$G 抽取缺口：${gap:-extract.py 退 3}；本款离线直连库为空，运行时首遇现编（照常出包）"; xrc=0
 fi
 # 失败时连同各步日志（extract/ 下的 s2x.log 等）一起留进 .failed/<款>_extract.d/（10-30 巫师3 / Bloodstained：只留了总日志，s2x.log 随临时根删掉，看不到哪几条解不开）

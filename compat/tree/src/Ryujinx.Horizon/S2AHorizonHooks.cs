@@ -10,7 +10,7 @@ namespace Ryujinx.Horizon
     {
         // IPC buffer descriptor addresses are 39-bit: restore bit 39 for a buffer in the part of the alias region above 2^39 (macOS;
         // same native function as Ryujinx.HLE S2AHooks.IpcAddr39). Null = as decoded.
-        public static delegate* unmanaged<ulong, ulong> IpcAddr39;
+        public static delegate*<ulong, ulong> IpcAddr39;
         public static ulong FixIpcAddr(ulong a) => IpcAddr39 == null ? a : IpcAddr39(a);
 
         // Android 的显式进程收局 owner；未设置时音频服务仍由上游 Shutdown 释放。

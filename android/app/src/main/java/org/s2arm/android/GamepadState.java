@@ -83,6 +83,14 @@ final class GamepadState {
             | (rightTrigger > 0.5f ? 1 << 9 : 0);
     }
 
+    void copyMotion(GamepadState from) {
+        lx = from.lx; ly = from.ly; rx = from.rx; ry = from.ry; hat = from.hat; triggers = from.triggers;
+    }
+    /** A D-pad or trigger press, or a stick past half: not drift. */
+    boolean deliberate() {
+        return (hat | triggers) != 0 || Math.max(Math.max(Math.abs(lx), Math.abs(ly)), Math.max(Math.abs(rx), Math.abs(ry))) > 16384;
+    }
+
     void reset() { keys = hat = triggers = lx = ly = rx = ry = 0; }
     int buttons() {
         // Keep physical key state in positional order so changing modes while held cannot

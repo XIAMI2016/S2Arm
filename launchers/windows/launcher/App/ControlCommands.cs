@@ -8,7 +8,7 @@ using S2Arm.Launcher.Protocol;
 namespace S2Arm.Launcher;
 
 // 给玩家的 AI 用的本机控制口命令表（协议同 Mac S2ArmControl.swift，客户端同一份 s2armctl）：每个命令调界面按钮背后的同一个方法，屏幕上照常显示；
-// 选文件的对话框改成直接给路径。Windows 只出 iPhone / iPad 包，Mac 专属命令（prepare、launch、选机型）明确回 409。
+// 选文件的对话框改成直接给路径。Mac 专属命令（prepare、launch、选机型）明确回 409。
 public sealed partial class EnvironmentWindow
 {
     private static string HostName => OperatingSystem.IsWindows() ? "Windows" : "Linux";
@@ -103,7 +103,7 @@ public sealed partial class EnvironmentWindow
 
     private bool ControlBusy => AnyJob;
     private static ControlReply Busy() => ControlReply.Bad("有作业在跑：等它结束或 cancel 再来", 409);
-    private static ControlReply MacOnly(string what) => ControlReply.Bad(OperatingSystem.IsLinux() ? $"Linux 版没有{what}：Linux 只出安卓包" : $"Windows 版没有{what}：Windows 只出 iPhone / iPad 包", 409);
+    private static ControlReply MacOnly(string what) => ControlReply.Bad($"{HostName} 版没有{what}：只有 Mac 版有", 409);
     private LibraryGame? ControlGame(ControlRequest r) =>
         r.Text("gameId") is { } id ? catalog?.Games.FirstOrDefault(g => !g.Hidden && g.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) : null;
     private static readonly ControlReply NoGame = ControlReply.Bad("没有这个 gameId");
@@ -124,11 +124,30 @@ public sealed partial class EnvironmentWindow
         return connectedFolder is not null && libraryId is not null;
     }
 
-    private ControlReply ControlExport(LibraryGame game, bool spaceOverride = false)
+    /// <summary>控制口出苹果包、Metal 工具没就绪：同界面开工前就拦（12-15 #3235，只这一种方案），409 写缺什么、去哪装；装好重查后再发。只出安卓不问</summary>
+    private ControlReply? ControlMetalGate(bool apple) =>
+        apple && MetalMissing ? ControlReply.Bad(OperatingSystem.IsLinux() ? NoShadersWhy : NoMetalWhy, 409) : null;
+
+    internal const string NoShadersWhy = "需要先安装离线着色器：这台电脑没装好 Darling + Apple Metal Toolchain，出 iPhone / iPad 包编不了着色器库。"
+        + "先去「设置 → 离线着色器」点「下载并安装离线着色器」，装好后重新检查环境再出包";
+    internal const string NoMetalWhy = "需要先安装 Metal 开发工具：这台电脑没装 Metal Developer Tools for Windows，出 iPhone / iPad 包编不了着色器库。"
+        + "先在「准备这台电脑」的 Metal 一项打开官方页面下载安装，装好后重新检查环境再出包";
+
+    private async Task<ControlReply> ControlExport(LibraryGame game, bool spaceOverride = false)
     {
         selectedGame = game.Id;
-        if (ExportStops(game) && ExportBlocker(game) is { } why) return ControlReply.Bad(why, 409);
+        if (ExportBlockerKind(game) == "queued") return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["queued"] = true });   // 已在出包队列里
+        if (ExportStops(game)) return ControlReply.Bad(ExportBlocker(game) ?? "这款现在出不了（出包页看原因）", 409);   // 原先拦下却没原因时照回 ok、什么也没起（#3081）
+        if (ControlMetalGate(PacksApple(game)) is { } gate) return gate;
+        var started = exportStartSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         StartPack(game, spaceOverride);
+        // 等出包作业真起来再回（#3081：原先调完 StartPack 就回 ok，作业在后台起不来——游戏库没连上、请求被拒——只记在出包页，s2armctl 拿到 ok 却什么都没出；
+        //   同 /batch 等批次建成，审计 P1-166）。排在别的出包后面：回 queued；作业发出第一条事件 = 起来了；第一步前就结束 = 没起来，回 409 带原因
+        if (exportQueue.Any(q => q.Game.Id == game.Id)) { exportStartSignal = null; return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["queued"] = true }); }
+        if (await Task.WhenAny(started.Task, Task.Delay(TimeSpan.FromSeconds(30))) != started.Task)
+            return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["pending"] = true });   // 30 秒还没第一条事件：作业进程在，还没开始报进度
+        if (!started.Task.Result)
+            return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = string.Join("\n", new[] { packSummary, packDiagnostics }.Where(s => s.Length > 0).DefaultIfEmpty("出包作业没起来")) }, 409);
         return ControlReply.Ok();
     }
 
@@ -183,7 +202,8 @@ public sealed partial class EnvironmentWindow
                 return ControlReply.Ok();
             }
             case ("POST", "/ipa"):
-                return ControlGame(r) is { } ipaGame ? ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
+                if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);
+                return ControlGame(r) is { } ipaGame ? await ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
             case ("POST", "/update-game"):   // #2875：同游戏库详情区「更新这款」，可一次给几款（s2armctl update <游戏号…>）；只在电脑上做、不要设备。
             {                                 //   各款按按钮同一判据：没出过 iPhone 包 / 无需更新 / 已在更新 / 按钮置灰的跳过并写原因；作业层同库一单一单做（后点的排队）
                 if (r.Strings("gameIds") is not { Length: > 0 } ids) return ControlReply.Bad("缺 gameIds：要更新的游戏号列表");
@@ -226,6 +246,7 @@ public sealed partial class EnvironmentWindow
                 if (why is not null) return ControlReply.Bad(why);
                 foreach (var (gid, _) in want)
                     if (BatchGame(gid) is null) return ControlReply.Bad("没有这个 gameId：" + gid);
+                if (ControlMetalGate(want.Any(w => w.Platforms.Contains("iphone"))) is { } metalGate) return metalGate;
                 var ids = want.Select(w => BatchGame(w.GameId)!.Id).ToList();
                 OpenBatch(ids, []);
                 if (r.Text("location") is { Length: > 0 } location) { locationsFor = ids[0]; exportLocation = location; }
@@ -239,17 +260,19 @@ public sealed partial class EnvironmentWindow
                 return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["skipped"] = skipped });
             }
             case ("POST", "/build"):
+                if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);   // 同 /keys：先把游戏库连上，catalog 空时不报「没有这个 gameId」（#3081）
                 switch (r.Text("target") ?? "ios")
                 {
-                    case "ios" or "iphone" or "ipad" when OperatingSystem.IsLinux(): return MacOnly("iPhone / iPad 出包");
-                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
+                    case "ios" or "iphone" or "ipad":
+                        exportIos = true; exportTv = false; exportAndroid = false;   // 明说了目标：不沿用上一条命令（android）或界面上勾的平台
+                        return ControlGame(r) is { } buildGame ? await ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
                     case "mac" or "macos": return MacOnly("Mac 版导出");
                     case "android":   // 开关缺省开；只有作业层 androidDevices 明说关（S2A_ANDROID_EXPORT=0）才 409，探测失败不算关：serial = 出好装到哪台（s2armctl build <gid> android --serial）
                         if (!androidEnabled) await LoadAndroidPhonesAsync();
                         if (!androidEnabled) return ControlReply.Json(new Dictionary<string, object?> { ["error"] = "即将上线，敬请期待", ["comingSoon"] = true }, 409);
                         if (ControlGame(r) is not { } androidGame) return NoGame;
                         exportIos = false; exportTv = false; exportAndroid = true; androidPhoneChoice = r.Text("serial") ?? "";
-                        return ControlExport(androidGame, r.Flag("spaceOverride"));
+                        return await ControlExport(androidGame, r.Flag("spaceOverride"));
                     case "harmony" or "ohos": return ControlReply.Json(new Dictionary<string, object?> { ["error"] = "即将上线，敬请期待", ["comingSoon"] = true }, 409);
                     default: return ControlReply.Bad("target 只认 ios / android / harmony");
                 }
@@ -367,7 +390,7 @@ public sealed partial class EnvironmentWindow
                 var game = catalog?.Games.FirstOrDefault(g => g.Id == id && !g.Hidden);
                 return (task.GetProperty("operation").GetString(), game) switch
                 {
-                    ("ipa", { } g) => ControlExport(g),
+                    ("ipa", { } g) => await ControlExport(g),
                     ("install", { } g) => ControlInstall(g, AcceptFlags(r)),
                     _ => ControlReply.Bad("这条任务不能直接重试：照原样再发一次命令（keys / games 带路径）")
                 };

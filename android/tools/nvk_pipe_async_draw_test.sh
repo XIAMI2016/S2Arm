@@ -11,7 +11,7 @@ rp=graphics/nvn/replay
 draw="$repo/$rp/rp_draw.c"; demand="$repo/android/native/nvn/nvn_vk_pipe_demand.c"
 case "${S2A_PA_NEG:-}" in
     '') ;;
-    skip_safe) python3 - "$draw" "$tmp/rp_draw.c" 'const int may_skip = rp_fu_skip_safe(rt, pd);' 'const int may_skip = (rp_fu_skip_safe(rt, pd), 1);' <<'PY'
+    skip_safe) python3 - "$draw" "$tmp/rp_draw.c" 'const int why_not = rp_fu_skip_why(rt, pd, rp_fu_storage_write());' 'const int why_not = (rp_fu_skip_why(rt, pd, rp_fu_storage_write()), 0);' <<'PY'   # 不可跳理由一律判成 0（可跳）：首帧 / SSBO / 遮挡的「按理由等」断言红
 import sys; src, dst, a, b = sys.argv[1:]; s = open(src).read()
 if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
 open(dst, 'w').write(s.replace(a, b))

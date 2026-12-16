@@ -66,6 +66,9 @@ if [ -z "$ONLY" ] && [ $RU = 1 ]; then
 s0=$SECONDS
 out=$(timeout 300 dotnet run -c Release --artifacts-path "$T/art" --project tests/visual/widen_unit 2>&1); rc=$?
 tot=$(echo "$out" | grep -o '共 [0-9]* 项，失败 [0-9]* 项' | tail -1)
+# 12-15 门禁洞：退出 0 还要见到「共 N 项，失败 0 项」（N > 0）；Main 前退出 0 原先判绿
+[ $rc = 0 ] && ! grep -Eq '共 [1-9][0-9]* 项，失败 0 项' <<< "$out" && { rc=1; out="$out
+【红】widen_unit 退出 0 但没有收尾行「共 N 项，失败 0 项」——用例没跑到或提前退出"; }
 [ $rc = 0 ] || { red=1; echo "$out" | grep '【红】' | head -10; }
 msg+=("单测 ${tot:-未跑完（rc=${rc}）}"); tm 单测 $s0
 # 宽屏核心 C 接口（直连回放层调，graphics/widen/export/s2a_widen.h）：NativeAOT 发布版上对拍结构布局与稳态零分配

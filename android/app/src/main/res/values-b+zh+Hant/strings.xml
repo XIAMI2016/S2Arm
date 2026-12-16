@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">未能在 3 秒內連上 %1$s:30456，或連線被拒絕。請先啟動中繼端遊戲並保持前景，再檢查 VPN／網路和防火牆；也可以先儲存，稍後再試。</string>
     <string name="ldn_saved">已儲存；完整結束 App 後重新開啟生效。</string>
     <string name="ldn_help">所有人必須使用同一個中繼，中繼 App 請保持前景。填寫公網、區域網路或外部已設定 VPN 中可達的 IPv4；App 不內建 VPN。固定 TCP 30456 連接埠需可達。託管時本機會在所有網路介面監聽、對可達的裝置開放 30456 連接埠；只在信任的網路裡使用。手動模式不自動發現或選舉中繼。修改後請完整結束 App 重開；返回正在執行的遊戲仍使用原設定。</string>
-    <string name="fps_overlay_show">顯示 FPS 和記憶體（FPS 為成功提交速率）</string>
+    <string name="fps_overlay_show">顯示 FPS、記憶體和溫度（FPS 為成功提交速率）</string>
     <string name="quality_high">高畫質</string>
     <string name="quality_saver">更省電</string>
     <string name="quality_note">選擇高畫質模式會開啟邊緣自適應空間放大等功能，畫面更清晰</string>
-    <string name="fps_overlay_description">遊戲幀成功提交速率，每秒更新，不是螢幕更新率；以及本 App 記憶體佔用，每 5 秒更新</string>
+    <string name="fps_overlay_description">遊戲幀成功提交速率，每秒更新，不是螢幕更新率；本 App 記憶體佔用，每 5 秒更新；電池溫度與系統發熱檔，每秒更新</string>
     <string name="fps_overlay_brief">%1$s 幀 · %2$s</string>
+    <string name="fps_overlay_thermal">電池 %1$s · 發熱 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>輕微</item>
+        <item>中等</item>
+        <item>嚴重</item>
+        <item>危急</item>
+        <item>緊急</item>
+        <item>即將關機</item>
+    </string-array>
+    <string name="fps_overlay_position">浮層位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上方置中</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
     <string name="export_diagnostics">匯出診斷包…</string>
     <string name="export_diagnostics_running">正在匯出診斷包…</string>
     <string name="export_diagnostics_done">診斷包已產生：%1$s</string>
@@ -195,10 +213,12 @@
     <string name="library_delete">刪除遊戲</string>
     <string name="library_delete_cancel">取消</string>
     <string name="library_delete_title">刪除「%1$s」？</string>
-    <string name="library_delete_message">會刪掉這款遊戲的包，騰出約 %1$s。\n\n存檔會保留：以後重新匯入同一款遊戲，可以接著玩。\n\n刪除後無法復原。</string>
+    <string name="library_delete_message">會刪掉這款遊戲的包和它的 mod、金手指，騰出約 %1$s。\n\n保留存檔（約 %2$s）：以後重新匯入同一款遊戲，可以接著玩。勾選「同時刪除存檔」會連存檔一起刪。\n\n刪除後無法復原。</string>
     <string name="library_delete_busy_playing">這款遊戲正在執行，先結束遊戲再刪除。</string>
     <string name="library_delete_busy_import">正在匯入遊戲，匯入完成後再刪除。</string>
     <string name="library_deleted">已刪除「%1$s」，騰出 %2$s，存檔已保留。</string>
+    <string name="library_deleted_with_saves">已刪除「%1$s」和它的存檔，騰出 %2$s。</string>
+    <string name="library_delete_saves">同時刪除存檔</string>
     <string name="library_delete_failed">沒刪成「%1$s」。重新打開 S2Arm 再試一次；還是不行請在設定裡回報問題。</string>
     <string name="library_your_games">你的遊戲</string>
     <string name="library_position">第 %1$d 個，共 %2$d</string>
@@ -240,9 +260,18 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，沒收</string>
     <string name="mods_note">mod 下次啟動生效，按資料夾名稱順序疊加，後面的覆蓋前面的；取消勾選即關閉。改 mod 前先結束遊戲。</string>
     <string name="touch_appearance_opacity">按鍵不透明度</string>
+    <string name="touch_menu_page_auto">觸控按鍵頁：自動（目前 %1$s）</string>
+    <string name="touch_menu_page_locked">觸控按鍵頁：%1$s（點一下換下一頁）</string>
     <string name="touch_appearance_smaller">縮小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 鍵</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隱藏這個按鍵</string>
+    <string name="touch_key_reset">重設這個按鍵</string>
+    <string name="touch_key_hint">拖動以調整位置；點一個按鍵可單獨調整大小 / 不透明度（只對這款遊戲生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">社群修補檔</string>
     <string name="cpatch_notice">滿屏和高幀率會增加負載和耗電量，換取更好的遊玩體驗；低階裝置請依需要開關。</string>
     <string name="cpatch_footer">變更會在下次啟動遊戲時生效</string>
@@ -285,11 +314,33 @@
     <string name="game_language_restart">下次開啟這款遊戲時生效。</string>
     <string name="game_language_fallback">這款不支援%1$s，啟動時用%2$s。</string>
     <string name="game_language_got_it">我知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">介面語言</string>
+    <string name="ui_language_item">介面語言：%1$s</string>
+    <string name="ui_language_system">跟隨系統</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">關閉 S2Arm 再重新開啟後生效。</string>
+    <string name="ui_language_save_failed">介面語言沒存下來。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">聲音</string>
     <string name="game_volume_item">聲音：%1$s</string>
     <string name="game_volume_mute">靜音</string>
     <string name="game_volume_save_failed">這款的聲音設定沒存下來。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">震動強度</string>
+    <string name="rumble_strength_item">震動強度：%1$s</string>
+    <string name="rumble_level_0">弱</string>
+    <string name="rumble_level_1">較弱</string>
+    <string name="rumble_level_2">標準</string>
+    <string name="rumble_level_3">較強</string>
+    <string name="rumble_level_4">強</string>
+    <string name="rumble_level_5">震到爆</string>
+    <string name="rumble_strength_save_failed">這款的震動強度沒存下來。</string>
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">匯入 txt</string>
     <string name="cheats_footer">逐條開啟，約 1 秒生效，不需重新啟動。金手指可能影響存檔，建議先備份。</string>
@@ -387,6 +438,7 @@
     <string name="odpack_pick_folder">選擇遊戲資料夾</string>
     <string name="odpack_change_folder">換資料夾</string>
     <string name="odpack_pick_keys_note">這個資料夾裡沒有 prod.keys，請選一下你的 prod.keys 檔案。</string>
+    <string name="odpack_wrong_keys_note">你選的不是 prod.keys，請重新選你的 prod.keys 檔案。</string>
     <string name="odpack_scanning">正在讀取遊戲資料夾…</string>
     <string name="odpack_no_games">%1$s 裡沒有 .nsp / .xci / .nsz / .xcz 檔案</string>
     <string name="odpack_space">原檔共 %1$s。出包過程中還需要約 %2$s 可用空間（手機目前剩 %3$s）；空間不足會在中途報錯停止。</string>
@@ -407,4 +459,33 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">遊戲工作階段</string>
     <string name="game_session_active">遊戲執行中，切到背景保持執行</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">滿屏</string>
+    <string name="settings_fullscreen_patch_note">社區滿屏補丁接管</string>
+    <string name="settings_fps_title">幀率</string>
+    <string name="settings_fps_patch_note">社區補丁接管 · 最高 %1$d 幀</string>
+    <string name="settings_patch_note">社區補丁接管</string>
+    <string name="game_back_confirm">再按一次返回鍵退出遊戲</string>
+    <!-- #2926 第三方驅動程式匯入 / GPU 就緒檢查（ahearnlam） -->
+    <string name="gpu_driver_import">匯入第三方驅動程式…</string>
+    <string name="gpu_driver_zip">從 zip 套件匯入</string>
+    <string name="gpu_driver_folder">從資料夾匯入</string>
+    <string name="gpu_driver_clear">恢復系統驅動程式</string>
+    <string name="gpu_driver_none">目前驅動程式：系統驅動程式</string>
+    <string name="gpu_driver_current">目前驅動程式：%1$s（下次啟動遊戲時生效）</string>
+    <string name="gpu_driver_ok">已匯入驅動程式 %1$s，下次啟動遊戲時生效</string>
+    <string name="gpu_driver_cleared">已恢復系統驅動程式，下次啟動遊戲時生效</string>
+    <string name="gpu_driver_not_archive">這個檔案不是 zip 套件</string>
+    <string name="gpu_driver_too_big">驅動程式套件太大（最多 256 個檔案、512 MB）</string>
+    <string name="gpu_driver_bad">這不像驅動程式套件（需要含 libraryName 的 meta.json 與對應的程式庫檔案）</string>
+    <string name="gpu_driver_no_external">App 沒有可用的外部儲存資料夾來記錄選擇</string>
+    <string name="gpu_driver_io">匯入失敗，請再試一次</string>
+    <string name="gpu_driver_io_detail">匯入失敗：%1$s</string>
+    <string name="gpu_readiness_open">GPU 就緒檢查…</string>
+    <string name="gpu_readiness_title">GPU 就緒檢查</string>
+    <string name="gpu_readiness_copy">複製</string>
+    <string name="gpu_readiness_copied">報告已複製</string>
+    <string name="gpu_readiness_system">系統驅動程式</string>
+    <string name="gpu_readiness_empty">還沒有裝置檔案：先啟動一次遊戲，再回來查看。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s 是已知有問題的版本（部分 Adreno 機型會出現條紋畫面或選單破損）。仍已匯入；遊戲畫面不對時請換一個驅動程式。</string>
 </resources>

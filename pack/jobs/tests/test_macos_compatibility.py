@@ -24,7 +24,8 @@ class MacOSCompatibilityTests(JobCase):
              patch.object(toolchain, "reader", return_value=Path("synthetic-reader.dll")), \
              patch.object(toolchain, "input_interface", return_value=(True, "fixture")), \
              patch.object(self.c, "require_source"), \
-             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)):
+             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)), \
+             patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
             return {row["name"]: row for row in toolchain.preflight(self.c)["checks"]}
 
     def test_intel_mac_is_packaging_only(self):

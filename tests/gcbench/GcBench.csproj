@@ -1,3 +1,4 @@
+<!-- 门禁手动：基准工具：由 tests/gcbench/build.sh 编 NativeAOT、手动跑计时；门禁只跑离线记账单测 tests/gcbench_test.sh -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>

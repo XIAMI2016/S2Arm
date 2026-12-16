@@ -96,5 +96,35 @@ print('OK' if ok1 and '走出了补丁写入范围' in why2 and 'svc' in why3 el
 EOF
 )
 ck "④ 出包端认洞（${r4}）" '[ "$r4" = OK ]'
+# ⑤ 代码末页的洞只搬进补丁区，原页不能再由装载器写。留在原页的常量照旧拒绝。
+mkdir -p "$T/late-cave"
+$PY - "$T" <<'EOF'
+import struct, sys
+from pathlib import Path
+t = Path(sys.argv[1])
+npdm = bytearray(0x100)
+struct.pack_into('<I', npdm, 0x70, 0x80)
+struct.pack_into('<Q', npdm, 0x90, 0x0100123456789000)
+(t / 'exefs/main.npdm').write_bytes(npdm)
+(t / 'late-cave/INDEX.tsv').write_text('title_id\tpath\tkind\tmod\n'
+    '0100123456789000\tcode.pchtxt\tpchtxt\tcode\n'
+    '0100123456789000\tconstant.pchtxt\tpchtxt\tconstant\n')
+header = '@nsobid-000102030405060708090A0B0C0D0E0F\n@flag offset_shift 0x100\n\n'
+(t / 'late-cave/code.pchtxt').write_text(header + '// End-page code\n@enabled\n00000100 C0040014\n00001400 C0035FD6\n\n@stop\n')
+(t / 'late-cave/constant.pchtxt').write_text(header + '// End-page constant\n@enabled\n00001420 0000803F\n\n@stop\n')
+EOF
+"$PY" "$H/pack/cpatch.py" plan "$T" "" "$T/late-cave" > "$T/late-plan.log" 2>&1
+r5=$("$PY" - "$T/cpatch.tsv" <<'EOF'
+import csv, sys
+with open(sys.argv[1], encoding='utf-8') as table:
+    rows = list(csv.DictReader(table, delimiter='\t'))
+print('OK' if len(rows) == 1 and rows[0]['段名'] == 'End-page code' and not rows[0]['数据写入'] else '不对')
+EOF
+)
+ck "⑤ 末页只搬代码，留在原页的常量仍拒绝" '
+  [ "$r5" = OK ] &&
+  grep -q "^v[[:space:]]main[[:space:]]1400[[:space:]]00000000[[:space:]]d65f03c0" "$T/cpatch_rows.tsv" &&
+  grep -q "End-page constant.*落在代码段末页" "$T/cpatch_plan.log"
+'
 [ $bad = 0 ] && echo "社区补丁代码洞单测全过" || echo "社区补丁代码洞单测有不通"
 exit $bad

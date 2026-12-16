@@ -124,6 +124,19 @@ def _atomic_write(path, data):
         Path(temp).unlink(missing_ok=True)
 
 
+def set_bundle_id(info, new_id):
+    """iOS 主包改包名的唯一入口（组装 update_metadata、装机 install / downstream、证书签名 devcert、tools/ipa_exp_id 都走这里）：原地改 Info.plist 字典并返回它。
+    后台任务标识必须以主包名开头（BGTaskScheduler 只认 <包名>.xxx；runtime/build.mk 出壳时按旧包名写 <包名>.onphonepack.*）：
+    旧包名开头的条目跟着换前缀，别的条目原样留着。直接赋 CFBundleIdentifier 会留下旧前缀，真机报「继续处理任务注册不了」、后台只剩约 30 秒"""
+    old_id = info.get('CFBundleIdentifier')
+    info['CFBundleIdentifier'] = new_id
+    idents = info.get('BGTaskSchedulerPermittedIdentifiers')
+    if old_id and old_id != new_id and isinstance(idents, list):
+        info['BGTaskSchedulerPermittedIdentifiers'] = [
+            new_id + i[len(old_id):] if isinstance(i, str) and i.startswith(old_id + '.') else i for i in idents]
+    return info
+
+
 def _metadata(info, values):
     if not isinstance(values, dict):
         raise BundleError('元数据必须是键值字典')
@@ -134,6 +147,8 @@ def _metadata(info, values):
             raise BundleError('元数据键须非空字符串，值只认字符串或 None')
         if value in (None, ''):
             updated.pop(key, None)
+        elif key == 'CFBundleIdentifier':
+            set_bundle_id(updated, value)
         else:
             updated[key] = value
     # Serialize before touching the old plist, including illegal XML characters.

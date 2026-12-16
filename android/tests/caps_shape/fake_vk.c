@@ -127,6 +127,24 @@ static const char *feature_struct_bad(int st, const struct cs_shape *s) {
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT:
         return cs_has_ext(s, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
             ? NULL : "pipeline_creation_cache_control 特性结构（1.3 核心 / VK_EXT_pipeline_creation_cache_control）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && cs_has_ext(s, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+            ? NULL : "graphics_pipeline_library 特性结构（VK_EXT_graphics_pipeline_library + VK_KHR_pipeline_library）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state 特性结构（VK_EXT_extended_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state2 特性结构（VK_EXT_extended_dynamic_state2）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)
+            ? NULL : "extended_dynamic_state3 特性结构（VK_EXT_extended_dynamic_state3）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)
+            ? NULL : "vertex_input_dynamic_state 特性结构（VK_EXT_vertex_input_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+        return cs_has_ext(s, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "dynamic_rendering 特性结构（1.3 核心 / VK_KHR_dynamic_rendering）";
     default: return NULL;
     }
 }
@@ -212,6 +230,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, Vk
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT:
             if (!cs_has_ext(s, "VK_EXT_custom_border_color")) cs_reject(s, "自定义边框颜色属性缺扩展");
             ((VkPhysicalDeviceCustomBorderColorPropertiesEXT *)b)->maxCustomBorderColorSamplers = s->border_max; break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR: {
+            if (!cs_has_ext(s, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME)) cs_reject(s, "KHR 实例除数属性缺扩展");
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *v = (void *)b;
+            v->maxVertexAttribDivisor = s->divisor_max;
+            v->supportsNonZeroFirstInstance = s->divisor_nonzero_first_instance;
+            break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT:
             if (!cs_has_ext(s, "VK_EXT_vertex_attribute_divisor")) cs_reject(s, "EXT 实例除数属性缺扩展");
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)b)->maxVertexAttribDivisor = s->divisor_max; break;
@@ -261,6 +286,15 @@ static VKAPI_ATTR void VKAPI_CALL fake_draw_count(VkCommandBuffer c, VkBuffer b,
 static VKAPI_ATTR void VKAPI_CALL fake_reset_query_pool(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count) {
     (void)d; (void)qp; (void)first; (void)count;
 }
+// 同真驱动（vivo Adreno 830 0x80320049 实测）：1.1 实例也给 1.2 核心名 vkCmdDraw*IndirectCount / vkResetQueryPool 地址，且和扩展名不是同一地址。
+//   按规范超出申请版本的核心名不能用（#2952 复审）；给不同的桩，用例据此断言设备层取的是已启用扩展的入口
+static VKAPI_ATTR void VKAPI_CALL fake_draw_count_core(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkBuffer cb, VkDeviceSize co, uint32_t m, uint32_t st) {
+    (void)c; (void)b; (void)o; (void)cb; (void)co; (void)m; (void)st;
+}
+static VKAPI_ATTR void VKAPI_CALL fake_reset_query_pool_core(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count) {
+    (void)d; (void)qp; (void)first; (void)count;
+}
+int cs_is_core_alias_entry(const void *f) { return f == (const void *)fake_draw_count_core || f == (const void *)fake_reset_query_pool_core; }
 static VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice d, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info) {
     (void)d; (void)counts; (void)info;
     abort(); // No device loss is injected in the feature-negotiation fixture.
@@ -274,6 +308,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
         return NULL;
     }
     if (!strcmp(name, "vkResetQueryPoolEXT")) return (PFN_vkVoidFunction)fake_reset_query_pool;
+    if (!strcmp(name, "vkCmdDrawIndirectCount") || !strcmp(name, "vkCmdDrawIndexedIndirectCount")) return (PFN_vkVoidFunction)fake_draw_count_core;
+    if (!strcmp(name, "vkResetQueryPool")) return (PFN_vkVoidFunction)fake_reset_query_pool_core;
     return NULL;
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i, const char *name) {

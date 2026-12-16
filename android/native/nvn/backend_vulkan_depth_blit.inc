@@ -69,7 +69,12 @@ static int depth_blit_pipelines(uint32_t format, unsigned slot) {
         ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(g.d, &ci, NULL, &g_dsb.sampler) != VK_SUCCESS) return 0;
     }
-    if (!g_dsb.p[slot].pass) {
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) return 0;
+    } else if (!g_dsb.p[slot].pass) {
         nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
         g_dsb.p[slot].pass = make_pipeline_pass(&pd);
         if (!g_dsb.p[slot].pass) return 0;
@@ -95,7 +100,8 @@ static int depth_blit_pipelines(uint32_t format, unsigned slot) {
         VkGraphicsPipelineCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp; ci.pRasterizationState = &rs;
         ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
-        ci.layout = g_dsb.layout; ci.renderPass = g_dsb.p[slot].pass;
+        ci.layout = g_dsb.layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.p[slot].pass;
+        if (g.dynrender) ci.pNext = &dyn_ri;
         if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, out) != VK_SUCCESS) return 0;
         plc_created();
     }
@@ -161,6 +167,8 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dsb.p[slot].depth);
     vkCmdSetStencilWriteMask(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, 255); vkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     vkCmdPushConstants(c->cb, g_dsb.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36, &push); vkCmdDraw(c->cb, 3, 1, 0, 0);
+    late_depth_record(c, d, dv->base_level, 1, dv->base_layer, 1, 1);
+    if (g.late_depth_diag) atomic_fetch_add_explicit(&g.late_depth_writers, 1, memory_order_relaxed);
     xfb_pause(c);   // 捕获进行中不能换管线（下一笔游戏绘制前续上）
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dsb.p[slot].stencil);
     vkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, 255);
@@ -170,7 +178,7 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     }
     nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
     // 抽象绑定/动态状态仍属于调用方；物理命令缓冲被辅助绘制改过，下一笔须全部重发。
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
 }
 
 // 调用者持 g_dsb_mu；三个槽分别对应单平面 D32F / D16 / D24 的 MSAA -> 1x sample0 深度 resolve。
@@ -199,7 +207,12 @@ static int depth_resolve_pipeline(uint32_t format, unsigned slot) {
         ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(g.d, &ci, NULL, &g_dsb.sampler) != VK_SUCCESS) return 0;
     }
-    if (!g_dsb.ms[slot].pass) {
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) return 0;
+    } else if (!g_dsb.ms[slot].pass) {
         nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
         g_dsb.ms[slot].pass = make_pipeline_pass(&pd);
         if (!g_dsb.ms[slot].pass) return 0;
@@ -221,7 +234,8 @@ static int depth_resolve_pipeline(uint32_t format, unsigned slot) {
     VkGraphicsPipelineCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp; ci.pRasterizationState = &rs;
     ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
-    ci.layout = g_dsb.ms_layout; ci.renderPass = g_dsb.ms[slot].pass;
+    ci.layout = g_dsb.ms_layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.ms[slot].pass;
+    if (g.dynrender) ci.pNext = &dyn_ri;
     if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_dsb.ms[slot].pipe) != VK_SUCCESS) return 0;
     plc_created();
     return 1;
@@ -283,6 +297,8 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dsb.ms[slot].pipe);
     vkCmdPushConstants(c->cb, g_dsb.ms_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36, &push);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
+    late_depth_record(c, d, dv->base_level, 1, dv->base_layer, 1, 1);
+    if (g.late_depth_diag) atomic_fetch_add_explicit(&g.late_depth_writers, 1, memory_order_relaxed);
     nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
 }

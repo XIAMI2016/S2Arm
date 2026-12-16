@@ -85,6 +85,7 @@ void mtl_libact_stats(uint64_t out[6]);   // D-92BW（nvn_mtl.m）：预热后�
 void mtl_hybrid_pkg_stats(uint64_t out[7]);   // S2Arm（nvn_hybrid.inc hybrid_pkg_base）：随包拉取基础管线 [0] 命中、[1] 包里没有这一对、[2] 有文件查不中、[3] 当场解压的份数、[4] 解压合计纳秒、
                                                //   [5] 开局首查预热（hybrid_pkg_warm）0 没做 / 1 查中 / 2 没查中、[6] 预热耗时纳秒
 void mtl_shmap_rt_add(const char *key, const char *stage); int mtl_shmap_known(const char *key); int mtl_shlib_has(const char *key);
+void nvn_be_shader_prefetch(const uint8_t key[8]);   // nvn_mtl.m：后台载这一阶段的着色器库（dsh_eager_start 翻译完重投）
 #define DM_BLOCK_BEGIN() s2a_core_block_begin()
 #define DM_BLOCK_END() s2a_core_block_end()
 void dm_gfx_enter(void); void dm_gfx_leave(void);   // hle_nvn.c: the gate dm_gfx_suspend closes, for graphics layers other than NVN (dm/gfx/vk)

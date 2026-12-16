@@ -8,6 +8,10 @@
 ④ S2A_CC_CACHE_OFF=1 → 不计命中，结果照旧
 ⑤ 编译错误 → 返回非零，check=True 时抛 CalledProcessError
 ⑥ 依赖表保留转义空格与续行；只改带空格路径的头文件 → 不命中旧件，退出码 17
+⑦ 单个「-c 源 -o 目标」编译：第二次命中，-o 照样写出，链出退出码 9
+⑧ S2A_CC_CACHE_DIR 跨进程：第二个进程共享命中 1；改头文件后第三个进程不命中、退出码 23
+⑨ 带 -MD（门禁按 .d 学依赖）：真编与命中都在目标文件旁写出 .d，内容相同、含源文件与它包含的头文件；-MF 指定路径照写
+⑩ S2A_CCDEPS_DIR（门禁 ccdeps 学依赖）：真编、命中各往该目录写一份 .d（共 2 份），都含被包含的头文件绝对路径
 """
 import os
 import subprocess
@@ -89,6 +93,67 @@ with tempfile.TemporaryDirectory(prefix='cc-cache-test-') as td:
     rc = subprocess.run([str(exe)]).returncode if r.returncode == 0 else None
     hits = cc_cache.STATS['hit'] - h0
     ok(hits == 0 and rc == 17, '⑥ 只改带空格路径的头文件：不命中，退出码 17', f'命中 {hits}，退出码 {rc}')
+
+    # ⑦ 单个 -c 编译：第二次命中，输出 .o 照样写到 -o 指的地方，链出来退出码 9
+    one = Path(td) / 'one.c'; one.write_text('int main(void) { return 9; }\n')
+    objs = []
+    for i in range(2):
+        o = Path(td) / f'one{i}.o'
+        h0 = cc_cache.STATS['hit']
+        r = cc_cache.run([CC, '-std=c11', '-c', str(one), '-o', str(o)], capture_output=True, text=True)
+        objs.append((r.returncode, o.exists(), cc_cache.STATS['hit'] - h0))
+    subprocess.run([CC, str(Path(td) / 'one1.o'), '-o', str(Path(td) / 'one')], check=True)
+    rc = subprocess.run([str(Path(td) / 'one')]).returncode
+    ok(objs == [(0, True, 0), (0, True, 1)] and rc == 9, '⑦ 单个 -c：首次编、第二次命中，.o 都写出，退出码 9', f'{objs} 退出码 {rc}')
+
+    # ⑧ 跨进程（S2A_CC_CACHE_DIR）：子进程甲编、子进程乙同一源同一头文件 → 共享命中 1；改头文件后子进程丙 → 共享命中 0、退出码 23
+    share = Path(td) / 'share'; hdr = Path(td) / 'xp.h'; hdr.write_text('#define VAL 21\n')
+    (Path(td) / 'xp.c').write_text('#include "xp.h"\nint main(void) { return VAL; }\n')
+    child = ('import sys, subprocess; sys.path.insert(0, %r); import cc_cache; td = %r; '
+             'r = cc_cache.run([%r, "-I" + td, td + "/xp.c", "-o", td + "/xp"], capture_output=True, text=True); '
+             'print(cc_cache.STATS["shared_hit"], r.returncode, subprocess.run([td + "/xp"]).returncode)') % (
+        str(Path(cc_cache.__file__).parent), td, CC)
+    env = {**os.environ, 'S2A_CC_CACHE_DIR': str(share)}
+
+    def kid():
+        return subprocess.run([sys.executable, '-c', child], env=env, capture_output=True, text=True).stdout.split()
+
+    a, b = kid(), kid()
+    hdr.write_text('#define VAL 23\n')
+    c = kid()
+    ok(a == ['0', '0', '21'] and b == ['1', '0', '21'] and c == ['0', '0', '23'],
+       '⑧ 跨进程：甲 0 命中 / 乙共享命中 1 / 改头文件后丙 0 命中、退出码 23', f'甲 {a} 乙 {b} 丙 {c}')
+
+    # ⑨ -MD：第一次真编、第二次命中，两次都写出 md0.d / md1.d（目标文件旁），依赖含 md.c 与 mdh.h；-MF 指定路径照写
+    (Path(td) / 'mdh.h').write_text('#define MDV 4\n')
+    (Path(td) / 'md.c').write_text('#include "mdh.h"\nint mdv(void) { return MDV; }\n')
+    got = []
+    for i in range(2):
+        o = Path(td) / f'md{i}.o'
+        h0 = cc_cache.STATS['hit']
+        r = cc_cache.run([CC, '-std=c11', '-I' + td, '-MD', '-c', str(Path(td) / 'md.c'), '-o', str(o)], capture_output=True, text=True)
+        d = Path(td) / f'md{i}.d'
+        deps = {Path(x).name for x in cc_cache._deps(d)} if d.exists() else set()
+        got.append((r.returncode, cc_cache.STATS['hit'] - h0, {'md.c', 'mdh.h'} <= deps))
+    mf = Path(td) / 'elsewhere.d'
+    cc_cache.run([CC, '-std=c11', '-I' + td, '-MD', '-MF', str(mf), '-c', str(Path(td) / 'md.c'), '-o', str(Path(td) / 'md2.o')], capture_output=True, text=True)
+    ok(got == [(0, 0, True), (0, 1, True)] and mf.exists() and 'mdh.h' in mf.read_text(),
+       '⑨ -MD：真编 / 命中都写 .d 且含头文件，-MF 照写', f'{got} -MF 写出 {mf.exists()}')
+
+    # ⑩ S2A_CCDEPS_DIR：同一源编两次（真编 + 命中），目录里出现 2 份 .d，各含 cdh.h 的绝对路径
+    cdd = Path(td) / 'ccdeps'
+    (Path(td) / 'cdh.h').write_text('#define CDV 5\n')
+    (Path(td) / 'cd.c').write_text('#include "cdh.h"\nint cdv(void) { return CDV; }\n')
+    os.environ['S2A_CCDEPS_DIR'] = str(cdd)
+    try:
+        for i in range(2):
+            cc_cache.run([CC, '-std=c11', '-I' + td, '-c', str(Path(td) / 'cd.c'), '-o', str(Path(td) / f'cd{i}.o')], capture_output=True, text=True)
+    finally:
+        del os.environ['S2A_CCDEPS_DIR']
+    ds = sorted(cdd.glob('*.d')) if cdd.exists() else []
+    hdr_abs = str((Path(td) / 'cdh.h').resolve())
+    ok(len(ds) == 2 and all(hdr_abs in cc_cache._deps(d) for d in ds), '⑩ S2A_CCDEPS_DIR：真编 / 命中各写一份 .d、含头文件绝对路径',
+       f'{len(ds)} 份：' + '；'.join(d.read_text()[:120] for d in ds))
 
 print(f'期望 {n} 项全符 → 真结果 ' + ('全符' if not bad else f'{len(bad)} 项不符：' + '；'.join(bad)))
 sys.exit(1 if bad else 0)

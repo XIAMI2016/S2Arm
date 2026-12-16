@@ -139,6 +139,15 @@ ck([s for _, s in got] == [cs], f'⑨ 注释开头的源码整段认出（实 {[
 # ⑩ 只有版本头的格式串（GRID："#version %u es\n" 等，运行时拼源码用）、#version 前是代码而不是注释：都不算源码
 got = G.sources(b'\x01' * 8 + b'\0#version %u es\n\0#version %u core\n\0int x;\n' + vs + b'\0')
 ck(got == [], f'⑩ 版本头片段 / #version 前有代码 → 0 支（实 {[s[:30] for _, s in got]}）')
+# ⑩b 走真加载器（nso_syms.load 从 NSO 文件读；单测别处都直接喂 bytes，它返回 bytearray 时曾整单出包中断）：照样认得出、跨模块去重，源码是 bytes
+body = b'\x01' * 8 + b'\0' + vs + b'\0' + cs + b'\0'; h = bytearray(0x100); h[0:4] = b'NSO0'   # 三段都不压缩，内容全放第 0 段
+for i, (mo, n) in enumerate(((0, len(body)), (0x1000, 0), (0x2000, 0))):
+    struct.pack_into('<III', h, 0x10 + 0x10 * i, 0x100 + (len(body) if i else 0), mo, n); struct.pack_into('<I', h, 0x60 + 4 * i, n)
+with tempfile.TemporaryDirectory() as td:
+    p10 = os.path.join(td, 'main'); open(p10, 'wb').write(bytes(h) + body); img10 = G.nso_syms.load(p10)
+try: got = G.all_sources(img10, [('m.nro', b'\x02\0' + vs + b'\0')])
+except TypeError as e: got = [('抛', repr(e))]
+ck([s for _, s in got] == [vs, cs] and all(type(s) is bytes for _, s in got), f'⑩b 真加载器的映像（{type(img10).__name__}）→ 2 支、去重、bytes（实 {[(l, s[:30]) for l, s in got]}）')
 # ⑪ 要编（导入 glslcCompile、有模块带编译器）但认不出整段源码：打黄行、退出 0（交运行时现编），不报红停
 sv = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv)
 G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: []; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
@@ -166,6 +175,19 @@ try:
 except SystemExit as ex: code = ex.code; r12 = None
 ck(code in (0, None) and r12 is not None and r12[0] is None and '定义它' in r12[1], f'⑫ 只剩非 NSO 的旁路文件 → 跳过、答没有模块定义它（实 {r12!r}）')
 G.nso_syms.dynsyms = sv12
+# ⑬ 产物根还没改写（没有 main.fixups.tsv，Windows / Linux 首次出包抽取排在改写前面）：gamedec 执行原样 exefs/main → 照编；Mac 宿主要装改写后的模块 → [RED]
+r13 = os.path.join(T, 'r13'); os.makedirs(r13); sv13 = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv, os.environ.get('DM_GLSLC_HOST'))
+G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: [('main@0', vs)]; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
+for nm, rc13, mark in (('gamedec.exe', 0, '编成 1 支'), ('s2arm-host', 1, '先跑改写阶段')):
+    h13 = os.path.join(r13, nm); shutil.copy(host, h13); os.environ['DM_GLSLC_HOST'] = h13
+    sys.argv = ['glslc_offline.py', r13, os.path.join(r13, 'o_' + nm)]; out = io.StringIO(); code = 0
+    try:
+        with contextlib.redirect_stdout(out): G.main()
+    except SystemExit as ex: code = ex.code or 0
+    ck(code == rc13 and mark in out.getvalue(), f'⑬ 没改写的根、宿主 {nm} → 退 {rc13}、「{mark}」（实 退出 {code}：{out.getvalue()[:110]!r}）')
+G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv = sv13[:5]
+if sv13[5] is None: del os.environ['DM_GLSLC_HOST']
+else: os.environ['DM_GLSLC_HOST'] = sv13[5]
 shutil.rmtree(T)
 print('GLSLC 离线编单测：' + ('全通' if not bad else f'{bad} 项不通'))
 sys.exit(1 if bad else 0)

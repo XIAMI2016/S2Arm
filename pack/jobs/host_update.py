@@ -26,6 +26,8 @@ import layout
 import xlate_affected   # 翻译器修复的受影响键清单（原因 xlateFix）
 from core import Failure, contained, digest, read, make_dirs
 
+WINDOWS = os.name == "nt"
+
 def _host_abi():
     """宿主读产物的约定号：从 runtime/include/s2a_host_abi.h 机械读（与宿主编进去的是同一个数，不两处各写一份）"""
     # 作业层在引擎树 pack/jobs 里（源码树、两端发版的引擎快照同一布局）：头文件在往上两级的 runtime/include
@@ -221,12 +223,30 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
         why.append("libGen")
     if shader_misses(c, gid)["ios"] > 0 and built_older(c, ios.get("builtBy")):
         why.append("shaderMiss")
-    if ios_runtime_only(c, gid) and built_older(c, ios.get("builtBy")):
+    if (ios_runtime_only(c, gid) or ios_extract_lost(c, gid, ios.get("builtBy"))) and built_older(c, ios.get("builtBy")):
         why.append("shaderGap")
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
-    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
+    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct", gid=gid) > 0:
         why.append("xlateFix")
+    if pipelines_lost(c, gid, ios):
+        why.append("basePipelines")
     return why
+
+
+PIPES_LOST_LAST = (0, 8, 3)   # 到这一版为止，Windows 上用户名 / 产物目录带空格或中文时随包基础管线一对没编成
+
+
+def pipelines_lost(c, gid, ios):
+    """包里有直连库和配对表、却一份随包基础管线都没有（12-13）：「更新这款」只补这几份，库和 App 不重做（sgrade_bf.fill_pipelines）。
+    补过一次（pipesTried）就不再提；PIPES_LOST_LAST 之后出的包不看（判更新要秒判）"""
+    got = _vtuple((ios.get("builtBy") or {}).get("version"))
+    if not got or got > PIPES_LOST_LAST or ios.get("pipesTried"):
+        return False
+    try:
+        d = Path(layout.ios_pack(c, gid)) / "shaders/direct"
+        return (d / "shader_pairs.tsv").stat().st_size > 0 and not (d / "runtime_only.txt").is_file() and not any(True for _ in d.glob("pipelines*/p*.mtl4archive*"))
+    except (Failure, OSError):
+        return False
 
 
 def ios_runtime_only(c, gid):
@@ -237,6 +257,27 @@ def ios_runtime_only(c, gid):
     try:
         return (Path(layout.ios_pack(c, gid)) / "shaders/direct/runtime_only.txt").is_file()
     except (Failure, OSError):
+        return False
+
+
+# 残缺库可能记着的启动器版本（首、尾）；只有记着这几版的包才去读随包计数。0.8.0–0.8.2 在 Windows 上出包会丢掉一路抽取；
+#   0.8.3 自己不丢，但「更新这款」会把旧版留在缓存里的残缺库直接换上、记成 0.8.3（sgrade_bf.extract_complete：0.8.4 起取缓存时核抽全没有）
+EXTRACT_LOST = ((0, 8, 0), (0, 8, 3))
+
+
+def ios_extract_lost(c, gid, built):
+    """这款的着色器库是不是缺了一路抽取：直连抽取有、S2Arm 抽取 0 支（随包 shaders/direct/direct_lib.json 的 merge 计数）。正常时 S2Arm 抽取覆盖面更大，
+    是 0 就是那一路整步作废。12-13：0.8.0–0.8.2 在 Windows 上出的包都这样（抽取收尾删不掉还开着的文件），一款 115 支只剩 3 支，链号、代数都没变。
+    built = 出包时的启动器版本（builtBy）：别的版本出的不读资源包里的文件（判更新要秒判）"""
+    if not WINDOWS:   # 只有 Windows 出的包会这样丢，包就留在出它的那台电脑上；别的系统上 S2Arm 抽取本来就是 0 支的款是正常包，不叫玩家白白重出
+        return False
+    got = _vtuple((built or {}).get("version"))
+    if not got or not EXTRACT_LOST[0] <= got <= EXTRACT_LOST[1]:
+        return False
+    try:
+        m = json.loads((Path(layout.ios_pack(c, gid)) / "shaders/direct/direct_lib.json").read_text(encoding="utf-8"))["merge"]
+        return m["direct"] > 0 and m["s2arm"] == 0
+    except (Failure, OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -407,7 +448,8 @@ def phone_overview(c):
                      shellCurrent=None if external else bool(sid) and rec.get("shellId") == sid, signedAt=at, free=free,
                      signMode="external" if external else _sign_mode(c, rec, signed),
                      expiresAtEstimate=until, remainingDays=max(0, math.ceil((until - time.time()) / 86400)) if until else None, expiresKnown=known,
-                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games, apps=_app_rows(rec, sid))
+                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games,
+                     apps=_app_rows(rec, sid, c.__dict__.get("_bids_on", {}).get(key) if online and online.get(key) else None))
         if external:   # 别的工具装的：给它自己的一套按钮，不出「安装 S2Arm」（会新建证书、顶掉玩家 AltStore 的证书）
             phone["actions"] = list(EXTERNAL_PHONE_ACTIONS)
             import install
@@ -440,12 +482,16 @@ def _cert_imported(c, udid, rec, bid):
     return not app or not app.get("team") or app["team"] == team
 
 
-def _app_rows(rec, sid):
+def _app_rows(rec, sid, present=None):
     """这台手机上的独立 App（设备记录 apps，一 App 一游戏，0.6.3）→ [{gameId, bundleId, shellCurrent, signedAt, free, expiresAtEstimate, remainingDays, expiresKnown}]，
-    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）"""
+    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）。
+    present = 现查到手机上实际装着的包名集合（连着、列得出时才有）：记录里有、手机上已经没有的（玩家在手机上删了）不列（#2715：原先照记录写「已装好」带续签，
+    通用壳那行却按现查写「还没装」，自相矛盾）；没现查（None）照记录"""
     rows = []
     for g, v in sorted((rec.get("apps") or {}).items()):
         if not isinstance(v, dict):
+            continue
+        if present is not None and str(v.get("bundleId") or "").lower() not in present:
             continue
         signed = v.get("signed") or {}
         at = signed.get("at") if isinstance(signed.get("at"), (int, float)) else None

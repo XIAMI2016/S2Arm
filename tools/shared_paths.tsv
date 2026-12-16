@@ -126,6 +126,8 @@ run	测试出包	记分板 / 全绿 / 里程碑 tsv	只追加单行（< 4 KB 原
 ~/.s2arm/run/s2arm/shell_src	合入运维	出壳（pack/shell_build.sh）的按树私有镜像（shell_src/<树号>/src，含镜像里的 build/ 增量产物）	shell_build.sh 持本树镜像锁 src.lock（pid 存活检查）；不同树互不排队；只有出壳本身读写
 ~/.s2arm/run/s2arm/gate_depskip	合入运维	runtime 钩子按源文件跳组的缓存（src.<规则哈希>/<组>.txt 源文件清单、full.<日期> 当天已全跑标记）	写入只发生在钩子跑时；规则文件一变换新目录，旧的可随时删
 ~/.cargo/bin/cargo	构建工具	Rust 工具链（门禁机 PATH 里没有 cargo 时按它找，tests/pc_selfsign_test.sh；同 launchers/macos/bundle_engine.py）	只读
+~/.rustup	构建工具	rustup 工具链目录（门禁步 HOME 是沙箱家目录时，用真实家目录下的 rustup 代理要补 RUSTUP_HOME 指它；tests/pc_selfsign_test.sh、launchers/macos 的 find_cargo）	只读
 /tmp/s2a-plumesign-target	构建工具	自编 plumesign 的 macOS 编译目录（tools/plumesign_build.py FIXED_TARGET：苹果链接器把目标文件绝对路径算进 LC_UUID，固定路径才能逐字节可重复）	cargo 自带编译目录文件锁，同时编会排队；--clean 只在核可重复时手动用
 ~/.local/share/vulkan	构建工具	Linux 宿主用户级装的 Vulkan 加载器配置（icd.d/lvp_icd*.json 的 lavapipe ICD、explicit_layer.d 的 Khronos validation 层；tests/android_vk_extra_test.sh 与 android/tests/vk/run.sh 同一查找顺序）	只读：单测只查找、不写；由宿主环境准备时装好
 ~/.cache/s2arm-build/codecs/sources	构建工具	codecs 固定版本源码包 <sha256>.tar.gz|tar.xz（android/codecs/cache.sh codec_source_path；codecs/build.sh --prepare-sources 写入；门禁 tests/avc_codec_test.sh 只读取 libavc 包；跟 S2A_BUILD_CACHE 走）	写方同目录 mktemp 临时文件、核过 sha256 才 mv 落位，读方只见完整文件；读方用前核 sha256；按 sha 命名不覆盖不同内容；可整目录删，缺件门禁退 75（环境未就绪）
+/tmp/s2a-t	出包编排	POSIX 临时目录短入口（pack/orch/oneclick_win.py posix_short_temp：工作目录 tmp 超套接字路径线时 TMPDIR 指这里，软链回工作目录）	名字 = 目标路径哈希，同一工作目录同名、不同目录不撞；建入口的进程退出时拆（仍指向自己的目录才拆）

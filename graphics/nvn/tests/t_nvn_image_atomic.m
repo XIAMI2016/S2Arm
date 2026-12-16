@@ -2,7 +2,7 @@
 // No hand-authored MSL/reflection or substituted production/host symbols.
 // Eight lanes: distinct xyz CAS success/failure, one winner, CAS-loop count,
 // same-dispatch and next-dispatch ordinary reads; CPU expectations are independent.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <limits.h>
 
 static unsigned checks, failures;

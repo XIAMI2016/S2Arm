@@ -17,6 +17,8 @@ static class Store
     public static void Open(string root) { Root = root; Directory.CreateDirectory(root); }
     static string PathOf(string key) { var h = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant(); return Path.Combine(Root, h[..2], h + ".e"); }
     public static bool Exists(string key) { var p = PathOf(key); if (!File.Exists(p)) return false; Used[p] = 0; return true; }
+    /// <summary>删一条（没有就算了）：库条目换成引用后，原键那条带库字节的要去掉</summary>
+    public static void Delete(string key) { var p = PathOf(key); Used.TryRemove(p, out _); try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     public static Dictionary<string, byte[]> Get(string key)
     {
         var p = PathOf(key); Used[p] = 0;
@@ -43,12 +45,14 @@ static class Store
         var tmp = p + $".tmp{Environment.ProcessId}.{Environment.CurrentManagedThreadId}";
         // 边写边算校验（同一串字节：DSE1、项数、逐项 名长 名 字节长 字节、键，末尾 32 字节 sha256）：原先拼进 MemoryStream 再 ToArray 整块复制，大库每次多一份大对象
         // 11-08 整条压缩（维护者）：文件 = 「DSZ1」+ zlib(上面那串)。巫师3 直连缓存 125.5 GB 里约 89% 是 MSL 明文（_b / _b.plain / _bv 三种变体各存整份，只差几百字节），
-        //   抽样两条实测 deflate 压到 6% / 13%；只出包机读写这个仓（dsh_batch），设备端 App 不含本类
+        //   抽样两条实测 deflate 压到 6% / 13%。
+        // 12-09 改最快档（Fastest）：手机出包时 dsh_batch 在 App 进程里跑、与 Metal 编译抢同一批核，最优档是出包机省盘的选择；一款大型 3D 游戏冷出 7.4 万条、原始 7.86 GB，
+        //   单核压缩最优档约 109 秒、最快档约 47 秒（Mac 抽样 2000 条推算）。按「存储换时间」取最快档，仓容量仍由各端 LRU 预算管
         using (var fs = File.Create(tmp))
         using (var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
         {
             fs.Write("DSZ1"u8);
-            using var zs = new ZLibStream(fs, CompressionLevel.Optimal, leaveOpen: true);
+            using var zs = new ZLibStream(fs, CompressionLevel.Fastest, leaveOpen: true);
             void W(ReadOnlySpan<byte> b) { zs.Write(b); h.AppendData(b); }
             void I(int v) { Span<byte> b = stackalloc byte[4]; BitConverter.TryWriteBytes(b, v); W(b); }
             W("DSE1"u8); I(files.Count);

@@ -6,7 +6,7 @@
 //   ② 6 层 2D 数组 + 立方体视图 → 取到立方体视图（合法的照旧建）
 //   ③ 6 层 2D 数组 + 立方体视图、层从 1 开始 → 越过末层 → nil
 //   ④ 2D 贴图 + 3D 视图 → nil；⑤ 2D 贴图无视图 → 原样 2D
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

@@ -120,7 +120,7 @@
     }
   ],
   "refresh": {
-    "description": "安卓刷新阶段清单，只此一处：Mac / Linux（pack/refresh.sh 安卓段，经 package.py --refresh-plan bash）与 Windows（pack/orch/oneclick_win.py android_refresh）都按它跑，两端代码里不写阶段名。group 同号的并行、按号先后；fail=red 失败停出包，yellow 打黄照常出包；chain=direct 的几段跑不跑看下面 stages 里 direct 阶段的 enabled，链里一段黄后面几段不跑；platforms 缺省两端都跑；windows=direct_lib 表示 Windows 上这段由 graphics/tools/direct/direct_lib.py 一次做完（抽取 + 出库，同 iOS 出包）",
+    "description": "安卓刷新阶段清单，只此一处：Mac / Linux（pack/refresh.sh 安卓段，经 package.py --refresh-plan bash）与 Windows（pack/orch/oneclick_win.py android_refresh）都按它跑，两端代码里不写阶段名。group 同号的并行、按号先后；fail=red 失败停出包，yellow 打黄照常出包；直连链三段红（12-10：缺直连库出包报红，同 iOS 直连单轨与 export_s2arm；原先黄口径让 Linux 出的 NVN 款安卓包一律静默不带库）；chain=direct 的几段跑不跑看下面 stages 里 direct 阶段的 enabled；platforms 缺省两端都跑；windows=direct_lib 表示 Windows 上这段由 graphics/tools/direct/direct_lib.py 一次做完（抽取 + 出库，同 iOS 出包）",
     "stages": [
       {
         "id": "sysdata",
@@ -154,21 +154,21 @@
       {
         "id": "direct_profile",
         "group": 4,
-        "fail": "yellow",
+        "fail": "red",
         "chain": "direct",
         "why": "直连库读本款配置档：登记过的档直接用，没登记的要这段推导（Mac 原先不跑，没登记档的款直连库必出不来）"
       },
       {
         "id": "extract",
         "group": 5,
-        "fail": "yellow",
+        "fail": "red",
         "chain": "direct",
         "windows": "direct_lib"
       },
       {
         "id": "direct",
         "group": 6,
-        "fail": "yellow",
+        "fail": "red",
         "chain": "direct",
         "windows": "direct_lib"
       }

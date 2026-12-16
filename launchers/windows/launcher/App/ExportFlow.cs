@@ -350,6 +350,7 @@ public sealed partial class EnvironmentWindow
 
     // 确认页上玩家的选择（null = 跟缺省：签名跟设置、出法跟这款 / 设置）；勾了哪几台；正在现查设备
     private string? exportSignPick, exportLayoutPick;
+    private string exportPlatform = PlatformIos;   // 导出确认页最上面选的平台，每次打开回到 iPhone / iPad
     private readonly HashSet<string> exportPicked = new(StringComparer.Ordinal);
     private bool exportProbing;
 
@@ -364,7 +365,7 @@ public sealed partial class EnvironmentWindow
         libraryFolder = libraryFolderBox.Text ?? libraryFolder;
         selectedGame = game.Id;
         if (exportRuns.TryGetValue(game.Id, out var run) && !run.Active) exportRuns.Remove(game.Id);
-        exportSignPick = sign; exportLayoutPick = null; exportPicked.Clear();
+        exportSignPick = sign; exportLayoutPick = null; exportPlatform = PlatformIos; exportPicked.Clear();
         if (preDevice is { Length: > 0 }) exportPicked.Add(preDevice);
         EnsureInstallMode();
         if (devCert is null) EnsureDevCert();
@@ -504,6 +505,15 @@ public sealed partial class EnvironmentWindow
 
     private void RenderExportForm(StackPanel body, LibraryGame game)
     {
+        // 最上面先选出到哪个平台（12-14）：iPhone / iPad 是签名、出法、装到哪台那一套；安卓只有安卓那一组；Apple TV 没有这一页的选项，去出包页
+        body.Children.Add(Label(T("export.platforms"), 16));
+        body.Children.Add(PlatformTiles(p => p == exportPlatform, p =>
+        {
+            if (p == PlatformTv) { exportIos = exportAndroid = false; exportTv = true; OpenBuildPage(showLastResult: false); return; }
+            exportPlatform = p; Render();
+        }, true, single: true));
+        if (exportPlatform == "android" && androidEnabled) { body.Children.Add(ExportStep("exportgame.android.title", AndroidExportForm(game), "exportgame.android")); return; }
+
         var sign = ExportSign; var lay = ExportLayout(game);
 
         // ① 怎么签名：我的证书只在导入过证书时可选
@@ -514,7 +524,7 @@ public sealed partial class EnvironmentWindow
             var hint = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(28, -4, 0, 0) };
             hint.Children.Add(new TextBlock { Text = T("export.sign.option.appleId.note"), FontSize = 12, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
-            hint.Children.Add(InlineButton("action.open_impactor", OpenBundledImpactor, "exportgame.open_impactor", File.Exists(BundledImpactor)));
+            hint.Children.Add(InlineButton(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(), "exportgame.open_impactor", AppleLoginAvailable));
             signs.Children.Add(hint);
         }
         signs.Children.Add(ExportOption("exportSign", "export.sign.option.devCert", sign == ExportChoice.DevCert, CertImported, () => exportSignPick = ExportChoice.DevCert, "exportgame.sign.devCert"));
@@ -610,18 +620,17 @@ public sealed partial class EnvironmentWindow
         AutomationId(start, "exportgame.start");
         Grid.SetColumn(start, 2); bar.Children.Add(start);
         body.Children.Add(Card(bar, 18));
-        if (androidEnabled) body.Children.Add(ExportStep("exportgame.android.title", AndroidExportForm(game), "exportgame.android"));
     }
 
-    /// <summary>导出确认页的安卓（Beta）一组：签名、出法只管 iPhone，安卓用不到；推到哪台安卓手机（可选，不选只出两个文件）+「出安卓包」，
+    /// <summary>导出确认页选了安卓（Beta）时的那一组（签名、出法只管 iPhone，这里不出）：推到哪台安卓手机（可选，不选只出两个文件）+「出安卓包」，
     /// 起一单只出安卓（StartAndroidExport → export inline platforms=['android'] + androidSerial；作业层判两件套没变就只推不重出）</summary>
     private Control AndroidExportForm(LibraryGame game)
     {
         if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }
         var box = new StackPanel { Spacing = 10 };
-        box.Children.Add(Muted(T("exportgame.android.note"), 13));
+        box.Children.Add(Muted(T("exportgame.android.only_note"), 13));
         box.Children.Add(AndroidPhoneRow(game));
-        var go = Action("exportgame.android.start", () => _ = ExportAndroidAsync(game),   // 同详情区「更新这款」：点下时现读手机列表再定推不推
+        var go = Primary(T("exportgame.android.start"), () => _ = ExportAndroidAsync(game),   // 同详情区「更新这款」：点下时现读手机列表再定推不推
             !PhoneBlockedFor(game) && game.LocationState is not ("missing" or "offline") && !SGradeUpgrading(game) && !androidUpdating.Contains(game.Id));
         AutomationId(go, "exportgame.android.start");
         box.Children.Add(go);
@@ -692,7 +701,7 @@ public sealed partial class EnvironmentWindow
             {
                 var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
                 if (code is "shell_install_required" or "shell_update_required") acts.Children.Add(Action("export.device.openConsole", () => OpenConsoleFor(device)));
-                if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action("action.open_impactor", OpenBundledImpactor, File.Exists(BundledImpactor)));   // 登录好点「重试」
+                if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable));   // 登录好点「重试」
                 var retry = Action("phone.retry", () => { RunExportRow(run, game, device, chain: false); Render(); }, !PhonePushing(game.Id) || installDevice != device);
                 AutomationId(retry, "exportgame.retry." + device);
                 acts.Children.Add(retry);

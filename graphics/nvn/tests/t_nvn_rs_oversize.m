@@ -7,7 +7,7 @@
 //      读回取最近的存储纹素）；② 同一遍的普通尺寸附件（不可压缩：平时不缩）跟着换到同一比例 818x52、清色读回对；
 //   ③ 超上限缩建的存储退不回原尺寸（rs_rescale_to 拒绝，存储与记录不变）；④ 对照：设定为 1 时，单独一遍的普通渲染目标 64x48 照旧原尺寸、记录「没缩」。
 // 负对照：main 的 nvn_mtl.m（超上限直接拒绝）①建不出（存储查不到），后面各项不通。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);

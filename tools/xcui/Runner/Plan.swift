@@ -15,7 +15,7 @@
 import Foundation
 
 struct XCUIPlan: Equatable {
-    enum Step: Equatable { case tap(id: String, timeout: Double), alertTap(title: String, timeout: Double), slider(id: String, to: Double, timeout: Double), tapXY(x: Double, y: Double), press(x: Double, y: Double, seconds: Double), wait(Double), typeText(id: String, text: String, timeout: Double), swipeLeft(id: String, timeout: Double), orient(landscape: Bool), button(lock: Bool) }
+    enum Step: Equatable { case tap(id: String, timeout: Double), alertTap(title: String, timeout: Double), slider(id: String, to: Double, timeout: Double), tapXY(x: Double, y: Double), press(x: Double, y: Double, seconds: Double), drag(x: Double, y: Double, toX: Double, toY: Double, hold: Double), wait(Double), typeText(id: String, text: String, timeout: Double), swipeLeft(id: String, timeout: Double), orient(landscape: Bool), button(lock: Bool) }
     var bundle: String
     var steps: [Step]
 
@@ -30,6 +30,8 @@ struct XCUIPlan: Equatable {
             else if let id = s["slider"] as? String, !id.isEmpty, let v = (s["to"] as? NSNumber)?.doubleValue, v >= 0, v <= 1 { steps.append(.slider(id: id, to: v, timeout: to)) }
             else if let p = s["tapxy"] as? [NSNumber], p.count == 2 { steps.append(.tapXY(x: p[0].doubleValue, y: p[1].doubleValue)) }
             else if let p = s["press"] as? [NSNumber], p.count == 3, p[2].doubleValue > 0 { steps.append(.press(x: p[0].doubleValue, y: p[1].doubleValue, seconds: p[2].doubleValue)) }
+            // drag：[起点 x, y, 终点 x, y, 终点按住秒数]——按住起点拖到终点、停在终点按住这么久再松手（推虚拟摇杆走一段）
+            else if let p = s["drag"] as? [NSNumber], p.count == 5, p[4].doubleValue > 0 { steps.append(.drag(x: p[0].doubleValue, y: p[1].doubleValue, toX: p[2].doubleValue, toY: p[3].doubleValue, hold: p[4].doubleValue)) }
             else if let w = s["wait"] as? NSNumber, w.doubleValue >= 0 { steps.append(.wait(w.doubleValue)) }
             else if let id = s["swipe"] as? String, !id.isEmpty { steps.append(.swipeLeft(id: id, timeout: to)) }
             else if let id = s["type"] as? String, !id.isEmpty, let t = s["text"] as? String, !t.isEmpty { steps.append(.typeText(id: id, text: t, timeout: to)) }

@@ -36,10 +36,12 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -DS2A_ANDROID_VK_
     -Wl,--wrap=vkCreateGraphicsPipelines -Wl,--wrap=vkCreateComputePipelines -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES=$icd VK_LAYER_PATH=$layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 for arm in pos neg; do
+    [ "$arm" = neg ] && echo '【负对照开始】'   # 撤改负对照按设计逐像素报红：输出包进标记，门禁取红因时跳过（真没红出由下面段外的【红】报）
     set +e
     timeout 180 "$out/test" "$arm" 2>&1 | tee "$out/$arm.log"
     rc=${PIPESTATUS[0]}
     set -e
+    [ "$arm" = neg ] && echo '【负对照结束】'
     if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/$arm.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/$arm.log"; then
         echo "【红】回放 DrawTexture Vulkan 验证失败（${arm}）rc=$rc" >&2; exit 1
     fi

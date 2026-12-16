@@ -101,6 +101,8 @@ public class LanguageProbe {
   ck(BootContract.opened.equals(new java.io.File(tmp.toFile(),"games/"+T)),"opens files/games/<title>");
   Files.write(rev.resolve("control.nacp"),nacp((1<<2)|1));
   ck(GameLanguageSettings.supported(act,T).equals(List.of("AmericanEnglish","Japanese")),"revision control.nacp read");
+  Files.move(rev.resolve("control.nacp"),tmp.resolve("nacp.object")); Files.createSymbolicLink(rev.resolve("control.nacp"),tmp.resolve("nacp.object"));   // 真机导入后是指向 objects/ 的链接
+  ck(GameLanguageSettings.supported(act,T).equals(List.of("AmericanEnglish","Japanese")),"revision control.nacp through a symlink");
   Path inPlace=Files.createDirectories(tmp.resolve("shared/ctl")); Files.write(inPlace.resolve("control.nacp"),nacp(1<<14));
   BootContract.next=new BootContract.Game(T,tmp.resolve("shared").toString(),"revisions/r1");
   ck(GameLanguageSettings.supported(act,T).equals(List.of("SimplifiedChinese")),"in-place root read");

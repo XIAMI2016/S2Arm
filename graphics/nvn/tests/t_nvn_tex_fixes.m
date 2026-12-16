@@ -6,7 +6,7 @@
 //   ③ 32-bit 整数 TextureBuffer 绑到 float 声明图像/纹理槽（img_fit / tex_float_fit）：零拷贝返回同缓冲的 R32Float 视图
 //   ⑩ 起点不同、部分重叠的新描述首用读到 GPU 早先渲染进同一段内存的内容（王国之泪草）
 //   ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储（没有新描述从这段内存上传）：写它的提交做完、下一帧起头就落回游戏内存（0100F2C0115B6000 草 09:30 后）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 
@@ -361,9 +361,9 @@ static void test_x32_stencil_swizzle_and_override(void) {
     os_unfair_lock_unlock(&g_rmu);
     REQUIRE(mv_default && mv_explicit);
 
-    // 真 Metal 计算核经 texture2d<float>.read() + as_type<uint4> 读四通道，验证 .r/.g/.b/.a
+    // X32_Stencil8 视图按无符号整数读取。在 Metal 校验层开启时也应能核对四个通道。
     NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        "kernel void rd(texture2d<float> t [[texture(0)]], device uint4 *out [[buffer(0)]]) { out[0] = as_type<uint4>(t.read(uint2(0, 0))); }\n";
+        "kernel void rd(texture2d<uint, access::read> t [[texture(0)]], device uint4 *out [[buffer(0)]]) { out[0] = t.read(uint2(0, 0)); }\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err]; REQUIRE(lib);
     id<MTLComputePipelineState> cps = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rd"] error:&err]; REQUIRE(cps);
@@ -489,6 +489,37 @@ static void test_overlap_gpu_content(void) {
     API(nvnTextureFinalize)(&tb); API(nvnTextureFinalize)(&ta);
 }
 
+// 在后台写回队列上固定交错点。测试结束前只改这一个目标，队列排空后恢复别名表。
+static int64_t late_off;
+static unsigned late_pass, late_writes;
+static alias_key late_alias;
+static id<MTLTexture> late_texture;
+static void *late_original;
+static void simulate_later_write(const alias_key *key, uint64_t offset) {
+    if (key->off != late_off || key->pool != (uint64_t)(uintptr_t)&pool || late_writes) return;
+    if (late_pass == 3 && offset != 65536) return;
+    pthread_mutex_lock(&g_smu);
+    uintptr_t wf = (uintptr_t)nvn_hm_get(&g_alias_wrote, key);
+    REQUIRE(wf != 0);
+    if (late_pass == 4) {
+        // 同一位置和写围栏，但登记的 Metal 对象已换。
+        late_original = nvn_hm_put(&g_alias, key, (void *)CFBridgingRetain(late_texture));
+        REQUIRE(late_original);
+    } else if (late_pass >= 5) {
+        // 16 KiB 的另一张贴图，分别放在第一段内部或紧挨整张贴图末尾。
+        late_alias = *key;
+        late_alias.d.width = late_alias.d.height = 64;
+        late_alias.off += late_pass == 5 ? 16384 : 131072;
+        REQUIRE(!nvn_hm_get(&g_alias, &late_alias));
+        alias_put_locked(&late_alias, late_texture);
+        nvn_hm_put(&g_alias_wrote, &late_alias, (void *)(wf + 1000));
+    } else {
+        nvn_hm_put(&g_alias_wrote, key, (void *)(wf + 1000));
+    }
+    pthread_mutex_unlock(&g_smu);
+    late_writes++;
+}
+
 static void test_eager_land(void) {
     // ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储，中间没有任何新描述从这段内存上传（12-02 0100F2C0115B6000 草 D-8D8D 余下那批：gpu_land 只在上传前落回，
     //   游戏自己在 CPU 上从渲染过的存储拷图块，读到渲染前的 0）。A = 64×64 RGBA8（存储 16384 字节）整张清成 0x5A，提交做完；换一帧再起一次提交，
@@ -522,29 +553,74 @@ static void test_eager_land(void) {
     // ⑫ 读回之后、写回之前这张贴图又被 GPU 写过（异步落回的竞态）：这份读回是旧的，不落、不清过期标记，留给下一轮。
     //   做法：挂起后台落回队列，触发主动落回（读回照常排进 GPU）；在写回前把这张的最后写围栏改成更新的值（模拟又被写过），恢复、等落完。
     //   期望手写：游戏内存仍全是 0（一个 0x5A 都没落）、跳过计数 +1；负对照不改围栏：16384 个全是 0x5A
-    for (int pass = 0; pass < 2; pass++) {
-        const size_t off = (size_t)(7 + pass) << 20;
+    // 2 重排后又写，3 写完第一个 64 KiB 后又写，4 同键换对象，5/6 重叠与相邻别名。
+    for (int pass = 0; pass < 7; pass++) {
+        const size_t off = (7u << 20) + (size_t)pass * 0x40000;
+        const int w = pass < 3 ? 64 : 256, h = pass < 3 ? 64 : 128;
+        const size_t size = (size_t)w * h * 4;
         g_eager_off = 0;
         NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
-        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, w, h);
         API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
         API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
-        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 16384); memset(memory + off, 0, 16384);
+        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == size); memset(memory + off, 0, size);
         NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
-        NVNcopyRegion whole = {0, 0, 0, 64, 64, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
+        NVNcopyRegion whole = {0, 0, 0, w, h, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
         nvn_be_set_frame(2000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5, 15); submit_cmd();   // GPU 渲染，做完
         uint64_t sk0 = g_land_stale_skip;
         dispatch_suspend(land_queue());
         nvn_be_set_frame(2001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 主动落回：读回排进 GPU，写回卡在挂起的队列上
-        usleep(300000);   // 读回的命令缓冲做完、回调把写回排进（挂起的）队列
+        // 后台队列已挂起。更新围栏或设置注入点后再恢复，不依赖 GPU 的完成时间。
         if (pass == 1) { pthread_mutex_lock(&g_smu);   // 改这张（这块池偏移上）的最后写围栏：又被 GPU 写过
             for (uint32_t i = 0; i < g_alias_wrote.cap; i++) { if (!nvn_hm_val_at(&g_alias_wrote, i)) continue; const alias_key *k = (const alias_key *)(nvn_hm_key_at_c(&g_alias_wrote, i));
                 if (k->off == (int64_t)off) nvn_hm_val_set(&g_alias_wrote, i, (void *)(uintptr_t)((uint64_t)(uintptr_t)nvn_hm_val_at(&g_alias_wrote, i) + 1000)); }
             pthread_mutex_unlock(&g_smu); }
+        if (pass >= 2) {
+            late_off = (int64_t)off; late_pass = (unsigned)pass; late_writes = 0;
+            if (pass >= 4) {
+                NSUInteger tw = pass == 4 ? w : 64, th = pass == 4 ? h : 64;
+                late_texture = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                                 width:tw height:th mipmapped:NO]];
+                REQUIRE(late_texture);
+            }
+            g_land_before_piece = simulate_later_write;
+        }
         dispatch_resume(land_queue()); nvn_be_land_drain();
-        size_t n5a = 0; for (size_t i = 0; i < 16384; i++) n5a += memory[off + i] == 0x5A;
+        g_land_before_piece = NULL;
+        if (pass >= 4) {
+            REQUIRE(late_writes == 1);
+            pthread_mutex_lock(&g_smu);
+            if (pass == 4) {
+                alias_key key; alias_key_of(&key, (const tex_t *)&ta);
+                CFRelease(nvn_hm_put(&g_alias, &key, late_original));
+                late_original = NULL;
+            } else CFRelease(alias_del_locked(&late_alias));
+            pthread_mutex_unlock(&g_smu);
+            late_texture = nil;
+        }
+        size_t n5a = 0; for (size_t i = 0; i < size; i++) n5a += memory[off + i] == 0x5A;
         if (pass == 0) CHECK(n5a == 16384 && g_land_stale_skip == sk0, "⑫ 负对照（读回后没再写）：落回 0x5A %zu 个（期望 16384）、跳过 +%llu（期望 0）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
-        else CHECK(n5a == 0 && g_land_stale_skip == sk0 + 1, "⑫ 读回后又被 GPU 写过：落回 0x5A %zu 个（期望 0）、跳过 +%llu（期望 1）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
+        else if (pass == 2) {
+            uint64_t *runs = NULL, stale = 0;
+            gpw_stale(memory + off, 16384, &runs, &stale);
+            free(runs);
+            CHECK(late_writes == 1 && n5a == 0 && g_land_stale_skip == sk0 + 1 && stale == 16384,
+                  "⑫ 重排时又有 GPU 写：交错 %u 次、旧值 %zu 个、跳过 +%llu、待回写 %llu 字节（期望 1/0/1/16384）",
+                  late_writes, n5a, (unsigned long long)(g_land_stale_skip - sk0), (unsigned long long)stale);
+        } else if (pass >= 3) {
+            // 未落的区间必须逐字节为零，且整段仍在待回写表内，其余均为 0x5A。
+            const size_t lo = pass == 3 ? 65536 : pass == 4 ? 0 : pass == 5 ? 16384 : size;
+            const size_t hi = pass == 5 ? 32768 : size;
+            size_t bad = 0;
+            for (size_t j = 0; j < size; j++) bad += memory[off + j] != ((lo <= j && j < hi) ? 0 : 0x5A);
+            uint64_t *runs = NULL, stale = 0;
+            int nr = gpw_stale(memory + off, size, &runs, &stale);
+            int exact = hi > lo ? nr == 1 && runs[0] == lo && runs[1] == hi : nr == 0;
+            free(runs);
+            CHECK(late_writes == 1 && !bad && exact && stale == hi - lo && g_land_stale_skip == sk0 + (hi > lo),
+                  "⑫ 交错 %d：写入 %u 次、字节不符 %zu、待回写 %llu（期望 %zu）、跳过 +%llu",
+                  pass, late_writes, bad, (unsigned long long)stale, hi - lo, (unsigned long long)(g_land_stale_skip - sk0));
+        } else CHECK(n5a == 0 && g_land_stale_skip == sk0 + 1, "⑫ 读回后又被 GPU 写过：落回 0x5A %zu 个（期望 0）、跳过 +%llu（期望 1）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
         API(nvnTextureFinalize)(&ta);
     }
     g_eager_off = 0;
@@ -648,6 +724,69 @@ static void test_alias_usage_remember(void) {
           reborn_has_pfv, (unsigned long long)u2, (unsigned long long)u1, n_before, n_after);
 }
 
+// ⑯ 3D 贴图（两级）每一页都被游戏改过：每一级只传一次；两次登记之间画过一笔的，各传各的（去重只在一次检查之内）。
+//   期望手算：R8 128×128×64 = 1048576 字节，下一级 64×64×32 = 131072 字节，合计 1179648，与变了多少页无关。
+//   第一笔读到第一次改的 0xA1，第二笔读到第二次改的 0xB2；第一笔交出去后不等它画完就改，所以登记时没把内容拷走的话第一笔会读到 0xB2
+static void test_volume_once_per_check(void) {
+    enum { W = 128, H = 128, D = 64, LV0 = W * H * D, LV1 = LV0 / 8, OFF = 8 << 20, SRC = 1 << 20, OUT1 = 10 << 20, OUT2 = 12 << 20, OUT3 = 14 << 20 };
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_3D); API(nvnTextureBuilderSetSize3D)(&b, W, H, D);
+    API(nvnTextureBuilderSetLevels)(&b, 2); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_R8);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); REQUIRE(OFF + sz <= OUT1);
+    memset(memory + OFF, 0x11, sz); API(nvnTextureBuilderSetStorage)(&b, &pool, OFF);
+    NVNtexture tv = {0}; REQUIRE(API(nvnTextureInitialize)(&tv, &b));
+    nvn_be_sub_begin(); id<MTLTexture> m0 = tex_mtl((const tex_t *)&tv); uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+    REQUIRE(m0 != nil && [tex_get(((const tex_t *)&tv)->serial) isKindOfClass:[NvPkg class]]);
+    NvPkg *pk = tex_get(((const tex_t *)&tv)->serial);
+    for (int i = 0; i < 2000 && pk->ph && !ph_usable(pk->ph, pk->nph); i++) usleep(1000);
+    REQUIRE(pk->ph && ph_usable(pk->ph, pk->nph) && pk->nph > 1);
+    // GPU 写一小块：此后游戏改的页按矩形补传（不整张换），走的就是出过事的那条路
+    NVNbufferAddress base = API(nvnMemoryPoolGetBufferAddress)(&pool); memset(memory + SRC, 0x77, 4096); NVNcopyRegion bit = {0, 0, 0, 16, 16, 1};
+    begin_cmd(); API(nvnCommandBufferCopyBufferToTexture)(&commands, base + SRC, &tv, NULL, &bit, 0); submit_cmd();
+    memset(memory + OUT1, 0, LV0); memset(memory + OUT2, 0, LV0); memset(memory + OUT3, 0, LV1);
+    uint64_t up[2], partial = g_pkg_partial, fence[2]; const uint8_t val[2] = {0xA1, 0xB2};
+    for (int i = 0; i < 2; i++) {
+        memset(memory + OFF, val[i], sz);
+        p_copy_b2t c = {0}; c.src = base + (i ? OUT2 : OUT1); c.tex = (const tex_t *)&tv; c.r = (NVNcopyRegion){0, 0, 0, W, H, D};
+        uint64_t was = nvn_be_upload_bytes(); nvn_be_sub_begin(); copy_t2b(&c); fence[i] = nvn_be_sub_commit(); up[i] = nvn_be_upload_bytes() - was;
+    }
+    REQUIRE(nvn_be_wait(fence[0], 10000000000ull) && nvn_be_wait(fence[1], 10000000000ull));
+    CHECK(g_pkg_partial == partial + 2, "⑯ 两次都走按矩形补传那条路（%llu 次，期望 2）", (unsigned long long)(g_pkg_partial - partial));
+    CHECK(up[0] == LV0 + LV1 && up[1] == LV0 + LV1, "⑯ %zu 页全变：两次各传 %llu / %llu 字节（期望都是 %d：每级一次）", pk->nph, (unsigned long long)up[0], (unsigned long long)up[1], LV0 + LV1);
+    size_t bad1 = 0, bad2 = 0, bad3 = 0; for (size_t i = 0; i < LV0; i++) { bad1 += memory[OUT1 + i] != 0xA1; bad2 += memory[OUT2 + i] != 0xB2; }
+    CHECK(!bad1 && !bad2, "⑯ 登记 → 画 → 游戏再改 → 再登记：前一笔是旧内容、后一笔是新内容（不符 %zu / %zu 纹素，共 %d）", bad1, bad2, LV0);
+    NVNtextureView v; API(nvnTextureViewSetDefaults)(&v); API(nvnTextureViewSetLevels)(&v, 1, 1); NVNcopyRegion r1 = {0, 0, 0, W / 2, H / 2, D / 2};
+    begin_cmd(); API(nvnCommandBufferCopyTextureToBuffer)(&commands, &tv, &v, &r1, base + OUT3, 0); submit_cmd();
+    for (size_t i = 0; i < LV1; i++) bad3 += memory[OUT3 + i] != 0xB2;
+    CHECK(!bad3, "⑯ 第二级也是新内容、没漏（不符 %zu 纹素，共 %d）", bad3, LV1);
+    API(nvnTextureFinalize)(&tv);
+}
+
+// ⑮ 扩池（nvn_be_pool_cover）解除池后那张贴图的写保护之后：内容没变，贴图一个字节都不重传；查过一次后页重新设回只读
+static void test_pool_cover_neighbor_texture(void) {
+    enum { SIDE = 256, OFF = 9 << 20, HEAD = 0x24000 };   // 贴图存储紧跟在一段 0x24000 的「池」后面
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, SIDE, SIDE);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); memset(memory + OFF, 0x3C, sz); API(nvnTextureBuilderSetStorage)(&b, &pool, OFF);
+    NVNtexture tx = {0}; REQUIRE(API(nvnTextureInitialize)(&tx, &b));
+    API(nvnMemoryPoolFlushMappedRange)(&pool, OFF, (ptrdiff_t)sz);
+    nvn_be_sub_begin(); id<MTLTexture> m0 = tex_mtl((const tex_t *)&tx); uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull) && m0);
+    REQUIRE([tex_get(((const tex_t *)&tx)->serial) isKindOfClass:[NvPkg class]]); NvPkg *pk = tex_get(((const tex_t *)&tx)->serial);
+    for (int i = 0; i < 2000 && pk->ph && !ph_usable(pk->ph, pk->nph); i++) usleep(1000);
+    REQUIRE(pk->ph && ph_usable(pk->ph, pk->nph));
+    int armed0 = nvn_dirty_protect_armed(memory + OFF, sz), prot0 = mem_first_prot((uint64_t)(uintptr_t)memory + OFF, sz);
+    void *head = memory + OFF - HEAD; uint64_t same = g_pkg_same, up = nvn_be_upload_bytes();
+    extern void dm_guest_write_prepare(void *, size_t);
+    for (int i = 0; i < 4 && !mem_rw_mapped((uint64_t)(uintptr_t)head, HEAD + sz); i++) dm_guest_write_prepare(head, HEAD + sz);   // nvn_be_pool_cover 的那一步（这段已在大池里，直接调它会先判「已盖到」）
+    int open = mem_rw_mapped((uint64_t)(uintptr_t)head, HEAD + sz);
+    nvn_be_sub_begin(); id<MTLTexture> m1 = tex_mtl((const tex_t *)&tx); f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+    CHECK(armed0 && prot0 == 1 && open, "⑮ 上传后页是只读（权限 %d，期望 1），解除后整段可读写（%d，期望 1）", prot0, open);
+    CHECK(m1 == m0 && nvn_be_upload_bytes() == up && g_pkg_same == same + 1, "⑮ 内容没变：重传 %llu 字节（期望 0），按内容判「没变」%llu 次（期望 1）", (unsigned long long)(nvn_be_upload_bytes() - up), (unsigned long long)(g_pkg_same - same));
+    CHECK(nvn_dirty_protect_armed(memory + OFF, sz), "⑮ 查过之后页重新设回只读");
+    API(nvnTextureFinalize)(&tx);
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -677,6 +816,8 @@ int main(void) { @autoreleasepool {
     test_eager_land();
     test_eager_land_no_stale_cooldown();
     test_alias_usage_remember();
+    test_pool_cover_neighbor_texture();
+    test_volume_once_per_check();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);

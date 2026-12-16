@@ -50,6 +50,7 @@ rule	shader-misc	android/tests/nvk_session_budget_test.py
 rule	shader-misc	android/tests/nvk_game_profile_test.py
 rule	shader-misc	android/tests/nvk_shown_timing_test.sh
 rule	shader-misc	android/tests/nvk_wsi_prerot_test.sh
+rule	shader-misc	android/tools/nvk_wsi_easu_select_test.sh
 rule	shader-misc	android/tests/nvk_flag_cache_test.sh
 rule	shader-misc	android/tests/nvk_border_nearest_test.sh
 rule	shader-misc	android/tests/nvk_pass_dep_test.sh
@@ -85,6 +86,8 @@ rule	runtime-host	android/tests/host_fields_test.c
 rule	runtime-host	$out/host-fields-test
 rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
+rule	runtime-host	android/tests/vk_gpl_stats_test.c
+rule	runtime-host	$out/vk-gpl-stats-test
 rule	runtime-host	android/tests/ts_queue_test.c
 rule	runtime-host	$out/ts-queue-test
 rule	runtime-host	android/tests/report_ts_test.c

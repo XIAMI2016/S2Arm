@@ -111,6 +111,21 @@ def _wrap(module, name, count):
     setattr(module, name, wrapper)
 
 
+def _wrap_mkdir(module):
+    """os.mkdir：路径同 _wrap；mode 0o700 换成 0o777，权限按上级目录继承（#3147 D-VBP2）。
+    CPython 3.12.4 起 Windows 上 mkdir(0o700)（tempfile.mkdtemp / TemporaryDirectory 就这样建）给目录设不继承的 ACL：只有 SYSTEM、管理员组、属主能进，
+    里面的文件带着它、改名到成品目录也不变。以管理员身份运行时属主是管理员组，之后普通身份就读不了：.img 推不到手机、各阶段缓存打不开。
+    要保密的目录都在用户自己的配置目录下，按上级继承已经只有本人能进（同 pack/jobs/core.py make_dirs）"""
+    _wrap(module, "mkdir", 1)
+    wrapped = module.mkdir
+
+    def mkdir(path, mode=0o777, *args, **kwargs):
+        return wrapped(path, 0o777 if mode == 0o700 else mode, *args, **kwargs)
+
+    mkdir.__doc__ = wrapped.__doc__
+    module.mkdir = mkdir
+
+
 _TARGET_LONG = 240   # 软链目标原样存进链接：只有绝对且超长的才非加前缀不可（CreateSymbolicLinkW 的目标同受 MAX_PATH 限制）
 
 
@@ -308,8 +323,9 @@ def install():
     if _done or os.name != "nt":
         return
     _done = True
-    for name in ("stat", "lstat", "open", "mkdir", "rmdir", "unlink", "remove", "listdir", "chmod", "utime", "readlink", "truncate", "access"):
+    for name in ("stat", "lstat", "open", "rmdir", "unlink", "remove", "listdir", "chmod", "utime", "readlink", "truncate", "access"):
         _wrap(os, name, 1)
+    _wrap_mkdir(os)
     _wrap_scandir(os)
     for name in ("rename", "replace", "link"):
         _wrap(os, name, 2)

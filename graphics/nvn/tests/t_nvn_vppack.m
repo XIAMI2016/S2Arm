@@ -5,7 +5,7 @@
 //   ② 逐键库（旧包 / 退回逐键）：入口 main0、掩码 dm_vp_mask_<十六进制>：照旧载上、函数名 main0、掩码 = 手写值
 //   反证：批库里的函数名不带键前缀时（宿主只找 main0）载不上 —— 由 ① 的「函数名 = s<键>_main0」断言兜：宿主若只认 main0，① 两支都是 SE_NONE、红。
 // 用法：make native-test-nvn_vppack（末行 ✓ / ✗）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static int failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "REQUIRE failed: %s (%s:%d)\n", #c, __FILE__, __LINE__); exit(2); } } while (0)

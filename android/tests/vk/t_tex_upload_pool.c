@@ -13,18 +13,26 @@
 #include "vk_die.h"
 #include "nvn_plat_vk.h"
 #include "vk_device.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 extern uint64_t nvn_vk_dbg_dq_recs(void);
 extern void nvn_vk_dbg_tex_pool_stat(uint64_t out[8], int reset) __attribute__((weak));
+extern void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) __attribute__((weak));
+extern void nvn_vk_dbg_stg_trim(void) __attribute__((weak));
+extern void nvn_vk_dbg_set_stg_evict_hook(void (*fn)(void *), void *user) __attribute__((weak));
+extern uint64_t nvn_vk_dbg_stg_bytes(void) __attribute__((weak));
+extern void nvn_vk_dbg_stg_spec(uint64_t out[3]) __attribute__((weak));
 
 static nvn_gpu_err err;
 static int g_dq_mode = 1;
-static int g_tp_flag = 1;
+static int g_tp_flag = 1, g_pretouch;
 static unsigned g_failures = 0;
 static uint64_t g_sig = 0;
 
@@ -46,6 +54,7 @@ void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_dq")) return g_dq_mode;
     if (!strcmp(n, "nvk_tex_upload_pool") && g_tp_flag >= 0) return g_tp_flag;
+    if (!strcmp(n, "nvk_stg_pretouch") && g_pretouch >= 0) return g_pretouch;
     return d;
 }
 void nvn_plat_log(int l, const char *c, const char *s) {
@@ -70,8 +79,13 @@ static void fill_u32(uint32_t *p, size_t n, uint32_t v) {
 
 // Emulate a device that cannot allocate a rounded bucket. All smaller requests use Vulkan.
 extern __typeof__(vkCreateBuffer) __real_vkCreateBuffer, __wrap_vkCreateBuffer;
+extern __typeof__(vkDestroyBuffer) __real_vkDestroyBuffer, __wrap_vkDestroyBuffer;
 static VkDeviceSize allocation_limit;
 static unsigned rejected_buffers;
+static pthread_mutex_t track_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_track_watch;
+static VkBuffer g_track_buf[2];
+static atomic_uint g_track_destroys[2];
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkBuffer *buffer) {
     if (allocation_limit && info->size > allocation_limit) {
@@ -79,7 +93,29 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateBuffer(VkDevice device, const VkBu
         *buffer = VK_NULL_HANDLE;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    return __real_vkCreateBuffer(device, info, allocator, buffer);
+    VkResult rc = __real_vkCreateBuffer(device, info, allocator, buffer);
+    if (rc == VK_SUCCESS) {
+        pthread_mutex_lock(&track_mu);
+        if (g_track_watch && info->size == (16ull << 20)) {
+            if (g_track_buf[0] == VK_NULL_HANDLE) g_track_buf[0] = *buffer;
+            else if (g_track_buf[1] == VK_NULL_HANDLE) g_track_buf[1] = *buffer;
+        }
+        pthread_mutex_unlock(&track_mu);
+    }
+    return rc;
+}
+
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyBuffer(VkDevice device, VkBuffer buffer,
+        const VkAllocationCallbacks *allocator) {
+    if (buffer != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&track_mu);
+        if (g_track_watch) {
+            if (buffer == g_track_buf[0]) atomic_fetch_add_explicit(&g_track_destroys[0], 1, memory_order_acq_rel);
+            if (buffer == g_track_buf[1]) atomic_fetch_add_explicit(&g_track_destroys[1], 1, memory_order_acq_rel);
+        }
+        pthread_mutex_unlock(&track_mu);
+    }
+    __real_vkDestroyBuffer(device, buffer, allocator);
 }
 
 static void check_bucket_pressure(void) {
@@ -87,36 +123,211 @@ static void check_bucket_pressure(void) {
     nvn_gpu_cmd cmd = NULL;
     nvn_gpu_slice first = {0}, tail = {0};
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
-    allocation_limit = BYTES + 4;
+    // The fallback starts at offset zero. Test an exact fit and then one byte short.
+    allocation_limit = BYTES;
     nvn_gpu_rc result = nvn_gpu_arena_alloc(cmd, BYTES, 4, &first, &err);
     CHECK(nvn_gpu_ok(result) && rejected_buffers == 1, "rounded bucket refused; requested size must still fit");
     if (nvn_gpu_ok(result)) {
-        GPU(nvn_gpu_arena_alloc(cmd, 32, 4, &tail, &err));
+        GPU(nvn_gpu_arena_alloc(cmd, 4, 4, &tail, &err));
         CHECK(first.buf != tail.buf, "arena must use actual allocation capacity");
     }
     nvn_gpu_cmd_abort(cmd);
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
-    allocation_limit = BYTES;
+    allocation_limit = BYTES - 1;
     result = nvn_gpu_arena_alloc(cmd, BYTES, 4, &first, &err);
+    CHECK(rejected_buffers == 3, "expected one bucket rejection, then both bucket and exact-size rejections");
     CHECK(result.code == NVN_GPU_E_OOM && !first.buf, "both allocations refused must report OOM");
     allocation_limit = 0;
     nvn_gpu_cmd_abort(cmd);
     printf("bucket pressure rejects=%u failures=%u\n", rejected_buffers, g_failures);
 }
 
+struct abort_close_barrier {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int entered;
+    int release;
+    nvn_gpu_cmd cmd;
+};
+
+static void abort_close_evict_hook(void *user) {
+    struct abort_close_barrier *b = (struct abort_close_barrier *)user;
+    pthread_mutex_lock(&b->mu);
+    b->entered = 1;
+    pthread_cond_broadcast(&b->cv);
+    while (!b->release) pthread_cond_wait(&b->cv, &b->mu);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void *abort_thread_main(void *arg) {
+    struct abort_close_barrier *b = (struct abort_close_barrier *)arg;
+    nvn_gpu_cmd_abort(b->cmd);
+    return NULL;
+}
+
+static void check_abort_close_evict(void) {
+    REQUIRE(nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_bytes && nvn_vk_dbg_set_stg_evict_hook);
+    pthread_mutex_lock(&track_mu);
+    g_track_watch = 1;
+    g_track_buf[0] = VK_NULL_HANDLE;
+    g_track_buf[1] = VK_NULL_HANDLE;
+    atomic_store_explicit(&g_track_destroys[0], 0, memory_order_release);
+    atomic_store_explicit(&g_track_destroys[1], 0, memory_order_release);
+    pthread_mutex_unlock(&track_mu);
+
+    nvn_vk_dbg_stg_cap(16ull << 20, 16ull << 20);
+    // 1) Allocate two live 16 MiB staging blocks in concurrent cmds so aborting cmd0 parks slot 0,
+    //    and aborting cmd1 overflows high=16 MiB and deterministically evicts slot 0.
+    nvn_gpu_cmd cmd0 = NULL, cmd1 = NULL;
+    nvn_gpu_slice s0 = {0}, s1 = {0};
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd0, &err));
+    GPU(nvn_gpu_arena_alloc(cmd0, 1u << 20, 4096, &s0, &err));
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd1, &err));
+    GPU(nvn_gpu_arena_alloc(cmd1, 1u << 20, 4096, &s1, &err));
+    nvn_gpu_cmd_abort(cmd0);
+    CHECK(g_track_buf[0] != VK_NULL_HANDLE && g_track_buf[1] != VK_NULL_HANDLE &&
+          nvn_vk_dbg_stg_bytes() == (16ull << 20) &&
+          atomic_load_explicit(&g_track_destroys[0], memory_order_acquire) == 0 &&
+          atomic_load_explicit(&g_track_destroys[1], memory_order_acquire) == 0,
+          "abort-close setup must park first 16 MiB block while second stays live");
+
+    // 2) Pause abort thread right after g_seg_mu unlock and before evicted buffer destroy.
+    struct abort_close_barrier b = {
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+        .entered = 0,
+        .release = 0,
+        .cmd = cmd1,
+    };
+    nvn_vk_dbg_set_stg_evict_hook(abort_close_evict_hook, &b);
+    pthread_t th;
+    REQUIRE(pthread_create(&th, NULL, abort_thread_main, &b) == 0);
+    pthread_mutex_lock(&b.mu);
+    while (!b.entered) pthread_cond_wait(&b.cv, &b.mu);
+    pthread_mutex_unlock(&b.mu);
+
+    // 3) Short close MUST timeout because abort_active > 0 and MUST preserve both buffers.
+    nvn_gpu_err close_err = {0};
+    //   限时给 500 毫秒：负对照（去掉 abort_active 等待）要在限时内关完才抓得到，50 毫秒在忙机器上会因别的等待先超时、漏抓（12-13）
+    const nvn_gpu_rc short_rc = nvn_gpu_close(500000000ull, &close_err);
+    const unsigned d0_mid = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_mid = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(short_rc.code == NVN_GPU_E_TIMEOUT && d0_mid == 0 && d1_mid == 0,
+          "short close during concurrent abort eviction must timeout and preserve objects (rc=%d d0=%u d1=%u)",
+          short_rc.code, d0_mid, d1_mid);
+    if (short_rc.code != NVN_GPU_E_TIMEOUT || d0_mid != 0 || d1_mid != 0) {
+        // 负对照场景：close 已在 abort 线程仍持淘汰块时拆掉会话，此处以专用退出码 86 立即退出，避免放行屏障触发二次销毁。
+        fflush(stderr);
+        fflush(stdout);
+        _exit(86);
+    }
+
+    // 4) Release barrier, join abort thread (old block destroyed once), then retry close (new block destroyed once).
+    pthread_mutex_lock(&b.mu);
+    b.release = 1;
+    pthread_cond_broadcast(&b.cv);
+    pthread_mutex_unlock(&b.mu);
+    REQUIRE(pthread_join(th, NULL) == 0);
+    nvn_vk_dbg_set_stg_evict_hook(NULL, NULL);
+
+    const unsigned d0_after_abort = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_after_abort = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(d0_after_abort == 1 && d1_after_abort == 0,
+          "abort eviction must destroy old block once before close retry (d0=%u d1=%u)",
+          d0_after_abort, d1_after_abort);
+
+    GPU(nvn_gpu_close(5000000000ull, &err));
+    const unsigned d0_end = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_end = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(d0_end == 1 && d1_end == 1,
+          "retry close must destroy each staging block exactly once (d0=%u d1=%u)", d0_end, d1_end);
+    pthread_mutex_lock(&track_mu);
+    g_track_watch = 0;
+    pthread_mutex_unlock(&track_mu);
+    printf("staging-abort-close old_destroys=%u new_destroys=%u failures=%u\n", d0_end, d1_end, g_failures);
+}
+
+static void check_heap_tiers(struct s2a_vk_device *dev) {
+    static const struct {
+        unsigned heap_gib, high_mib, idle_mib, pre_mib;
+    } tiers[] = {
+        {7, 192, 32, 64},
+        {8, 256, 64, 128},
+        {12, 384, 64, 192},
+    };
+    REQUIRE(nvn_vk_dbg_stg_spec && nvn_vk_dbg_stg_bytes);
+    // 用合成堆容量选择档位，仍由真实驱动分配；关闭预算查询以隔离宿主余量。
+    uint32_t local_heap = dev->memory.memoryHeapCount;
+    for (uint32_t i = 0; i < dev->memory.memoryHeapCount; ++i) {
+        if (dev->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            if (local_heap == dev->memory.memoryHeapCount) local_heap = i;
+            dev->memory.memoryHeaps[i].size = 1ull << 30;
+        }
+    }
+    REQUIRE(local_heap < dev->memory.memoryHeapCount);
+    dev->memory_budget_enabled = 0;
+    const nvn_gpu_open_desc od = {.host_device = dev};
+    for (size_t i = 0; i < sizeof tiers / sizeof tiers[0]; ++i) {
+        dev->memory.memoryHeaps[local_heap].size = (uint64_t)tiers[i].heap_gib << 30;
+        GPU(nvn_gpu_open(&od, &err));
+        uint64_t spec[3] = {0};
+        nvn_vk_dbg_stg_spec(spec);
+        const uint64_t prewarm = nvn_vk_dbg_stg_bytes();
+        CHECK(spec[0] == ((uint64_t)tiers[i].high_mib << 20) &&
+              spec[1] == ((uint64_t)tiers[i].idle_mib << 20) &&
+              spec[2] == ((uint64_t)tiers[i].pre_mib << 20) && prewarm == spec[2],
+              "heap tier %u GiB: expected high/idle/prewarmed %u/%u/%u MiB",
+              tiers[i].heap_gib, tiers[i].high_mib, tiers[i].idle_mib, tiers[i].pre_mib);
+        printf("heap tier %u GiB high=%llu idle=%llu target=%llu prewarmed=%llu MiB\n", tiers[i].heap_gib,
+               (unsigned long long)(spec[0] >> 20), (unsigned long long)(spec[1] >> 20),
+               (unsigned long long)(spec[2] >> 20), (unsigned long long)(prewarm >> 20));
+        GPU(nvn_gpu_close(5000000000ull, &err));
+    }
+    printf("heap tiers cases=3 failures=%u\n", g_failures);
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc >= 2);
-    REQUIRE(!strcmp(argv[1], "default") || !strcmp(argv[1], "0") || !strcmp(argv[1], "1"));
-    g_tp_flag = !strcmp(argv[1], "default") ? -1 : atoi(argv[1]);
+    REQUIRE(!strcmp(argv[1], "default") || !strcmp(argv[1], "0") || !strcmp(argv[1], "1") || !strcmp(argv[1], "pretouch"));
+    g_tp_flag = !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch") ? 1 : atoi(argv[1]);
+    const int pressure = argc == 3 && !strcmp(argv[2], "pressure");
+    const int abort_close = argc == 3 && !strcmp(argv[2], "abort-close");
+    g_pretouch = (pressure || abort_close) ? 0 : !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch");
     g_dq_mode = 1;
 
     struct s2a_vk_device dev = {0};
     char why[256] = {0};
     REQUIRE(s2a_vk_device_create(&dev, why, sizeof why) == 0);
+    if (argc == 3 && !strcmp(argv[2], "tiers")) {
+        REQUIRE(g_tp_flag == -1 && g_pretouch == -1);
+        check_heap_tiers(&dev);
+        s2a_vk_device_destroy(&dev, 1);
+        return g_failures != 0;
+    }
     nvn_gpu_open_desc od = { .host_device = &dev };
     GPU(nvn_gpu_open(&od, &err));
+    if (nvn_vk_dbg_stg_bytes && nvn_vk_dbg_stg_spec) {
+        uint64_t sp[3] = {0}; nvn_vk_dbg_stg_spec(sp);
+        const uint64_t pre_bytes = nvn_vk_dbg_stg_bytes();
+        printf("prewarm mode=%s bytes=%llu target=%llu\n", pressure ? "pressure" : argv[1],
+               (unsigned long long)pre_bytes, (unsigned long long)sp[2]);
+        if (g_pretouch) {
+            CHECK(sp[2] > 0 && pre_bytes >= sp[2] / 2, "prewarm bytes=%llu pre=%llu",
+                  (unsigned long long)pre_bytes, (unsigned long long)sp[2]);
+            if (nvn_vk_dbg_stg_trim) nvn_vk_dbg_stg_trim();   // 首次上传前推老时钟：预触块一块都不许裁
+            CHECK(nvn_vk_dbg_stg_bytes() == pre_bytes, "prewarm kept before first upload：%llu -> %llu",
+                  (unsigned long long)pre_bytes, (unsigned long long)nvn_vk_dbg_stg_bytes());
+        } else {
+            CHECK(sp[2] == 0 && pre_bytes == 0, "explicit pretouch=0 must leave the arena cold");
+        }
+    }
 
-    if (argc == 3 && !strcmp(argv[2], "pressure")) {
+    if (abort_close) {
+        check_abort_close_evict();
+        s2a_vk_device_destroy(&dev, 1);
+        return g_failures ? 1 : 0;
+    }
+    if (pressure) {
         check_bucket_pressure();
         GPU(nvn_gpu_close(5000000000ull, &err));
         s2a_vk_device_destroy(&dev, 1);
@@ -302,6 +513,71 @@ int main(int argc, char **argv) {
               (unsigned long long)st3[5], (unsigned long long)st3[6]);
     }
 
+
+    if (g_tp_flag != 0) {
+    // ---- Case 7: 32 x 300 KiB uploads in one segment: exact 512 KiB buckets would miss 32; 16 MiB bump <=2 ----
+    {
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 256; td.d.height = 300; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t = NULL; GPU(nvn_gpu_tex_create(&td, &t, &err));
+        const size_t bytes = 256u * 300u * 4u;   // 300 KiB
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(NULL, 1);
+        nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        for (int i = 0; i < 32; i++) nvn_gpu_tex_upload(cmd, t, 0, 0, NULL, src, 256u * 4u, bytes);
+        submit_and_wait(cmd);
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        uint64_t st7[8] = {0}; if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st7, 0);
+        CHECK(st7[6] <= 2, "c7 300KiB x32 stg_miss=%llu want <=2 (16MiB bump)", (unsigned long long)st7[6]);
+        free(src); nvn_gpu_tex_release(t);
+    }
+
+    }
+
+    // ---- Case 5: 16 MiB block bump: two 12 MiB uploads in one segment -> >=2 blocks ----
+    {
+        // 先在 c5 前清空预触池，保证统计的是本次两次新块（pretouch 档也跑同一断言）
+        if (nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_trim) { nvn_vk_dbg_stg_cap(32ull << 20, 1); nvn_vk_dbg_stg_trim(); }
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 1536; td.d.height = 2048; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t[4] = {0};
+        for (int i = 0; i < 4; i++) GPU(nvn_gpu_tex_create(&td, &t[i], &err));
+        const size_t bytes = 1536u * 2048u * 4u;
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(NULL, 1);
+        nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        for (int i = 0; i < 4; i++) nvn_gpu_tex_upload(cmd, t[i], 0, 0, NULL, src, 1536u * 4u, bytes);
+        submit_and_wait(cmd);
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        uint64_t st5[8] = {0}; if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st5, 0);
+        CHECK(st5[6] >= 2, "c5 16MiB bump stg_miss=%llu want >=2 (4 x 12 MiB in one segment)", (unsigned long long)st5[6]);
+        free(src); for (int i = 0; i < 4; i++) nvn_gpu_tex_release(t[i]);
+    }
+
+    // ---- Case 6: idle trim: 4 x 16 MiB returned, high=64 MiB, trim to 32 MiB ----
+    if (g_tp_flag != 0 && nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_bytes && nvn_vk_dbg_stg_trim) {
+        nvn_vk_dbg_stg_cap(64ull << 20, 1); nvn_vk_dbg_stg_trim();   // drain prewarm/prior pool
+        nvn_vk_dbg_stg_cap(64ull << 20, 32ull << 20);
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 1536; td.d.height = 2048; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t[4] = {0}; const size_t bytes = 1536u * 2048u * 4u;
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        for (int i = 0; i < 4; i++) GPU(nvn_gpu_tex_create(&td, &t[i], &err));
+        { nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+          for (int i = 0; i < 4; i++) nvn_gpu_tex_upload(cmd, t[i], 0, 0, NULL, src, 1536u * 4u, bytes);
+          submit_and_wait(cmd); }
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        const uint64_t before = nvn_vk_dbg_stg_bytes();
+        nvn_vk_dbg_stg_trim();
+        const uint64_t after = nvn_vk_dbg_stg_bytes();
+        CHECK(before >= (48ull << 20) && after <= (32ull << 20), "c6 trim before=%llu after=%llu want 48->32 MiB",
+              (unsigned long long)before, (unsigned long long)after);
+        free(src); for (int i = 0; i < 4; i++) nvn_gpu_tex_release(t[i]);
+    }
+
     // ---- Case 4: Flush boundaries (pass_begin LOAD, blit, cmd_abort) + 32 MiB LRU eviction cap ----
     nvn_gpu_tex_desc rt_td = {0};
     rt_td.d.target = NVN_TEXTURE_TARGET_2D; rt_td.d.format = NVN_FORMAT_RGBA8;
@@ -342,7 +618,9 @@ int main(int argc, char **argv) {
         nvn_gpu_cmd_abort(ab);
     }
 
-    // 32 MiB LRU cap check: 3 concurrent 16 MiB staging allocs in one segment -> >= 1 eviction on finish_cmd
+    // 16 MiB LRU cap check: 3 concurrent 16 MiB staging allocs in one segment -> >= 1 eviction on finish_cmd
+    // 产品按堆分档（lavapipe 可能 192MB+）；夹具显式压到 32MB 核淘汰。
+    if (nvn_vk_dbg_stg_cap) nvn_vk_dbg_stg_cap(16ull << 20, 16ull << 20);
     uint64_t evict_cnt = 0;
     {
         nvn_gpu_tex_desc htd = {0};
@@ -369,14 +647,14 @@ int main(int argc, char **argv) {
         if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st4, 0);
         evict_cnt = st4[7];
         if (g_tp_flag != 0) {
-            CHECK(evict_cnt >= 1, "c4(on) lru_evict=%llu want >= 1 (48 MiB > 32 MiB cap)",
+            CHECK(evict_cnt >= 1, "c4(on) lru_evict=%llu want >= 1 (48 MiB > 16 MiB cap)",
                   (unsigned long long)evict_cnt);
         }
         free(hsrc);
         nvn_gpu_tex_release(htex);
     }
 
-    printf("tex-upload-pool flag=%s c1_us=%llu c1_recs=%llu c1_full=%llu c1_img=%llu c1_cp=%llu c2_waw=%llu c3_us=%llu c3_hit=%llu c3_miss=%llu c4_evict=%llu cases=4 failures=%u\n",
+    printf("tex-upload-pool flag=%s c1_us=%llu c1_recs=%llu c1_full=%llu c1_img=%llu c1_cp=%llu c2_waw=%llu c3_us=%llu c3_hit=%llu c3_miss=%llu c4_evict=%llu cases=7 failures=%u\n",
            argv[1], (unsigned long long)c1_us, (unsigned long long)c1_recs,
            (unsigned long long)st1[1], (unsigned long long)st1[2], (unsigned long long)st1[3],
            (unsigned long long)st2[4], (unsigned long long)c3_us,

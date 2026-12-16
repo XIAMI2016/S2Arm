@@ -99,7 +99,13 @@ def lock_fp(): return hashlib.sha256(open(LOCK, 'rb').read()).hexdigest()[:16]  
 def tree_xfp():   # 本树的翻译器指纹：启动器内置 dsh_batch 在用时取发版按同一份 App 内源码算好的记录（dsh_batch.prebuilt_xfp；玩家机没有 .NET SDK，xlate_fp 的
     #   dotnet msbuild 展不开清单），否则现算 xlate_fp()。两条路都是「本树源码的指纹」，不取出库程序自报的
     sys.path.insert(0, HERE); import dsh_batch
-    return dsh_batch.prebuilt_xfp() or xlate_fp()
+    x = dsh_batch.prebuilt_xfp()
+    if x:
+        return x
+    if inproc_phone():   # 手机没有 .NET：不退回 xlate_fp 去起 dotnet。预编件「不在 / 不符」整单开头已由 shader_build.preflight_prebuilt 具名报红，走到这里说明没经过那道预检
+        sys.exit('[RED] 手机出包：预编件翻译器指纹取不到（S2A_PREBUILT_TOOLS=%s）——这条路径没经过整单开头的预检（pack/onphone/shader_build.py preflight_prebuilt）'
+                 % (os.environ.get('S2A_PREBUILT_TOOLS') or '未设'))
+    return xlate_fp()
 
 def stamp_mismatch(lib, tree=None):   # 库印章里的翻译器指纹 / 锁摘要与本树（tree = (xfp, lock)，缺省 tree_xfp() / lock_fp()）不同 → 说明文字；相同 → ''
     #   11-06 时之笛第 49 版：出库命令经 DSH_BATCH_CMD 换成Windows 出包机上按旧树编的程序，键里的翻译器指纹是旧的，全命中旧缓存，翻译器改动没进包而出库报绿；只核产物才不靠调用链每层守规矩
@@ -129,17 +135,33 @@ def spirv_cross_identity(path):
     m = re.search(r'/Cellar/spirv-cross/([^/]+)/bin/spirv-cross$', real)
     return m.group(1) if m else 'unknown: ' + real
 
+def inproc_phone():   # 手机（App 内出包）：不能起子进程、没有 .NET / xcrun / which，工具身份全取随件记录（S2A_PREBUILT_TOOLS 那套）
+    #   不设 = Mac / Windows / 鸿蒙照旧现问。任何一项取不到都照现有逻辑报红并点名（不兜底成空值放行）
+    return os.environ.get("S2A_ONPHONE_INPROC") == "1"
+
+
 def tools_now():
     """Actual tool fingerprints: translator dll (including the Ryujinx shader library), spirv-cross, metal compiler (macOS / iOS)"""
     t = {}
+    phone = inproc_phone()
     for dll in (
         "dmsh_xlate.dll",
         "Ryujinx.Graphics.Shader.dll",
         "Ryujinx.Common.dll",
         "S2Arm.Gfx.Widen.Shader.dll",
     ):
-        t[dll] = sha16(os.path.join(XLATE_DIR, dll))  # the last: graphics/widen/shader analyses
-    if os.environ.get("S2A_PREBUILT_TOOLS"):
+        p = os.path.join(XLATE_DIR, dll)
+        if phone and not os.path.isfile(p):
+            t[dll] = "missing"   # 手机随件里没有这份 → check_tools 报「lock … / actual missing」，点名不靠异常栈
+        else:
+            t[dll] = sha16(p)  # the last: graphics/widen/shader analyses
+    if phone:
+        # 手机没有 .NET：读 dmsh_xlate 随件写的 .source_sha（同 S2A_PREBUILT_TOOLS 支），读不出留 missing 点名
+        try:
+            t["xlate_source"] = open(os.path.join(XLATE_DIR, ".source_sha")).read().strip() or "missing (empty .source_sha)"
+        except OSError:
+            t["xlate_source"] = "missing (no .source_sha beside the translator)"
+    elif os.environ.get("S2A_PREBUILT_TOOLS"):
         # App 出包作业里没有 .NET 运行时（工具全为预编原生件），执行不了 dll --source-sha：读 publish.sh 随二进制写的 .source_sha（值 = 仓库源码算出的 xlate_source_sha，
         #   发布侧与 tests/dmsh_lock_consistency_test.sh 核；读不出留空 → 对不上照常报红）
         try:
@@ -158,23 +180,38 @@ def tools_now():
             capture_output=True,
             text=True,
         ).stdout.strip()
-    sc = shutil.which("spirv-cross") or ""  # 不调 which 命令：Windows 没有（#1100 W6）
-    t["spirv-cross"] = spirv_cross_identity(sc)  # its release version (see spirv_cross_identity)
+    if phone:
+        # 手机用进程内 spvc 库：身份是它的发布版本号（源码包 = vulkan-sdk-<版本> 标签），与锁里那一行对，不同照停（不同版本写的 MSL 不同）
+        try:
+            sys.path.insert(0, HERE); import spvc_inproc
+            t["spirv-cross"] = spvc_inproc.release()
+        except (ImportError, OSError):
+            t["spirv-cross"] = "missing (no spvc_inproc.release in this App)"
+    else:
+        sc = shutil.which("spirv-cross") or ""  # 不调 which 命令：Windows 没有（#1100 W6）
+        t["spirv-cross"] = spirv_cross_identity(sc)  # its release version (see spirv_cross_identity)
     # Windows（#1100 W6）：没有 xcrun，读苹果官方 Metal Developer Tools for Windows 的 metal.exe（同 Build.cs Metal.WinBin：S2A_METAL_BIN，缺省 Program Files 下）；
     #   版本与锁（Mac 的 Xcode）不同时由 own_compilers 打 note 放行，与换 Xcode 同一口径（维护者 11-03 #788：编译器版本只 note、不进链号）
-    win = os.environ.get('S2A_METAL_BIN') or r'C:\Program Files\Metal Developer Tools\bin' if os.name == 'nt' else None
-    for sdk in ('macosx', 'iphoneos'):
-        cmd = [os.path.join(win, 'metal.exe'), '--version'] if win else ['xcrun', '-sdk', sdk, 'metal', '--version']
-        # 读不到版本时分清是哪种（D-TYCN，Windows 0.6.3：编着色器库报「actual missing」，分不清没装 / 被拦 / 起来就失败）：都以 missing 开头（own_compilers 照停），
-        #   文件不在 → missing；起进程被拒（安全软件 / 应用控制）→ missing (start blocked: …)；起来了没打版本（缺运行库等）→ missing (no version output: …)
-        why = None
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True); out = r.stdout.splitlines()[0:1]
-            if not out: why = f'no version output: exit code {r.returncode:#x}' + (f'; stderr {r.stderr.strip()[-160:]}' if (r.stderr or '').strip() else '')
-        except OSError as e:
-            out = []
-            if not (isinstance(e, FileNotFoundError) or (win and not os.path.isfile(cmd[0]))): why = f'start blocked: {e}'
-        t['metal_' + sdk] = (out or ['missing' + (f' ({why})' if why else '')])[0]
+    if phone:
+        # 手机的真实编译器是设备 Metal，经宿主回调叫（MetalBackend.cs CallbackMetal：dshb-d 1 / <RID>，由 shader_build 从 dsh 库问出来放进环境）。
+        #   两个 SDK 记同一个值：App 只出 iOS 库，macOS 那行没有独立编译器；与锁不同由 own_compilers 照现有正则打 note 放行（放行范围不改，missing 照停）
+        ident = os.environ.get("S2A_METAL_IDENT") or "missing (the host did not report S2A_METAL_IDENT: the dsh library is not loaded)"
+        for sdk in ('macosx', 'iphoneos'):
+            t['metal_' + sdk] = ident
+    else:
+        win = os.environ.get('S2A_METAL_BIN') or r'C:\Program Files\Metal Developer Tools\bin' if os.name == 'nt' else None
+        for sdk in ('macosx', 'iphoneos'):
+            cmd = [os.path.join(win, 'metal.exe'), '--version'] if win else ['xcrun', '-sdk', sdk, 'metal', '--version']
+            # 读不到版本时分清是哪种（D-TYCN，Windows 0.6.3：编着色器库报「actual missing」，分不清没装 / 被拦 / 起来就失败）：都以 missing 开头（own_compilers 照停），
+            #   文件不在 → missing；起进程被拒（安全软件 / 应用控制）→ missing (start blocked: …)；起来了没打版本（缺运行库等）→ missing (no version output: …)
+            why = None
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True); out = r.stdout.splitlines()[0:1]
+                if not out: why = f'no version output: exit code {r.returncode:#x}' + (f'; stderr {r.stderr.strip()[-160:]}' if (r.stderr or '').strip() else '')
+            except OSError as e:
+                out = []
+                if not (isinstance(e, FileNotFoundError) or (win and not os.path.isfile(cmd[0]))): why = f'start blocked: {e}'
+            t['metal_' + sdk] = (out or ['missing' + (f' ({why})' if why else '')])[0]
     return t
 
 XLATE_SOURCES = ('Program.cs', 'dmsh_xlate.csproj', '../../graphics/widen/SpirvCbufUseText.cs')   # = the csproj's src0..src2

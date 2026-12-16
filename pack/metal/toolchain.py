@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import errno
 import hashlib
+import http.client
 import json
 import mmap
 import os
@@ -35,6 +38,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -159,19 +163,56 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download(url: str, destination: Path, sha256: str, progress=None) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "S2Arm-Linux-Metal/1"})
-    with urllib.request.urlopen(request, timeout=60) as response, destination.open("wb") as output:
-        total = int(response.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = response.read(1 << 20)
-            if not chunk:
+STALLED_TRIES = 6   # 连续这么多次一个字节都没下到才放弃；有进展就重新计
+
+
+def _download(url: str, destination: Path, sha256: str, progress=None, wait=time.sleep) -> None:
+    """下到 destination，断了从断点接着下；destination 已有的前半份也接着用（上次没下完、或应用中途关掉）。
+
+    整份约 839 MB，实测连接常在几十 MB 处被断开，从头重下就一直下不完。内容对不对只看最后的 SHA-256，不符整份删掉。
+    progress(已下, 总数) 每约 1 MB 调一次；接上断点时第一次就从断点报起。
+    """
+    stalled = 0
+    while True:
+        have = destination.stat().st_size if destination.exists() else 0
+        headers = {"User-Agent": "S2Arm-Linux-Metal/1"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        start, reason, total = have, "", 0
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+                if have and response.status != 206:   # 对方不认断点：只能整份重来
+                    have = start = 0
+                length = response.headers.get("Content-Length")
+                total = have + int(length) if length else 0
+                with destination.open("ab" if have else "wb") as output:
+                    if progress:
+                        progress(have, total)
+                    while chunk := response.read(1 << 20):
+                        output.write(chunk)
+                        have += len(chunk)
+                        if progress:
+                            progress(have, total)
+            if not total or have >= total:
                 break
-            output.write(chunk)
-            done += len(chunk)
-            if progress:
-                progress(done, total)
+            reason = f"connection closed at {have} of {total} bytes"
+        except urllib.error.HTTPError as error:
+            if error.code == 416:   # 断点已在文件末尾（上次下完、没来得及装）：交给 SHA-256 判
+                break
+            if error.code < 500 and error.code not in (408, 429):
+                raise
+            reason = str(error)
+        except OSError as error:   # 断线、超时、解析不到域名（URLError 也是 OSError）；本机写盘的错不重试
+            if error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS, errno.EIO):
+                raise
+            reason = str(error)
+        except http.client.HTTPException as error:
+            reason = str(error) or type(error).__name__
+        now = destination.stat().st_size if destination.exists() else 0
+        stalled = 0 if now > start else stalled + 1
+        if stalled >= STALLED_TRIES:
+            raise ToolchainError(f"download stopped at {now} bytes ({reason}); run it again to continue from there")
+        wait(min(2 ** stalled, 20))
     got = _sha256(destination)
     if got != sha256:
         destination.unlink(missing_ok=True)
@@ -295,24 +336,62 @@ def _install(version: Path, root: Path) -> None:
     (root / "version.txt").write_text(f"MetalToolchain {VERSION}\n", encoding="utf-8")
 
 
+@contextlib.contextmanager
+def _only_one(lock: Path):
+    """同一时刻只许一个在下：两个进程往同一份断点文件后面接会写坏。进程没了锁自动放"""
+    import fcntl
+    with lock.open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ToolchainError("another download of the Metal toolchain is already running") from None
+        yield
+
+
+def _report(minimum: float = 0.5):
+    """给界面读的进度行「progress <已下> <总数>」，最多每 minimum 秒一行（首行和下完那行必出）"""
+    last = [0.0]
+
+    def progress(done: int, total: int) -> None:
+        now = time.monotonic()
+        if now - last[0] >= minimum or done == total:
+            last[0] = now
+            print(f"progress {done} {total}", flush=True)
+    return progress
+
+
 def install(root: Path | None = None,
             url: str = URL, sha256: str = SHA256, key: str | None = None,
-            progress=None) -> Path:
+            progress=None, unpacking=None) -> Path:
     root = Path(root or default_root())
     ipsw = os.environ.get("S2A_IPSW") or shutil.which("ipsw")
     if not ipsw:
         raise ToolchainError("ipsw is required to decrypt Apple's MetalToolchain asset")
     root.parent.mkdir(parents=True, exist_ok=True)
+    # 下载件放在临时目录外、按内容摘要命名：断了、关了应用，下次从断点接；装好才删（解压失败也不用重下）
+    asset = root.parent / f"download-{sha256[:16]}.aar"
+    with _only_one(root.parent / "download.lock"):
+        for stale in root.parent.glob("s2arm-metal-*"):   # 上次解压到一半被关掉留下的（拿着锁，没有别人在用）
+            shutil.rmtree(stale, ignore_errors=True)
+        _install_asset(root, asset, ipsw, url, sha256, key, progress, unpacking)
+    return root
+
+
+def _install_asset(root: Path, asset: Path, ipsw: str, url: str, sha256: str, key: str | None, progress, unpacking) -> None:
     with tempfile.TemporaryDirectory(prefix="s2arm-metal-", dir=root.parent) as temporary:
         work = Path(temporary)
-        asset = work / "asset.aar"
+        for old in root.parent.glob("download-*.aar"):   # 别的版本没下完的
+            if old != asset:
+                old.unlink(missing_ok=True)
         if not key:
             key = fetch_key(VERSION, url, sha256)
         _download(url, asset, sha256, progress)
+        if unpacking:
+            unpacking()
         _run([ipsw, "ota", "extract", str(asset), "--key-val", key, "-o", str(work / "unpack")])
         dmg = _find_one(work / "unpack", "**/*.dmg")
         _install(_extract_minimal(dmg, work), root)
-    return root
+        asset.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -323,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", default=URL)
     parser.add_argument("--sha256", default=SHA256)
     parser.add_argument("--key", help="archive key; default: read from Apple's MobileAsset catalog")
+    parser.add_argument("--progress", action="store_true", help="print 'progress <done> <total>' and 'unpacking' lines")
     args = parser.parse_args(argv)
     try:
         if args.command == "path":
@@ -335,7 +415,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.from_directory:
             root = install_from_directory(args.from_directory, args.root)
         else:
-            root = install(args.root, args.url, args.sha256, args.key)
+            root = install(args.root, args.url, args.sha256, args.key, _report() if args.progress else None,
+                           (lambda: print("unpacking", flush=True)) if args.progress else None)
         print(root)
         return 0
     except (ToolchainError, OSError, urllib.error.URLError) as error:

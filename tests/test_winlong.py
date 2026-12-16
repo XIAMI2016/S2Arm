@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -351,6 +352,32 @@ class RealFilesTest(unittest.TestCase):
         moved = deep / "moved.txt"
         os.replace(copied, moved)
         self.assertEqual(sorted(n for _, _, names in os.walk(root) for n in names), ["file.txt", "moved.txt"])
+
+
+class TempDirAclTest(unittest.TestCase):
+    """#3147：管理员身份运行时 tempfile 目录里写好的 .img，改名到成品目录后普通身份读不了。期望手写：
+    传给系统 mkdir 的 mode 不再是 0o700（CPython 在 Windows 上只对它设不继承的 ACL），别的 mode 原样；出来的文件权限从上级继承"""
+
+    def test_private_mode_is_not_passed_to_windows_mkdir(self):
+        seen = []
+        module = types.SimpleNamespace(mkdir=lambda path, mode=0o777, **kw: seen.append((mode, kw)))
+        winlong._wrap_mkdir(module)
+        module.mkdir("a", 0o700); module.mkdir("a", mode=0o700); module.mkdir("a"); module.mkdir("a", 0o755, dir_fd=3)
+        self.assertEqual(seen, [(0o777, {}), (0o777, {}), (0o777, {}), (0o755, {"dir_fd": 3})])
+
+    @unittest.skipUnless(os.name == "nt", "要 Windows 的 ACL")
+    def test_file_moved_out_of_temporary_directory_inherits_from_parent(self):
+        import subprocess
+        winlong.install()
+        out = Path(tempfile.mkdtemp(prefix="acl3147-")); self.addCleanup(shutil.rmtree, out, True)
+        (out / "direct").write_text("x")   # 直接写在成品目录的（.s2arm 这样写）：权限的参照
+        with tempfile.TemporaryDirectory(dir=out, ignore_cleanup_errors=True) as t:
+            (Path(t) / "game.img").write_text("x")
+            os.replace(Path(t) / "game.img", out / "moved")
+        acl = {n: subprocess.run(["icacls", str(out / n)], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace").stdout.replace(str(out / n), "").split("\n\n")[0].split()
+               for n in ("direct", "moved")}
+        self.assertTrue(any("(I)" in x for x in acl["direct"]), acl)
+        self.assertEqual(acl["moved"], acl["direct"])
 
 
 class OverwriteHiddenTest(unittest.TestCase):

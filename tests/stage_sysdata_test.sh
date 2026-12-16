@@ -14,7 +14,7 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/repo/tools $T/roots $T/fonts $T/sd/0100000000000801 $T/sd/0100000000000802 $T/sd_empty/0100000000000802
 cp "$H/pack/roots.sh" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "${NEED:-$H/pack/sysdata_need.py}" $T/repo/pack/sysdata_need.py
-cp -R "$H/pack/stages" $T/repo/pack/
+cp -R "$H/pack/stages" $T/repo/pack/; mkdir -p $T/repo/pack/fonts && cp "$H/pack/fonts/open_fonts.sh" $T/repo/pack/fonts/   # 系统数据阶段 source 它（s2a_open_fonts）
 cp "${STAGE:-$H/pack/stage_sysdata.sh}" $T/repo/pack/stage_sysdata.sh; cp "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $T/repo/tools/
 printf 'font' > $T/fonts/a.bfttf; printf 'errmsg-v1' > $T/sd/0100000000000801/version.dat; printf 'real' > $T/sd/0100000000000802/ShapeHigh.dat
 printf '# 程序号\t构建号\t版本\t系统数据号\t用途\t依据\n0100CCCC00000000\t11223344\t1.0\t-\t-\t单测：本构建不要\n' > $T/need.tsv

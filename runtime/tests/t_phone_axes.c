@@ -59,7 +59,17 @@ int main(void) {
       if (r2[0] != 0 || r2[1] != 1 || u2[0] != -1 || u2[1] != 0) { printf("✗ ⑫ iPad mini 另一侧不该动：得 右 (%d, %d) 上 (%d, %d)\n", r2[0], r2[1], u2[0], u2[1]); bad++; }
       int r3[2] = {0, 1}, u3[2] = {-1, 0}; s2a_phone_panel_fix(2007, 2853, 0, r3, u3);
       if (r3[0] != 0 || r3[1] != 1) { printf("✗ ⑫ 界面类型不是 iPhone 时 Duo 尺寸也不补\n"); bad++; } }
+    // ⑬ 测试注入角速度：周期 10 秒，0–2 秒绕机身 x 以 +0.5 rad/s、5–7 秒以 −0.5 转，其余静止（期望按段手算）
+    { const char *sp = "10;0,2,0.5,0,0;5,7,-0.5,0,0"; double w[3]; float f[3];
+      struct { double t, x; } c[] = {{0.0, 0.5}, {1.99, 0.5}, {2.0, 0}, {3.0, 0}, {5.0, -0.5}, {6.5, -0.5}, {7.0, 0}, {11.0, 0.5}, {16.0, -0.5}, {-1.0, 0.5}};
+      for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+          if (!s2a_test_gyro_at(sp, c[i].t, w)) { printf("✗ ⑬ 有效串被判无效（t=%.2f）\n", c[i].t); bad++; continue; }
+          f[0] = (float)w[0]; f[1] = (float)w[1]; f[2] = (float)w[2]; char nm[64]; snprintf(nm, sizeof nm, "⑬ 注入 t=%.2f", c[i].t); near3(nm, f, c[i].x, 0, 0);
+      }
+      const char *badspec[] = {NULL, "", "0;0,1,1,0,0", "-5;0,1,1,0,0", "10", "10;0,1,1,0", "10;2,1,1,0,0", "10;0,1,1,0,0x", "abc"};
+      for (unsigned i = 0; i < sizeof badspec / sizeof badspec[0]; i++)
+          if (s2a_test_gyro_at(badspec[i], 1, w)) { printf("✗ ⑬ 坏串「%s」该作废\n", badspec[i] ? badspec[i] : "NULL"); bad++; } }
     if (bad) { printf("✗ t_phone_axes：%d 处不符\n", bad); return 1; }
-    printf("✓ t_phone_axes：12 项手算姿态全符（iPad 不补转、横屏左右、平放对齐 NS2 真报文、方向盘、俯仰、手柄 GCMotion、Duo 内屏、通用形式、折叠屏内屏补转）\n");
+    printf("✓ t_phone_axes：13 项手算姿态全符（测试注入角速度、iPad 不补转、横屏左右、平放对齐 NS2 真报文、方向盘、俯仰、手柄 GCMotion、Duo 内屏、通用形式、折叠屏内屏补转）\n");
     return 0;
 }

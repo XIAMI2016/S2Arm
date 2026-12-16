@@ -97,6 +97,19 @@ namespace Ryujinx.HLE.Loaders.Processes
         {
             Logger.Info?.Print(LogClass.Application, "Ensuring required savedata exists.");
 
+            // S2Arm（D-6BQ7）：存档属主按本程序访问控制许可的来（S2AHooks.SaveDataOwner）。改的是副本，游戏读到的控制数据不变
+            if (S2AHooks.SaveDataOwner != null && !LibHac.Common.Utilities.IsZeros(applicationControlProperty.ByteSpan))
+            {
+                ulong owner = S2AHooks.SaveDataOwner(applicationControlProperty.Value.SaveDataOwnerId);
+                if (owner != applicationControlProperty.Value.SaveDataOwnerId)
+                {
+                    var owned = new BlitStruct<ApplicationControlProperty>(1);
+                    applicationControlProperty.ByteSpan.CopyTo(owned.ByteSpan);
+                    owned.Value.SaveDataOwnerId = owner;
+                    applicationControlProperty = owned;
+                }
+            }
+
             ref ApplicationControlProperty control = ref applicationControlProperty.Value;
 
             // S2Arm: 控制数据有标题、却一个存档尺寸都没写（某款 Switch 2 游戏导入后固定段全零：0x3000 起全是 0）也按「没有」补账号存档，

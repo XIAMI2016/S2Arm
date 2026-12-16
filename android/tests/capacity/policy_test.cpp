@@ -34,4 +34,14 @@ int main() {
     assert(capacity_cpus({{0,512}},"split",0).empty());
     assert(capacity_cpus({{0,0},{1,512}},"split",0).empty());
     assert(capacity_cpus(three,"bad",0).empty());
+    using s2a::present_stalled;
+    assert(!present_stalled(0, 100000000ULL, 200000000ULL, false));
+    assert(!present_stalled(200, 0, 200000000ULL, false));
+    assert(!present_stalled(200, 200000000ULL, 200000000ULL, false));
+    assert(!present_stalled(200, 100000000ULL, 150000000ULL, false));
+    assert(present_stalled(200, 100000000ULL, 150000001ULL, false));
+    // 闲时：33 毫秒节拍加抖动不算卡顿；画面静止时游戏自己转进加载（上屏停住、闲时标志没清）过 100 毫秒仍要判出来
+    assert(!present_stalled(200, 100000000ULL, 160000000ULL, true));
+    assert(!present_stalled(200, 100000000ULL, 200000000ULL, true));
+    assert(present_stalled(200, 100000000ULL, 200000001ULL, true));
 }

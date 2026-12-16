@@ -15,10 +15,11 @@ java = str(Path(javac).with_name('java'))
 package = root / 'android/app/src/main/java/org/s2arm/android'
 with tempfile.TemporaryDirectory(prefix='touch-appearance-') as tmp:
     temp = Path(tmp)
-    def run(model, name):
+    def run(model, name, pad=package / 'TouchPad.java'):
         out = temp / name
         out.mkdir()
-        sources = [package / 'Json.java', package / 'TouchPad.java', model, root / 'android/tests/TouchAppearanceModelTest.java']
+        sources = [package / 'Json.java', pad, package / 'TouchBehavior.java', package / 'HudRule.java',
+                   model, root / 'android/tests/TouchAppearanceModelTest.java']
         subprocess.run([javac, '--release', '11', '-encoding', 'UTF-8', '-Xlint:all', '-Werror',
                         '-d', str(out), *map(str, sources)], check=True, timeout=60)
         return subprocess.run([java, '-cp', str(out), 'org.s2arm.android.TouchAppearanceModelTest'],
@@ -34,12 +35,29 @@ with tempfile.TemporaryDirectory(prefix='touch-appearance-') as tmp:
         ('roundoff_unclamped', 'double width = Math.max(0.04, Math.min(0.4, b.width * factor));',
          'double width = b.width * factor;', 'IllegalArgumentException'),
     ]
+    pad = (package / 'TouchPad.java').read_text()
+    pad_mutations = [
+        ('hidden_still_pressed', 'if (own.hidden && !editing) return false;', '', 'hidden key still laid out'),
+        ('hidden_lost_in_editor', 'if (own.hidden && !editing) return false;', 'if (own.hidden) return false;',
+         'hidden key cannot be picked'),
+        ('own_scale_ignored', '(own.scale * all.globalScale)', '(all.globalScale)', 'AssertionError'),
+        ('overall_scale_ignored', '(own.scale * all.globalScale)', '(own.scale)', 'AssertionError'),
+    ]
     for name, old, new, expected in mutations:
         assert source.count(old) == 1, 'mutation anchor changed: ' + name
         mutant = temp / name / 'TouchLayout.java'
         mutant.parent.mkdir()
         mutant.write_text(source.replace(old, new))
         result = run(mutant, name + '_classes')
+        if result.returncode == 0 or expected not in result.stderr:
+            raise RuntimeError('negative control did not fail as intended: ' + name + '\n' + result.stderr)
+        print('negative control ' + name + ': RED (' + expected + ')')
+    for name, old, new, expected in pad_mutations:
+        assert pad.count(old) == 1, 'mutation anchor changed: ' + name
+        mutant = temp / name / 'TouchPad.java'
+        mutant.parent.mkdir()
+        mutant.write_text(pad.replace(old, new))
+        result = run(model, name + '_classes', mutant)
         if result.returncode == 0 or expected not in result.stderr:
             raise RuntimeError('negative control did not fail as intended: ' + name + '\n' + result.stderr)
         print('negative control ' + name + ': RED (' + expected + ')')

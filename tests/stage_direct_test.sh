@@ -178,6 +178,12 @@ hdr=$(python3 -c 'import struct,sys; h=open(sys.argv[1],"rb").read(); print(len(
 ck "抽取缺口 → 运行时现编空库：退 0（rc=${r}）、不调出库（$nrt → $(calls)）、lib.idx「${hdr}」、inputs / 空映射表 / 原因都在、打黄" \
    '[ $r = 0 ] && [ "$(calls)" = "$nrt" ] && [ "$hdr" = "48 True 1 0 0 v1" ] && grep -qx "game	0100AAAA00000000" "$D/b-v1/inputs.tsv" && [ -f "$D/shader_map.tsv" ] && [ ! -s "$D/shader_map.tsv" ] && [ -f "$D/keys.tsv" ] && grep -q "直连抽取 0 支着色器" "$D/runtime_only.txt" && [ -f "$D/shader_facts.tsv" ] && [ -f "$D/shader_pairs.tsv" ] && [[ "$o" == *"离线 0 支、运行时首遇现编"* ]]'
 ck "运行时现编空库过分片核对（tools/direct_shards.py check 退 0）" 'python3 "$H/tools/direct_shards.py" check "$c" > /dev/null 2>&1'
+# 缺口是直连抽取工具出错（stage_extract.sh 留 extract/direct_gap.tool）：安卓与苹果目标都照出运行时现编空库、退 0，红行留着写明工具出错（#2584：原先安卓整单失败）
+rin ': > extract/direct_gap.tool'; o=$(S2A_PACK_PLAT=android S 2>&1); r=$?
+ck "工具出错 + 安卓 → 包照出：退 0（rc=${r}）、运行时现编空库、红行在（【红】直连抽取工具出错…不拦出包）、黄行写明工具出错" '[ $r = 0 ] && [ -f "$(cur)/shaders/direct/runtime_only.txt" ] && [[ "$o" == *"【红】"*" 直连抽取工具出错"*"不拦出包"* ]] && grep -q "🟡.*直连抽取工具出错.*离线 0 支" "$(cur)/direct_lib.log"'
+o=$(S 2>&1); r=$?
+ck "工具出错 + iOS → 退 0（rc=${r}）、照旧运行时现编空库" '[ $r = 0 ] && [ -f "$(cur)/shaders/direct/runtime_only.txt" ]'
+rin 'rm -f extract/direct_gap.tool'
 rin 'rm -f extract/direct_gap.txt'; nfix=$(calls); o=$(S 2>&1); r=$?; c=$(cur)
 ck "抽取修好（缺口标记没了、游戏输入不变）→ 键变、重调离线出库（$nfix → $(calls)）、不再是空库" '[ $r = 0 ] && [ "$(calls)" = $((nfix + 1)) ] && [ ! -e "$c/shaders/direct/runtime_only.txt" ] && [ -s "$c/shaders/direct/keys.tsv" ]'
 

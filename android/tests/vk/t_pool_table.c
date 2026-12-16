@@ -298,7 +298,12 @@ int main(int argc, char **argv) {
             nvn_gpu_pool_release(sampler_table); sampler_table = NULL;
             pool_test_hold = 1;
             r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &err);
-            CHECK(pool_test_held, "pool dispatch submit was not held");
+            // 异步提交下 vkQueueSubmit 在录制线程上做：等扣住标志出现（同步路径首轮即在）
+            for (int w = 0; w < 2000 && !__atomic_load_n(&pool_test_held, __ATOMIC_ACQUIRE); w++) {
+                struct timespec ts_w = {0, 1000000L};
+                nanosleep(&ts_w, NULL);
+            }
+            CHECK(__atomic_load_n(&pool_test_held, __ATOMIC_ACQUIRE), "pool dispatch submit was not held");
             CHECK(pool_test_fence && vkGetFenceStatus(g_dev.device, pool_test_fence) == VK_NOT_READY,
                   "real GPU fence must be unsignaled while the submit is held");
             CHECK(nvn_gpu_fence_done() < 1 && nvn_gpu_vk_test_pool_live(old), "released old table must survive before real fence completes");
@@ -573,6 +578,30 @@ gpu_done:
                            (unsigned long long)incremental, (unsigned long long)unchanged, (unsigned long long)d[4]);
                     CHECK(incremental == 1 && unchanged == 0 && d[4] == 132, "bindless delta write count");
                     nvn_gpu_pool_release(delta);
+                    // 前身链（B）：tx → c1 → c2 → c3，每代改一个不同的槽（64 / 10 / 20；表 65 项，1–63 是空槽装占位视图；着色器只采 0 / 64 / 2 / 3 / 4，画面仍等于 Y）。空闲组装着 tx 时要 c3：
+                    //   不是直接前身、键也对不上，原先整表重写 132 项；沿链只写三代改动槽的并集 = 3 项（手算），前身链计数 +1。
+                    nvn_gpu_pool_table c1 = NULL, c2 = NULL, c3 = NULL;
+                    const nvn_gpu_pool_patch p64 = {64, {.state = NVN_GPU_POOL_READY, .resource.view = view}};
+                    const nvn_gpu_pool_patch p1 = {10, {.state = NVN_GPU_POOL_READY, .resource.view = view}};
+                    const nvn_gpu_pool_patch p2 = {20, {.state = NVN_GPU_POOL_READY, .resource.view = view}};
+                    r = nvn_gpu_pool_update(tx, &p64, 1, &c1, &err);
+                    CHECK(nvn_gpu_ok(r) && c1 && c1 != tx, "chain gen 1 is a new snapshot");
+                    if (c1) { r = nvn_gpu_pool_update(c1, &p1, 1, &c2, &err); CHECK(nvn_gpu_ok(r) && c2 && c2 != c1, "chain gen 2 is a new snapshot"); }
+                    if (c2) { r = nvn_gpu_pool_update(c2, &p2, 1, &c3, &err); CHECK(nvn_gpu_ok(r) && c3 && c3 != c2, "chain gen 3 is a new snapshot"); }
+                    if (c3) {
+                        pool_rec_settle();
+                        nvn_gpu_vk_test_prs_trim();
+                        pool_memo_seg(pipe, 0, mo[0], NULL, tx, NULL, ts, d, want_x, NULL, "pool chain holder tx");
+                        const uint64_t holder = d[4];
+                        pool_rec_settle();
+                        pool_memo_seg(pipe, 0, mo[0], NULL, c3, NULL, ts, d, want_y, NULL, "pool chain to gen 3");
+                        printf("pool chain writes holder=%llu chain=%llu chain_takes=%llu expected=132/3/1\n",
+                               (unsigned long long)holder, (unsigned long long)d[4], (unsigned long long)d[10]);
+                        CHECK(holder == 132 && d[4] == 3 && d[10] == 1, "pool chain writes only the union of changed slots");
+                    }
+                    if (c3) nvn_gpu_pool_release(c3);
+                    if (c2) nvn_gpu_pool_release(c2);
+                    if (c1) nvn_gpu_pool_release(c1);
                 }
                 pool_rec_settle();
                 nvn_gpu_vk_test_prs_trim();

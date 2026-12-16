@@ -120,7 +120,8 @@ import AppKit
         try JSONSerialization.data(withJSONObject:["schema":1,"games":[game]]).write(to:library.appendingPathComponent("catalog.json"))
         // 11-14 不许堵门：预估不够只记一条警告、照常开工（作业层 library.check_pack_space）；这份假原件开工后照样失败（解不开），用来看失败页口径
         let id=store.worker("build",extra:["gameId":gid]) { _ in XCTFail("Synthetic fixture must not build") }
-        for _ in 0..<400 {
+        // 等真作业失败：上限 120 秒、到了就走（12-12 门禁机负载高时整例 43 秒，原先只等 10 秒、作业还在 running 就断言，时红时绿）
+        for _ in 0..<4800 {
             if store.tasks.first(where:{$0.id==id})?.state == "failed" { break }
             try await Task.sleep(for:.milliseconds(25))
         }

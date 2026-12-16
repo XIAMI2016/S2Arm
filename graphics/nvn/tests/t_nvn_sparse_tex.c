@@ -15,7 +15,11 @@
 #define nvn_plat_flag fixture_plat_flag
 #define nvn_dirty_since fixture_dirty_since
 #define nvn_gpu_tex_upload fixture_gpu_tex_upload
+#define nvn_sparse_pool fixture_sparse_pool   // t_nvn_replay.c 按资源落地用例自带虚拟池替身；本文件用下面自己的页表替身
+#define nvn_sparse_runs fixture_sparse_runs
 #include "t_nvn_replay.c"
+#undef nvn_sparse_runs
+#undef nvn_sparse_pool
 #undef nvn_gpu_tex_upload
 #undef nvn_dirty_since
 #undef nvn_plat_flag

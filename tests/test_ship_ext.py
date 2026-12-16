@@ -302,16 +302,17 @@ class ContainerTest(unittest.TestCase):
             for f in ("main.fixups.tsv", "main.gates.tsv", "main.npdm", "addr_need.tsv", "icon.jpg", "launch.ctx"):
                 self.assertTrue((app / "Games" / gid / f).is_file(), f"{gid}/{f}")
             self.assertTrue((app / f"Frameworks/S2AImages-{gid}.dylib").is_file())
-        for no in ("main.npdm", "main.fixups.tsv", "Frameworks/S2AImages.dylib", "S2AShell.tables", "addr_need.tsv"):   # 根上没有单款文件（宿主不会误走单款兼容）
+        for no in ("main.npdm", "main.fixups.tsv", "Frameworks/S2AImages.dylib", "addr_need.tsv"):   # 根上没有单款文件（宿主不会误走单款兼容）
             self.assertFalse((app / no).exists(), no)
+        self.assertEqual((app / "S2AShell.tables").read_bytes(), (self.shell / "root/S2AShell.tables").read_bytes())   # 随包表清单留在包里：App 内出包（ios/onphone_pack.m）从包里取，宿主不读它
         self.assertEqual([p.relative_to(app).as_posix() for p in app.rglob("s2a_win_need.tsv")], [])   # 不产出窗口表（根上、各款目录里都没有）
         self.assertEqual((app / "Games" / self.A / "addr_need.tsv").read_text(), "a\n")
         self.assertEqual((app / "Games" / self.B / "icon.jpg").read_bytes(), b"JPGb")
         cat = json.loads((app / "s2a_catalogue.json").read_text(encoding="utf-8"))
         chain = json.loads((self.shell / "manifest.json").read_text(encoding="utf-8"))["details"]["chain"]   # 每款记 --host-abi 与壳清单的链号（只换宿主判兼容用）
         self.assertEqual(cat, {"schema": 1, "shell_id": shell_manifest.current_id(), "games": [
-            {"title_id": self.A, "name": "甲游戏", "display_version": "1.2.0", "icon": f"Games/{self.A}/icon.jpg", "banner": f"Games/{self.A}/banner.jpg", "state": "playable", "host_abi": 7, "chain": chain},
-            {"title_id": self.B, "name": "乙游戏", "icon": f"Games/{self.B}/icon.jpg", "state": "playable", "host_abi": 7, "chain": chain}]})
+            {"title_id": self.A, "name": "甲游戏", "display_version": "1.2.0", "icon": f"Games/{self.A}/icon.jpg", "banner": f"Games/{self.A}/banner.jpg", "state": "playable", "host_abi": 7, "chain": chain, "names": {"zh-Hans": "甲游戏"}},
+            {"title_id": self.B, "name": "乙游戏", "icon": f"Games/{self.B}/icon.jpg", "state": "playable", "host_abi": 7, "chain": chain, "names": {"zh-Hans": "乙游戏"}}]})   # names：夹具 nacp 只写 14 槽简中（#2560）
         self.assertEqual((app / "Games" / self.A / "launch.ctx").read_text(encoding="utf-8"),
                          f"version\t1\ngame_id\t{self.A}\nimages\t@bundle/Frameworks/S2AImages-{self.A}.dylib\nmodule_dir\t@bundle/Games/{self.A}\n"
                          f"game_data\t@home/Library/Application Support/S2Arm/games/{self.A}/资源包\ndocs\t@home/Documents/games/{self.A}\n")   # 资源包挪出 Documents（11-11）
@@ -408,7 +409,8 @@ class ProgramPackTest(unittest.TestCase):
         out = self.d / "p/program"
         r = self.run_p(self.root, out); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         gid = ContainerTest.A
-        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"gid": gid, "image": f"S2AImages-{gid}.dylib", "ast": 3, "name": "甲游戏", "display_version": "1.2.0"})
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"gid": gid, "image": f"S2AImages-{gid}.dylib", "ast": 3, "name": "甲游戏",
+                                                                    "names": {"zh-Hans": "甲游戏"}, "display_version": "1.2.0"})   # names：各语言标题（夹具只有 14 槽简中），按界面语言选名（#2560）
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["Games", f"S2AImages-{gid}.dylib"])
         app = self.d / "c/S2Arm.app"
         c = ContainerTest.run_c(None, self.d, self.shell, app, [self.root]); self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
@@ -504,6 +506,30 @@ class BannerPlaceTest(unittest.TestCase):
             ship_ext._place_banner(self.GID, self.root, self.gd, entry)
         self.assertNotIn("banner", entry)
         self.assertFalse((self.gd / "banner.jpg").exists())
+
+
+class ShellBgTaskIds(unittest.TestCase):
+    """出壳（cmd_shell）改成占位包名时后台任务标识前缀跟着换：make 时包名（缺省 local.s2arm.app，runtime/build.mk）写的 <包名>.onphonepack.*
+    若停在旧前缀，组装 / 装机从占位名再改名时前缀对不上、永远换不过来（真机「继续处理任务注册不了」）。期望手写；写完 Info.plist 后 retarget 处截停读 plist"""
+    def test_bgtask_prefix_follows_placeholder(self):
+        import argparse
+        from pack import ship_ext
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d) / "S2Arm.app"; app.mkdir()
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "S2Arm", "CFBundleIdentifier": "local.s2arm.app",
+                "BGTaskSchedulerPermittedIdentifiers": ["local.s2arm.app.onphonepack.*", "other.vendor.task", "local.s2arm.appx.y"]}))
+            (app / "S2Arm").write_bytes(b"\xcf\xfa\xed\xfe" + bytes(60))
+            seen = {}
+            class Stop(Exception): pass
+            def retarget(r, bid):
+                seen["info"] = plistlib.loads((Path(r) / "Info.plist").read_bytes()); raise Stop
+            with mock.patch.object(ship_ext.widget_ext, "retarget", retarget), self.assertRaises(Stop):
+                ship_ext.cmd_shell(argparse.Namespace(app=str(app), out=str(Path(d) / "out/shell"), tables="", entitlements=None))
+            got = seen["info"]
+            self.assertEqual(got["CFBundleIdentifier"], "dev.s2arm.shell")
+            self.assertEqual(got["BGTaskSchedulerPermittedIdentifiers"],
+                             ["dev.s2arm.shell.onphonepack.*", "other.vendor.task", "local.s2arm.appx.y"])
+            self.assertEqual((got["CFBundleExecutable"], got["CFBundleDisplayName"]), ("S2Arm", "S2Arm"))
 
 
 if __name__ == "__main__":

@@ -313,7 +313,19 @@ def identity(game):
         name=game.get("name", ""),
         version=max(versions, default=0),
         contentIdentity=input_identity(game),
+        contents=sorted([p["titleId"].upper(), p["type"], p["version"]] for p in packages),
     )
+
+
+def same_contents(a, b):
+    """两份存档身份是不是同一套游戏内容（版本 + 更新 / DLC 组合；同 SaveTransferArchive.cs SameContents）。contentIdentity 由各包 sha256 算，
+    而同一份原件的 sha256 有两种算法（整份文件 / 库里的 content ID + 大小：手机出包、命令行、老记录与新记录不同），不等说明不了内容不同（#3126）；
+    两边都带 contents 就比它，有一边是没带的旧身份，只能比游戏版本"""
+    if a.get("version") != b.get("version"):
+        return False
+    if a.get("contentIdentity") == b.get("contentIdentity"):
+        return True
+    return a.get("contents") is None or b.get("contents") is None or a["contents"] == b["contents"]
 
 
 def save_manifest(c, game, root):
@@ -1042,10 +1054,7 @@ def checked_archive(c, game, root):
             wanted = identity(game)
             if manifest["game"]["id"] != wanted["id"]:
                 fail(c, "备份属于另一款游戏，已拒绝恢复。", "wrong_game")
-            if (
-                manifest["game"].get("version") != wanted["version"]
-                or manifest["game"].get("contentIdentity") != wanted["contentIdentity"]
-            ):
+            if not same_contents(manifest["game"], wanted):
                 if c.r.get("sync"):
                     fail(c, "备份与当前游戏版本或更新、DLC 组合不符，已拒绝恢复。", "version")
                 mismatch.append((VERSION_NOTICE, "version"))

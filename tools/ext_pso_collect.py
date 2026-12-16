@@ -7,13 +7,14 @@
   别的长度按对方结构版本转（conv_nx / conv_mng；用我方众包种子验过命中 91–99%），转不了的按字段写原因计数；其余行类（如 V）不收、按类计数。别的游戏版本的键不在这里滤：出包时 pso_seed.py 按本包直连库的键滤。
 输出：<种子目录>/<程序号>/ext_<名字>.tsv，首行「# source: repo= commit= license= author= path=」（patch_pack.seed_source 读，致谢与追溯），行序同上游、去重；
   内容没变不重写（社区包同输入同字节）；这个来源里已没有的款，删掉它的 ext_<名字>.tsv（只删本工具写的这一种文件名）。最后一行一句读数，按来源分。"""
-import argparse, collections, gzip, json, os, re, struct, subprocess, sys
+import argparse, collections, gzip, hashlib, json, os, re, struct, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'graphics/tools/direct'))
 import pso_layout   # noqa: E402  fmt_bad：与宿主 pso_key_fmt_bad 同判据
 KEY = re.compile(r'[0-9a-f]{16}(_b)?$')
+COMMIT = re.compile(r'(?<= )commit=\S* ')   # 种子首行里的提交号
 TID = re.compile(r'0[0-9A-F]{15}$')
 FROZEN = {}   # 冻结来源（来源表「冻结」行）：名字 → 上游提交；镜像是本地原样建的库，种子首行记上游提交
 MASS_MIN = 10   # 一个来源原有份数不少于它、这一轮要撤超过一半时，按「一次撤掉绝大多数」处理（不删、报红）
@@ -160,28 +161,33 @@ def main():
     src, maps = sources(a.sources); notes = []; mass = False
     # 跨来源去重（11-20）：按来源表先后，后面的来源只写前面没有的行——分叉 / 派生仓库多半整份带着上游的清单，只留它独有的那几行，
     #   云端包不重复存同一行，署名也只记在真正贡献这些行的来源名下
+    #   只存行的 16 字节摘要、一款处理完就放掉行文本：来源合计 150 多万行、R 行每行近 900 字节，全留着峰值 3.3 GB，还随上游一直涨
     before = collections.defaultdict(set)
+    dig = lambda r: hashlib.blake2b(r.encode('utf-8'), digest_size=16).digest()
     for s in src:
         mirror = a.mirror_root / s['name']
         head = subprocess.run(['git', '-C', str(mirror), 'rev-parse', 'HEAD'], capture_output=True, text=True)
         if head.returncode: notes.append(f'{s["name"]}：没有本地检出（{mirror}），跳过'); continue
         commit = FROZEN.get(s['name']) or head.stdout.strip()[:12]; why = collections.Counter(); conv = collections.Counter(); n = changed = 0; got = set()
-        per = {}   # 程序号 → ([上游相对路径…], [行…])：同一款多份文件（hermit 按引擎 / 构建分份、MacNativeGames 两种路径）合成一份，按行去重、保留先后
-        for tid, rel, p, fmt in files(mirror, s, maps):
-            keep = rows(p, rlen, why, fmt, conv)
-            if not keep: continue
-            rels, acc = per.setdefault(tid, ([], []))
-            rels.append(rel); have = set(acc); acc.extend(r for r in keep if r not in have)
-        for tid, (rels, keep) in sorted(per.items()):
-            keep = [r for r in keep if r not in before[tid]]
-            if not keep: continue
-            before[tid].update(keep)
+        parsed, byt = set(), collections.defaultdict(list)   # parsed = 这一轮解析得出行的款；byt = 程序号 → 它的各份文件（保留先后）
+        for tid, rel, p, fmt in files(mirror, s, maps): byt[tid].append((rel, p, fmt))
+        for tid in sorted(byt):   # 同一款多份文件（hermit 按引擎 / 构建分份、MacNativeGames 两种路径）合成一份，按行去重、保留先后
+            rels, acc = [], {}
+            for rel, p, fmt in byt[tid]:
+                keep = rows(p, rlen, why, fmt, conv)
+                if keep: rels.append(rel); acc.update(dict.fromkeys(keep))
+            if not rels: continue
+            parsed.add(tid)
+            new = [(r, d) for r in acc if (d := dig(r)) not in before[tid]]
+            if not new: continue
+            before[tid].update(d for _, d in new); keep = [r for r, _ in new]
             got.add(tid); n += len(keep)
             rel = rels[0] + (f'（另 {len(rels) - 1} 份同款合并）' if len(rels) > 1 else '')
             text = f'# source: repo={s["repo"]} commit={commit} license={s["license"]} author={s["name"]} path={rel}\n' \
                    f'# 外部公开清单（只有标识与管线描述）：tools/ext_pso_collect.py 生成，勿手改；出包时按本包直连库的键滤\n' + '\n'.join(keep) + '\n'
             out = a.seeds / tid / f'ext_{s["name"]}.tsv'
-            if out.is_file() and out.read_text(encoding='utf-8') == text: continue
+            # 只有首行的提交号变了不算变：旧文件记的提交里就是这份内容，照留。原先上游每提交一次，一千多款全部改写，整包跟着重压、重传
+            if out.is_file() and COMMIT.sub('', out.read_text(encoding='utf-8'), count=1) == COMMIT.sub('', text, count=1): continue
             out.parent.mkdir(parents=True, exist_ok=True); tmp = out.with_name(out.name + f'.{os.getpid()}.tmp')
             tmp.write_text(text, encoding='utf-8'); os.replace(tmp, out); changed += 1
         had = [d for d in (a.seeds.iterdir() if a.seeds.is_dir() else []) if (d / f'ext_{s["name"]}.tsv').is_file()]
@@ -190,9 +196,9 @@ def main():
         #   不删、照用上一轮的文件、报红退 1，等人核是上游真删了还是我方解析口径没跟上
         # 只数「这个来源这轮一行都解析不出」的款（lost）：解析得出、只是行全被前面的来源收过（covered）的照撤——行还在，署名归前面那个来源
         #   （11-29 06:23：派生仓 aethernx 同步了 nxnative 重录的内容，nxnative 排在前面，aethernx 名下 111 款被同键挤掉，玩家一行没少，旧口径误报红）
-        lost = [d for d in gone if d.name.upper() not in per]
+        lost = [d for d in gone if d.name.upper() not in parsed]
         if len(had) >= MASS_MIN and len(lost) * 2 > len(had):
-            notes.append(f'【红】{s["name"]}@{commit}：这一轮只认出 {len(per)} 款，要撤 {len(lost)} / {len(had)} 份（超过一半）——多半是上游改了目录或文件格式、我方解析没跟上；'
+            notes.append(f'【红】{s["name"]}@{commit}：这一轮只认出 {len(parsed)} 款，要撤 {len(lost)} / {len(had)} 份（超过一半）——多半是上游改了目录或文件格式、我方解析没跟上；'
                          f'这次不撤、照用上一轮的文件，请核 {s["repo"]} 后再定'); mass = True; continue
         for d in gone: (d / f'ext_{s["name"]}.tsv').unlink()
         cov = len(gone) - len(lost)

@@ -1,0 +1,79 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/BsdContext.cs b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/BsdContext.cs
+index b9969e7764734d758cfb469b8dd8dc2203eb6ccd..19869a53126e5ea748b07bbedbb5c1e892e39bdc 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/BsdContext.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/BsdContext.cs
+@@ -1,3 +1,4 @@
++using Ryujinx.Common.Logging;
+ using Ryujinx.HLE.HOS.Services.Sockets.Bsd.Types;
+ using System;
+ using System.Collections.Concurrent;
+@@ -20,9 +21,17 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
+ 
+         private readonly List<IFileDescriptor> _fds;
+ 
+-        private BsdContext()
++        // S2Arm: which descriptor table a command used (D-DNEF / D-KQSX: a game's setsockopt right after its only socket() got EBADF —
++        //   the fd was not in the table the command looked in, and the log could not tell a wrong fd from a different table)
++        private static int _nextId;
++        public int Id { get; }
++        public ulong Pid { get; }
++
++        private BsdContext(ulong pid)
+         {
+             _fds = [];
++            Id = Interlocked.Increment(ref _nextId);
++            Pid = pid;
+         }
+ 
+         public ISocket RetrieveSocket(int socketFd)
+@@ -34,6 +43,15 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
+                 return socket;
+             }
+ 
++            int count;
++
++            lock (_lock)
++            {
++                count = _fds.Count;
++            }
++
++            Logger.Warning?.Print(LogClass.ServiceBsd, $"bsd fd {socketFd} not a socket in table #{Id} (pid {Pid}, {count} slots): {(file == null ? "empty" : file.GetType().Name)}");
++
+             return null;
+         }
+ 
+@@ -192,9 +210,11 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
+ 
+             if (context == null)
+             {
+-                context = new BsdContext();
++                context = new BsdContext(processId);
+ 
+                 _registry.TryAdd(processId, context);
++
++                Logger.Info?.Print(LogClass.ServiceBsd, $"bsd descriptor table #{context.Id} created for pid {processId}");
+             }
+ 
+             return context;
+@@ -209,6 +229,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
+         {
+             if (_registry.Remove(processId, out BsdContext context))
+             {
++                Logger.Info?.Print(LogClass.ServiceBsd, $"bsd descriptor table #{context.Id} (pid {processId}) removed");
+                 context.Dispose();
+             }
+         }
+diff --git a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/IClient.cs b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/IClient.cs
+index 45cfd2b42a3d118701d56598a14c184877af5cb4..1c0dd94b99bf19e5ef5a19442bf351f56d3651e6 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/IClient.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/IClient.cs
+@@ -145,6 +145,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
+ 
+             int newSockFd = Context(context).RegisterFileDescriptor(newBsdSocket);
+ 
++            // S2Arm: the fd and the table it went into (see BsdContext.RetrieveSocket)
++            Logger.Info?.Print(LogClass.ServiceBsd, $"bsd socket {netDomain}/{type} -> fd {newSockFd} in table #{Context(context).Id} (pid {Context(context).Pid})");
++
+             if (newSockFd == -1)
+             {
+                 errno = LinuxError.EBADF;

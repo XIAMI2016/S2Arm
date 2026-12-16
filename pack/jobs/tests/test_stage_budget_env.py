@@ -33,7 +33,8 @@ class StageBudgetEnv(unittest.TestCase):
         self.assertEqual(len(direct), 2)  # Android 与 Apple 的两处消费者。
         script = 'source "$1/tools/cores.sh"; s2a_lanes() { echo "$S2A_LANES"; }; s2a_cores || exit; ( ' + extract + '; printf "%s " "$J" ); '
         script += '; '.join(x + '; printf "%s " "$CT"' for x in direct)
-        env = dict(env, S2A_NICE='0', S2A_CORES_QUIET='1', S2A_NCPU=str(cpu),
+        # metal 峰值 / p90 钉成 1065 / 420：这里验各阶段预算的取法与优先级，期望按 2805 / 420 手算；缺省常数见 tests/cores_lanes_test.sh ⑫b
+        env = dict(env, S2A_NICE='0', S2A_CORES_QUIET='1', S2A_NCPU=str(cpu), S2A_DIRECT_METAL_PEAK_MB='1065', S2A_DIRECT_METAL_P90_MB='420',
                    S2A_MEM_TOTAL_GB=str(memory), S2A_LANES=str(lanes),
                    S2A_MEM_AVAIL_MB=str(memory * 1024 if avail is None else avail))   # 此刻可用内存：缺省 = 整机空闲
         env.pop('S2A_JOBS', None)  # 实跑 cores 的 CPU/道数分配；只替换活跃道数探测，不写真实登记。
@@ -114,30 +115,28 @@ class StageBudgetEnv(unittest.TestCase):
                  patch.object(oneclick_win, 'metal_exe', return_value=root / 'metal' / 'metal.exe'), \
                  patch.object(oneclick_win, 'pso_sources', return_value=None), \
                  patch.object(oneclick_win, 'bash_exe', return_value='/bin/bash'), \
-                 patch.dict(os.environ, {'S2A_MEM_TOTAL_GB': '16'}, clear=True):
-                # #711：按内存封顶（同 tools/cores.sh）。16 GB：抽取 12 × 2 // 3 = 8 路、直连库 1 + (12288 − 2805) // 420 = 23 路，再与核数取小
-                for jobs, bake, j in [(2, 2, 2), (12, 8, 12), (32, 8, 23)]:
+                 patch.dict(os.environ, {'S2A_MEM_TOTAL_GB': '4'}, clear=True):
+                # #711：按内存封顶。4 GB：预算 3 GB / 3072 MB → 抽取 3 × 2 // 3 = 2 路、
+                #   直连库 1 + (3072 − 1740 − 128) // 96 = 1 + 12 = 13 路（Windows metal 峰值 128 / p90 96，oneclick_win.metal_mb），再与核数取小
+                for jobs, bake, j in [(2, 2, 2), (12, 2, 12), (32, 2, 13)]:
                     with self.subTest(jobs=jobs):
                         oneclick_win.direct(run, root / 'input', 'ios', jobs)
                         actual = run.sh.call_args.kwargs['env']
                         self.assertEqual(actual['J'], str(j))
                         self.assertEqual(actual['S2A_CPU_BAKE'], str(bake))
 
-    def test_windows_without_metal_packs_without_shader_library(self):
-        # 诊断#9478d5（11-14）：Windows 没找到 Metal 开发工具时原先整单退 75、什么都不出。物理上做得下去（product 收 dlib=None，游戏里现编），
-        #   期望手写：direct 返回 None、直连库脚本一次都没跑、说一行【黄】（带没找到的目录和「装好后重新出包」）、事件记 direct_skipped
+    def test_windows_without_metal_stops_and_says_install(self):
+        # 12-15 维护者拍板（#3235）：缺 Metal 不再「不带着色器库照出」（那条路最后核资源包必失败），直连阶段也停、说去装；直连库脚本一次都不跑
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             run = SimpleNamespace(out=root, step=lambda label, action: action(), sh=Mock(), say=Mock(), ev=Mock())
             with patch.object(oneclick_win, 'WIN', True), \
-                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'):
-                self.assertIsNone(oneclick_win.direct(run, root / 'input', 'ios', 4))
+                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'), \
+                 self.assertRaises(oneclick_win.Fail) as e:
+                oneclick_win.direct(run, root / 'input', 'ios', 4)
             run.sh.assert_not_called()
-            said = [c.args[0] for c in run.say.call_args_list]
-            self.assertEqual(len(said), 1)
-            self.assertTrue(said[0].startswith('【黄】') and str(root / 'nometal') in said[0] and '重新出包' in said[0], said[0])
-            run.ev.assert_called_once_with('direct_skipped', reason='metal_missing')
-
+            self.assertIn('需要先安装 Metal 开发工具', str(e.exception))
+            self.assertIn(str(root / 'nometal'), str(e.exception))
 
 if __name__ == '__main__':
     unittest.main()

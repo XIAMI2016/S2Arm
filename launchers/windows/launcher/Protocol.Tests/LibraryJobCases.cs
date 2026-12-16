@@ -102,6 +102,10 @@ internal static class LibraryJobCases
         check(offer.Id == "d2r" && offer.Name == "D2R Port" && !offer.Eligible && offer.Choice is null, "downstream: fields read, no choice means not chosen yet");
         check(offer.Text("zh-Hant")!.Original == "用原版" && offer.Text("ja")!.Original == "Use original" && offer.Text("en")!.Points.Single() == "A", "downstream: copy picked by language, other languages fall back to English");
         check(offer.Why("zh-Hans") == "只支持 1.0.1" && offer.Why("fr") == "Update 1.0.1 only", "downstream: reason picked by language");
+        // 确认页只在要出的平台里有它能出的时弹：旧作业层不带 here = 只有 iPhone；Linux 上只有安卓
+        check(offer.Covers(true, false) && !offer.Covers(false, true), "downstream: no here list means iPhone only");
+        var linux = DownstreamOffer.Parse(System.Text.Json.JsonDocument.Parse("""{"id":"d2r","name":"D2R Port","here":["android"]}""").RootElement)!;
+        check(linux.Covers(false, true) && linux.Covers(true, true) && !linux.Covers(true, false), "downstream: asked only for platforms this computer can build");
         var chosen = System.Text.Json.JsonDocument.Parse("""{"id":"d2r","name":"D2R Port","choice":""}""").RootElement;
         check(DownstreamOffer.Parse(chosen)!.Choice == "", "downstream: empty choice means the original was chosen");
         check(DownstreamOffer.Parse(System.Text.Json.JsonDocument.Parse("""{"name":"x"}""").RootElement) is null, "downstream: no id means no offer");

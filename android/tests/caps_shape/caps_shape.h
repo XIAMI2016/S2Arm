@@ -17,7 +17,7 @@ struct cs_shape {
     const char *driver_name;
     uint64_t max_alloc, host_align;
     uint32_t max_per_set, subgroup_size, subgroup_stages, subgroup_ops;
-    uint32_t subgroup_quad_all, border_max, divisor_max, minmax_single, minmax_mapping;
+    uint32_t subgroup_quad_all, border_max, divisor_max, divisor_nonzero_first_instance, minmax_single, minmax_mapping;
     uint32_t n_heap; struct { uint64_t size; uint32_t flags; } heaps[VK_MAX_MEMORY_HEAPS];
     uint32_t n_type; struct { uint32_t flags, heap; } types[VK_MAX_MEMORY_TYPES];
     uint32_t n_queue; struct { uint32_t flags, count, timestamp_bits; } queues[8];
@@ -28,6 +28,8 @@ struct cs_shape {
 // fake_vk.c：本进程选中的档（S2A_CAPS_SHAPE 不认识就退出 2）
 const struct cs_shape *cs_shape(void);
 int cs_has_ext(const struct cs_shape *s, const char *name);
+// fake_vk.c：f 是不是假驱动给「超出申请版本的核心名」的桩（vkCmdDraw*IndirectCount / vkResetQueryPool 的 core 名）
+int cs_is_core_alias_entry(const void *f);
 VkFormatProperties cs_format(const struct cs_shape *s, VkFormat f);
 // 假驱动在 vkCreateDevice 时核「启用的 ⊆ 支持的」（真驱动在这里回 FEATURE_NOT_PRESENT / EXTENSION_NOT_PRESENT）；不符时这里写原因
 extern char cs_create_device_why[256];

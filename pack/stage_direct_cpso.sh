@@ -49,14 +49,18 @@ TAG=$(root_tag "$G" "cp-${K:0:8}"); W=$(root_begin "$G" "$TAG") || exit 1
 rm -rf "$W/shaders/direct/pipelines" "$W"/shaders/direct/pipelines.*
 # 路数用本单核数 S2A_JOBS（tools/cores.sh：不吃大内存的步骤用它），不用按每路 1.5 GB 定的 J：metal-tt 每路实测约 4 MB、编译服务约 7 MB、本工具约 0.1 GB，
 #   原先跟 J 走，开头空闲内存少时整段单路（16 GB 机器空闲 4.8 GB → J 1：一款体育游戏 6000 对基础管线二十多分钟）
-NOTE=; OUTS=; SUMS=
+NOTE=; OUTS=; SUMS=; CNT=$W/.stage_direct_cpso.count; rm -f "$CNT"   # 各大版本基础管线「出 / 共」（base_pipelines.py --count），完成页读
 for OSV in $VS; do
   ARCHS=$(awk -F'\t' -v v="$OSV" '$2 == v { print $1 }' <<< "$PAIRS" | sort -u | tr '\n' ' '); ARCHS=${ARCHS% }
   PD=$(pdir "$OSV"); P=$W/shaders/direct/$PD; OUTS="$OUTS shaders/direct/$PD"
   o=$("$PY" "$R/graphics/tools/direct/cs_pipelines.py" "$W/shaders/direct" "$P" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rc=$?
   if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then root_abort "$G" "$TAG"; soft "cs_pipelines.py（${PLAT} ${OSV}）退出 ${rc}：$(tail -1 <<< "$o" | cut -c1-200)"; fi
-  ob=$("$PY" "$R/graphics/tools/direct/base_pipelines.py" "$W/shaders/direct" "$P" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rb=$?
+  ob=$("$PY" "$R/graphics/tools/direct/base_pipelines.py" "$W/shaders/direct" "$P" --count "$CNT" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rb=$?
   if [ "$rb" != 0 ] && [ "$rb" != 3 ]; then root_abort "$G" "$TAG"; soft "base_pipelines.py（${PLAT} ${OSV}）退出 ${rb}：$(tail -1 <<< "$ob" | cut -c1-200)"; fi
+  if [ "$rc" = 3 ] && [ -f "$CNT" ]; then
+    awk -F'\t' -v d="$PD" '!($1 == d && $3 == 0)' "$CNT" > "$CNT.t" || { root_abort "$G" "$TAG"; exit 1; }
+    mv "$CNT.t" "$CNT" || { root_abort "$G" "$TAG"; exit 1; }
+  fi   # 计算管线有没编成的：抹掉基础管线「0 / 0」那行，完成页不当成没有可编的
   [ "$rc" = 3 ] && NOTE="${NOTE}；🟡 ${PLAT} ${OSV} 有支计算管线没编成，照旧首遇现编（$(grep -c '^【黄】计算管线' <<< "$o") 条示例见日志）"
   [ "$rb" = 3 ] && NOTE="${NOTE}；🟡 ${PLAT} ${OSV} 有对的拉取基础管线没编成，照旧设备后台建（$(grep -c '^【黄】拉取基础管线' <<< "$ob") 条示例见日志）"
   grep '^【黄】' <<< "$o" | head -8; grep '^【黄】' <<< "$ob" | head -8
@@ -65,6 +69,6 @@ for OSV in $VS; do
 "
 done
 stage_deps_save "$W" direct_cpso "$KB" "$SELF" > "$W/.stage_direct_cpso" || { root_abort "$G" "$TAG"; exit 1; }
-ROOT_REPLAY="${OUTS# } .stage_direct_cpso .stage_direct_cpso.deps" root_commit "$G" "$TAG" || exit 1
+ROOT_REPLAY="${OUTS# } .stage_direct_cpso .stage_direct_cpso.deps .stage_direct_cpso.count" root_commit "$G" "$TAG" || exit 1
 printf '%s' "$SUMS"
-echo "🟢 $G 随包管线：$(printf '%s ' $OUTS | sed 's#shaders/direct/##g')${NOTE}（现行 → $(basename "$(root_cur "$G")")）"
+echo "🟢 $G 随包管线：$(awk -F'\t' '{ printf "%s 基础管线 %s / %s 对 ", $1, $2, $3 }' "$(root_cur "$G")/.stage_direct_cpso.count" 2> /dev/null)${NOTE}（现行 → $(basename "$(root_cur "$G")")）"

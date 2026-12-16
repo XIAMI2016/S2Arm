@@ -15,7 +15,7 @@ static struct vk_land_slot *dirty_slot_take(void) {
     pthread_mutex_unlock(&g_mu);
     if (slot && !slot->buf) {
         nvn_gpu_err error;
-        if (!nvn_gpu_ok(buf_create_impl(DIRTY_ARENA_BYTES, NVN_GPU_MEM_SHARED, NULL, BUF_PREFER_CACHED,
+        if (!nvn_gpu_ok(buf_create_impl(DIRTY_ARENA_BYTES, NVN_GPU_MEM_SHARED, NULL, BUF_PREFER_CACHED, NVK_MA_STAGING,
                                         &slot->buf, &error))) {
             pthread_mutex_lock(&g_mu);
             slot->busy = 0;

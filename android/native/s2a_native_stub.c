@@ -8,6 +8,7 @@
 #include "s2a_native.h"
 #include "s2a_session.h"
 #include "s2a_text_input.h"
+#include "s2a_web_page.h"
 #include "s2a_native_stub.h"
 #include "screen_metrics.h"
 #include <android/log.h>
@@ -90,6 +91,7 @@ int s2a_mem_query(uint64_t addr, s2a_meminfo *out) {
     return 0;
 }
 int s2a_mem_mapped(uint64_t addr, uint64_t size) { (void)addr; (void)size; unbacked(__func__); return 0; }
+uint64_t s2a_ipc_addr39(uint64_t addr) { unbacked(__func__); return addr; }
 int s2a_mem_readable(uint64_t addr, uint64_t size) { (void)addr; (void)size; unbacked(__func__); return 0; }
 // #1217 P2：诊断单库带 NVN 前端（hle_nvn.c）但不跑原生 VM，这些入口按「不在背板区」
 // 返回；真游戏目标由 svc_mem.c 的强定义覆盖。
@@ -119,3 +121,9 @@ int s2a_host_text_input(int64_t id, const char *json, s2a_text_input_cb cb) { (v
 void s2a_host_text_input_cancel(int64_t id) { (void)id; }
 // 安卓输入框（android/core-runtime/AndroidTextInput.cs）启动时来登记；诊断目标没有公用分发，登记了也不会被调到
 void s2a_text_input_provide(s2a_text_input_begin_fn begin, s2a_text_input_cancel_fn cancel) { (void)begin; (void)cancel; }
+// 离线网页小程序：诊断目标没有网页视图，open 回 0 = 不显示（服务层照旧应答，不算失败）
+int s2a_host_web_open(int64_t id, const char *json, s2a_web_msg_cb msg, s2a_web_ended_cb ended) { (void)id; (void)json; (void)msg; (void)ended; return 0; }
+void s2a_host_web_show(int64_t id) { (void)id; }
+void s2a_host_web_send(int64_t id, const char *utf8) { (void)id; (void)utf8; }
+void s2a_host_web_close(int64_t id) { (void)id; }
+void s2a_host_web_pad(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry; }

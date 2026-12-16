@@ -11,6 +11,9 @@
 #include "rp_res.h"
 #include "replay_pre_cmd_fixture.h"
 #include "rp_state.h"
+// 跨局首用贴图预上传（rp_tex_pre.inc，经 rp_res.c）与帧录（rp_frec.inc，经 rp_entry.c）要缓存目录：平台件 plat_nvn.c 依赖 android/log.h 宿主编不了。
+//   同一次链接里有强引用（rp_frec.inc）就整符号按强算，--gc-sections 留下的预上传那处弱引用也报 undefined；本测试不测这两样，给空目录 = 都不开
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 
 enum { BASE = 8, SLOTS = 65, PIXELS = 7 };
 static nvn_gpu_cmd active;

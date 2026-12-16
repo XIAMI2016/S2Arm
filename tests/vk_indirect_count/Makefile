@@ -6,7 +6,7 @@ ROOT := $(abspath .)
 #   先在 include 之前记下环境值——toolchain.env 里那行不当缺省（make 里文件内赋值会盖过环境变量）。赋值行不带行尾注释：注释前的空格会进值
 _S2A_ENV_DD := $(DEVELOPER_DIR)
 include tools/toolchain.env
-DEVELOPER_DIR := $(or $(S2A_DEVELOPER_DIR),$(_S2A_ENV_DD),$(shell xcode-select -p 2>/dev/null))
+DEVELOPER_DIR := $(or $(_S2A_ENV_DD),$(S2A_DEVELOPER_DIR),$(shell xcode-select -p 2>/dev/null))
 export DEVELOPER_DIR
 .DELETE_ON_ERROR:
 VK_TEST_DIR := build/tests/vk_indirect_count

@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 32   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 33   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -117,6 +117,7 @@ enum {
     NVN_GPU_CAP_BC1_SNAPSHOT      = 1u << 25,  // v22：后端接收整图 CPU 快照，决定 BC1 存储或记录透明度诊断
     NVN_GPU_CAP_XFB_DRAW          = 1u << 26,  // v30：按捕获量画（NVN DrawTransformFeedback；nvn_gpu_draw_args.xfb_cnt，Vulkan transformFeedbackDraw）
     NVN_GPU_CAP_REPORT_TS_DEVICE  = 1u << 27,  // v31（同步自 S2Harmony #336，那边是第 26 位；本仓第 26 位是 XFB_DRAW，规范值 27，反向对齐时改）：逐报告位置的时间戳是设备自己的钟（没校准到主机）：dev_ns 有效时同一设备上可以相减。只在没有 REPORT_TIMESTAMP 时置位
+    NVN_GPU_CAP_INDEX_UINT8        = 1u << 28,  // 原生 8 位索引（含 GPU 写索引及间接绘制，无需宿主展开）
 };
 // 绑定资源类别（布局项 cls；描述符上限按它分）
 enum { NVN_GPU_RES_UBO = 0, NVN_GPU_RES_SSBO, NVN_GPU_RES_TEX, NVN_GPU_RES_SAMP, NVN_GPU_RES_TEX_SAMP, NVN_GPU_RES_IMAGE,
@@ -242,7 +243,14 @@ void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out);   // 实际尺�
 // 可选：整张 CPU 块线性快照上传时为已证不透明的 BC1 选宿主压缩存储。
 // 返回 1 = 已录完整上传，0 = 沿用普通上传，-1 = 失败（命令段报错）。
 // 替换存储时 *replacement 为新句柄，由回放更新视图和释放旧句柄。
-int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex t, const void *bytes, uint64_t size, uint64_t serial, nvn_gpu_tex *replacement);
+// 复用快照录原普通存储时 *plain_bytes 为紧排字节数，供回放沿用普通上传统计；其余情况为 0。
+int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex t, const void *bytes, uint64_t size, uint64_t serial,
+                             nvn_gpu_tex *replacement, uint64_t *plain_bytes);
+// 可选：[提交] 尚未建存储的完整 BC1 首传。只在快照就绪后按最终格式建存储并录上传。
+// 1 = 成功、*out 得到首个存储；0 = 不适用或准备失败，可照旧建图上传；-1 = 建图或录制失败、*out 为空。
+// -1 时 err 为同步建图错误或段的首错。已录命令仍由原段保活，调用方不得用同段重试粘滞错误。
+int nvn_gpu_tex_create_bc1_snapshot(nvn_gpu_cmd c, const nvn_gpu_tex_desc *d, const void *bytes, uint64_t size,
+                                    uint64_t serial, nvn_gpu_tex *out, uint64_t *plain_bytes, nvn_gpu_err *err);
 // 可选：从原始压缩影子重建普通解码存储，让后续写入 / 异格式拷贝沿用原行为。
 // 返回 1 = 重建已录，0 = 当前已是普通存储，-1 = 命令段失败。
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd c, nvn_gpu_tex t, nvn_gpu_tex *replacement);
@@ -344,7 +352,7 @@ typedef struct {
     uint8_t prim_restart;            // NVN 条带重启；重启值 = 索引类型的最大值（u8 0xFF / u16 0xFFFF / u32 0xFFFFFFFF）
     uint8_t _rsv_prim[3];
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms;
-    va_st attr[16]; vs_st stream[16];
+    va_st attr[NVN_VATTR_MAX]; vs_st stream[16];
     /* 定稿 #4：静态状态一直带在 desc 里；只在实际启用了对应动态能力（CAP_DYN_DEPTH_STENCIL / CAP_DYN_RASTER）时后端才从自己的键里省略。
        不把变体查找推迟到 draw（预测预编要看得到这些状态）。没有对应能力时 dyn 里的同名字段必须与这里相同，否则粘滞 NVN_GPU_E_ARG。 */
     ds_st ds; poly_st poly;
@@ -354,7 +362,19 @@ typedef struct {
        origin_ll 必须与绘制时 nvn_gpu_dyn.origin_ll 相同，不同则粘滞 NVN_GPU_E_ARG。 */
     uint8_t origin_ll;
     uint8_t depth_clamp;             // v6：深度夹取（NVN SetDepthClamp）：1 = 超出近远面的片元夹到范围内而不是裁掉。必须与 nvn_gpu_dyn.depth_clamp 相同
+    uint8_t late_depth;              // Vulkan: replace the interpolated fragment depth, preserving the test.
 } nvn_gpu_pipe_desc;
+// nvn_vk_depth_latez_needed 的状态跳过掩码位（nvk_depth_replaced_diag=1 汇总到 skip_state_mask）：
+// 低位由调用方经 unsupported 传入，高位由后端按通道/管线状态补充。
+enum {
+    NVN_GPU_LATEZ_SKIP_COLD         = 1u << 0,
+    NVN_GPU_LATEZ_SKIP_RAST_DISCARD = 1u << 1,
+    NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP  = 1u << 2,
+    NVN_GPU_LATEZ_SKIP_A2C          = 1u << 3,
+    NVN_GPU_LATEZ_SKIP_SAMPLES      = 1u << 4,
+    NVN_GPU_LATEZ_SKIP_STENCIL      = 1u << 5,
+    NVN_GPU_LATEZ_SKIP_POLY_OFFSET  = 1u << 6,
+};
 enum {
     NVN_GPU_PIPE_SYNC = 0,         // 现在就建，阻塞到出结果
     NVN_GPU_PIPE_ASYNC = 1,        // 丢后台编（已缓存则立即返回）；没好返回 NVN_GPU_E_PENDING
@@ -566,6 +586,16 @@ void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t 
 // 另一端为 offset+extent；后端先校验归一化矩形，再保留端点次序。目标仍为正尺寸。
 // 该约定不扩展多采样解析、深度模板复制及三维复制。
 void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr, nvn_gpu_view dst, const NVNcopyRegion *dr, int linear);   // 要 CAP_BLIT_SCALED
+// 可选（只有 Vulkan 后端实现，核心按弱符号调）：张量核超分网络顶替（回放 rp_tensor.inc）的两步，都在通道外、前后各带全屏障。
+//   src：可采样的单采样二维视图，sr = {x, y, w, h} 是它起始级上的区域；dst：回放自持的 RGBA16F、可存储的二维单级视图（落到游戏贴图由核心再走 nvn_gpu_blit）。
+//   tensor_domain：dst 左上 w x h 逐像素 = src 区域换域（dom 1 带符号平方、2 sRGB 解码，公式同 tensor_rules.h 的 s2a_tensor_*_ref；a 原样）。
+//   easu：FSR1 EASU（AMD FidelityFX，MIT）把 src 区域放大写满整张 dst（a = 1）。出错：粘滞 ORDER / ARG / UNSUPPORTED。线程：[提交]
+void nvn_gpu_tensor_domain(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom);
+void nvn_gpu_easu(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst);
+// 可选：CopyTextureToTexture 单层二维颜色变换。源为多采样浮点或归一化格式，目标为单采样颜色。
+// 源端点可反向，按目标中心选源纹素并平均全部样本。成功录制返回 1，失败令命令段报错并返回 0。
+int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr,
+                           nvn_gpu_view dst, const NVNcopyRegion *dr);
 // 延后清除前将视图保活，之后由同一命令段兑现。
 int nvn_gpu_cmd_keep_clear_view(nvn_gpu_cmd c, nvn_gpu_view v);
 // 仅用于已通过 keep_clear_view 在同段保活的视图。即使调用者已归还原句柄，仍可兑现原清除。

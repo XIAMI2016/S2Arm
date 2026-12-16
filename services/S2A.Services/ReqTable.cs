@@ -13,8 +13,10 @@ namespace S2A.Services
         internal readonly record struct Key(ulong Cookie, int Obj);
 
         // Uses：这条消息里递的句柄（原生层建它的那条日志编号，删这条时解钉）；Deps：建那些句柄的请求（它们被这条钉住）；Creator：这条建过对象
-        private sealed class Ent { public byte[] Data; public Key Target; public readonly List<Key> Created = new(); public readonly List<uint> Uses = new(); public readonly List<int> Deps = new(); public bool Creator; }
-        private sealed class Obj { public int Creator = -1; public Key Parent; public bool HasParent; public readonly HashSet<int> Seqs = new(); public readonly HashSet<Key> Children = new(); public bool Closed; public int LateCloses; }
+        // Refs：这条消息里作为入参递进来的域对象（CMIF 域消息的 input objects，如推给小程序的 IStorage）——重放这条时得查得到它们，
+        //   所以它们（建它的、发给它的、关它的）在这条之前不收；RefBy：被几条还留着的请求这样递过
+        private sealed class Ent { public byte[] Data; public Key Target; public readonly List<Key> Created = new(); public readonly List<uint> Uses = new(); public readonly List<int> Deps = new(); public readonly List<Key> Refs = new(); public bool Creator; }
+        private sealed class Obj { public int Creator = -1; public Key Parent; public bool HasParent; public readonly HashSet<int> Seqs = new(); public readonly HashSet<Key> Children = new(); public bool Closed; public int LateCloses; public int RefBy; }
 
         private readonly SortedDictionary<int, Ent> _ents = new();
         private readonly Dictionary<Key, Obj> _objs = new();
@@ -67,8 +69,11 @@ namespace S2A.Services
             if (!restoring && child.Obj != 0 && _objs.TryGetValue(child, out Obj old) && !old.Closed && old.Creator >= 0 && old.Creator != seq)
             {
                 int late = old.LateCloses + 1; old.Closed = true; if (Collecting) Collect(child);
-                if (!_objs.ContainsKey(child)) O(child).LateCloses = late;
+                O(child).LateCloses = late;   // 旧对象建过还活着的句柄、这次收不掉时也要记：不记的话迟到的那条关闭会算到新对象头上，把还开着的新对象的建立收走，恢复重放时找不到它（D-YFE6）
             }
+            // 号关了、但还被留着的请求当入参递着（收不掉）就又建出来：旧的挪到一个内部键（负号，不会是真对象号）下接着记账，新的用这个号——
+            //   不挪的话两个对象记在一起，新对象的建立顶掉旧的，旧的那条建立永远收不掉，新对象关掉时又会把旧的发给它的一起收走
+            if (!restoring && child.Obj != 0 && _objs.TryGetValue(child, out Obj held) && held.Closed && held.RefBy > 0) Detach(child, held);
             // 旧快照里同一个号有两条建立：先建的那个在存档前早关了（号是唯一的），是旧版漏收的，不再带
             if (restoring && child.Obj != 0 && _objs.TryGetValue(child, out Obj dup) && dup.Creator >= 0 && dup.Creator != seq && _ents.TryGetValue(dup.Creator, out Ent de))
             {
@@ -85,6 +90,26 @@ namespace S2A.Services
             if (!_ents.TryGetValue(seq, out Ent e)) return;
             if (uid != 0) e.Uses.Add(uid);
             if (creator >= 0 && creator != seq) { e.Deps.Add(creator); _pins[creator] = _pins.GetValueOrDefault(creator) + 1; }
+        }
+
+        // 第 seq 条把对象 obj 当入参递了（重放它时要查得到 obj）：obj 在第 seq 条收掉之前不收。不认识的对象（建它的没进日志）不管
+        public void Ref(int seq, Key obj)
+        {
+            if (!_ents.TryGetValue(seq, out Ent e)) return;
+            obj = Canon(obj); if (obj.Obj == 0 || !_objs.TryGetValue(obj, out Obj o) || o.Creator < 0) return;
+            e.Refs.Add(obj); o.RefBy++;
+        }
+
+        private int _detached;
+        private void Detach(Key k, Obj o)
+        {
+            var to = new Key(k.Cookie, --_detached);
+            _objs.Remove(k); _objs[to] = o;
+            foreach (int s in o.Seqs) if (_ents.TryGetValue(s, out Ent e)) e.Target = to;
+            if (o.Creator >= 0 && _ents.TryGetValue(o.Creator, out Ent c)) { int i = c.Created.IndexOf(k); if (i >= 0) c.Created[i] = to; }
+            if (o.HasParent && _objs.TryGetValue(o.Parent, out Obj p) && p.Children.Remove(k)) p.Children.Add(to);
+            foreach (Key ch in o.Children) if (_objs.TryGetValue(ch, out Obj co)) co.Parent = to;
+            foreach (Ent e in _ents.Values) for (int i = 0; i < e.Refs.Count; i++) if (e.Refs[i] == k) e.Refs[i] = to;
         }
 
         // seq：关它的那条请求（已 Add）
@@ -127,6 +152,7 @@ namespace S2A.Services
             {
                 e.Target = M(e.Target);
                 for (int i = 0; i < e.Created.Count; i++) e.Created[i] = M(e.Created[i]);
+                for (int i = 0; i < e.Refs.Count; i++) e.Refs[i] = M(e.Refs[i]);
             }
         }
 
@@ -153,11 +179,13 @@ namespace S2A.Services
                 if (de.Creator && de.Created.Count == 0 && !HasLiveHandles(d)) { Remove(d); continue; }   // 建的对象早收了、只因被钉才留着的
                 Collect(de.Target);
             }
+            foreach (Key r in e.Refs)
+                if (_objs.TryGetValue(r, out Obj ro) && --ro.RefBy == 0 && Collecting) Collect(r);   // 最后一条递它的收了：已关的它现在能收
         }
 
         private void Collect(Key k)
         {
-            if (!_objs.TryGetValue(k, out Obj o) || !o.Closed || o.Children.Count > 0) return;
+            if (!_objs.TryGetValue(k, out Obj o) || !o.Closed || o.Children.Count > 0 || o.RefBy > 0) return;
             foreach (int s in o.Seqs) if (Blocked(s)) return;   // 发给它的请求建过还活着的句柄：这些请求得留着，对象也留着
             foreach (int s in new List<int>(o.Seqs)) Remove(s);
             _objs.Remove(k); Gone(k);
@@ -188,6 +216,18 @@ namespace S2A.Services
             // 克隆关系（旧快照没有这一段；旧版读到上面就停）
             w.Write(_root.Count); foreach (var kv in _root) { w.Write(kv.Key); w.Write(kv.Value); }
             w.Write(_group.Count); foreach (var kv in _group) { w.Write(kv.Key); w.Write(kv.Value.Count); foreach (ulong c in kv.Value) w.Write(c); }
+            // 入参递的域对象（旧快照没有这一段；旧版读完克隆关系就停）：每条 序号、个数、（会话、对象号）
+            int nr = 0; foreach (Ent e in _ents.Values) if (e.Refs.Count > 0) nr++;
+            w.Write(nr);
+            foreach (var kv in _ents) if (kv.Value.Refs.Count > 0) { w.Write(kv.Key); w.Write(kv.Value.Refs.Count); foreach (Key r in kv.Value.Refs) { w.Write(r.Cookie); w.Write(r.Obj); } }
+        }
+
+        // 恢复局读回入参引用（调用方在 Created 之后、Close 之前逐条 Ref）
+        public static List<(int Seq, Key Obj)> ReadRefs(System.IO.BinaryReader r)
+        {
+            var l = new List<(int, Key)>(); int n = r.ReadInt32();
+            for (int i = 0; i < n; i++) { int seq = r.ReadInt32(), m = r.ReadInt32(); for (int j = 0; j < m; j++) l.Add((seq, new Key(r.ReadUInt64(), r.ReadInt32()))); }
+            return l;
         }
 
         // 恢复局接回克隆关系

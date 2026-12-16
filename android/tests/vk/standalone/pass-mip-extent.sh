@@ -30,6 +30,7 @@ build() {   # build <输出> <backend_vulkan.c 路径>
 build "$out/test" "$repo/android/native/nvn/backend_vulkan.c"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+. "$repo/android/tests/vk/profile_env.sh"
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
     for profile in 0 1; do

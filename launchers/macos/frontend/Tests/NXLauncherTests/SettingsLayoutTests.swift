@@ -2176,10 +2176,8 @@ import S2ArmAppleAdapter
             let bounds = window.convertToScreen(host.bounds)
             for option in options { XCTAssertTrue(bounds.insetBy(dx: -1, dy: -1).contains(option.frame)) }
             fixture.navigation.focus("dropdown." + language.code); fixture.navigation.handle(.confirm)
-            for _ in 0..<20 where fixture.navigation.controlTargets(in: window).contains(where: { $0.id.hasPrefix("dropdown.") }) {
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            XCTAssertFalse(fixture.navigation.controlTargets(in: window).contains { $0.id.hasPrefix("dropdown.") }, "选择后恢复页面操作")
+            // 选择后恢复页面操作：按状态等下拉收起（同上面等它打开），原先固定 20 × 30 ms = 600 ms 就断言，门禁机负载高时收起慢于此假红（12-09 main c27b05a7c）
+            try await waitUntil { !fixture.navigation.controlTargets(in: window).contains { $0.id.hasPrefix("dropdown.") } }
         }
     }
 

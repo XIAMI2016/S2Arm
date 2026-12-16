@@ -1,0 +1,42 @@
+diff --git a/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs b/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
+index 988e08e7255a1ea3a69dee4e5192ac7d17ce5724..21308a573e0be48001c9dee3cb953730df078ac0 100644
+--- a/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
++++ b/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
+@@ -277,6 +277,11 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+             Span<short> outPcmSpace = MemoryMarshal.Cast<byte, short>(output);
+             Result result = DecodeInterleaved(_decoder, reset, input, outPcmSpace, output.Length, out outConsumed, out outSamples);
+ 
++            if (result == CodecResult.OpusInvalidPacket)
++            {
++                NoteInvalidPacket(input, output.Length);
++            }
++
+             if (withPerf)
+             {
+                 // This is the time the DSP took to process the request, TODO: fill this.
+@@ -286,6 +291,25 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+             return result;
+         }
+ 
++        // S2Arm：libopus 判坏包时游戏多半直接 abort（0x10A6F / 2111-0133，#3237 开局约 1 秒退出），诊断里只剩结果码。
++        //   每局前 3 次把解码器参数和包头 + 前 16 字节原样写进日志，下一份诊断能直接看出是哪种包、哪里不对。
++        private static int s_invalidNoted;
++
++        private void NoteInvalidPacket(ReadOnlySpan<byte> input, int outputSize)
++        {
++            int n = Interlocked.Increment(ref s_invalidNoted);
++            if (n > 3)
++            {
++                return;
++            }
++
++            int headerSize = Unsafe.SizeOf<OpusPacketHeader>();
++            string len = input.Length >= headerSize ? OpusPacketHeader.FromSpan(input).Length.ToString() : "-";
++            string head = Convert.ToHexString(input[..Math.Min(input.Length, headerSize + 16)]);
++            Logger.Warning?.Print(LogClass.ServiceAudio,
++                $"[S2A hwopus] libopus 判坏包（第 {n} 次）：{_decoder.SampleRate} Hz {_decoder.ChannelsCount} 声道，输入 {input.Length} 字节、包头长度 {len}、输出缓冲 {outputSize} 字节；开头 {head}");
++        }
++
+         private static Result GetPacketNumSamples(NativeDecoder decoder, out int numSamples, ReadOnlySpan<byte> packet)
+         {
+             int result;

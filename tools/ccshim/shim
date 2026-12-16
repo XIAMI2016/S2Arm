@@ -8,8 +8,13 @@
 #   不补 -isysroot、不跑 dsymutil，拆编的各个源按核并行（macOS 照旧逐个：门禁本来就多步并行）
 me=${0##*/}; x=()
 if [ "$(uname -s)" != Darwin ]; then
-  here=$(cd "${0%/*}" 2> /dev/null && pwd -P); np=
-  IFS=:; for q in $PATH; do [ "$(cd "$q" 2> /dev/null && pwd -P)" = "$here" ] || np=$np${np:+:}$q; done; unset IFS
+  #   「本目录」= 同名命令是指向任一棵树 tools/ccshim/shim 的软链的目录，不只排除自己这一个（12-13）：sim_tiers.sh 换到独立检出后再开一次缓存，
+  #   PATH 里就有两个入口目录，只排自己时另一个入口被当成真编译器——ccache 的键含「编译器」文件的修改时间，也就是每次检出的时间，
+  #   于是跨次缓存一次都不命中（GitHub android-vk 每片第一档全部从头编，1500–2300 秒）
+  np=
+  IFS=:; for q in $PATH; do
+    if [ -L "$q/$me" ]; then case $(readlink "$q/$me") in */tools/ccshim/shim) continue ;; esac; fi
+    np=$np${np:+:}$q; done; unset IFS
   real=$(PATH=$np command -v "$me") || { echo "${me}：除了编译缓存入口，PATH 里没有真编译器" >&2; exit 127; }
 fi
 sys() { if [ -n "${np:-}" ]; then PATH=$np "$real" "${@:2}"; else /usr/bin/xcrun ${x[@]+"${x[@]}"} "$@"; fi; }   # sys <编译器名> <参数…>
@@ -93,4 +98,12 @@ if [ -n "$g" ] && [ -n "${CCACHE_BASEDIR:-}" ]; then
   #   逻辑路径（${PWD}，ccache 算键用）与物理路径（clang 写调试信息用；macOS 的 /var → /private/var）都判、都映射
   for cw in "$PWD" "$(pwd -P)"; do case $cw/ in "$CCACHE_BASEDIR"/?*|"$(cd "$CCACHE_BASEDIR" 2> /dev/null && pwd -P)"/?*) set -- "-fdebug-prefix-map=$cw=." "$@" "-fdebug-prefix-map=$cw=." ;; esac; done
 fi
+# Linux：键里不放当前目录（12-13）。GCC 带 -g 预处理时写一行「# 1 "<当前目录绝对路径>//"」，ccache 4.12.3（GitHub 镜像的版本）预处理模式下把这条按原样
+#   （不按 CCACHE_BASEDIR 改相对）放进键，独立检出的目录名每次随机，跨次恒不命中。当前目录在树内时上面已把它映射成「.」，
+#   产物里没有它，不放进键不丢信息；在树外照旧算
+if [ -n "${np:-}" ] && [ -n "${CCACHE_BASEDIR:-}" ]; then case $PWD/ in "$CCACHE_BASEDIR"/*) export CCACHE_NOHASHDIR=1 ;; esac; fi
+# 预处理模式（12-12）：直接模式只核上次记下的那些头文件变没变，看不出新放进排在前面的 -I 目录里的同名文件遮住了原文件
+#   （夹具拷改坏的同名 .inc / .h 打变异时命中原版目标文件，负对照恒「未命中」）；预处理模式按预处理后的全文算键，遮挡必变键。
+#   代价：命中时多一次预处理（实测热缓存每个文件约多 40 ms），冷编译不变
+export CCACHE_NODIRECT=1
 exec "$S2A_CCACHE_BIN" "$real" "$@"

@@ -45,6 +45,25 @@ class LibraryGoneTests(JobCase):
                 self.assertTrue(lib.is_dir())
 
 
+    def test_unreadable_library_root_reports_offline_not_io_error(self):
+        """D-4X8S：Windows 上库盘掉线（拔了的 U 盘 / 断了的映射盘），读库里文件报 WinError 433 / 55——是普通 OSError（errno 22），
+        不是「文件不存在」，作业一开头读布局记录就整个失败，玩家只看到通用读写错。这里用指向自己的符号链接模拟「库根在、却读不进去」
+        （读库里文件报 ELOOP，同样不是 FileNotFoundError / NotADirectoryError；os.path.isdir 判它不是目录，同掉线的盘）。
+        期望（手写）：要库的作业报 library_offline；库根恢复后读库的作业照常完成"""
+        lib = self.c.library
+        away = lib.with_name("library-away")
+        os.rename(lib, away)
+        os.symlink(lib.name, lib)   # 相对链接指向自己
+        with self.assertRaises(OSError) as e:
+            (lib / ".s2arm-layout.json").read_bytes()
+        self.assertNotIsInstance(e.exception, (FileNotFoundError, NotADirectoryError))   # 前提：确实是「读不进去」那类，不是「没有」
+        _, terminal = self.worker("import", sources=[])   # 诊断里死在这一步的有 import / install / phoneKeptPull 等；catalog 是探测、不留任务记录
+        self.assert_failure(terminal, "library_offline")
+        os.unlink(lib); os.rename(away, lib)
+        _, terminal = self.worker("catalog")
+        self.assertEqual(terminal["state"], "succeeded")
+
+
 
 class MakeDirsEquivalenceTests(JobCase):
     def test_same_tree_and_modes_as_mkdir_parents_when_roots_present(self):

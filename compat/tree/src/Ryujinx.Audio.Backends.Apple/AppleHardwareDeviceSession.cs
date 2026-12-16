@@ -110,6 +110,12 @@ namespace Ryujinx.Audio.Backends.Apple
 
         private nint _audioQueue;
         private readonly nint[] _audioQueueBuffers = new nint[NumBuffers];
+        // S2Arm (12-10 D-YWK3 iPad 一款大型开放世界游戏 SIGSEGV)：媒体服务重置后重建队列，旧队列连同它的缓冲已释放（AudioQueueDispose），新队列建不起来
+        //   （rc=561210739，媒体服务还在重置）时 _audioQueueBuffers 仍是旧缓冲的地址；接着无设备播放照样经泵往槽里写（SlotData 读释放掉的
+        //   AudioQueueBuffer 头取数据地址），写到野地址崩溃（DynamicRingBuffer.Read → Memmove，地址 0xed1c7）。
+        //   修法：旧队列一释放，槽就改指本会话自己的一组备用缓冲（头 + 数据，原生内存，会话期内不变）；新队列建成后 CreateQueue 照旧换成真缓冲。
+        //   无设备播放本来就不交设备（Submit 走 S2AVirtualSubmit），写进备用缓冲的声音按采样率当作播完，同中断期间
+        private nint _spareBuffers;
         // S2Arm (11-12 #767): 交还回调的缓冲→槽号查表——建队时随缓冲整表建好、原子发布（见 CreateQueue），回调免锁只读
         //   （见 OutputCallback）；回调是实时线程、每次交还都走，不该每次对 32 槽线性扫
         private Dictionary<nint, int> _bufferSlots;
@@ -170,7 +176,7 @@ namespace Ryujinx.Audio.Backends.Apple
         //   随后停流全无声，切窗口走解冻路径重启输出队列后立刻回到 10 ms 级——慢的是交设备这一步而不是混音计算（快路径是进程级静态开关，重启队列碰不到它）。
         //   原兜底只看「设备多久没回调、在途有数据」，交设备本身卡住时生产方被拖住、在途见底，兜底不触发；iOS 有回调静默兜底，Mac 这条从来接不住
         private const int EnqueueStuckMs = 250;
-        private long _enqStuckTicks;   // 上次看门狗以来最长的一次交设备（Submit 写，看门狗取走清零）
+        private long _enqStuckTicks;   // 上次看门狗以来最长的一次交设备（Submit 写；看门狗按它动手或判定作废时才清零，见 S2ACheckStall）
         // 测试钩子：S2A_AUDIO_TEST_ENQ_STALL_AT=<秒>:<毫秒> —— 开播后到点，一次交设备在计时窗口里睡这么久，模拟输出队列卡死（服务层单测 --apple-audio-enqueue-stuck）
         private static readonly (int AtS, int Ms) _testEnqStall = ParseProdStall(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_ENQ_STALL_AT"));
         private bool _testEnqStallDone;
@@ -229,6 +235,11 @@ namespace Ryujinx.Audio.Backends.Apple
         private bool _testNoteEndDone;
         private static readonly int _testResetAtS = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_RESET_AT"), out int r) ? r : 0;
         private bool _testNoteDone, _testResetDone;
+        // S2A_AUDIO_TEST_REBUILD_FAIL=<n>：前 n 次重建队列在释放旧队列之后按「新建失败」处理（同 D-YWK3 媒体服务还在重置时 rc=561210739），
+        //   服务层单测 --apple-audio-rebuild-fail 用
+        private static readonly int _testRebuildFail = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_REBUILD_FAIL"), out int rf) ? rf : 0;
+        private const int TestRebuildFailRc = 561210739;
+        private int _testRebuildFailed;
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate void AudioQueueOutputCallback(
@@ -527,7 +538,10 @@ namespace Ryujinx.Audio.Backends.Apple
         {
             int zero = Interlocked.Exchange(ref _zeroReturns, 0);
             long returned = Interlocked.Exchange(ref _returnedBytes, 0), elapsed = now - _timelineTicks;
-            long enq = Interlocked.Exchange(ref _enqStuckTicks, 0);
+            // 交设备卡死的读数只在动手（重启）或判定作废（没开播 / 解冻宽限期）时清零：原先每拍先 Exchange 取走清零，
+            //   赶上「上次重启后 2 秒退避」或「队列正在重开」那一拍不能动手，这次卡死就丢了、以后也不会因它重启
+            //   （12-11 门禁满载：设备回调晚、「150 ms 没回调」兜底先重启一次，退避正好盖住 600 ms 的交设备卡死，单测红在「没重启」）
+            long enq = Interlocked.Read(ref _enqStuckTicks);
 
             _timelineTicks = now;
 
@@ -535,6 +549,10 @@ namespace Ryujinx.Audio.Backends.Apple
             {
                 _timeline.Reset();
                 _verifyTicks = 0;   // 游戏停播 / 没开播：这次重启不下结论
+                if (!_started)
+                {
+                    Interlocked.Exchange(ref _enqStuckTicks, 0);   // 没开播：读数作废；队列正在重开（_queueRunning 假）时留着，开好后再判
+                }
 
                 return;
             }
@@ -549,6 +567,11 @@ namespace Ryujinx.Audio.Backends.Apple
                     Volatile.Write(ref _lastCallbackTicks, now);   // 冻结 / 挂起的时间不算「设备没有回调」
                 }
 
+                if (grace)
+                {
+                    Interlocked.Exchange(ref _enqStuckTicks, 0);   // 解冻宽限期里的交设备卡死只记、不重启（见下），读数作废
+                }
+
                 if (grace && enq * 1000 >= (long)EnqueueStuckMs * Stopwatch.Frequency)
                 {
                     Console.Error.WriteLine($"[声] 【黄】输出 #{_diag.Index}：解冻后 {(now - _thawTicks) * 1000 / Stopwatch.Frequency} ms 内一次交设备卡了 {enq * 1000 / Stopwatch.Frequency} ms（回前台时系统重新激活音频会话），按过渡处理、不重启输出队列");
@@ -558,6 +581,7 @@ namespace Ryujinx.Audio.Backends.Apple
             // #1598：交设备卡死（见 EnqueueStuckMs）→ 与解冻路径同一个动作：停队列、收回在途、重新开播。各平台都接，退避同下面的兜底
             if (!grace && enq * 1000 >= (long)EnqueueStuckMs * Stopwatch.Frequency && _healOn && now - _lastHealTicks >= (long)HealBackoffMs * Stopwatch.Frequency / 1000)
             {
+                Interlocked.Exchange(ref _enqStuckTicks, 0);
                 _timeline.Reset();
                 S2ARecover($"兜底：一次交设备（AudioQueueEnqueueBuffer）卡了 {enq * 1000 / Stopwatch.Frequency} ms，输出队列卡死", false, now, true);
 
@@ -766,6 +790,8 @@ namespace Ryujinx.Audio.Backends.Apple
                     return;
                 }
 
+                Interlocked.Exchange(ref _enqStuckTicks, 0);   // 这次重启之前的交设备卡死读数随之作废（重启接住了它），只留重启之后新记的
+
                 rebuild |= _queueDead;
                 _lastHealTicks = now;
                 long inFlightFrames = _pump.InFlightBytes / _bytesPerFrame;
@@ -802,10 +828,21 @@ namespace Ryujinx.Audio.Backends.Apple
                     if (_audioQueue != nint.Zero)
                     {
                         AudioQueueDispose(_audioQueue, true);   // 作废的队列回 QueueInvalidated：照样丢开，回调句柄同一个、新队列接着用
+                        _audioQueue = nint.Zero;
                     }
 
+                    S2AUseSpareBuffers();   // 旧缓冲已随旧队列释放：新队列建成前（或建不起来时）泵写备用缓冲，不碰释放掉的地址
                     Interlocked.Exchange(ref _returnedMask, 0);
-                    newRc = CreateQueue();
+                    if (_testRebuildFail > 0 && _testRebuildFailed < _testRebuildFail)
+                    {
+                        _testRebuildFailed++;
+                        newRc = TestRebuildFailRc;
+                        Console.Error.WriteLine($"[声] 测试钩子：输出 #{_diag.Index} 第 {_testRebuildFailed} 次重建队列按失败处理（rc={newRc}，同媒体服务还在重置）");
+                    }
+                    else
+                    {
+                        newRc = CreateQueue();
+                    }
                     _queueDead = newRc != 0;   // 建不起来（媒体服务还在重置）：_audioQueue 为 0，下面回到无设备播放，之后再试
 
                     return 0;   // 旧队列连同它的缓冲已销毁：在途的槽全部收回
@@ -890,6 +927,30 @@ namespace Ryujinx.Audio.Backends.Apple
         private ulong GetFrameCount(AudioBuffer buffer) => buffer.DataSize / (ulong)_bytesPerFrame;
 
         // S2Arm: 建 AudioQueue 和它的 32 个缓冲（起会话与媒体服务重置后重建共用）。缓冲放回同一个数组：泵按槽号取，换队列不用换泵
+        // 槽改指备用缓冲（见 _spareBuffers）：第一次用时一次分配 NumBuffers 个缓冲头 + 数据区，会话期内地址不变；交还查表清空（旧队列的地址不再认）
+        private unsafe void S2AUseSpareBuffers()
+        {
+            uint bytes = BufferBytes;
+            int head = sizeof(AudioQueueBuffer);
+            if (_spareBuffers == nint.Zero)
+            {
+                _spareBuffers = (nint)NativeMemory.AllocZeroed((nuint)(NumBuffers * (head + (int)bytes)));
+                for (int i = 0; i < NumBuffers; i++)
+                {
+                    AudioQueueBuffer* b = (AudioQueueBuffer*)(_spareBuffers + i * head);
+                    b->AudioDataBytesCapacity = bytes;
+                    b->AudioData = _spareBuffers + NumBuffers * head + i * (int)bytes;
+                }
+            }
+
+            for (int i = 0; i < NumBuffers; i++)
+            {
+                _audioQueueBuffers[i] = _spareBuffers + i * head;
+            }
+
+            Volatile.Write(ref _bufferSlots, new Dictionary<nint, int>());
+        }
+
         private int CreateQueue()
         {
             // S2Arm (#189): the queue is in the device format — stereo when the explicit downmix folds the 6-channel
@@ -1795,6 +1856,12 @@ namespace Ryujinx.Audio.Backends.Apple
                     // Synchronous queue disposal completes callbacks before their
                     // handle is released. A repeated Dispose cannot free a reused slot. A queue left allocated keeps its handle.
                     if (_gcHandle.IsAllocated && !leaked) _gcHandle.Free();
+                    // 备用缓冲：送数线程可能还在往里写（卡在读游戏内存）——停得住泵（TrySuspend 可重复调）才放，停不住同队列一样留着不放
+                    if (_spareBuffers != nint.Zero && !leaked && _pump.TrySuspend(TimeSpan.FromMilliseconds(200)))
+                    {
+                        unsafe { NativeMemory.Free((void*)_spareBuffers); }
+                        _spareBuffers = nint.Zero;
+                    }
                     _diag.Dispose();
                     Volatile.Write(ref _disposed, true);
                     _paceEvent.Set();

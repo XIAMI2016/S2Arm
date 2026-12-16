@@ -1,7 +1,7 @@
 // 档位梯子判定（优雅降级，维护者 11-06；维护者定判据）。纯状态机：时间、帧、GPU、热状态都由调用方喂（热状态只记进日志，不参与判定），单测 runtime/tests/t_qladder.c。
 //   只跑「60 帧靠补丁」的款（原生 30 帧、有真帧率来源、玩家开着 60 帧）：两档 0 = 60 帧、1 = 压回 30 帧（#1688：原先三档的「30 帧」与「30 帧底档」效果相同，回 60 要连升两次）。
 //   只看局内游戏画面帧（菜单、加载、视频、过场不算，也不打断窗口），每攒满 30 秒局内画面判一次：
-//   降档：实际帧率达不到本档目标（目标不低于游戏自设交换间隔对应的帧时长；慢帧 > 5%，慢帧 = 帧间隔 > 目标 × 1.5；或帧间隔中位 > 目标 × 1.05）。只看实际帧率，不看热状态：
+//   降档：实际帧率达不到本档目标（目标不低于游戏自设交换间隔对应的帧时长；慢帧 > 5%，慢帧 = 帧间隔 > 目标 × 1.5；或帧间隔中位 > 目标 × 1.05；两条门槛都按屏幕刷新拍取整，见 s2a_ql_slow_us / s2a_ql_med_us）。只看实际帧率，不看热状态：
 //     11-13 维护者「不设自己挡自己的闸」——原先热状态 3（危急）强降一档、升档要热状态 ≤ 1，都删了；真热到系统降频，帧率掉下来照常按帧率降。
 //   没有 GPU 读数（gpu_ms < 0）不降也不升：判不了是不是 GPU 跟不上，照玩家选的 60 帧跑（#1688）。
 //   升档：GPU 忙占比 × 2（升一档的负载按翻倍估：30 → 60 帧）< 70%，这样的窗口连续攒满 2 分钟；离上次换档至少 5 分钟。
@@ -34,6 +34,14 @@ double s2a_ql_slow_us(double target_us, double vsync_us);
 double s2a_ql_slow_us(double target_us, double vsync_us) {
     double t = target_us * 1.5;
     if (vsync_us > 0) { double beats = __builtin_ceil(target_us / vsync_us - 0.01), q2 = beats * vsync_us + vsync_us / 2; if (q2 > t) t = q2; }
+    return t;
+}
+// 中位门槛（纯函数，t_qladder 测）：目标 × 1.05；知道刷新率时不低于「目标按刷新拍取整的拍数 × 拍长」——#3111：160 / 165 Hz 屏跑 60 帧，帧按 1/60 秒取最近的拍出，
+//   间隔 3-3-2 拍（160 Hz：18.75 / 18.75 / 12.5 ms，平均正好 16.67）、中位 18.75 > 17.5，稳态 60 帧每个窗口都被判「达不到」压回 30 帧；按时出的帧最多等到下一拍
+double s2a_ql_med_us(double target_us, double vsync_us);
+double s2a_ql_med_us(double target_us, double vsync_us) {
+    double t = target_us * 1.05;
+    if (vsync_us > 0) { double q2 = __builtin_ceil(target_us / vsync_us - 0.01) * vsync_us + 1; if (q2 > t) t = q2; }   // + 1 µs：取整拍长与量到的间隔浮点相等时不算超
     return t;
 }
 int s2a_ql_tier(void) { return q.tier; }
@@ -79,7 +87,7 @@ int s2a_ql_frame(uint64_t now, int game, uint64_t dt, double gpu_ms, int thermal
     q.l_fps = q.win_ns ? q.nd * 1e9 / (double)q.win_ns : 0; q.l_slow = slow_pct; q.l_gpu = gpu_pct; q.l_th = thermal;
     uint64_t win = q.win_ns; q.win_ns = 0; q.nd = 0; q.gpu0 = gpu_ms >= 0 ? gpu_ms : -1; q.gpu_t0 = now;
     if (gpu_pct < 0) { q.up_ns = 0; return -1; }   // 没有 GPU 读数：不降不升
-    if (slow_pct > 5.0 || med > target_us * 1.05) {
+    if (slow_pct > 5.0 || med > s2a_ql_med_us(target_us, q.vsync_us)) {
         q.up_ns = 0;
         if (q.tier == 1 || q.stick) return -1;   // stick：玩家本局要 60 帧，达不到也照跑（读数照记，s2a_ql_last）
         go(now, 1, S2A_QL_WHY_FPS);

@@ -16,7 +16,7 @@ __attribute__((weak)) int dm_shader_vpad_cached_mesh(const uint8_t key[8], uint3
     (void)key; (void)mask; (void)path; (void)n;
     return -1;
 }
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 // 池注销按回放顺序（nvn_mtl.m pool_reap）：nvn_be_pool_del 只打标记，再回放完一次提交才真正下表；本用例测的是真正下表之后，这里直接走过两次提交再收割
 static void reap(void) { pthread_mutex_lock(&g_mu); g_sub_serial += 2; pool_reap(0, 0); pthread_mutex_unlock(&g_mu); }
 static unsigned checks, failures;

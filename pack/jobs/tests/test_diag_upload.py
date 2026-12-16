@@ -207,6 +207,23 @@ class DiagUploadTests(JobCase):
         self.assertEqual(terminal["result"]["code"], "D-7K3Q")
         self.assertEqual(len(svc.got), 1)
 
+    def test_pack_time_up_sends_what_it_has(self):
+        """⑪ 打包留的时间用完（Windows 上整理日志常超过 90 秒，原先整包作废、一份都收不到）→ 剩下的跳过、写进 manifest 的 timeSkipped，包照传、拿到短码。
+        时间一开始就用完 = 一份日志都不收，manifest 照有；时间够 = 没有 timeSkipped，日志都在"""
+        for n in ("a", "b"):
+            (self.c.logs / f"old-{n}.log").write_text(f"log {n}\n", encoding="utf-8")
+        for pack_s, want in ((-1, False), (600, True)):
+            svc = FakeService(); self.addCleanup(svc.close)
+            with self.subTest(pack_s), \
+                    mock.patch.dict(os.environ, {"S2A_DIAG_UPLOAD_URL": svc.url}), mock.patch.object(diag_upload, "PACK_S", pack_s):
+                self.assertEqual(diag_upload.upload(self.c)["code"], "D-7K3Q")
+                z = zipfile.ZipFile(io.BytesIO(svc.got[0][1])); m = json.loads(z.read("manifest.json"))
+                self.assertEqual({"logs/old-a.log", "logs/old-b.log"} <= set(z.namelist()), want)
+                self.assertEqual("timeSkipped" not in m, want)
+                if not want:
+                    self.assertIn("logs/old-a.log", m["timeSkipped"]["skipped"])
+                    self.assertEqual(m["timeSkipped"]["members"], len(m["timeSkipped"]["skipped"]))
+
     def test_total_deadline(self):   # ⑩
         import library
         stall = threading.Event()

@@ -134,6 +134,31 @@ with patch.object(Path, 'home', return_value=Path(home)):
         for key in ('package.build_id', 'package.target_arch', 'device.gpu_family'):
             self.assertIn(key, result['missing_fields'])
 
+    def test_host_log_run_version_fills_package(self):
+        # 12-15：没有 manifest / metadata 时，按宿主日志起局那行「运行版本：<版本>（构建 <提交>）」补 package.version / commit
+        self.put('logs/host-37-123-abcdef.log', '[s2a] Android 会话日志：session=37 pid=123 uuid=- file=x\n'
+                 '[s2a] 出包版本：v0.7.4（构建 1111111aa）\n[s2a] 运行版本：v0.8.0（构建 abc123456）\n')
+        result = self.run_report()
+        self.assertEqual((result['package']['version'], result['package']['commit']), ('v0.8.0', 'abc123456'))
+        self.assertEqual(result['field_sources']['package.commit'], 'logs/host-37-123-abcdef.log:运行版本')
+        self.assertNotIn('package.version', result['missing_fields'])
+        self.assertNotIn('package.commit', result['missing_fields'])
+        self.assertIsNone(result['code']['commit'])   # 只给了 9 位：不冒充完整 code.commit
+
+    def test_host_log_run_version_unknown_and_metadata_wins(self):
+        # 取不到（?）不填；metadata 显式给了的照 metadata；当前 host.log 优先于归档
+        self.put('logs/host.log', '[s2a] 运行版本：?（构建 ?）\n')
+        self.put('logs/host-20261214.log', '[s2a] 运行版本：v0.7.4（构建 1111111aa）\n')
+        result = self.run_report()
+        self.assertIsNone(result['package']['version'])
+        self.assertIn('package.commit', result['missing_fields'])
+        meta = self.root / 'meta.json'
+        meta.write_text('{"package": {"version": "v9"}}')
+        self.output = self.root / 'output2'
+        self.put('logs/host.log', '[s2a] 运行版本：v0.8.0（构建 abc123456）\n')
+        result = self.run_report(meta)
+        self.assertEqual((result['package']['version'], result['package']['commit']), ('v9', 'abc123456'))
+
     def test_sessions_score_consistency_and_isolation(self):
         self.put('logs/host.log', HOST)
         self.put('logs/host.prev.log', '帧节拍：交换间隔 1，每帧 16.67 ms（60 帧/秒）\n【红】CRASH 信号 6 pc crash\n')

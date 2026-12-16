@@ -10,7 +10,7 @@
 //   ④ mxd_patch：改写后编得过，同一组输入下 main0_md 与 main0_mc 的顶点记录、索引逐字相同。反证：阶段内存片区压到顶点区上，必须对不上。
 //   ⑤ 网格连段入段条件：宿主阶段读贴图 / 图像 / 纹素缓冲 / 原始内存池表的不入段，只读常量 / 存储缓冲的入段。
 //   ⑥ mxd_fits：设备内存那份每组多占一片阶段内存，交换缓冲上限内放得下的组数比线程组那份少时改回 main0_mc。反证：照旧换的话一笔少画的组数。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

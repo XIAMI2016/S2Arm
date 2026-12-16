@@ -58,33 +58,41 @@ public static class LibraryJobClient
             if (selectedPaths?.Count != 1) throw new ArgumentException("Choose exactly one file.");
             payload["path"] = selectedPaths[0];
         }
-        using var request = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(payload));
-        var info = EnvironmentProbe.StartInfo(paths, request.FilePath);
-        info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"",
-            "python3 -X utf8 pack/jobs/main.py run --request \"$S2A_UI_REQUEST\"");
-        using var forcedStop = new CancellationTokenSource();
-        var running = EnvironmentProbe.RunProcessAsync(info, forcedStop.Token, 8 * 1024 * 1024);
-        var interrupted = Task.Delay(Timeout.Infinite, cancellationToken);
-        var cancelRequested = false;
-        if (await Task.WhenAny(running, interrupted) != running)
+        async Task<(ProbeOutput Output, bool CancelRequested)> RunOnce(string runId)
         {
-            cancelRequested = true;
-            await PackJobClient.CancelAsync(paths, request.FilePath, privateRoot, jobId);   // 同一份取消（剃刀 W17）
-            // 点取消时作业恰好已经跑完：照它的真实结局走，不一律报已中断（社区贡献者补丁 #7，原先只在 PackJobClient）
-            if (await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(3))) != running)
+            payload["jobId"] = runId;
+            using var request = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(payload));
+            var info = EnvironmentProbe.StartInfo(paths, request.FilePath);
+            info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"",
+                "python3 -X utf8 pack/jobs/main.py run --request \"$S2A_UI_REQUEST\"");
+            using var forcedStop = new CancellationTokenSource();
+            var running = EnvironmentProbe.RunProcessAsync(info, forcedStop.Token, 8 * 1024 * 1024);
+            var interrupted = Task.Delay(Timeout.Infinite, cancellationToken);
+            var cancelRequested = false;
+            if (await Task.WhenAny(running, interrupted) != running)
             {
-                forcedStop.Cancel(); // Last resort only for the process tree this invocation owns.
-                try { await running; }
-                catch (Exception error) when (error is OperationCanceledException or IOException) { }
-                throw new OperationCanceledException(cancellationToken);
+                cancelRequested = true;
+                await PackJobClient.CancelAsync(paths, request.FilePath, privateRoot, runId);   // 同一份取消（剃刀 W17）
+                // 点取消时作业恰好已经跑完：照它的真实结局走，不一律报已中断（社区贡献者补丁 #7，原先只在 PackJobClient）
+                if (await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(3))) != running)
+                {
+                    forcedStop.Cancel(); // Last resort only for the process tree this invocation owns.
+                    try { await running; }
+                    catch (Exception error) when (error is OperationCanceledException or IOException) { }
+                    throw new OperationCanceledException(cancellationToken);
+                }
             }
+            return (await running, cancelRequested);
         }
-        var output = await running;
+        var (output, cancelRequested) = await RunOnce(jobId);
         LibraryJobResult report;
         try { report = LibraryJobResult.Parse(output.StandardOutput, output.ExitCode, jobId, operation); }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\nExit: " + output.ExitCode + "\n" + output.StandardError, error);
+            JobSilentExit.LogStderr(privateRoot, operation, jobId, output.ExitCode, output.StandardError);   // 子进程 stderr 一律落盘（玩家 logs 下原先一份都没有）
+            if (JobSilentExit.Is(output.ExitCode, output.StandardOutput, output.StandardError))
+                throw new LibraryProtocolException(JobSilentExit.Message(operation, output.ExitCode), error);
+            throw new LibraryProtocolException(operation + "：" + error.Message + "\nExit: " + output.ExitCode + "\n" + output.StandardError, error);
         }
         // 3 秒内结束且作业自己报「已取消」= 取消生效：按取消抛给调用方（同 3 秒没结束的强停分支）。作业抢在取消前真跑完（succeeded / failed）才照真实结局返回（社区贡献者补丁 #7）。
         //   原先这里一律正常返回 state=cancelled 的结果，调用方当成「完成」处理（Windows 测试「accepted library cancellation」在任何机器上都红）

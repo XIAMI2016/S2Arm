@@ -2,6 +2,7 @@
 #include "direct_session.h"
 #include "direct_vk.h"
 #include "direct_choice.h"   // direct-vulkan.txt 的唯一解析、AUTO 判定与 attempt 标记（#274）
+#include "direct_meta.h"     // meta.json 的 libraryName 与 [auto] 审计字段（宿主可测）
 #include "direct_callback.h"
 #include "direct/selection.h"   // NVN 直连的冻结选择（s2a_direct_lookup 的 nvnBootstrapLoader 分支）
 #include "vk_loader_shim.h"  // 窄 shim 的入口表（__wrap_* 在 vk_loader_shim.c；拦的是 Vulkan loader 一级的实例创建，归平台壳）
@@ -230,28 +231,6 @@ static int stage_driver_dir(const char *src, const char *dst) {
     return result;
 }
 
-// meta.json 的 libraryName（只有一个键，不做完整 JSON 解析；目录分隔符一律拒绝）。
-static int meta_library(const char *dir, char *out, size_t cap) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/meta.json", dir) >= (int)sizeof path) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *key = strstr(buf, "\"libraryName\"");
-    if (!key) return -1;
-    const char *colon = strchr(key + 13, ':');
-    if (!colon) return -1;
-    const char *begin = strchr(colon, '"');
-    if (!begin) return -1;
-    const char *end = strchr(begin + 1, '"');
-    if (!end || end == begin + 1 || (size_t)(end - begin - 1) >= cap) return -1;
-    memcpy(out, begin + 1, (size_t)(end - begin - 1));
-    out[end - begin - 1] = 0;
-    return strchr(out, '/') || strchr(out, '\\') ? -1 : 0;
-}
 
 // 选择值：环境变量 > 系统属性 > 外部私有目录的 selected.txt。
 // 来源口径：发布包里玩家只能走第二支的界面选驱动；这三条都是开发入口，只有 adb / 调试环境写得进去。
@@ -363,7 +342,7 @@ static void *custom_driver_open(const char *state_dir) {
         char staged[PATH_MAX], staged_lib[PATH_MAX], library[128];
         struct stat st;
         if (snprintf(staged, sizeof staged, "%s/gpu_drivers/%s", files, base) >= (int)sizeof staged ||
-            meta_library(dir, library, sizeof library) != 0 ||
+            s2a_meta_library(dir, library, sizeof library) != 0 ||
             snprintf(staged_lib, sizeof staged_lib, "%s/%s", staged, library) >= (int)sizeof staged_lib) {
             fprintf(stderr, "[vk-direct] 自定义驱动：%s 不像驱动目录（meta.json/libraryName）\n", dir);
             driver_log("外部驱动目录不可用（meta.json/libraryName）");
@@ -381,7 +360,7 @@ static void *custom_driver_open(const char *state_dir) {
     }
     driver_log("加载目录=%s", dir);
     char library[128], lib[PATH_MAX], hooks[PATH_MAX], driver_dir[PATH_MAX + 1];
-    if (meta_library(dir, library, sizeof library) != 0) {
+    if (s2a_meta_library(dir, library, sizeof library) != 0) {
         fprintf(stderr, "[vk-direct] 自定义驱动：%s/meta.json 没有可用的 libraryName\n", dir);
         driver_log_red("驱动加载失败：%s/meta.json 没有可用的 libraryName（来源 %s）；回落系统驱动", dir, how);
         return NULL;
@@ -425,7 +404,12 @@ static void *custom_driver_open(const char *state_dir) {
         return NULL;
     }
     fprintf(stderr, "[vk-direct] 自定义驱动已加载：%s%s（来源 %s；hooks 在 %s）\n", driver_dir, library, how, hooks);
-    driver_origin_set("外挂驱动 %s%s（选择来源 %s）", driver_dir, library, how);
+    // 驱动包自己报的名字 / 版本（meta.json 的 name / driverVersion）并进同一行来源：诊断包里一行看出这一局用的哪个驱动、从哪来（#2935）
+    char meta_name[96] = "", meta_version[96] = "";
+    s2a_meta_string(dir, "name", meta_name, sizeof meta_name);
+    s2a_meta_string(dir, "driverVersion", meta_version, sizeof meta_version);
+    driver_origin_set("外挂驱动 %s%s（name=%s，version=%s，选择来源 %s）", driver_dir, library,
+                      meta_name[0] ? meta_name : "无", meta_version[0] ? meta_version : "无", how);
     driver_log("adrenotools_open_libvulkan=ok");
     g_custom_loader = handle;
     s2a_vk_loader_shim shim = {0};

@@ -9,7 +9,7 @@
 //     ③c 进后台后被系统清掉、还没回前台的 D 不进文件，状态仍是已清（回前台标回时照常登记重传）
 //   ⑤ 回前台有贴图被系统清掉：序号表代数前进（贴图编号的视图缓存走慢路、被清的下次取用就重传，#2292）；回前台没有贴图被清：代数不动（不白让缓存全部失效）
 //   ④ 恢复时认「记录内容全零」（修好之前存的快照里被清掉的贴图是这样存的，snap_put_pkg 不写回）：全零 → 是；任何一个字节非零（首、中、尾）→ 不是；空 → 不是
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int ok_ = !!(c); failures += !ok_; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

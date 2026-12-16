@@ -1,4 +1,4 @@
-"""FPSLocker 配置用到的 YAML 子集解析（随包 Python 没有 YAML 库）：顶层「键: 列表」，列表项是「-」起头的字典（缩进键值），
+"""FPSLocker 配置用到的 YAML 子集解析（随包 Python 没有 YAML 库）：顶层「键: 列表」，列表项是「-」起头的字典（缩进键值）或单个标量（Addons 的文件路径），
 值可以是标量、流式列表 [ … ]（可跨行、可嵌套、可含 :标签 与 "引号串"）。# 起注释（引号内不算）。解析不了抛 ValueError"""
 import re
 
@@ -96,6 +96,8 @@ def load(src):
             item = {}; doc[key].append(item); s = s[1:].strip()
             if not s: continue
         m = re.fullmatch(r'([A-Za-z_][\w]*)\s*:\s*(.*)', s)
+        if not m and item == {} and l.strip().startswith('- '):   # 「- 路径」这样的标量项：换掉刚放进去的空字典，后面不接键值
+            doc[key][-1] = _value(s); item = None; continue
         if not m or item is None: raise ValueError('列表项行看不懂：' + s[:40])
         v = m.group(2)
         if not v.strip():   # 值另起几行写成「- 值」块列表

@@ -208,7 +208,7 @@ def _build(c):
         raise Failure("游戏库里没有这款游戏。")
     require_game(c, game)
     import downstream
-    scheme = downstream.requested(c, game)   # 玩家选了下游深度方案（确认页）：出包最后一步改用下游的做包工具，见 pack/jobs/downstream.py
+    scheme = downstream.requested(c, game, "ios")   # 玩家选了下游深度方案（确认页）：出包最后一步改用下游的做包工具，见 pack/jobs/downstream.py
     if scheme:
         return downstream.build_ios(c, game, scheme)
     from library import apply_location
@@ -236,6 +236,15 @@ def _build(c):
     oneclick = c.engine / ("pack/orch/oneclick_win.py" if (os.name == "nt" or LINUX) else "pack/oneclick/oneclick.sh")
     if not oneclick.is_file():
         raise Failure("应用内置引擎太旧，没有打 iPhone 包的工具，请安装最新版 S2Arm。")
+    if os.name == "nt" or LINUX:   # 出 iPhone / iPad 包要的 Metal 工具：开工前（解包之前）就核，缺了当场停、告诉玩家去装（12-15 维护者 #3235：只这一种方案）
+        chk_env = c.env()
+        if LINUX:
+            carry_darling(chk_env)   # Context.env() 清掉了 S2A_*：Darling / Metal 工具链配置要带回来，否则装好了也判成没装
+        chk = subprocess.run([os.sys.executable, "-X", "utf8", str(oneclick), "--metal-check", "--target", "ios"], cwd=c.engine, env=chk_env,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if chk.returncode:
+            raise Failure((chk.stdout or "").strip() or "需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器。", code="metal_unavailable",
+                          internal="开工前 Metal 核查没过（oneclick --metal-check rc=%s）：%s" % (chk.returncode, (chk.stderr or "")[-600:]))  # 非玩家句
     drop_half_consumed(c, gid)   # 上次写 IMG 边写边删到一半被打断：产物根 RomFS 残缺，先清掉整个出包工作目录再出
     out = contained(layout.root_of(c, gid), layout.ios_work(c, gid))
     make_dirs(out)
@@ -354,7 +363,7 @@ def _build(c):
         from build import warn_offline_empty, collect_degrade
         warn_offline_empty(c, root, layout.ios_pack(c, gid) / "shaders/direct")   # 离线 0 支（#470）：照常交付，完成页带黄字；沿用了上一份库的报「沿用」
         base_pipelines_note(c, root, pso_tgts, pso_unknown, pso_src)   # 没带上随包基础管线：明说原因
-        notes = collect_degrade(c, root)   # 降级继续的玩家提示：随结果交给完成卡（v0.3.1）；清理会删产物根，先读
+        notes = collect_degrade(c, root) + no_pipelines_notes(Path(root) / "shaders/direct")   # 降级继续的玩家提示：随结果交给完成卡（v0.3.1）；清理会删产物根，先读
     # 早装先收尾再清理：清理会删它正在读的现行产物根（roots/<款>@现行 指向的版本）与 .early（审计 P1-146：直连命中缓存时出包比早装推得快）
     pre = early.finish() if early else None
     # Q15：成功清一次性中间产物，编库缓存跨次保留并按预算裁剪；失败留现场。
@@ -705,10 +714,15 @@ def to_img(c, gid, root, pack_dir, consume=None, virtual=False):
     #   前一款写 IMG 的输出（别的游戏的路径、它当时的盘满）串进这一款的失败里。<作业号>-img.log 归这次作业：诊断包、错误摘要都按作业号收
     log = c.logs / (c.task + "-img.log")
     # 边写边删解包出来的 RomFS（#746）：出包收尾本来就清掉整个出包工作目录（prune_unless_follow_up），提前到写 IMG 时，峰值少一整份游戏大小。
-    #   同一款接着还要出别的平台（followUp）要留着解包，不删
-    consume = c.r.get("followUp") is not True if consume is None else consume
+    #   同一款接着还要出别的平台（followUp）要留着解包，不删；盘够放得下（library.kept_room）也不删，留给下一次出包
+    if consume is None:
+        from library import kept_room
+        game = next((g for g in c.catalog()["games"] if g["id"] == gid), None)
+        consume = c.r.get("followUp") is not True and not (game and kept_room(c, game))
     mark = layout.ios_work(c, gid) / CONSUME_MARK
     if consume:
+        from library import drop_kept_mark
+        drop_kept_mark(c, gid)   # 上次留下的解包这次要删掉一部分：不再算留着的
         mark.write_text(c.task, encoding="utf-8")   # 进程被杀、来不及走下面的清理时，下次出包靠它认出产物根已残缺（drop_half_consumed）
     # --work 给整个出包缓存 build/（不是 build/ios）：共用解包 build/extract 也在里面，它的 romfs.std 和产物根那份是硬链接（NTFS）/ 克隆（APFS），
     #   不删它边写边腾腾不出空间——#2164：Windows 上镜像硬链接数 2，img.py 退回从头整份拷，峰值多一整份 RomFS（25 GB），空间预检按「不另占」放行后写满盘。
@@ -890,6 +904,8 @@ def assemble(c, gid, others=(), *, failed=(), root=None, dest=None, agreed=None,
     shutil.rmtree(app, ignore_errors=True)
     (out / "custom.json").write_text(json.dumps(container_custom(c), ensure_ascii=False), encoding="utf-8")
     # 横图取游戏库那份（导入时作业层抓好，library.store_meta）：组装不联网，Mac / iPhone / Windows 读同一份
+    import library
+    library.banner_for_export(c, gid)   # 导入后马上出包会赶在后台抓横图前面（#2913，包里永远是方图标）：先等 / 补抓这一款，有上限、抓不到照出
     banners = {g: layout.path(c, g, "banner.jpg", create=False) for g in roots}
     banner_args = [x for g, b in banners.items() if b.is_file() for x in ("--banner", f"{g}={b}")]
     from core import trace
@@ -1076,9 +1092,40 @@ def pso_env(tgts):
     return {"S2A_PSO_PAIRS": " ".join(dict.fromkeys(pairs))} if pairs else {}
 
 
+NO_PIPELINES = "这款没带上随包管线：出包时没编成"
+
+
+NO_OFFLINE_SHADERS = ["这款的着色器没能在出包时预编：游戏自己运行起来才生成",
+                      "不用做什么，游戏照常能玩。第一次进游戏、第一次到新场景时会边玩边编，会卡一下；编过的会记住，之后就顺了。"]
+
+
+def offline_shaders_empty(d):
+    """Vulkan / OpenGL 款的离线着色器表只有表头（0 支）：游戏运行时才生成着色器，全部要到设备上首遇现编（D-82RV）"""
+    d = Path(d)
+    if (d / "keys.tsv").is_file() and (d / "keys.tsv").stat().st_size:
+        return False
+    tabs = [p for p in (d / "vk/vk_shaders.tsv", d / "gl/gl_shaders.tsv") if p.is_file()]
+    return bool(tabs) and not any(x.strip() and not x.startswith("#") for p in tabs for x in p.read_text(encoding="utf-8", errors="replace").splitlines())
+
+
+def no_pipelines_notes(d):
+    """直连库目录里有 Metal 直连库、却一份随包管线都没有 → 完成页主区逐条显示的玩家提示（没出什么、有什么影响和怎么办）；别的情形 []。
+    看成品本身：出包完成页与之后每次「导出到文件夹」的完成页同一口径"""
+    d = Path(d)
+    if offline_shaders_empty(d):
+        return list(NO_OFFLINE_SHADERS)
+    if (d / "runtime_only.txt").is_file() or not any(p.is_file() for p in d.glob("b-*/lib.idx") if not p.parent.name.endswith("-vk")):
+        return []
+    if any(any(p.glob("p*.mtl4archive*")) for p in d.glob("pipelines*")):
+        return []
+    import errors
+    return [NO_PIPELINES, errors.RECOVERY["base_pipelines_missing"]]
+
+
 def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     """出包收尾：这款有 Metal 直连库、包里却一份随包基础管线都没有 → 完成页明说没带上、为什么（不拦出包）；
     Windows 出包机的 Metal 工具出不了某个系统大版本（12-02：Windows 出包机的 32023.850 出不了 iOS 27）→ 明说缺了哪个大版本；
+    计划就是 0 对的大版本（计数文件「0 / 0」：没有可提前编的，什么都没失败、玩家也没有可做的）不提，出包日志里有一行；
     按常见机型表出的 → 明说出了哪几款、别的设备会现编。原先这一段出不了只在出包日志里打一行黄字（12-02 维护者：失败不许悄悄用旧的）"""
     d = Path(root) / "shaders/direct"
     if (d / "runtime_only.txt").is_file() or not any(p.is_file() for p in d.glob("b-*/lib.idx") if not p.parent.name.endswith("-vk")):
@@ -1086,12 +1133,24 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     have = {p.name for p in d.glob("pipelines*") if any(p.glob("p*.mtl4archive*"))}
     out = []
     win = os.name == "nt" if win is None else win
+    try:
+        rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        rows = []
+    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:] == ["0", "0"]}   # 没有可提前编的
+    tool = {r.split("\t")[0] for r in rows if r.split("\t")[3:4] == ["tool"]}   # 这台的 Metal 工具不认这个系统版本（oneclick_win.cpso 记的）
+    if tgts and none:
+        tgts = [t for t in tgts if not {f"pipelines.ios{int(t.get('os') or 0)}", "pipelines"} & none]
+        if not tgts and not have:
+            return None
     if tgts and (win or have):   # 要的系统大版本里有没出的（全没出走下面那几句）
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
-            vs = ", ".join(f"iOS {v}" for v in miss)
-            why = f"这次没带上 {vs} 的随包管线：这台电脑的 Metal 开发工具版本不支持" if win else f"这次没带上 {vs} 的随包管线：出包时没编成"
-            c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
+            by_tool, failed = (", ".join(f"iOS {v}" for v in miss if (f"pipelines.ios{v}" in tool) == t) for t in (True, False))
+            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具版本不支持"] if by_tool else []
+            whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
+            for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
+                c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
     if have and src == "default":
         by = {}
         for t in tgts:
@@ -1099,6 +1158,18 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         names = " · ".join(f"iOS {v}: " + ", ".join(dict.fromkeys(m)) for v, m in sorted(by.items(), reverse=True) if f"pipelines.ios{v}" in have)   # 不带中文标点：译文里原样嵌
         why = f"随包管线按常见机型出了：{names}；你的设备不在其中的话，首次遇到的画面会现编"
         c.diagnostic(why, code="base_pipelines_default", severity="warning"); out.append(why)
+    part = []   # 出了但没出全的（出包阶段在产物根写 .stage_direct_cpso.count：目录名 \t 出 \t 共，base_pipelines.py --count）：12-09 一款 23 对只出 2 对，原先包里有就不提
+    for row in sorted(rows):
+        try:
+            v, got, total = row.split("\t")[:3]; got, total = int(got), int(total)
+        except ValueError:
+            continue
+        if 0 < got < total:
+            v = v[len("pipelines."):]
+            part.append(f"{'iOS ' + v[3:] if v.startswith('ios') else 'macOS ' + v[5:] if v.startswith('macos') else 'Mac'}: {got} / {total}")   # 不带中文标点：译文里原样嵌
+    if part:
+        why = f"这次随包管线只出了一部分（{' · '.join(part)}），没编成的画面第一次遇到要手机现编"
+        c.diagnostic(why, code="base_pipelines_partial", severity="warning"); out.append(why)
     if have or out:
         return "；".join(out) or None
     if unknown and not tgts:
@@ -1106,7 +1177,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     elif not tgts:
         why = "这款没带上随包管线：导出时没选要装的设备，这台电脑也没连过 iPhone / iPad"
     else:
-        why = "这款没带上随包管线：出包时没编成"
+        why = NO_PIPELINES
     c.diagnostic(why, code="base_pipelines_missing", severity="warning")
     return why
 

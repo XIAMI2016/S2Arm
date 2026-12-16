@@ -38,7 +38,7 @@ def seed(roots, game, source, *, move_romfs=False):
         raise StageError('播种源缺 exefs/')
     # Top-level inputs may resolve to real directories, but their contents
     # cannot contain links. Validate before beginning a transaction.
-    names = ['exefs', 'romfs', 'systemdata', 'upd', 'rt_shaders']   # 同 pack/seed_root.sh SEED_DIRS：rt_shaders = 真机转储的着色器（<键>.ctl / .code），直连阶段并进库（11-06 Switch2 线 75：原先漏了，Windows 播种丢转储）
+    names = ['exefs', 'romfs', 'systemdata', 'upd', 'rt_shaders', 'html']   # 同 pack/seed_root.sh SEED_DIRS（html：离线网页，资源包带它）：rt_shaders = 真机转储的着色器（<键>.ctl / .code），直连阶段并进库（11-06：原先漏了，Windows 播种丢转储）
     if os.environ.get('S2A_SEED_AOC') == '1':
         names.append('aoc')
     files = 0
@@ -128,7 +128,7 @@ def main(argv=None):
     if names != sorted(names, key=LIGHT_ORDER.index):
         parser.error('阶段顺序必须为 ' + ' → '.join(LIGHT_ORDER))
     try:
-        roots = Roots(args.roots)
+        roots = Roots(args.roots, scratch=os.environ.get('S2A_ANDROID_SCRATCH'))
         tick = step_ticker(args.step_progress)
         if args.from_extract:
             current = seed(roots, args.game, args.from_extract, move_romfs=args.move_romfs)

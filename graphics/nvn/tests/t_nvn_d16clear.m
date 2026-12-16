@@ -6,7 +6,7 @@
 //   ① Depth16Unorm：z = k / 65535（k = 0 … 65535，全部 16 位台阶）与台阶中点 (k + 0.5) / 65535（k ≡ 1 mod 3 的那些，含舍入平局）共 65536 + 21845 个，全过
 //   ② Depth32Float：同一批 z 全过（换算对它是原值）
 // 反证：depth_clear_value 原样返回 z（= 改前）→ ① 约一半 z 不过（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

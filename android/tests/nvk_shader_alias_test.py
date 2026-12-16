@@ -83,6 +83,14 @@ def mutate(text, edits):
 
 # (名称, 编辑 [(锚点, 替换, 期望出现次数)], 跑哪个模式, 说明)
 ALIAS_MUTANTS = [
+    ('probe-when-empty',
+     [('const int v2 = atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed);',
+       'const int v2 = 0;', 1)], '',
+     '空表仍读缓存头，空表探测数断言应报红'),
+    ('result-ready-missing',
+     [('if (g_res_tab.n == 1) atomic_store_explicit(&g_res_ready, 1, memory_order_release);',
+       '(void)g_res_ready;', 1)], '',
+     '首个结果发布后仍被当作空表，真实命中断言应报红'),
     ('probe-nofile-as-bad',
      [('if (prc > 0) { atomic_fetch_add_explicit(&g_n_alias_nofile, 1, memory_order_relaxed); return NULL; }',
        'if (prc > 9) { atomic_fetch_add_explicit(&g_n_alias_nofile, 1, memory_order_relaxed); return NULL; }', 1)], '',
@@ -116,10 +124,11 @@ ALIAS_MUTANTS = [
      [('{   // 结果合并：同一个 entry 可能挂在多个身份键下', 'if (!bs.borrowed) {   // 结果合并：同一个 entry 可能挂在多个身份键下', 1)], '',
      '收尾去重只在释放路径做：借用未还时「保留」按身份键数而不是记录数（⑥）'),
     ('stale-result-table',
-     [('free(g_res_tab.slots); nvn_hm_init(&g_res_tab, 32);', '', 1)], '',
+     [('free(g_res_tab.slots); nvn_hm_init(&g_res_tab, 32);', '', 1),
+      ('atomic_store_explicit(&g_res_ready, 0, memory_order_release);', '', 1)], '',
      '收尾不清结果表：下一局合并到上一局已释放的记录（②，ASan 判 UAF）'),
     ('no-result-registration',
-     [('if (alias_on() && e->res_ok && !e->failed && !nvn_hm_get(&g_res_tab, e->res_key)) (void)nvn_hm_put(&g_res_tab, e->res_key, e);', ';', 1)], '',
+     [('(void)nvn_hm_put(&g_res_tab, e->res_key, e);', ';', 1)], '',
      '发布时不登记结果：永远合并不上（①）'),
     ('failed-entries-aliased',
      [('e && !e->failed && have_res && alias_on())', 'e && have_res && alias_on())', 2),   # 不带「if (」：c59eae4a8 起预热那一处前面多了「!compute &&」
@@ -204,7 +213,7 @@ def main():
     if not mutants:
         exe = out / 'positive'
         build_alias(base, SHADER, exe)
-        for mode, label in (('', '开关显式打开'), ('default', '开关取生产缺省（须为打开）'), ('off', '开关显式关闭（退路）')):
+        for mode, label in (('', '开关显式打开'), ('default', '开关取生产缺省（须为打开）'), ('off', '开关显式关闭（退路）'), ('v2-off', '保留旧探测路径')):
             proc = run_alias(exe, mode)
             sys.stdout.write(proc.stdout)
             if proc.returncode != 0:

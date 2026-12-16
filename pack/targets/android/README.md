@@ -1,6 +1,6 @@
 # Android 宿主目标
 
-从同一目录中的 NSP/XCI 本体、更新和 DLC 及本机密钥开始：
+从同一目录中的 NSP/XCI 本体、更新和 DLC 及本机密钥开始；Switch 2 的 NUP 容器（`.nup`）或导出目录（有 `base/exefs/main.npdm`）直接作源，不要密钥（`pack/ns2_nup.py` / `pack/ns2_dump.py`，与启动器作业层同一份）：
 
 ```sh
 bash pack/oneclick/oneclick.sh <源包目录> --target android --keys <prod.keys> --out <私有输出目录>

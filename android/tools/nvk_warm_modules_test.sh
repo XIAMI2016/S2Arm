@@ -42,6 +42,10 @@ cases = [
     ('flags-unknown-accepted', [('if ((flags & ~REC_FLAGS_KNOWN) || !rec_well_formed', 'if (!rec_well_formed')], 'unknown flag bit is filtered'),
     ('keep-v5-file', [('#define NVK_PROG_WARM_OLD_PREFIX "programs-v"', '#define NVK_PROG_WARM_OLD_PREFIX "programs-v1"')], 'save drops the old-format files'),
     ('drop-current-file', [(' ||\n            !strcmp(e->d_name, NVK_PROG_WARM_NAME)) continue;', ') continue;')], 'v6 record header and both c1 blocks keep their size'),   # 连本版文件一起删：落盘即丢
+    ('note-reverse-recency', [('        if (alias) touch_locked(&g.v[rat]);\n        touch_locked(&g.v[at]);',
+                              '        touch_locked(&g.v[at]);\n        if (alias) touch_locked(&g.v[rat]);')],
+     'variant touch follows representative in persisted recency order'),
+    ('stale-note-proof', [('g.v[at].note_version == proof->version &&', '')], 'metadata ABA invalidates proof'),
     ('compute-warm-default-off', [('    int cs = nvn_plat_flag("nvk_compute_warm", 1);', '    int cs = nvn_plat_flag("nvk_compute_warm", 0);')], 'compute warm default includes and prioritizes compute program'),
 ]
 for name, edits, expect in cases:
@@ -76,7 +80,7 @@ repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 prog, pipe = repo/'android/native/nvn/nvn_vk_prog_warm.c', repo/'android/native/nvn/nvn_vk_pipe_warm.c'
 OD = '    const int other_device = !bad && (memcmp(buf + 60, device_key, 32) || (int32_t)get_u32(buf + 48) != pc_abi);'
 cases = [
-    ('no-reident', prog, [('        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id)) { input_bad++; continue; }',
+    ('no-reident', prog, [('        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id, &encoded_len)) { input_bad++; continue; }',
                            # 只撤重算：解码与校验照留（后面还要读解码出的 dec），否则变体读未初始化的 dec，gcc -Werror 编不过
                            '        if (s2a_input_identity_decode(blank, il, dec, NULL, 0) || !blank_check(&dec->id) || dec->id.stage_mask != s.rec.stage_mask) { input_bad++; continue; }\n'
                            '        memcpy(now_id, s.rec.identity, 32); (void)reident;')], '身份 = 本局直接编码的 SHA-256'),
@@ -106,11 +110,13 @@ print(f'PASS: 重算身份负对照 {len(cases)} 项全部变红')
 PY
 echo '【负对照结束】'
 pipe_flags=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
+  -I "$android/tests/vkhost" -I "$repo/graphics/nvn/third_party/vulkan-headers/include"
   -I "$android/native" -I "$android/native/nvn" -I "$android/native/direct"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex")
-# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync。
+# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync；同链 nvn_vk_format.c 以验证强符号 nvn_vattr_must_cpu_decode 生效。
+"$cc" "${pipe_flags[@]}" -c "$android/native/nvn/nvn_vk_format.c" -o "$tmp/fmt.o"
 "$cc" "${pipe_flags[@]}" -Dfsync=nvk_test_fsync -c "$android/native/nvn/nvn_vk_pipe_warm.c" -o "$tmp/pipe.o"
-"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o"
+"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o" "$tmp/fmt.o"
 "$tmp/t_pipe"
 # 负对照（管线清单满表淘汰规则：先挑本轮没碰过的旧条目）：各改被测实现一处，整套用例必须红在对应的断言上（编译失败不算红）
 python3 - "$repo" "$tmp" <<'PY'
@@ -119,29 +125,31 @@ repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 src, test = repo/'android/native/nvn/nvn_vk_pipe_warm.c', repo/'android/tests/nvn_vk_pipe_warm_test.c'
 text = src.read_text()
 inc = []
-for d in ('android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
+for d in ('android/tests/vkhost', 'graphics/nvn/third_party/vulkan-headers/include', 'android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
     inc += ['-I', str(repo/d)]
-INS = '    g.fresh[slot] = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
-TCH = '    g.fresh[slot] = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
-LOAD = '    memset(g.fresh, 0, g.cap);   // 载入进来的都是旧条目：一次都还没被本轮碰过\n'
-RESET = '    memset(g.fresh, 0, g.cap);   // 全表都碰过了：新一轮，下一次起重新分「碰过 / 没碰过」\n    g.st.epochs++;\n'
-SEL = '        uint32_t *best = g.fresh[i] ? &hot : &cold;\n'
-CMP = '        if (*best == UINT32_MAX || g.uses[i] < g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n'
-TAG = '        pw_touch_locked(slot1 - 1);\n        g.st.tag_hits++;\n'
+INS = '    s->fresh = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
+TCH = '    s->fresh = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
+LOAD = '        g.hot[i].fresh = 0;   // 载入进来的都是旧条目：一次都还没被本轮碰过\n'
+RESET = '    for (uint32_t i = 0; i < g.cap; i++) g.hot[i].fresh = 0;   // 全表都碰过了：开新一轮\n    g.st.epochs++;\n'
+SEL = '        uint32_t *best = s->fresh ? &hot : &cold;\n'
+CMP = '        if (!b || s->uses < b->uses || (s->uses == b->uses && s->seen < b->seen)) *best = i;\n'
+TAG = '            pw_touch_locked(s);\n            g.st.tag_hits++;\n'
 # (名字, 改动, 必须全部出现的断言片段)——产品里只有一条规则；满表淘汰以前的老规则 = 改坏项 no-fresh-preference
 cases = [
     ('new-not-fresh', [(INS, '')], ['aging thrash:']),                                  # 新记进来不算碰过：新配方又会互相挤
     ('hit-not-fresh', [(TCH, '')], ['aging touch:']),                                    # 命中不算碰过：刚被命中的旧条目照样被挤
     ('load-keeps-fresh', [(LOAD, '')], ['aging thrash:']),                               # 载入不清标记：旧条目一进来就当碰过
     ('no-new-round', [(RESET, '    g.st.epochs++;\n')], ['aging epoch:']),              # 全表碰过时不开新一轮：工作集换批后新配方互相挤
-    ('no-epoch-count', [(RESET, '    memset(g.fresh, 0, g.cap);\n')], ['epochs want']),  # 开了新一轮但不计数
-    ('select-inverted', [(SEL, '        uint32_t *best = !g.fresh[i] ? &hot : &cold;\n')], ['aging thrash:']),   # 先挑碰过的
+    ('no-epoch-count', [(RESET, '    for (uint32_t i = 0; i < g.cap; i++) g.hot[i].fresh = 0;\n')], ['epochs want']),  # 开了新一轮但不计数
+    ('select-inverted', [(SEL, '        uint32_t *best = !s->fresh ? &hot : &cold;\n')], ['aging thrash:']),   # 先挑碰过的
     ('no-fresh-preference', [(SEL, '        uint32_t *best = &cold;\n')],                                         # 去掉「先挑没碰过的」= 老规则：新配方被互相挤掉
      ['aging thrash: each of the', 'aging thrash: new recipe', 'aging touch:', 'aging epoch:', 'note/memo/chain want 23/14/0']),
-    ('uses-inverted', [(CMP, '        if (*best == UINT32_MAX || g.uses[i] > g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n')],
+    ('uses-inverted', [(CMP, '        if (!b || s->uses > b->uses || (s->uses == b->uses && s->seen < b->seen)) *best = i;\n')],
      ['aging thrash:']),                                                                  # 同一类里挑 uses 最大的
-    ('seen-only', [(CMP, '        if (*best == UINT32_MAX || g.seen[i] < g.seen[*best]) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
-    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.heat_dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
+    ('seen-only', [(CMP, '        if (!b || s->seen < b->seen) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
+    ('zero-generation-tag', [('    if (!gen || !slot1) return 0;', '    if (!slot1) return 0;')],
+     ['generation zero must miss an empty slot']),
+    ('tag-touch-not-fresh', [(TAG, '            s->uses++; s->seen = (uint32_t)++g.clock; g.heat_dirty = 1;\n            g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
 ]
 for name, edits, expects in cases:
     t = text
@@ -150,7 +158,7 @@ for name, edits, expects in cases:
         t = t.replace(old, new)
     m = tmp / f'pipe_warm_{name}.c'; m.write_text(t)
     exe = tmp / f't_pipe_{name}'
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m)], check=True)
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m), str(tmp/'fmt.o')], check=True)
     d = tmp / f'pw_dir_{name}'; d.mkdir()
     r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300, env=dict(os.environ, S2A_PW_DIR=str(d)))
     out = r.stdout + r.stderr
@@ -205,7 +213,7 @@ import os, pathlib, subprocess, sys
 from contextlib import contextmanager
 tmp, revision = map(pathlib.Path, sys.argv[1:])
 program, = revision.glob('shaders/direct/warm-vk/*/programs-*.bin')
-pipe = program.with_name('pipes-v2-352.bin')
+pipe, = program.parent.glob('pipes-v2-*.bin')   # 名字带配方字节数（NVK_PW_DESC_BYTES），按通配取
 def check(programs, pipes):
     subprocess.run([tmp/'t_seed', '--installed', revision, tmp/'cache', str(programs), str(pipes)], check=True, timeout=10)
     print(f'loaded programs={programs} pipes={pipes}', flush=True)
@@ -301,7 +309,7 @@ for entry in list(warm_vk.iterdir()):   # 上一段把 cohort 目录换成了别
 seed_dir, = warm_vk.iterdir()
 nw = seed_dir/'nowindow'
 nw_prog, = nw.glob('*.program')
-nw_pipe = nw/'pipes-v2-352.bin'
+nw_pipe, = nw.glob('pipes-v2-*.bin')
 assert nw_prog.is_symlink() and nw_pipe.is_symlink(), 'installer must publish nowindow leaves as object links'
 
 class Red(Exception):
@@ -353,9 +361,9 @@ prog_cache, pipe_warm = repo/'android/native/direct/program_cache.c', repo/'andr
 cases = [   # (名字, 被改文件, 改动, 必须出现在红因里的片段)
     ('program-plain-open', prog_cache, [('int fd = installed ? s2a_installed_seed_open(path) : idx_open(dir, identity, path);', 'int fd = installed ? open(path, O_RDONLY | O_CLOEXEC) : idx_open(dir, identity, path);')],
      'program result: expected rejected'),     # 程序结果改回普通 open：库外 / 绝对链接照收
-    ('pipe-plain-read', pipe_warm, [('int rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);', 'int rc = pw_read_file(seed_path, 0, &buf, &bytes, &se);')],
+    ('pipe-plain-read', pipe_warm, [('int rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);', 'int rc = pw_read_compatible(seed_path, 0, &buf, &bytes, &se);')],
      'installer leaves'),                       # 管线读退回普通 open：碰到安装器相对链接的 ELOOP，补件整份读不到
-    ('pipe-follows-links', pipe_warm, [('int rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);', 'int rc = pw_read_file(seed_path, 0, &buf, &bytes, &se);'),
+    ('pipe-follows-links', pipe_warm, [('int rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);', 'int rc = pw_read_compatible(seed_path, 0, &buf, &bytes, &se);'),
                                        ('O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);\n    if (fd < 0) { if (errno == ENOENT)', 'O_RDONLY | O_CLOEXEC | O_NONBLOCK);\n    if (fd < 0) { if (errno == ENOENT)')],
      'recipes: expected'),                      # 普通 open 且跟随任意链接：安装器叶子能读，库外 / 绝对链接也照收
 ]

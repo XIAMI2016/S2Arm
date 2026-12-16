@@ -9,7 +9,7 @@
 //      计算着色器 read(2) → 读到 A 的第 2 个元素 = 2 × 1.5 = 3.0（读到 B 是 102、占位是 0）
 //   ③ 偏移生效：同样的着色器反射 off 16、统一缓冲字节 16 = 纹理号 5（C）→ 读到 C[2] = 202
 // 反证（修前）：同一单测编改前的 nvn_refl.m / nvn_mtl.m → ① 报「B binding kind tbuf_ubo not implemented」，②③ 跑不起来
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

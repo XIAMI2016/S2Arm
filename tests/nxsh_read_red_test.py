@@ -7,7 +7,7 @@
      标准错误一行「【红】文件读不了：locked.bin（PermissionError：…）」；
   ② 整个抽取进程（locked.bin 设成不可读 chmod 000）：退出 0，降级表恰一行 extract / s2x:文件读不了 / 1 / 空提示，
      标准错误有收尾红行「【红】抽取：1 个文件读不了」；Windows 或 root 下 chmod 000 读得到，② 判不了、明说跳过"""
-import contextlib, io, os, stat, subprocess, sys, tempfile
+import contextlib, io, os, stat, struct, subprocess, sys, tempfile
 from pathlib import Path
 R = Path(__file__).resolve().parents[1]
 bad = 0
@@ -52,5 +52,16 @@ with tempfile.TemporaryDirectory() as t:
         chk('② 降级表', [['extract', 's2x:文件读不了', '1', '', 'S2Arm 抽取跳过读不了的部分，里面的着色器运行时首遇现编']], rows2)
         chk('② 收尾红行', True, any(l.startswith('【红】抽取：1 个文件读不了') for l in p.stderr.splitlines()))
         chk('② 逐条红行带路径', True, any(l.startswith('【红】文件读不了：locked.bin') for l in p.stderr.splitlines()))
+# ③ 扫完才倒在收尾（合成一份时写不了盘；12-13 Windows 删不掉还开着的文件就是倒在这里）：红行写明作废了几支，照旧退非 0。夹具 = 2 支手拼的最小着色器
+with tempfile.TemporaryDirectory() as t:
+    root = Path(t, 'romfs'); root.mkdir(); (root / 'a.bin').write_bytes(b'plain'); miss = Path(t, 'miss'); miss.mkdir()
+    for i in (1, 2):
+        code = bytes([i]) * 0x100; ctl = bytearray(0x800)
+        ctl[:4] = bytes.fromhex('34127698'); struct.pack_into('<I', ctl, 0x20, len(ctl)); struct.pack_into('<I', ctl, 0x704, len(code))
+        k = X.key_of(bytes(ctl), code); (miss / f'{k}.ctl').write_bytes(ctl); (miss / f'{k}.code').write_bytes(code)
+    (Path(t, 'out3') / 'src/p0.tmp').mkdir(parents=True)   # 同名目录挡住合成一份的写盘
+    p = subprocess.run([sys.executable, '-B', str(R / 'graphics/tools/shbake/nxsh_extract.py'), str(Path(t, 'out3')), str(root), '--miss', str(miss)],
+                       capture_output=True, text=True, timeout=120, env=dict(os.environ, J='1'))
+    chk('③ 退非 0、红行写作废几支', (True, True), (p.returncode != 0, '【红】着色器已抽到 2 支，收尾没做成' in p.stderr.splitlines()))
 print('✓ nxsh_read_red：读不了的文件计红、进降级表 → 通过' if not bad else f'✗ nxsh_read_red：{bad} 项不符')
 sys.exit(1 if bad else 0)

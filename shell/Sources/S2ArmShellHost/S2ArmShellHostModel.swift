@@ -194,22 +194,11 @@ public final class S2ArmShellHostModel {
             let ctl = pack.appendingPathComponent("ctl")
             let icon = ["SimplifiedChinese", "AmericanEnglish"].lazy.compactMap { try? Data(contentsOf: ctl.appendingPathComponent("icon_\($0).dat")) }.first
             NSLog("S2Arm 游戏库：%@ 在机上、不在这个 App 的清单里（别的电脑装的），显示需要重装", id)
-            return GameTile(id: id, title: nacpTitle(try? Data(contentsOf: ctl.appendingPathComponent("control.nacp"))) ?? id,
+            return GameTile(id: id, title: Catalogue.nacpTitle(ctl.appendingPathComponent("control.nacp")) ?? id,
                             icon: icon.flatMap { Artwork(id: id + ".icon", data: $0) },
                             state: .broken(reason: shellText("Reinstall from the original computer"),
                                            detail: shellText("This game was installed from another computer. Its saves and game data are still on this iPhone; in S2Arm on that computer, click “Export…” for this game, tick this iPhone and start to bring it back.")))
         }
-    }
-
-    /// NACP 标题：16 种语言各 0x300 字节（名字占前 0x200）；中文界面先取简体中文（14）再英文（0），否则反过来
-    static func nacpTitle(_ data: Data?) -> String? {
-        guard let data, data.count >= 16 * 0x300 else { return nil }
-        let order = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? [14, 0] : [0, 14]
-        for i in order {
-            let start = data.startIndex + i * 0x300
-            if let t = String(data: data[start ..< start + 0x200].prefix { $0 != 0 }, encoding: .utf8), !t.isEmpty { return t }
-        }
-        return nil
     }
 
     /// 重判各款装机阶段（建好、回前台、解完、宿主说明里「重新检查」后，库开着时每秒一次）：
@@ -524,7 +513,8 @@ public final class S2ArmShellHostModel {
         actions.onImportSigningCert = { s2a_shell_cert_p12() }
         actions.onSideStoreSigningCert = s2a_shell_cert_sidestore_ok() != 0 ? { s2a_shell_cert_sidestore() } : nil   // LiveContainer 里不给（#2226）
         actions.onGetSigningCert = { s2a_shell_cert_get() }   // 库卡片「需要签名证书」的主按钮
-        actions.onImportProgram = { id in s2a_shell_pick_s2arm(id) }   // 库卡片「导入 .s2arm…」：还缺 .s2arm 的款、0.5 老款
+        actions.onImportProgram = { id in s2a_shell_pick_s2arm(id) }
+        actions.onPackOnPhone = s2a_shell_onphone_pack_ok() != 0 ? { s2a_shell_onphone_pack() } : nil   // 游戏库设置「在这台 iPhone 上出包」（0.8.0，宿主 ios/onphone_pack_ui.m）；App 没带出包组件不出这一行   // 库卡片「导入 .s2arm…」：还缺 .s2arm 的款、0.5 老款
         actions.onExportGame = { id in s2a_shell_export_game(id) }   // 长按「导出这一款…」（0.6.3）：生成 .s2arm + .img 交「文件」App
         actions.onAddToHome = { [weak self] id in self?.openHomeShortcut(id) }   // 长按「添加到主屏幕…」：引导后开官网启动页（HomeShortcut.swift）
         // 游戏库设置「游戏来源」（GameSources.swift）：加文件夹 = 系统选择器选好后存书签、当场扫；移除 = 从它接来的款拿掉（外部文件不动）

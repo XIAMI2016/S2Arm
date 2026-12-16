@@ -41,4 +41,16 @@ static inline int mtl_pfv_compatible(MTLPixelFormat base, MTLPixelFormat view) {
     size_t a = mtl_pf_bytes(base), b = mtl_pf_bytes(view);
     return a && b && a == b;
 }
+// Compressed formats: BC, then PVRTC / EAC / ETC2 / ASTC (the Metal numbering keeps each run together).
+static inline int mtl_pf_block(MTLPixelFormat f) {
+    return (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) || ((int)f >= 160 /* PVRTC_RGB_2BPP, a deprecated name */ && f < MTLPixelFormatGBGR422);
+}
+// 1 = a pair Metal is known to abort on: compressed over uncompressed (either way), or two uncompressed colour formats of different sizes.
+// Pairs outside the byte table (depth / stencil, two compressed formats) are not judged here: their callers pick valid ones (X32_Stencil8, sRGB twins).
+static inline int mtl_pfv_aborts(MTLPixelFormat base, MTLPixelFormat view) {
+    if (base == view) return 0;
+    if (mtl_pf_block(base) != mtl_pf_block(view)) return 1;
+    size_t a = mtl_pf_bytes(base), b = mtl_pf_bytes(view);
+    return a && b && a != b;
+}
 #endif

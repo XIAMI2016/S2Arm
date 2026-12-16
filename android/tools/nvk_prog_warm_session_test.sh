@@ -61,10 +61,10 @@ if [ "$status" -ne 1 ] ||
     ! grep -Fq 'FAIL: real reset clears live table' "$BUILD/negative.out" ||
     ! grep -Fq 'FAIL: session B has no previous-session record or plan' "$BUILD/negative.out" ||
     ! grep -Fq 'FAIL: second real shutdown clears session B' "$BUILD/negative.out" ||
-    ! grep -Fxq 'two normal sessions: checks=17 failures=4' "$BUILD/negative.out"
+    ! grep -Fxq 'two normal sessions: checks=20 failures=5' "$BUILD/negative.out"
 then
     cat "$BUILD/negative.out" >&2
     echo "warm session reset omission: unexpected result (exit $status)" >&2
     exit 1
 fi
-echo "warm session reset omission: detected (4 expected failed assertions, exit 1)"
+echo "warm session reset omission: detected (5 expected failed assertions, exit 1)"

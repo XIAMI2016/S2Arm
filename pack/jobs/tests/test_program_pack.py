@@ -85,6 +85,18 @@ class ProgramPackTests(JobCase):
         b.write_bytes(b"JPGbanner2"); self.build(banner=b)
         self.assertNotEqual((pkg / "meta.json").stat().st_mtime_ns, t0, "横图换了要重出")
 
+    def test_build_asks_library_for_late_banner(self):
+        """#2913 同款缺口（单款程序包）：没指定横图时向游戏库要（library.banner_for_export，缺了先等 / 补抓），桩里返回一份刚抓到的。
+        期望（手写）：问的是这款 GID；包里 Games/<GID>/banner.jpg 就是那份字节。显式给 banner（含 "" = 不要）时不问"""
+        import library
+        late = self.root / "late.jpg"; late.write_bytes(b"JPGlate")
+        asked = []
+        with mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append(gid) or late):
+            pkg = program_pack.build(self.c, GID, kit=self.kit, shell=self.shell, info=INFO)
+            self.assertEqual((pkg / "Games" / GID / "banner.jpg").read_bytes(), b"JPGlate")
+            self.build(banner="")
+        self.assertEqual(asked, [GID])
+
     def test_tvos_package_marked_tvos_and_cached_apart(self):
         # Apple TV 也走通用壳（11-19）。期望（手写，不跑被测的判法）：同一份程序件，iPhone 版镜像包 LC_BUILD_VERSION 平台 2（iOS）、
         #   Apple TV 版平台 3（tvOS，tvOS 的 dyld 不加载标 iOS 的库）；两份放不同目录（package / package-tvos、signed / signed-tvos），互不覆盖
@@ -129,6 +141,7 @@ class ProgramPackTests(JobCase):
         cat = json.loads((out / "catalogue.json").read_text(encoding="utf-8"))
         want = dict(schema=1, title_id=GID, name="甲游戏", display_version="1.2.0", host_abi=7, chain="abcdef012345", rewriter_id="rw01",
                     image=f"S2AImages-{GID}.dylib", image_sha256=sha(out / f"S2AImages-{GID}.dylib"), team="TEAMA", icon=f"Games/{GID}/icon.jpg",
+                    names={"zh-Hans": "甲游戏"},   # 各语言标题（夹具 nacp 只有 14 槽简中「甲游戏」）：手机 App 游戏库按界面语言选名（#2560）
                     packed_by_version="v9.8.7-dev+abc1234", packed_by_build=git_short9(self.c.engine))   # 出包版本（12-03）：版本字见上面固定值；构建号测试里直接跑 git 算
         self.assertEqual(len(want["packed_by_build"]), 9)
         self.assertEqual(cat, want)
@@ -476,6 +489,15 @@ class PushProgramTests(JobCase):
             cl = FakeClient(have={f"Documents/Import Here/{GID}.s2arm": b"x" * 10})
             self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None)
             self.assertEqual([c for c in cl.calls if c[0] == "put"], [], "还在导入文件夹里等导入：不重推")
+            # #2560：记录没变，但手机上自己出过包，机上清单已是另一份程序 → 补推；手机换证书重签过的（原摘要在 source_sha256）还是同一份 → 不推
+            puts = lambda have: (cl := FakeClient(have=have), self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None))[0].puts
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-1-onphone", image_sha256="a" * 64)).encode()})), [f"Documents/Import Here/{GID}.s2arm"], "机上换成了别的程序：补推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-2", image_sha256="b" * 64, source_sha256=same["sha"])).encode()})), [], "手机重签过的同一份：不推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-3", image_sha256=same["sha"])).encode()})), [], "就是推过的那份：不推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(image_sha256="a" * 64)).encode(), f"Documents/Import Here/{GID}.s2arm": b"x" * 10})), [], "别的程序、但补推的还在等导入：不重推")
+            cl = FakeClient(); full = cl.head; cl.head = lambda rel, n: full(rel, 0) if n == 0 else None   # 读不了内容、只答得出在不在的通道
+            self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None)
+            self.assertEqual(list(cl.puts), [f"Documents/Import Here/{GID}.s2arm"], "读不了内容的通道：机上没有照样补推")
             cl = FakeClient(dirs=["放这里导入"])
             got = self.install.push_programs(self.c, cl, [GID], dict(games={}), "T", "io.b", None)
             self.assertEqual([c for c in cl.calls if c[0] == "put"], [("put", f"Documents/放这里导入/{GID}.s2arm")])

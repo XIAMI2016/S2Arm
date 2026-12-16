@@ -22,6 +22,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hostSupportsShaderFloat64 = context.GpuAccessor.QueryHostSupportsShaderFloat64();
 
+            // S2A（直连）：句柄在守卫下拼成时顺着条件追到底（见 GuardedValue），通用模式不用。
+            GuardedValue guards = context.GpuAccessor.QueryBindlessPhiSeeThrough() ? new GuardedValue(context.Blocks) : null;
+
             // Those passes are looking for specific patterns and only needs to run once.
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
             {
@@ -34,7 +37,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     BindlessToArray.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor, context.Definitions.Ampere);
                 }
 
-                BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
+                BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor, guards);
 
                 // FragmentCoord only exists on fragment shaders, so we don't need to check other stages.
                 if (context.Stage == ShaderStage.Fragment)

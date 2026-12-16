@@ -256,6 +256,53 @@ failed:
     return fail(err, error, "%s", reason);
 }
 
+// 版本史（B，12-11）：增量快照记 (uid, 直接前身 uid, 改动槽)，表释放后仍留着，供空闲整池组沿前身链求「它装着的版本 → 这一笔要的版本」
+//   之间所有改动槽的并集，只写并集。原先只认直接前身：过场后组表每帧出约 6 个新版本、每种布局各要一组，空闲组几乎从不恰好是直接前身，
+//   一律整表重写——vivo 一款大型 3D 游戏过场后每帧整池写入 290 万项，录制线程 83% 耗在 vkUpdateDescriptorSets（约 58 ms / 帧）。
+//   环形 PHIST_N 项，按 uid 取模定位、核 uid；被挤掉的版本查不到 = 链断，调用方整表写（正确性不依赖史书多长）。
+enum { PHIST_N = 256, PHIST_DEPTH = 128 };
+struct pool_hist { uint64_t uid, parent; uint32_t *changed, n; };
+static struct pool_hist g_phist[PHIST_N];
+static pthread_mutex_t g_phist_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void phist_put(uint64_t uid, uint64_t parent, const uint32_t *changed, uint32_t n) {
+    uint32_t *copy = n ? malloc((size_t)n * sizeof *copy) : NULL;
+    if (n && !copy) return;   // 记不下 = 以后查不到这一代 = 链断整表写，不影响正确
+    if (n) memcpy(copy, changed, (size_t)n * sizeof *copy);
+    pthread_mutex_lock(&g_phist_mu);
+    struct pool_hist *h = &g_phist[uid % PHIST_N];
+    free(h->changed);
+    *h = (struct pool_hist){uid, parent, copy, n};
+    pthread_mutex_unlock(&g_phist_mu);
+}
+
+// 持 g_phist_mu。from → to 沿 to 的前身链走：改动槽数之和（上界，含重复）；-1 = 链断 / 超过 PHIST_DEPTH 代 / 和超过 limit。
+static int64_t phist_cost_locked(uint64_t from, uint64_t to, uint64_t limit) {
+    uint64_t sum = 0;
+    for (uint32_t d = 0; to != from; d++) {
+        if (d >= PHIST_DEPTH) return -1;
+        const struct pool_hist *h = &g_phist[to % PHIST_N];
+        if (h->uid != to || !h->parent) return -1;
+        sum += h->n;
+        if (sum > limit) return -1;
+        to = h->parent;
+    }
+    return (int64_t)sum;
+}
+
+// from → to 的改动槽并集写进位图 bits（count + 1 位，调用方清零）；0 = 链断（这期间被挤出史书），调用方整表写。
+static int phist_union(uint64_t from, uint64_t to, uint64_t *bits) {
+    pthread_mutex_lock(&g_phist_mu);
+    for (uint32_t d = 0; to != from; d++) {
+        const struct pool_hist *h = &g_phist[to % PHIST_N];
+        if (d >= PHIST_DEPTH || h->uid != to || !h->parent) { pthread_mutex_unlock(&g_phist_mu); return 0; }
+        for (uint32_t i = 0; i < h->n; i++) bits[h->changed[i] >> 6] |= 1ull << (h->changed[i] & 63);
+        to = h->parent;
+    }
+    pthread_mutex_unlock(&g_phist_mu);
+    return 1;
+}
+
 nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch *changes, uint32_t n,
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "pool out is null");
@@ -312,6 +359,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     if (is_image) pool_build_index(t);
     t->parent_uid = prev->uid;
     t->uid = ++g_pool_uid;
+    phist_put(t->uid, t->parent_uid, t->changed, t->nchanged);
     t->next = g.pools; g.pools = t;
     *out = t;
     t = NULL;
@@ -420,7 +468,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
         pool_cmd_unref(c, t);
         return pool_bind_error(c, err, NVN_GPU_E_LAYOUT, "pool table type, size or set conflicts with shader layout");
     }
-    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->pass ? &c->pipe->key : NULL);
+    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->is_gfx ? &c->pipe->key : NULL);
     if (limit) { pool_cmd_unref(c, t); return pool_bind_error(c, err, NVN_GPU_E_UNSUPPORTED, limit); }
     for (uint32_t i = 0; i < c->nbinds[st]; i++)
         if (c->binds[st][i].b.ent == ent) {
@@ -479,6 +527,8 @@ static int pool_set_mask(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p
                     info[e->set].delta = 1;
                 }
                 if (!info[e->set].own) info[e->set].own = t;
+                if (info[e->set].nb < PRS_HELD) { info[e->set].bind[info[e->set].nb] = e->binding; info[e->set].uid[info[e->set].nb] = t->uid; }
+                info[e->set].nb++;
             } else if (seen[e->set][k] != t) { set_sticky(c, NVN_GPU_E_LAYOUT, "shared pool binding differs across stages"); return 0; }
             *mask |= 1u << e->set;
         }
@@ -535,9 +585,11 @@ static int pool_alloc_set(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *
 // （各表项空闲串的头最老，seq 全局递增），淘汰完还放不下才退回老路径；段完成放回时空闲超封顶，同样先淘汰最久没用的。碰锁、写法不同、补丁太多、内存不够也一律退回老路径，不拦任何操作。
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 struct pool_patch { uint32_t binding, idx; VkDescriptorImageInfo canon; };   // 本段在回收组里改过的一项：位置 + 它的正典内容（段完成时写回）
-struct pool_rs { struct pool_rs *next; VkDescriptorPool pool; VkDescriptorSet set; uint64_t k1, k2; uint64_t bytes, seq; };   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
+struct pool_rs { struct pool_rs *next; VkDescriptorPool pool; VkDescriptorSet set; uint64_t k1, k2; uint64_t bytes, seq;
+                 uint32_t nheld, hbind[PRS_HELD]; uint64_t huid[PRS_HELD]; };   // nheld / hbind / huid：里面装着的每个池绑定是哪一版（prs_mark 记；0 = 不知道）   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
 struct pool_rbin { struct pool_rbin *next; const struct dset_lay *lay; struct pool_rs **free; uint32_t nfree, cap; uint64_t sig; uint8_t sig_set; uint64_t bytes; };   // 每个布局结构一项：空闲串（先放回的在前，seq 递增）+ 普通绑定的写法签名 + 这个布局一个整池组的估算字节
-struct prs_use { struct pool_rs *rs; struct pool_rbin *bin; struct pool_patch *patch; uint32_t npatch; };   // 本段取过的一个回收组
+struct prs_use { struct pool_rs *rs; struct pool_rbin *bin; struct pool_patch *patch; uint32_t npatch;
+                 uint32_t nfrom, fbind[PRS_HELD]; uint64_t from[PRS_HELD]; };   // 走增量时：取到时组里每个池绑定装的版本（写入按它求并集）   // 本段取过的一个回收组
 static struct pool_rbin *g_prs_bins;
 static int g_prs_closed = 1;
 
@@ -608,7 +660,7 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         c->prs_use = n; c->prs_cap = cap;
     }
     struct pool_rs *rs = NULL, *dead = NULL; struct pool_rbin *b = NULL;
-    int hit = 0, predecessor = 0, reserve = 0, why = -1; uint64_t nb = 0;
+    int hit = 0, predecessor = 0, chain = 0, reserve = 0, why = -1; uint64_t nb = 0;
     if (pthread_mutex_trylock(&g_prs_mu) != 0) why = 0;
     else {
         if (g_prs_closed) why = 0;
@@ -626,7 +678,26 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
                             b->free[i]->k2 == si->k2 + si->prior_k2) {
                             at = i; predecessor = 1; break;
                         }
-                if (!hit && !predecessor && b->nfree) at = 0;
+                // 前身链（B）：键对不上、也不是直接前身时，找「装着的每个池绑定都在这一笔所要版本的前身链上」的空闲组，取改动最少的那个，
+                //   写入时只写链上改动槽的并集（pool_write_delta）。上限：改动和超过整表一半就不值得，照旧整表写。
+                if (!hit && !predecessor && si->nb && si->nb <= PRS_HELD && si->own && b->nfree) {
+                    const uint64_t limit = ((uint64_t)si->own->count + 1) * si->nb / 2;
+                    int64_t best = -1;
+                    pthread_mutex_lock(&g_phist_mu);
+                    for (uint32_t i = b->nfree; i-- > 0;) {
+                        const struct pool_rs *f = b->free[i];
+                        if (f->nheld != si->nb) continue;
+                        int64_t cost = 0;
+                        for (uint32_t j = 0; j < si->nb && cost >= 0; j++) {
+                            uint32_t h = 0; while (h < f->nheld && f->hbind[h] != si->bind[j]) h++;
+                            const int64_t cj = h < f->nheld ? phist_cost_locked(f->huid[h], si->uid[j], limit) : -1;
+                            cost = cj < 0 ? -1 : cost + cj;
+                        }
+                        if (cost >= 0 && (best < 0 || cost < best)) { best = cost; at = i; chain = 1; if (!cost) break; }
+                    }
+                    pthread_mutex_unlock(&g_phist_mu);
+                }
+                if (!hit && !predecessor && !chain && b->nfree) at = 0;
                 if (at < b->nfree) {
                     rs = b->free[at];
                     memmove(b->free + at, b->free + at + 1, (size_t)(b->nfree - at - 1) * sizeof *b->free);
@@ -660,8 +731,14 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         return 0;
     }
     c->prs_use[c->prs_n].rs = rs; c->prs_use[c->prs_n].bin = b; c->prs_use[c->prs_n].patch = NULL; c->prs_use[c->prs_n].npatch = 0;
+    c->prs_use[c->prs_n].nfrom = 0;
+    if (chain) {   // 取到时组里装的版本：写入按它求并集（prs_mark 稍后会把组改记成这一笔的版本）
+        c->prs_use[c->prs_n].nfrom = rs->nheld;
+        for (uint32_t j = 0; j < rs->nheld; j++) { c->prs_use[c->prs_n].fbind[j] = rs->hbind[j]; c->prs_use[c->prs_n].from[j] = rs->huid[j]; }
+    }
     *uidx = c->prs_n++; *out = rs->set; *valid = hit;
-    if (predecessor) *valid = POOL_SET_DELTA;
+    if (predecessor || chain) *valid = POOL_SET_DELTA;
+    if (chain) __atomic_fetch_add(&g_pool_n[PN_RCHAIN], 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_pool_n[hit ? PN_RHIT : reserve ? PN_RNEW : PN_RMISS], 1, __ATOMIC_RELAXED);
     if (tm) __atomic_fetch_add(&g_pool_ns[2], now_ns() - t0, __ATOMIC_RELAXED);
     return 1;
@@ -669,6 +746,9 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
 // 整表写完才记「里面写着哪几张表」：写之前 / 写到一半失败都保持原键（或未知），空闲串里不会有「键对、内容错」的组。
 static void prs_mark(struct nvn_gpu_cmd_s *c, uint32_t uidx, const struct pool_set_info *si) {
     c->prs_use[uidx].rs->k1 = si->k1; c->prs_use[uidx].rs->k2 = si->k2;
+    struct pool_rs *rs = c->prs_use[uidx].rs;
+    rs->nheld = si->nb <= PRS_HELD ? si->nb : 0;
+    for (uint32_t j = 0; j < rs->nheld; j++) { rs->hbind[j] = si->bind[j]; rs->huid[j] = si->uid[j]; }
 }
 // 反馈拷贝在用时，这一笔整池（图像池）里要换成快照的项：按反馈记录的顺序、与老路径 feedback_view 同一口径（同一个视图出现在几处就换几处；同一项只认第一条记录）。
 // 返回 0 = 要换的项太多（超过 PRS_PATCH_MAX），这一笔整个走老路径。
@@ -781,6 +861,9 @@ static void prs_close(void) {   // 会话收尾：所有段都完成了、设备
     }
     g_prs_bins = NULL; g_prs_total = g_prs_idle = 0; g_prs_bytes = g_prs_idle_bytes = 0;
     pthread_mutex_unlock(&g_prs_mu);
+    pthread_mutex_lock(&g_phist_mu);   // 版本史随空闲组一起清（版本号全进程单调，不清也不会撞，只为放内存）
+    for (uint32_t i = 0; i < PHIST_N; i++) { free(g_phist[i].changed); g_phist[i] = (struct pool_hist){0}; }
+    pthread_mutex_unlock(&g_phist_mu);
 }
 
 // canon：这些组（位）整池写正典内容，不换反馈快照（回收的组：快照另走补丁，见 prs_plan / prs_apply）。
@@ -822,7 +905,7 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
 }
 
 // 组已在前身的段完成后放回。其余槽都由当前快照保活，仅写直接后继的变更槽。
-static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t mask) {
+static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t mask, const uint32_t *uidx) {
     VkWriteDescriptorSet writes[64];
     uint32_t n = 0, elems = 0;
     uint32_t seen[4][32], counts[4] = {0};
@@ -831,13 +914,45 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         for (uint32_t i = 0; i < 64; i++) {
             const struct nvn_gpu_pool_table_s *t = c->pool_binds[st][i];
-            if (!t || !t->nchanged) continue;
+            if (!t) continue;
             const nvn_gpu_layout_ent *e = &p->stage_ents[st][i];
             if (!(mask & (1u << e->set))) continue;
             uint32_t k = 0;
             while (k < counts[e->set] && seen[e->set][k] != e->binding) k++;
             if (k < counts[e->set]) continue;
             seen[e->set][counts[e->set]++] = e->binding;   // pool_set_mask 已验证每组至多 32 个池绑定
+            const struct prs_use *u = &c->prs_use[uidx[e->set]];
+            if (u->nfrom) {   // 前身链（prs_take 的 chain）：组里装的是 from 版，写 from → t 链上改动槽的并集
+                uint32_t h = 0; while (h < u->nfrom && u->fbind[h] != e->binding) h++;
+                if (h < u->nfrom && u->from[h] == t->uid) continue;   // 这个池绑定没换版本
+                uint64_t bits[(UINT16_MAX + 64) / 64];
+                const uint32_t nwords = (t->count + 1 + 63) / 64;
+                memset(bits, 0, nwords * sizeof *bits);
+                if (h == u->nfrom || !phist_union(u->from[h], t->uid, bits)) {   // 链在取组之后被挤出史书：整表写这个绑定（正确性兜底）
+                    memset(bits, 0xff, nwords * sizeof *bits);
+                    if ((t->count + 1) & 63) bits[nwords - 1] = (1ull << ((t->count + 1) & 63)) - 1;
+                }
+                for (uint32_t w = 0; w < nwords; w++) {
+                    for (uint64_t v = bits[w]; v;) {
+                        const uint32_t first = w * 64 + (uint32_t)__builtin_ctzll(v);
+                        uint32_t count = 0;
+                        while (first + count <= t->count && (bits[(first + count) >> 6] >> ((first + count) & 63) & 1)) {
+                            bits[(first + count) >> 6] &= ~(1ull << ((first + count) & 63)); count++;
+                        }
+                        v = bits[w];
+                        writes[n++] = (VkWriteDescriptorSet){
+                            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->desc_sets[e->set],
+                            .dstBinding = e->binding, .dstArrayElement = first, .descriptorCount = count,
+                            .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
+                            .pImageInfo = t->images + first,
+                        };
+                        elems += count;
+                        if (n == sizeof writes / sizeof writes[0]) { vkUpdateDescriptorSets(g.d, n, writes, 0, NULL); n = 0; }
+                    }
+                }
+                continue;
+            }
+            if (!t->nchanged) continue;
             for (uint32_t j = 0; j < t->nchanged;) {
                 const uint32_t first = t->changed[j++];
                 uint32_t count = 1;

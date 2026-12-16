@@ -1,5 +1,5 @@
 #!/bin/bash
-# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 4 倍速）：bash tests/autoplay_test.sh
+# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 8 倍速：12-13 由 4 倍速提上来，门禁机实测 3 遍全绿、94 → 65 秒；16 倍速多红 5 条，余量一倍）：bash tests/autoplay_test.sh
 # 期望全部按规格手推（体验线_AI驾驶重构规格.md 单测清单），不跑被测实现也算得出：
 #   ① 菜单按 A 变页  ② 没变化的键进 tried 并传给驾驶员  ③ 可玩但读数没到不打 MARK  ④ 双证打 MARK（字面、ap_mark.png、小结字段）
 #   ⑤ 低帧（一帧 100 ms）放行仍对  ⑥ 步数上限 → 导航卡住 + ap_stuck.png  ⑦ 学路线第二局回放导航不问模型、到学过的进局页只问一次确认可操控  ⑧ 回放对不上交回 AI
@@ -11,7 +11,7 @@ clang -O1 -Wall -Werror -o $T/t_autoplay $H/autoplay/autoplay.c $H/autoplay/t_au
   "${WEAK[@]}" 2> $T/cc.log || { cat $T/cc.log; echo "不通 编译"; exit 1; }
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fsyntax-only -Wall -Werror $H/autoplay/autoplay.c 2> $T/ios.log
 ck "编译（-Wall -Werror）+ iOS SDK 语法编译$( [ -s $T/ios.log ] && head -2 $T/ios.log | tr '\n' ' ')" '[ ! -s $T/ios.log ]'
-export S2A_AP_TIMESCALE=4 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
+export S2A_AP_TIMESCALE=8 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
 run() { local d=$T/$1; shift; mkdir -p $d; env "$@" timeout 150 $T/t_autoplay $d "${SCN}" > /dev/null 2>&1; echo $? > $d/rc; }
 MAP_OK='TITLE=A;MENU=A;GAME=LS_RIGHT:play'
 SCN=ok      run ok      FAKE_MAP=$MAP_OK &
@@ -176,9 +176,14 @@ ck "㉑b 自动玩家没开、只开实时通道：通道照起（相对路径�
 # ㉒ vision.sh 试过没用过滤（按完整动作比）：拷进临时目录，升级后端换成打印固定答案的桩（不发网络），S2A_VISION_ESCALATE=1 跳过 Jev
 mkdir -p $T/vf; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vf/; python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*64 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",64,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/s.png
 vf() { printf 'import sys; print(%s)\n' "'$2'" > $T/vf/vision_or.py; S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 S2A_VISION_TRIED="$1" bash $T/vf/vision.sh $T/vf/s.png $T/vf/o.json > /dev/null 2>&1; echo "$? $(cat $T/vf/o.json 2> /dev/null | python3 -c 'import json,sys; d = json.load(sys.stdin); print("+".join(d["keys"]) or d.get("empty", ""))' 2> /dev/null)"; rm -f $T/vf/o.json*; }
-r1=$(vf "DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
+r1=$(vf "DOWN,LS_DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
 r3=$(vf "LS_RIGHT" '{"keys":["LS_RIGHT"],"playable":true,"why":"x"}'); r4=$(vf "DOWN+A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}')
 ck "㉒ 试过没用按完整动作比：DOWN、A 各自试过答 DOWN+A 照用（实为 ${r1}）、A 试过答长按 A:2 照用（${r2}）、说可操控不滤（${r3}）、整组 DOWN+A 试过才滤空（${r4}，11-03 起滤空不算失败：退出 0、keys 空、带 "empty": "tried" 交自动玩家兜底）" '[ "$r1" = "0 DOWN+A" ] && [ "$r2" = "0 A:2" ] && [ "$r3" = "0 LS_RIGHT" ] && [ "$r4" = "0 tried" ]'
+# ㉒c 十字键按过没反应 → 同方向左摇杆（规则，不问模型）：桩答 A。期望手写：DOWN 试过 → LS_DOWN（不调桩）；DOWN、LS_DOWN 都试过、UP 试过 → LS_UP；
+#   四个方向的左摇杆都试过 / 没试过十字键 → 照常问模型（答 A）
+c1=$(vf "A,DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c2=$(vf "DOWN,LS_DOWN,UP" '{"keys":["A"],"playable":false,"why":"x"}')
+c3=$(vf "UP,DOWN,LS_UP,LS_DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c4=$(vf "B" '{"keys":["A"],"playable":false,"why":"x"}')
+ck "㉒c 十字键没反应改左摇杆：DOWN 试过答 LS_DOWN（实为 ${c1}）、再试过 LS_DOWN 和 UP 答 LS_UP（${c2}）、同方向摇杆都试过问模型（${c3}）、没试过十字键问模型（${c4}）" '[ "$c1" = "0 LS_DOWN" ] && [ "$c2" = "0 LS_UP" ] && [ "$c3" = "0 A" ] && [ "$c4" = "0 A" ]'
 # ㉒b 点触换算画布：78×36 截图（比 16:9 宽）答 TOUCH:39,18（正中）——给 S2A_VISION_TOUCH_W=1280（游戏不知道宽屏）x 按 1280 宽缩成 640；不给（游戏自己出宽图）宽随比例 780
 python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*78 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",78,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/w.png
 vw() { printf 'import sys; print(%s)\n' "'{\"keys\":[\"TOUCH:39,18\"],\"playable\":false,\"why\":\"x\"}'" > $T/vf/vision_or.py; env S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 "$@" bash $T/vf/vision.sh $T/vf/w.png $T/vf/o.json > /dev/null 2>&1; python3 -c 'import json,sys; print("+".join(json.load(sys.stdin)["keys"]))' < $T/vf/o.json 2> /dev/null; rm -f $T/vf/o.json*; }

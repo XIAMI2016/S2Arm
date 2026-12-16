@@ -80,10 +80,11 @@ def load_key_values(paths=None) -> frozenset[str]:
 # standalone word udid/device/serial; ordinary Git SHAs remain unchanged.
 # Device owner is a nonempty token delimited by whitespace, quotes, brackets,
 # or log/JSON punctuation. Keep 的iPhone/的iPad so the model remains useful.
+# 邮箱的域名按域名形态认：每段 1–63 字符（RFC 1035）。出包事务目录名「t<号>@sys-<8>-tz<64 位>-syn.tmp」那段 83 字符，不是邮箱（#2892）
 IDENTITY_RULES = (
     # Preserve known field labels first; unknown '=' prefixes are ambiguous and hidden.
-    (r'''(?i)((?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])(?:contact|email|mail|from|to|reply[_-]?to|user)["']?[ \t]*[:=][ \t]*["']?)[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+(?![A-Z0-9-])''', r'\1[EMAIL]'),
-    (r"(?i)(?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+(?![A-Z0-9-])", '[EMAIL]'),
+    (r'''(?i)((?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])(?:contact|email|mail|from|to|reply[_-]?to|user)["']?[ \t]*[:=][ \t]*["']?)[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+(?![A-Z0-9-])''', r'\1[EMAIL]'),
+    (r"(?i)(?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+(?![A-Z0-9-])", '[EMAIL]'),
     (r'''(?i)(\bDEVELOPMENT_TEAM[ \t]*=[ \t]*["']?|\bSigning[ \t]+with[ \t]+team[ \t]+)(?<![A-Z0-9])[A-Z0-9]{10}(?![A-Z0-9])''', r'\1[TEAM_ID]'),
     (r'(?i)(?<![A-Z0-9])(s2arm\.)[A-Z0-9]{10}(\.[A-F0-9]{16})(?![A-Z0-9])', r'\1[TEAM_ID]\2'),
     (r'(?i)(?<![A-Z0-9])[A-F0-9]{8}-[A-F0-9]{16}(?![A-Z0-9])', '[DEVICE_ID]'),
@@ -203,11 +204,13 @@ def redact_text(text, *, key_values=None, preserve_identity=False, people=True) 
     s = re.sub(r'(?i)([?&](?:token|key|api_key|secret|password|auth|signature|session|access_token)=)[^&#\s]+', r'\1[REDACTED]', s)
     # [a-z0-9_]*_key 只从一串 [a-z0-9_] 的开头试（同上 ASSIGNMENT_KEY：串中间起能成的，从串头起也成、且更靠左，原本就轮不到它；原写法长串上平方级）
     s = re.sub(r'(?i)((?:password|passwd|secret|token|api[_-]?key|(?<![a-z0-9_])[a-z0-9_]*_key(?:_[a-z0-9]+)*|titlekek|masterkey|headerkey|cookie|serial(?:number)?|udid|(?<!(?-i:binary))uuid|imei|device[_-]?id|android[_-]?id|idfa|idfv|mac[_-]?address|uniqueidentifier|identifierforvendor)\s*["\x27]?\s*[:=]\s*["\x27]?)[^\s,"\x27;}]+', r'\1[REDACTED]', s)
+    # 路径先于身份 / 人名规则换掉：占位里的 len 要量原始路径（#2892：身份规则先把路径里一段换成 [EMAIL]，249 字符的路径报成 149，定因误导一整天）。
+    #   路径整段被占位取代，里面像邮箱 / 设备号的片段随之不留；保留下来的错误原文 / 读数尾巴照旧再过后面的规则
+    s = re.sub(r'(?:/Volumes/|/private/var/|/var/mobile/|/data/user/|/data/data/|\\\\)[^\r\n\"\x27<>]*', _private_path_keep_reason, s)
+    s = re.sub(r'(?:/Users/|/home/|[A-Za-z]:[\\/](?:Users|Documents)[\\/])[^\r\n\"\x27<>]*', _private_path_keep_reason, s)
     s = redact_identity(s)
     if people:
         s = redact_people(s)
-    s = re.sub(r'(?:/Volumes/|/private/var/|/var/mobile/|/data/user/|/data/data/|\\\\)[^\r\n\"\x27<>]*', _private_path_keep_reason, s)
-    s = re.sub(r'(?:/Users/|/home/|[A-Za-z]:[\\/](?:Users|Documents)[\\/])[^\r\n\"\x27<>]*', _private_path_keep_reason, s)
     s = re.sub(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b',
                lambda m: m[0] if _BINARY_UUID_BEFORE.search(s, max(0, m.start() - 40), m.start()) else '[DEVICE_ID]', s)
     if not preserve_identity:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Linux 作业层（只出安卓包）：作业环境只用随包运行时（launchers/linux/bundle_runtime_linux.py：Runtime/{python/bin, zstd, s2arm_env.sh}）、
+"""Linux 作业层：作业环境只用随包运行时（launchers/linux/bundle_runtime_linux.py：Runtime/{python/bin, zstd, s2arm_env.sh}）、
 预编件在引擎 Binaries/Prepare，读取器取预编 nx_unpack。期望按随包布局手写，不跑被测实现推；每条带负对照。"""
 import os
 from pathlib import Path
@@ -46,37 +46,28 @@ def script_runtime_dirs(text):
 class RuntimeEnv(unittest.TestCase):
     def test_values(self):
         env = core.linux_runtime_env("/opt/S2Arm/Runtime", "/opt/S2Arm/Engine")
-        self.assertEqual(env, dict(PATH="/opt/S2Arm/Runtime/python/bin:/opt/S2Arm/Runtime/zstd:/usr/bin:/bin:/usr/sbin:/sbin",
+        self.assertEqual(env, dict(PATH="/opt/S2Arm/Runtime/python/bin:/opt/S2Arm/Runtime/tools:/opt/S2Arm/Runtime/zstd:/usr/bin:/bin:/usr/sbin:/sbin",
                                    S2A_BASH="/bin/bash", PYTHONUTF8="1", LC_ALL="C.UTF-8",
                                    S2A_PREBUILT_TOOLS="/opt/S2Arm/Engine/Binaries/Prepare"))
 
     def test_bundled_spirv_cross_first(self):
-        # 出 iPhone 包的引擎带预编 spirv-cross 命令行（launchers/linux/bundle_prepare_ios.py）：同 iOS 版 s2arm_env.sh，放 PATH 最前
+        # 出 iPhone 包的引擎带预编 spirv-cross 命令行（launchers/linux/bundle_prepare_linux.py）：同 s2arm_env.sh，放 PATH 最前
         with tempfile.TemporaryDirectory() as t:
             eng = Path(t, "Engine"); (eng / "Binaries/Prepare/spvc/cli/bin").mkdir(parents=True)
             env = core.linux_runtime_env(Path(t, "Runtime"), eng)
             self.assertEqual(env["PATH"].split(os.pathsep)[:2], [str(eng / "Binaries/Prepare/spvc/cli/bin"), str(Path(t, "Runtime/python/bin"))])
             negctl(self)
-            # 负对照：引擎没带（只出安卓包的引擎）→ PATH 照旧以随包 python 开头
+            # 负对照：引擎没带→ PATH 照旧以随包 python 开头
             self.assertEqual(core.linux_runtime_env(Path(t, "Runtime"), Path(t, "无"))["PATH"].split(os.pathsep)[0], str(Path(t, "Runtime/python/bin")))
 
     def test_same_path_as_env_script(self):
         # 作业环境（core.linux_runtime_env）与随包 s2arm_env.sh（启动器起作业先 source）同一份随包目录：两处各写一遍，这里核一致
-        self.assertEqual(script_runtime_dirs(ENV_SCRIPT.read_text(encoding="utf-8")), ["python/bin", "zstd"])
-        self.assertEqual(core.LINUX_RUNTIME_PATH, ["python/bin", "zstd"])
+        self.assertEqual(script_runtime_dirs(ENV_SCRIPT.read_text(encoding="utf-8")), ["python/bin", "tools", "zstd"])
+        self.assertEqual(core.LINUX_RUNTIME_PATH, ["python/bin", "tools", "zstd"])
         negctl(self)
-        # 负对照：脚本多放一个目录（原 PR 的 $S2A_RUNTIME/tools）→ 比对红
-        bad = 'export PATH="$S2A_RUNTIME/python/bin:$S2A_RUNTIME/tools:$S2A_RUNTIME/zstd:$PATH"\n'
+        # 负对照：脚本少放一个目录 → 比对红
+        bad = 'export PATH="$S2A_RUNTIME/python/bin:$S2A_RUNTIME/zstd:$PATH"\n'
         self.assertNotEqual(script_runtime_dirs(bad), core.LINUX_RUNTIME_PATH)
-
-    def test_env_script_has_no_apple_toolchain(self):
-        # Linux 只出安卓：环境脚本不设 Darling / Metal 工具链任何一项
-        words = ("DARLING", "METAL", "darling-metal")
-        self.assertEqual([w for w in words if w in ENV_SCRIPT.read_text(encoding="utf-8")], [])
-        negctl(self)
-        # 负对照：原 PR 版的两行 → 判据红
-        pr = 'export S2A_METAL_SHIM="$S2A_ENGINE/tools/darling-metal"\nexport S2A_DARLING_INSTALL="$R/darling"\n'
-        self.assertEqual([w for w in words if w in pr], list(words))
 
     @unittest.skipIf(os.name == "nt", "要 /bin/sh")
     def test_env_script_really_runs(self):
@@ -88,7 +79,7 @@ class RuntimeEnv(unittest.TestCase):
                                capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "PYTHONHOME": "/elsewhere", "S2A_UI_RUNTIME": str(app / "Runtime")})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.splitlines(), [str(app / "Engine"), str(app / "Fonts"), "/bin/bash", "1", "无",
-                                                 f"{app}/Runtime/python/bin:{app}/Runtime/zstd:/usr/bin:/bin"])
+                                                 f"{app}/Runtime/python/bin:{app}/Runtime/tools:{app}/Runtime/zstd:{app}/Engine/tools/darling-metal:/usr/bin:/bin"])
 
 
 class BundledPython(unittest.TestCase):
@@ -137,7 +128,7 @@ class ContextEnv(unittest.TestCase):
             root = Path(t)
             env, res = self.env(root, "linux")
             self.assertEqual(env["S2A_PREBUILT_TOOLS"], str(root / "engine/Binaries/Prepare"))
-            self.assertEqual(env["PATH"].split(os.pathsep)[:2], [str(res / "Runtime/python/bin"), str(res / "Runtime/zstd")])
+            self.assertEqual(env["PATH"].split(os.pathsep)[:3], [str(res / "Runtime/python/bin"), str(res / "Runtime/tools"), str(res / "Runtime/zstd")])
             self.assertEqual(env["S2A_BASH"], "/bin/bash")
             negctl(self)
             # 负对照：没有 s2arm_env.sh（源码树）/ 不是 Linux（Mac 上同样布局）→ 不走随包分支、不设预编件
@@ -185,7 +176,7 @@ class DarlingCarry(unittest.TestCase):
             (r / "Runtime").mkdir(); (r / "Engine").mkdir(); (r / "darling/bin").mkdir(parents=True)
             for exe in ("darling/bin/darling-run", "darling/proot"):
                 (r / exe).write_text("#!/bin/sh\n"); (r / exe).chmod(0o755)
-            script = ROOT / "launchers/linux/launcher/Runtime/s2arm_env.sh"
+            script = ENV_SCRIPT
             clean = {"PATH": "/usr/bin:/bin", "HOME": t, "S2A_UI_RUNTIME": str(r / "Runtime"), "S2A_UI_ENGINE": str(r / "Engine")}
             out = subprocess.run(["/bin/sh", "-c", f'. "{script}" && env -0'], env=clean, capture_output=True, check=True).stdout
             job = dict(kv.split("=", 1) for kv in out.decode().split("\0") if "=" in kv)

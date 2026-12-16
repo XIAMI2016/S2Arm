@@ -9,7 +9,7 @@
 //   ② [清 1.0][设目标 A][派发][结束]：清除先成「等着的清除」（lc_push），派发前 lc_land 落地 → 同 ①（新旧都对：说明 ① 红只因挂起清除没落）
 //   ③ 对照 [设目标 A][派发][结束]：没有清除 → (0,0) 7.0、其余 0.25（证明框架本身没问题）
 // 反证：dispatch() 里那行 rp_flush() 改回 rp_end() → ① 红，② ③ 绿
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -28,13 +28,15 @@ static void put(uint32_t op, const void *pay, uint32_t n) {
     uint32_t sz=(uint32_t)((8+n+7)&~7u); REQUIRE(g_on+sz<=sizeof g_ops);
     op_hdr h={op,sz}; memcpy(g_ops+g_on,&h,8); memset(g_ops+g_on+8,0,sz-8); if (n) memcpy(g_ops+g_on+8,pay,n); g_on+=sz;
 }
-static void run(float out[W*H]) {
+static int run(float out[W*H]) {
     float *f=buf.contents; for (int y=0;y<H;y++) for (int x=0;x<W;x++) f[y*64+x]=0.25f; xfer(1);
     nvn_be_sub_begin(); state_reset(); rp_flush(); memset(&R.rt,0,sizeof R.rt); R.has_rt=0; R.has_sc=0;
     S.cprog=&pc; S.img[5][0]=TID; args_dirty_all();
     nvn_be_exec(g_ops);
+    int ended = !g_enc && !R.clear_c[0];   // commit would also flush a missed clear
     uint64_t fe=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fe,10000000000ull)); REQUIRE(!mtl_last_commit_error());
     memset(f,0,256*H); xfer(0); for (int y=0;y<H;y++) for (int x=0;x<W;x++) out[y*W+x]=f[y*64+x];
+    return ended;
 }
 static int rest(const float *v, float want) { for (int i=1;i<W*H;i++) if (v[i]!=want) return 0; return 1; }
 
@@ -81,6 +83,13 @@ int main(void) { @autoreleasepool {
 
     g_on=0; put(OP_SET_RT,rtrec,rtn); put(OP_DISPATCH,&d,sizeof d); put(OP_END,NULL,0); run(a);
     CHECK(a[0]==7.0f && rest(a,0.25f),"③ 对照 [设目标][派发]：(0,0) %.2f、其余 %.2f（期望 7.00 / 0.25）",a[0],a[1]);
+
+    const p_dispatch empty_grid = {.x=0, .y=1, .z=1};
+    g_on=0; put(OP_SET_RT,rtrec,rtn); put(OP_CLEAR_COLOR,&c1,sizeof c1);
+    put(OP_DISPATCH,&empty_grid,sizeof empty_grid); put(OP_END,NULL,0);
+    int ended = run(a);
+    CHECK(ended,"④ 空派发返回时整幅清除已经落地，渲染遍已结束");
+    CHECK(a[0]==1.0f && rest(a,1.0f),"④ 空派发不写图像，之前的清除仍写入全部 16 个像素");
 
     printf("%s t_nvn_dispatch_clear：%u 项，%u 项失败（计算派发前落挂起的整幅清除）\n",failures?"✗":"✓",checks,failures);
     return failures!=0;

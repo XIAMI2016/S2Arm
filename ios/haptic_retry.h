@@ -86,6 +86,11 @@ static inline float s2a_hp_feel(float amplitude) {
     return v < 1 ? v : 1;
 }
 
+// 这只手柄的震动要不要改走手机（#1974）：有的夹持手柄没有马达，却以带震动的手柄身份接入——系统照样给 haptics、
+//   引擎起得来、播放不报错，上面的判死碰不到它，游戏震动全发给了一只不会震的手柄。系统问不出来，只有两个来源：
+//   玩家试震后答过的（answer：1 手柄震了、0 没震、-1 没答过）优先；没答过再看已知没有马达的型号。
+static inline bool s2a_hp_known_no_motor(const char *name) { return name && strstr(name, "GameSir-X5 Lite") != NULL; }
+static inline bool s2a_hp_use_phone(int answer, const char *name) { return answer >= 0 ? answer == 0 : s2a_hp_known_no_motor(name); }
 // 震动分左右马达（11-16）：游戏给的是左右两侧 HD 震动（s2a_pad_vibration[2]：[0] 左、[1] 右）。
 //   手柄的 GCDeviceHaptics 同时支持 LeftHandle / RightHandle 两个 locality（Xbox / DualSense / DualShock 等双转子马达）时，
 //   左右各建一个引擎、各播各的；只有 Default 的（单马达 / 系统不报分侧）照旧两侧合成一路。返回 true = 分两路

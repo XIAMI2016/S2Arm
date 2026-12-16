@@ -39,6 +39,7 @@ while [ $# -gt 0 ]; do [ "$1" = --out ] && mkdir -p "$2"; shift; done; exit 0
 EOF
 cat > "$F/pack/oneclick/oneclick.sh" <<'EOF'
 case " $* " in *" --lite "*) l=lite;; *) l=full;; esac; echo "$l ${S2A_DUAL:-unset}" >> "$FAKE/dual"
+case " $* " in *" --patches "*) echo patches >> "$FAKE/pargs";; *) echo none >> "$FAKE/pargs";; esac
 while [ $# -gt 0 ]; do [ "$1" = --out ] && O=$2; shift; done
 echo "③ 款 tstub" ; echo "① 认出 本体（1.0，程序号 0100000000ABC000）"; mkdir -p "$O/roots/tstub@v1" "$O/logs"; echo tstub@v1 > "$O/roots/tstub@现行"; echo "pack" >> "$FAKE/calls"
 if [ -f "$FAKE/rostore" ]; then s=$O/roots/.romfs_store/tstub/oc-1; mkdir -p "$s/a/b"; for i in 1 2 3; do echo x > "$s/a/b/f$i"; echo y > "$s/f$i"; done; chmod -R a-w "$s"; ln -s ../.romfs_store/tstub/oc-1 "$O/roots/tstub@v1/romfs"; fi
@@ -77,6 +78,9 @@ FAKE=$T/fake QT_NAME=t1 bash "$F/tools/quicktest/one_game.sh" "$T/x" "$T/out" > 
 chk "⑦ 解包目录入口：只出包、不解包" "pack" "$(tr '\n' ' ' < "$T/fake/calls" | sed 's/ $//')"; chk "⑦ 解包目录入口：结论" "通过" "$(tail -1 "$T/out/结果.tsv" | cut -f4)"
 rm -rf "$T/fake" "$T/out"; mkdir -p "$T/fake"; touch "$T/fake/nodirect"; FAKE=$T/fake bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
 chk "⑧ 只有直连、缺直连库不补跑（只起一局）" "unset" "$(tr '\n' ' ' < "$T/fake/gfx" | sed 's/ $//')"; chk "⑧ 结论：失败、第一失败点写明直连库没出" "失败	直连库没出（根里没有本链直连库）" "$(tail -1 "$T/out/结果.tsv" | cut -f4,5)"
+rc=$(run); chk "⑳ 出包缺省取云端种子（--patches，同玩家出包）" patches "$(cat "$T/fake/pargs")"
+rm -rf "$T/fake" "$T/out"; mkdir -p "$T/fake"; FAKE=$T/fake QT_PATCHES=0 bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
+chk "⑳ QT_PATCHES=0 不取" none "$(cat "$T/fake/pargs")"
 rc=$(run noslot); chk "⑨ 局没起：结论 / 第一失败点" "未判 局没起" "$(tail -1 "$T/out/结果.tsv" | cut -f4,5 | tr '\t' ' ')"
 rm -rf "$T/fake" "$T/out" "$T/out2"; mkdir -p "$T/fake" "$T/src"; FAKE=$T/fake QT_PACK_ONLY=1 QT_NAME=k1 bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
 chk "⑩ 只出包：退出 0" 0 $?; chk "⑩ 只出包：不记行" 1 "$(grep -c . "$T/out/结果.tsv")"

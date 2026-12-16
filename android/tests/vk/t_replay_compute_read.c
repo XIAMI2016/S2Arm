@@ -30,6 +30,13 @@ static int disable_compute_access;
 static int dq_mode;
 int nvn_plat_flag(const char *n,int d){
  if(!strcmp(n,"nvk_cgr"))return !disable_compute_access;
+ // 关跟踪负控走通道自带依赖（片元级重叠关）：重叠开时后端在每次派发后的首个通道补一道与 dep[0] 等价的显式屏障
+ //   （backend_vulkan_pass_overlap.inc open_att_emit_in_dep，源含计算着色器写、目标片元各阶段），片元阶段的读本就被它罩住，
+ //   校验层看到的是显式屏障、认得出覆盖，关掉回放核心的发布也报不出 RAW，负控就成了空跑。通道自带依赖（a1d3ab798 之前唯一的形态）
+ //   校验层不按它给非附件访问记覆盖，才验得出回放核心那道按范围的发布是不是真在起作用。正控（enabled）照用缺省（重叠开）。
+//   代价（写明）：生产路径是重叠开，那条路上回放核心的发布不再被负控覆盖，生产的片元读靠的是 #3065 补的那道显式屏障。
+ //   以后谁把那道屏障收窄成不罩回放计算写（open_att_emit_in_dep），就必须把这里的负控搬回重叠开（删掉下面这行）。
+ if(!strcmp(n,"nvk_pass_overlap")&&disable_compute_access)return 0;
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_COMPUTE_READ_DQ");REQUIRE(!e||!strcmp(e,"0")||!strcmp(e,"1"));dq_mode=e?atoi(e):d;return dq_mode;}
  return d;
 }
@@ -62,7 +69,9 @@ void rp_pass_peek_init(struct rp_pass_peek *k){memset(k,0,sizeof *k);}
 int rp_pass_peek_set_rt(struct rp_pass_peek *k,const p_set_rt *r){(void)k;(void)r;return 0;}
 void rp_pass_peek_end(struct rp_pass_peek *k,int ds_cleared){(void)k;(void)ds_cleared;}
 int rp_pass_peek_draw(struct rp_pass_peek *k,uint32_t color_write_mask,int uses_ds,const void *rec,uint32_t chmask,uint8_t *colors,int *ds_att){(void)k;(void)color_write_mask;(void)uses_ds;(void)rec;(void)chmask;*colors=0;*ds_att=0;return 0;}
-int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; } int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
+int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) { (void)lo; (void)hi; (void)n; }
+int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
 uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
@@ -110,6 +119,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 }
 // 本夹具不提供格式重解释；不认识的视图严格拒绝。
 nvn_gpu_view rp_view_for(const tex_t *t,const view_t *v,nvn_gpu_cmd c){(void)t;(void)v;(void)c;return NULL;}
+nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { (void)t; (void)v; (void)c; return NULL; }   // rp_tensor.inc 的出口层落地视图：本夹具没有张量核网络程序，走不到
 uint32_t rp_storage_srgb_alias(uint32_t f){(void)f;return 0;}
 nvn_gpu_samp rp_samp_by_id(int i){return i==1?resource_sampler:NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid){(void)tid;return rp_samp_by_id(sid);}
@@ -133,6 +143,7 @@ static void pass(nvn_gpu_cmd c,int clear){
 }
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}
 void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 void rp_pass_end(nvn_gpu_cmd cmd) { rp_pass_flush(cmd); }
 // Vulkan 调用观察器：动态入口与直接符号均转发真函数，不能把未支持入口伪造成可用。
 static int explicit_settings=1,trace_window,normalize_dependencies,cross_segment;

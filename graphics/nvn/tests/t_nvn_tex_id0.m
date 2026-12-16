@@ -15,7 +15,7 @@
 //   ⓪a 任何 ID 都没注册时 tex_by_id(0) = nil（读 0），日志里没有「【红】 texture ID 0」——这不是注册漏；
 //   ⓪b 随后查没注册的 ID 7 → 照样报「【红】 texture ID 7 not registered」（改前句柄 0 先占掉这条只报一次的红，后面真正的注册漏全被吞）；
 //   ⓪c ID 0 之后注册上（①）→ 记一行「texture ID 0 registered … after 1 reads as an empty slot」（不报红：真机上先读空、后读到贴图也是这样）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);

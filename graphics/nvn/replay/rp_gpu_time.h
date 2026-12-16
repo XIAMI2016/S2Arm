@@ -11,10 +11,13 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include "nvn_backend.h"
+#include "rp_frame_gap.h"
+
+static struct rp_gap g_gap;   // 仅完成线程读写，包含前置、中切、主段和旁路段，避免把旁路工作算作等待
 
 enum { RP_GT_FRAMES = 256,     // 帧环：前端读 8 帧以前的帧，256 帧足够；环转回来时旧帧的记录作废
        RP_GT_TAGS = 4096 };    // 段标签环：在途段（交了、回调还没来）超过这么多时，多出来的段照常交，只是不记时间、它那一帧没有读数
-typedef struct { _Atomic uint64_t frame, ns; _Atomic uint32_t pending, timed, missing; } rp_gt_frame_rec;
+typedef struct { _Atomic uint64_t frame, ns; _Atomic uint32_t pending, timed, missing, untagged; } rp_gt_frame_rec;
 typedef struct { nvn_gpu_done_fn fn; void *user; uint64_t frame; _Atomic int busy; } rp_gt_tag;
 static rp_gt_frame_rec g_rp_gt_frames[RP_GT_FRAMES];
 static rp_gt_tag g_rp_gt_tags[RP_GT_TAGS];
@@ -24,10 +27,19 @@ static uint32_t g_rp_gt_next;   // [提交]
 static inline rp_gt_frame_rec *rp_gt_open(uint64_t f) {
     rp_gt_frame_rec *r = &g_rp_gt_frames[f % RP_GT_FRAMES];
     if (atomic_load(&r->frame) != f) {
-        atomic_store(&r->ns, 0); atomic_store(&r->pending, 0); atomic_store(&r->timed, 0); atomic_store(&r->missing, 0);
+        atomic_store(&r->ns, 0); atomic_store(&r->pending, 0); atomic_store(&r->timed, 0); atomic_store(&r->missing, 0); atomic_store(&r->untagged, 0);
         atomic_store(&r->frame, f);
     }
     return r;
+}
+// 标签溢出时，漏记的段可能在做活。整帧停止扣缝，含中切时已取快照但尚未写回的报告。
+// 与一般查询缺样分开：后者由设备钟断接处理，不影响同一帧其它相邻有效段。
+static inline int rp_gt_gap_ok(uint64_t f) {
+    const rp_gt_frame_rec *r = &g_rp_gt_frames[f % RP_GT_FRAMES];
+    return atomic_load(&r->frame) == f && !atomic_load(&r->untagged);
+}
+static inline uint64_t rp_gt_gap_idle(uint64_t f) {
+    return rp_gt_gap_ok(f) ? rp_gap_idle(&g_gap, f) : 0;
 }
 // 一段完成：有时长就累计，没有就记一次缺；最后才减在途数——读侧看到在途数为 0 时，时长与缺数都已到位
 static inline void rp_gt_account(uint64_t f, const nvn_gpu_done *d) {
@@ -43,6 +55,8 @@ static inline void rp_gt_done(void *user, const nvn_gpu_done *d) {
     const nvn_gpu_done_fn fn = t->fn; void *const u = t->user; const uint64_t f = t->frame;
     atomic_store_explicit(&t->busy, 0, memory_order_release);
     rp_gt_account(f, d);
+    if (d->time_kind == NVN_GPU_TIME_DEVICE && d->status != NVN_GPU_DONE_FAILED)
+        rp_gap_add(&g_gap, f, d->gpu_t0, d->gpu_t1);
     if (fn) fn(u, d);
 }
 // 代替 nvn_gpu_cmd_commit：参数相同，多一个帧号（交段时前端的当前帧，rp_frame()）
@@ -51,6 +65,7 @@ static inline nvn_gpu_rc rp_gt_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_do
     rp_gt_tag *t = &g_rp_gt_tags[g_rp_gt_next++ % RP_GT_TAGS];
     int idle = 0;
     if (!atomic_compare_exchange_strong(&t->busy, &idle, 1)) {   // 这一格的段还没回调：标签用完了，这一段不记时间
+        atomic_store(&r->untagged, 1);
         atomic_fetch_add(&r->missing, 1);
         return nvn_gpu_cmd_commit(c, signal, fn, user, err);
     }

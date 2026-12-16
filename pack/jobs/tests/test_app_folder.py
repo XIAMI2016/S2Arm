@@ -1,6 +1,7 @@
 """独立 App 的电脑产物（pack/jobs/app_folder.py、install.export_app）：文件名、只留一份 ipa、README 只留一份且中文版带英文摘要、成功页下一步按签名方式给"""
 import contextlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -108,6 +109,27 @@ class ExportApp(unittest.TestCase):
                 patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now": "skip"), patch.object(install, "export_s2arm", s2arm), \
                 patch.object(install, "export_sign_mode", lambda c: mode), patch.object(install, "app_meta", lambda c, g: (self.gdir, "Game One", "1.2.0")):
             return install.export_app(self.c, G1)
+
+    def test_devcert_export_on_linux_unzips_without_ditto(self):
+        """Linux 证书签名导出：不调 /usr/bin/ditto（只有 Mac 有），按 zipfile 解开再签。期望手写：签名拿到的是解出的 Payload/S2Arm.app"""
+        import devcert
+        seen, real_run = [], subprocess.run
+        def sign_app(c, app, log, bid=None):
+            seen.append(Path(app).relative_to(Path(app).parents[1]).as_posix()); return bid, None
+        def no_ditto(cmd, *a, **k):
+            if cmd and str(cmd[0]).endswith("ditto"):
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
+            return real_run(cmd, *a, **k)
+        with patch.object(install.sys, "platform", "linux"), patch.object(install.subprocess, "run", no_ditto), \
+                patch.object(devcert, "stored", lambda c: (None, "p")), patch.object(devcert, "parse_profile", lambda p: {}), \
+                patch.object(devcert, "bundle_id", lambda prof, g: ("io.x.y", None)), patch.object(devcert, "sign_app", sign_app), \
+                patch.object(devcert, "export_ipa", lambda c, payload, bid=None: shutil.copy(self.t / "keep.ipa", self.t / "signed.ipa") or self.t / "signed.ipa"), \
+                patch.object(devcert, "team", lambda c: {"id": "T", "name": "n"}):
+            with zipfile.ZipFile(self.t / "keep.ipa", "w") as z:
+                z.writestr("Payload/S2Arm.app/S2Arm", b"x")
+            out = self.run_export("devCert")
+        self.assertEqual(seen, ["Payload/S2Arm.app"])
+        self.assertEqual(out["signedWith"]["mode"], "devCert")
 
     def test_unsigned_export_lands_in_game_folder(self):
         out = self.run_export()

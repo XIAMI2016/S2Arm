@@ -2,6 +2,7 @@
 # 门禁覆盖：android/native/aaudio_sink.c
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/tests/lib/verdict.sh"   # 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（0 用例 / Main 前退出判红）
 . "$root/android/tools/ndk_toolchain.sh"
 ndk=$(s2a_ndk_resolve)
 tag=$(s2a_ndk_prebuilt_tag "$ndk")
@@ -25,5 +26,5 @@ if [ "$(uname -s)" = Darwin ]; then shared=(-dynamiclib); suffix=dylib; fi
     -o "$out/libs2arm_android.$suffix" -lm -pthread
 dotnet build "$root/android/tests/audio-focus-managed/AudioFocusManaged.Tests.csproj" \
     -c Release -nologo -v q -p:ArtifactsPath="$out/managed"
-dotnet "$out/managed/bin/AudioFocusManaged.Tests/release/AudioFocusManaged.Tests.dll" "$out/libs2arm_android.$suffix"
+need_verdict '^AAudio output depth: queued \+ in ring' dotnet "$out/managed/bin/AudioFocusManaged.Tests/release/AudioFocusManaged.Tests.dll" "$out/libs2arm_android.$suffix"
 bash "$root/android/core-runtime/tests/run_shutdown_thread.sh" "$out/runtime"

@@ -213,26 +213,6 @@ class InstallTest(TvCase):
         self.assertIn("game.img", str(e.exception))
         self.assertEqual(tvos.load_rec(self.c, "TV-UDID")["games"], {G: dict(program=dict(sha="s-" + G))})
 
-    def test_zst_chunks_verified_not_final_size(self):
-        # #1460：game.img 走压缩分块推（电视上旧 game.img 先截空，App 打开才拼回）：推完照最终大小核必报 0 字节。期望（手写）：
-        #   块都在且字节对 → 过；缺一块 → resource_transfer_failed；App 已在解（game.img 有内容、已解完的块删了）→ 过
-        pack = layout.path(self.c, G, "image", "tvos", ".pack")
-        sha = "ab" * 32
-        (pack / "index.tsv").write_text(f"game.img\t7\t{sha}\n")
-        man = len((pack / "manifest.json").read_bytes())
-        names = [f".incoming/game.img.{sha[:16]}.{k:04d}.zst" for k in range(2)]
-        base = {"index.tsv": len((pack / "index.tsv").read_bytes()), "manifest.json": man}
-        sys.path.insert(0, str(tvos.Path(tvos.__file__).resolve().parents[2] / "tools"))
-        import push_pack as P
-        with um.patch.object(P, "zstd_plan", lambda pk, row, say=None, env=None, **k: [3, 2] if row[0] == "game.img" else None):
-            self.run_install([(0, "")], pack_sizes=dict(base, **{"game.img": 0, names[0]: 3, names[1]: 2}))
-            with self.assertRaises(Failure) as e:
-                self.run_install([(0, "")], pack_sizes=dict(base, **{"game.img": 0, names[0]: 3}))
-            self.assertEqual(e.exception.code, "resource_transfer_failed")
-            self.run_install([(0, "")], pack_sizes=dict(base, **{"game.img": 4, names[1]: 2}))
-            with self.assertRaises(Failure):
-                self.run_install([(0, "")], pack_sizes=dict(base, **{"game.img": 0, names[0]: 1, names[1]: 2}))   # 块字节不对
-
     def test_imgmap_rides_in_batch_not_checked_at_final_path(self):
         # D-NCDE / D-3KDG：game.imgmap（镜像旁带的偏移表）推送按整名判、不算直写镜像，进 tar 放 .incoming、App 打开才解到最终路径；
         #   推完核对原先按子串判成直写，电视上最终路径没有 → 必报「game.imgmap 电视上没有」。期望（手写）：最终路径没有 game.imgmap 也过；
@@ -850,7 +830,7 @@ class VirtualImgTvTest(TvCase):
     def verify(self, tv_size):
         files = [dict(relativePath=r, metadata=dict(size=n)) for r, n in (("index.tsv", (self.src / "index.tsv").stat().st_size),
                  ("manifest.json", 2), ("game.img", tv_size)) if n is not None]
-        with um.patch.object(diag, "devicectl", lambda *a, **k: (0, {"result": {"files": files}}, "")), um.patch.object(tvos, "zst_chunks", lambda c, p: None):
+        with um.patch.object(diag, "devicectl", lambda *a, **k: (0, {"result": {"files": files}}, "")):
             return tvos.verify(self.c, "dev", "bid", "0100ABCD00000000", self.src)
 
     def test_verify_checks_virtual_game_img_length(self):

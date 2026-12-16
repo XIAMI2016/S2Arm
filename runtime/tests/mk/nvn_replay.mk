@@ -12,22 +12,32 @@ ifeq ($(shell uname -s),Darwin)
 NVN_REPLAY_WEAK = $(shell S2A_GATE_STEP=0 python3 tools/weak_link_decl.py flags replay)   # 用到才求值（= 不是 :=）：本文件随 runtime 总 make 引入，iOS 出壳也会读到这行；立即求值会让出壳去扫安卓源码（壳输入表外 112 个文件）
 endif
 NVN_REPLAY_SCAN = perl -0pe 's\#/\*.*?\*/\#\#gs; s\#//[^\n]*\#\#g' $(NVN_REPLAY_DIR)/rp_*.c $(NVN_REPLAY_DIR)/rp_*.h $(wildcard $(NVN_REPLAY_DIR)/rp_*.inc) $(NVN_REPLAY_DIR)/nvn_unimpl.c $(NVN_REPLAY_DIR)/nvn_unimpl.h $(NVN_REPLAY_DIR)/nvn_plat.h
+NVN_REPLAY_TEST_FLAGS := -DS2A_TEST_ALIAS_POOL -DS2A_TEST_REPLAY_PERF -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR)
+NVN_REPLAY_TEST_SRC := graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE)
 .PHONY: native-test-nvn_replay
 native-test-nvn_replay:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
-	  -o $(BUILD)/tests/t_nvn_replay graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	$(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) -o $(BUILD)/tests/t_nvn_replay $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	@bad=$$($(NVN_REPLAY_SCAN) | grep -nE '\b(MTL[A-Za-z0-9_]*|CAMetal[A-Za-z]*|Vk[A-Z][A-Za-z0-9]*|VK_[A-Z0-9_]+|vk[A-Z][A-Za-z]*|ANativeWindow|AHardwareBuffer|OHNativeWindow|__system_property_get|getenv)\b|#(include|import) *[<"](Metal|QuartzCore|vulkan|android|jni|hilog)' || true); \
 	  if [ -n "$$bad" ]; then echo "【红】 回放核心出现图形 API / 平台专有内容（注释外）：$$bad"; exit 1; fi; \
 	  echo "分层扫描：回放核心注释外图形 API / 平台专有 0 处"
+	timeout 30 $(BUILD)/tests/t_nvn_replay --perf-gates
+	timeout 30 $(BUILD)/tests/t_nvn_replay --dirty-log-serial-skip   # 弱序号符号缺席，仍逐次读日志
+	timeout 30 $(BUILD)/tests/t_nvn_replay --alias-pool-index
+	python3 graphics/nvn/tests/alias_pool_index_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --split-pass-occl
+	python3 graphics/nvn/tests/split_pass_occl_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --park-byres   # 通道外操作按资源落地挂起清除（nvk_park_byres）
+	python3 graphics/nvn/tests/park_byres_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-draws
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-idle
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-reuse
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
+	timeout 30 $(BUILD)/tests/t_nvn_replay --lrw-readwait
 	T_SYNC_MID=0 timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
 	timeout 30 $(BUILD)/tests/t_nvn_replay --land-missing-write
-	timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split
+	T_VIEW_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split   # 数的是每笔绘制向后端取视图 / 采样器的次数：固定备忘关档（缺省开后备忘会接住一部分取用，次数不再是脏位拆分本身的读数）；备忘对不对由下面 T_VIEW_REUSE=2 整套逐次比对管
 	timeout 30 $(BUILD)/tests/t_nvn_replay --bind-only
 	timeout 30 $(BUILD)/tests/t_nvn_replay --bindless-inc
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
@@ -39,28 +49,40 @@ native-test-nvn_replay:
 	T_VIEW_MEMO=1 timeout 30 $(BUILD)/tests/t_nvn_replay --view-memo-tmp   # 取视图备忘不许记窗口内临时视图（视图表一组全钉住时建、窗口结束即放）
 	@n=$$(grep -c '负对照锚点：view-memo-tmp' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 view-memo-tmp 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -ne 'print unless /负对照锚点：view-memo-tmp/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_vmtmp.c
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_vmtmp graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_vmtmp.c $(NVN_REPLAY_WEAK) -lm
 	@if T_VIEW_MEMO=1 timeout 30 $(BUILD)/tests/t_nvn_replay_neg_vmtmp --view-memo-tmp > $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out 2>&1; then echo "【红】 负对照（撤掉临时视图置 g_res_volatile）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out; exit 1; \
 	  else grep -q 'stale=1' $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out || { echo "【红】 负对照红了但不是 stale=1（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out; exit 1; }; echo "负对照：撤掉修法后 --view-memo-tmp 红（stale=1）"; fi
+	T_VIEW_MEMO=1 T_VIEW_REUSE=1 timeout 30 $(BUILD)/tests/t_nvn_replay --samp-memo-narrow   # 采样器备忘窄作废，沿用档（产品缺省）：无关贴图登记不作废、本采样器 / 本贴图格式变了必须看见
+	T_VIEW_MEMO=1 T_VIEW_REUSE=2 timeout 30 $(BUILD)/tests/t_nvn_replay --samp-memo-narrow   # 同上，比对档：沿用后按原路再取一次
+	@out=$(BUILD)/tests/t_nvn_replay_reuse2.out; rc=0; T_VIEW_MEMO=1 T_VIEW_REUSE=2 timeout 120 $(BUILD)/tests/t_nvn_replay > "$$out" 2>&1 || rc=$$?; \
+	  n=$$(grep -cE '【红】取(视图|采样器)沿用' "$$out"); \
+	  if [ "$$rc" != 0 ] || [ "$$n" != 0 ]; then tail -40 "$$out"; echo "【红】 整套用例比对档：rc=$$rc，沿用与原路不一致 $$n 处"; exit 1; fi; \
+	  echo "整套用例比对档（备忘开、窄作废沿用后逐次按原路比对）：rc=0，不一致 0 处（$$(tail -1 "$$out")）"
+	@n=$$(grep -c '负对照锚点：samp-narrow' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 samp-narrow 应恰 1 处，实为 $$n 处"; exit 1; fi; \
+	  perl -pe 's/rev_samp\(id\);/(void)rev_samp; (void)id;/ if /负对照锚点：samp-narrow/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_sampnar.c   # 只撤调用、留函数引用（删整行会让 rev_samp 没人用，-Werror 报未使用）
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_nvn_replay_neg_sampnar graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_sampnar.c $(NVN_REPLAY_WEAK) -lm
+	@if T_VIEW_MEMO=1 T_VIEW_REUSE=1 timeout 30 $(BUILD)/tests/t_nvn_replay_neg_sampnar --samp-memo-narrow > $(BUILD)/tests/t_nvn_replay_neg_sampnar.out 2>&1; then echo "【红】 负对照（采样器重登记不推本槽代号）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_sampnar.out; exit 1; \
+	  else grep -qF 'updated != first' $(BUILD)/tests/t_nvn_replay_neg_sampnar.out || { echo "【红】 负对照红了但不是「重登记后仍取到旧采样器」（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_sampnar.out; exit 1; }; echo "负对照：采样器重登记不推本槽代号后 --samp-memo-narrow 红（重登记后沿用到旧采样器 = 画面用错采样参数）"; fi
 	timeout 30 $(BUILD)/tests/t_nvn_replay --frec-gputex   # 帧回放载回只在 GPU 上的贴图：直接进后端存储、归 GPU，不经游戏内存（同址的不互相盖掉、同一存储的别的对象共用）
 	@n=$$(grep -c '负对照锚点：frec-gputex' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-gputex 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -ne 'print unless /负对照锚点：frec-gputex/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_frec.c
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_frec graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_frec.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_frec --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_frec.out 2>&1; then echo "【红】 负对照（撤掉载回进后端存储）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_frec.out; exit 1; \
 	  else grep -q 'owned=0,0 ups=0' $(BUILD)/tests/t_nvn_replay_neg_frec.out && grep -q 'frec-gputex verify: 2/0/2' $(BUILD)/tests/t_nvn_replay_neg_frec.out || { echo "【红】 负对照红了但不是 owned=0,0 ups=0、载回核对读不回 2 条（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_frec.out; exit 1; }; \
 	  echo "负对照：撤掉载回进后端存储后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_frec.out) 项，owned=0,0 ups=0；载回核对 2 条读不回，核对本身抓得到）"; fi
 	@perl -pe 's/vol = img \* \(size_t\)\(r->depth > 1 \? r->depth : 1\)/vol = img/ if /负对照锚点：frec-gputex.*frec-gputex-vol/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_frecvol.c; \
 	  if cmp -s $(NVN_REPLAY_DIR)/rp_res.c $(BUILD)/tests/rp_res_neg_frecvol.c; then echo "【红】 负对照 frec-gputex-vol 没改到（锚点行的体积写法变了）"; exit 1; fi
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_frecvol graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_frecvol.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_frecvol --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_frecvol.out 2>&1; then echo "【红】 负对照（交后端只给一片的长度）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_frecvol.out; exit 1; \
 	  else grep -q 'short=2 ups=2 verify=.* img=32,64' $(BUILD)/tests/t_nvn_replay_neg_frecvol.out || { echo "【红】 负对照红了但不是 short=2 img=32,64（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_frecvol.out; exit 1; }; \
 	  echo "负对照：交后端只给一片长度（12-04 真机的错）后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_frecvol.out) 项，short=2 img=32,64）"; fi
 	@n=$$(grep -c '负对照锚点：frec-wstamp' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-wstamp 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -ne 'print unless /负对照锚点：frec-wstamp/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_wstamp.c
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_wstamp graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_wstamp.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_wstamp --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_wstamp.out 2>&1; then echo "【红】 负对照（撤掉写序记录）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_wstamp.out; exit 1; \
 	  else grep -q 'frec-end: n=3 st=1,1,1' $(BUILD)/tests/t_nvn_replay_neg_wstamp.out || { echo "【红】 负对照红了但不是 st=1,1,1（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_wstamp.out; exit 1; }; \
@@ -68,7 +90,7 @@ native-test-nvn_replay:
 	@n=$$(grep -c '负对照锚点：frec-memd' $(NVN_REPLAY_DIR)/rp_frec.inc); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-memd 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  mkdir -p $(BUILD)/tests/neg_memd && perl -pe 's/h != hash\[hi\]/0/ if /负对照锚点：frec-memd/' $(NVN_REPLAY_DIR)/rp_frec.inc > $(BUILD)/tests/neg_memd/rp_frec.inc && cp $(NVN_REPLAY_DIR)/rp_entry.c $(BUILD)/tests/neg_memd/rp_entry.c; \
 	  if cmp -s $(NVN_REPLAY_DIR)/rp_frec.inc $(BUILD)/tests/neg_memd/rp_frec.inc; then echo "【红】 负对照 frec-memd 没改到（锚点行的比较写法变了）"; exit 1; fi
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_memd graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_entry.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/neg_memd/rp_entry.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_memd --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_memd.out 2>&1; then echo "【红】 负对照（变页一律判不变）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_memd.out; exit 1; \
 	  else grep -q 'frec-memd: chg=0 bytes=0' $(BUILD)/tests/t_nvn_replay_neg_memd.out || { echo "【红】 负对照红了但不是 chg=0（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_memd.out; exit 1; }; \
@@ -76,22 +98,35 @@ native-test-nvn_replay:
 	@n=$$(grep -c '负对照锚点：frec-regchg' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-regchg 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -pe 's/ g_reg_changes\+\+; \}/ }/ if /负对照锚点：frec-regchg/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_regchg.c; \
 	  if cmp -s $(NVN_REPLAY_DIR)/rp_res.c $(BUILD)/tests/rp_res_neg_regchg.c; then echo "【红】 负对照 frec-regchg 没改到（锚点行写法变了）"; exit 1; fi
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_regchg graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_regchg.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_regchg --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_regchg.out 2>&1; then echo "【红】 负对照（贴图号换内容不计）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_regchg.out; exit 1; \
 	  else grep -q 'frec-regchg: 0 0 0 1 0 1 0 1' $(BUILD)/tests/t_nvn_replay_neg_regchg.out || { echo "【红】 负对照红了但不是 frec-regchg: 0 0 0 1 0 1 0 1（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_regchg.out; exit 1; }; \
 	  echo "负对照：贴图号换内容不计后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_regchg.out) 项，新登记 / 换贴图都量不到）"; fi
 	@n=$$(grep -c '负对照锚点：frec-pass-reset' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-pass-reset 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -ne 'print unless /负对照锚点：frec-pass-reset/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_passreset.c
-	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_passreset graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_passreset.c $(NVN_REPLAY_WEAK) -lm
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_passreset --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_passreset.out 2>&1; then echo "【红】 负对照（每遍开头不清落回账）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; \
 	  else grep -q 'frec-pass-reset: dropped=1 read=2 guest_zero=0' $(BUILD)/tests/t_nvn_replay_neg_passreset.out || { echo "【红】 负对照红了但不是 read=2 guest_zero=0（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; }; \
 	  echo "负对照：每遍开头不清落回账后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_passreset.out) 项，上一遍的 GPU 内容落回进游戏内存 read=2 guest_zero=0）"; fi
+	timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo   # 回放私有管线备忘：同配方后端只取一次、换字段必重取、复位清空、失败不进表
+	@if T_PIPE_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo > $(BUILD)/tests/t_nvn_replay_neg_pmemo.out 2>&1; then echo "【红】 负对照（关掉管线备忘）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; \
+	  else grep -q 'backend gets 4 (expect 2)' $(BUILD)/tests/t_nvn_replay_neg_pmemo.out || { echo "【红】 负对照红了但不是 backend gets 4（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; }; echo "负对照：关掉管线备忘后 --pipe-memo 红（A/B/A/B 后端取 4 次）"; fi
 	timeout 30 $(BUILD)/tests/t_nvn_replay --ds-none   # 开关 nvk_ds_none 开那一档（鸿蒙产品缺省）：清除开通道不吃绘制留下的「不用深度」意向
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirtylog-off docs/直连_Vulkan回放接线表.tsv   # 开关 nvk_buf_dirtylog 关那一档整套再跑一遍：逐页退回路径
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'
 TEST_TARGETS += native-test-nvn_replay
+# 单独链接序号替身，计数覆盖固定序号、未完成发布、追加、作废和镜像旧页。
+NATIVE_TEST_OWN += replay_dirty_log_serial_skip
+.PHONY: native-test-replay_dirty_log_serial_skip
+native-test-replay_dirty_log_serial_skip:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -DS2A_TEST_LOG_SERIAL_SKIP -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_replay_dirty_log_serial_skip graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_replay_dirty_log_serial_skip --dirty-log-serial-skip
+TEST_TARGETS += native-test-replay_dirty_log_serial_skip
+
 # 交段笔数缺省（rp_exec.c rp_split_draws）：编译期断言，非安卓 300 / 安卓 64；期望写反必须编不过
 .PHONY: native-test-split_default
 native-test-split_default:
@@ -101,6 +136,33 @@ native-test-split_default:
 	  if $(CC) $$sd -DT_EXPECT_SPLIT=64 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 64 也编过了'; exit 1; fi; \
 	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_split_default：交段笔数缺省 非安卓 300 / 安卓 64'
 TEST_TARGETS += native-test-split_default
+
+# nvk_sync_lag 缺省（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：编译期断言非安卓 1 / 安卓 1，
+# 运行时各起进程核缺省与显式设值（安卓设 6 仍能打开）；期望写反必须编不过。
+.PHONY: native-test-sync_lag_default
+native-test-sync_lag_default:
+	@mkdir -p $(BUILD)/tests
+	@sl='-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -I$(NVN_REPLAY_DIR)'; \
+	  $(CC) $$sl -DT_EXPECT_LAG=1 -o $(BUILD)/tests/t_sync_lag_default_1 graphics/nvn/tests/t_sync_lag_default.c && \
+	  $(BUILD)/tests/t_sync_lag_default_1 && $(BUILD)/tests/t_sync_lag_default_1 1 && \
+	  $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=1 -o $(BUILD)/tests/t_sync_lag_default_a graphics/nvn/tests/t_sync_lag_default.c && \
+	  $(BUILD)/tests/t_sync_lag_default_a && $(BUILD)/tests/t_sync_lag_default_a 6 || { echo '【红】sync lag 缺省：非安卓、安卓都应为 1，显式设值要生效'; exit 1; }; \
+	  echo '【负对照开始】sync lag 缺省期望写反'; \
+	  if $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=6 -fsyntax-only graphics/nvn/tests/t_sync_lag_default.c 2>/dev/null; then echo '【红】负对照没红：安卓期望写成 6 也编过了'; exit 1; fi; \
+	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_sync_lag_default：缺省 非安卓 1 / 安卓 1，显式设值生效'
+TEST_TARGETS += native-test-sync_lag_default
+
+# nvk_lwb_readwait 缺省（nvk_sync_lag.h NVK_LWB_READWAIT_DEFAULT）：编译期断言非安卓 0 / 安卓 128，期望写反必须编不过。
+.PHONY: native-test-lwb_readwait_default
+native-test-lwb_readwait_default:
+	@mkdir -p $(BUILD)/tests
+	@rw='-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -I$(NVN_REPLAY_DIR)'; \
+	  $(CC) $$rw -DT_EXPECT_READWAIT=0 -o $(BUILD)/tests/t_lwb_readwait_default_0 graphics/nvn/tests/t_lwb_readwait_default.c && $(BUILD)/tests/t_lwb_readwait_default_0 && \
+	  $(CC) $$rw -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_READWAIT=128 -o $(BUILD)/tests/t_lwb_readwait_default_128 graphics/nvn/tests/t_lwb_readwait_default.c && $(BUILD)/tests/t_lwb_readwait_default_128 || { echo '【红】readwait 缺省：非安卓应为 0、安卓应为 128'; exit 1; }; \
+	  echo '【负对照开始】readwait 缺省期望写反'; \
+	  if $(CC) $$rw -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 128 也编过了'; exit 1; fi; \
+	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128'
+TEST_TARGETS += native-test-lwb_readwait_default
 
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。
 # 与 t_nvn_replay 共用同一份替身（重命名它的 main 后 include）。
@@ -113,6 +175,16 @@ native-test-nvn_res:
 	timeout 30 $(BUILD)/tests/t_nvn_res --dirtylog-off   # 开关 nvk_buf_dirtylog 关：贴图核对走整张逐页比（同修前）
 	@echo '✓ t_nvn_res：贴图内容按纪元只查一次（换段重查 / 写后重传 / WriteTexels 强制作废）/ 连续同参数绘制第二笔整组沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏'
 TEST_TARGETS += native-test-nvn_res
+
+# 脏页日志批量解析的缺省关计时、局内切换与并发冷启动。
+.PHONY: native-test-buf_res_tm
+native-test-buf_res_tm:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_buf_res_tm graphics/nvn/tests/t_buf_res_tm.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -pthread -lm
+	timeout 30 $(BUILD)/tests/t_buf_res_tm
+	timeout 30 $(BUILD)/tests/t_buf_res_tm concurrent
+TEST_TARGETS += native-test-buf_res_tm
 
 # native-test-nvn_rscale_vk（同步自 S2Harmony 的 native-test-nvn_rscale；本仓同名目标是 Metal 版 t_nvn_rscale.m，故改名）：内部分辨率（rp_rscale.h / rp_rscale.inc）。开关按进程只读一次，三种模式各跑一遍：
 #   关（逐字节同没有内部分辨率）/ 只报告（不换存储、不发缩放拷贝、候选与会退回各一行）/ 50%（同遍颜色深度一起缩、读回退回带内容、同遍退回全遍原尺寸）。
@@ -210,3 +282,13 @@ native-test-gw_cover:
 	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I$(NVN_REPLAY_DIR) graphics/nvn/tests/t_gw_cover.c -o $(BUILD)/tests/t_gw_cover
 	timeout 60 $(BUILD)/tests/t_gw_cover
 TEST_TARGETS += native-test-gw_cover
+
+# 资源回放线程状态的观察函数只追加到单测生成的副本。
+.PHONY: native-test-res_tls
+native-test-res_tls:
+	@mkdir -p $(BUILD)/tests
+	python3 graphics/nvn/tests/res_tls_mutation_test.py --emit-probe $(BUILD)/tests/rp_res_tls_probe.c
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_res_tls graphics/nvn/tests/t_res_tls.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_tls_probe.c $(NVN_REPLAY_WEAK) -pthread -lm
+	timeout 30 $(BUILD)/tests/t_res_tls
+TEST_TARGETS += native-test-res_tls

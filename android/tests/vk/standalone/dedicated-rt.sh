@@ -19,6 +19,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]}" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 # run.sh 在调用此独立入口之后才开同步校验，不能依赖父进程或本地包装器。
 # 同计算写入负控一样同时打开 shader 访问启发式；仅加载 validation 层不够。
 export VK_LAYER_VALIDATE_SYNC=1
@@ -27,7 +28,7 @@ khronos_validation.validate_sync = true
 khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
-for preference in default off missing-entry; do
+for preference in default off missing-entry min-kb-0 suballoc; do
     log="$out/preference$preference.log"
     status=0
     timeout 120 "$out/test" "$preference" > "$log" 2>&1 || status=$?
@@ -35,6 +36,33 @@ for preference in default off missing-entry; do
         cat "$log" >&2
         exit 1
     fi
-    grep -E '^(dedicated RT:|color |depth|sample )' "$log"
+    grep -E '^(dedicated RT:|color |depth|sample |small |large )' "$log"
 done
-echo '【绿】Color / D / DS 专用分配、偏好与强制失败对照，VVL/SyncVal 0 错'
+
+# 负对照：去掉 req.size >= g.dedicated_rt_min_bytes 门槛，suballoc 模式必须精确拦截。
+mut_dir="$out/mut"; rm -rf "$mut_dir"; mkdir -p "$mut_dir"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
+trap 'rm -rf "$mut_dir"' EXIT
+python3 - "$repo/android/native/nvn/backend_vulkan.c" "$mut_dir/backend_vulkan.c" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text()
+needle = "        req.size >= g.dedicated_rt_min_bytes &&\n"
+assert needle in src, "missing dedicated_rt_min_bytes anchor"
+pathlib.Path(sys.argv[2]).write_text(src.replace(needle, "", 1))
+PY
+mut_src=("$repo/android/tests/vk/t_dedicated_rt.c" "$repo/graphics/nvn/replay/nvn_unimpl.c" "$mut_dir/backend_vulkan.c")
+for f in android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do mut_src+=("$repo/$f"); done
+cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
+    "${inc[@]}" "${mut_src[@]}" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$mut_dir/test_mut"
+echo '【负对照开始】dedicated-rt：去掉 min_kb 门槛，预期 suballoc 拦截'
+set +e
+timeout 120 "$mut_dir/test_mut" suballoc > "$mut_dir/mut.log" 2>&1
+mut_rc=$?
+set -e
+if [ "$mut_rc" -eq 0 ]; then
+    echo '【红】dedicated-rt 负控未拦截' >&2
+    cat "$mut_dir/mut.log" >&2
+    exit 1
+fi
+echo "【负对照结束】dedicated-rt 去掉 min_kb 门槛被 suballoc 精确拦截（rc=${mut_rc}）"
+echo '【绿】Color / D / DS 专用分配、64 KiB 小 RT 分流 texsub、min_kb=0 回退、强制专用保留与负对照，VVL/SyncVal 0 错'

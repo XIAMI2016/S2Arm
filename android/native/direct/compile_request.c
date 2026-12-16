@@ -212,6 +212,59 @@ static int diag_query(const char *message, struct s2a_w2_query *q) {
         !diag_literal(&p, ",format=Unknown")) return -1;
     return diag_literal(&p, ")") && !*p ? 0 : -1;
 }
+// 编译失败时 C# 回的 s2a-direct-error-v1（{"schema":…,"code":…,"message":…}）落进摘要 reason：nvk_shader.c compiler_rejected
+//   从摘要里解析它归类拒收原因。原先整段按字节截到 reason 的大小，消息长（如几何阶段折不掉时带的 [ir: …] 中间码）时 JSON 被拦腰截断、
+//   解析不出，整条归成 unclassified，真实的 code 丢了。这里按信封逐字段取：code 原样，message 在转义边界上截到放得下，重新拼一份合法 JSON；
+//   不是这个信封就照旧逐字节抄（非可打印字符记 '?'）。
+static const char *json_str_value(const char *txt, size_t len, const char *key, size_t *vlen) {
+    const size_t kl = strlen(key);
+    for (size_t i = 0; i + kl + 3 <= len; i++) {
+        if (txt[i] != '"' || memcmp(txt + i + 1, key, kl) || txt[i + 1 + kl] != '"') continue;
+        size_t j = i + 2 + kl;
+        while (j < len && (txt[j] == ' ' || txt[j] == ':')) j++;
+        if (j >= len || txt[j] != '"') return NULL;
+        const char *v = txt + j + 1;
+        size_t k = 0;
+        while (j + 1 + k < len && v[k] != '"') k += v[k] == '\\' ? 2 : 1;   // 跳过转义对
+        if (j + 1 + k >= len) return NULL;   // 没有收尾引号
+        *vlen = k;
+        return v;
+    }
+    return NULL;
+}
+static void error_reason(const uint8_t *bytes, size_t len, char *out, size_t cap) {
+    const char *txt = (const char *)bytes;
+    size_t sl = 0, cl = 0, ml = 0;
+    const char *schema = json_str_value(txt, len, "schema", &sl), *code = json_str_value(txt, len, "code", &cl),
+               *msg = json_str_value(txt, len, "message", &ml);
+    if (schema && code && msg && sl == sizeof "s2a-direct-error-v1" - 1 && !memcmp(schema, "s2a-direct-error-v1", sl) && cl < 64) {
+        int ok = 1;
+        for (size_t i = 0; i < cl; i++) if (code[i] < 0x20 || code[i] >= 0x7f || code[i] == '"' || code[i] == '\\') ok = 0;
+        const int head = snprintf(out, cap, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"%.*s\",\"message\":\"", (int)cl, code);
+        if (ok && head > 0 && (size_t)head + 3 < cap) {
+            size_t k = (size_t)head;
+            for (size_t i = 0; i < ml;) {
+                size_t step = 1;   // 转义整段抄，不在中间截断：\uXXXX 6 个字符，其余转义 2 个
+                if (msg[i] == '\\' && i + 1 < ml) step = msg[i + 1] == 'u' ? 6 : 2;
+                if (i + step > ml) break;
+                if (k + step + 2 >= cap) break;   // 留给收尾的 "} 和 NUL
+                for (size_t t = 0; t < step; t++) {
+                    const unsigned char ch = (unsigned char)msg[i + t];
+                    out[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                }
+                i += step;
+            }
+            out[k++] = '"'; out[k++] = '}'; out[k] = 0;
+            return;
+        }
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < len && k + 1 < cap; i++) {
+        const unsigned char ch = (unsigned char)txt[i];
+        out[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+    }
+    out[k] = 0;
+}
 static void diag_error(struct s2a_compile_diag_attempt *a, int32_t rc,
                        const uint8_t *bytes, size_t len, unsigned emits) {
     if (!a || atomic_load(&a->revoked) || !rc || !bytes || !len ||
@@ -874,16 +927,7 @@ int s2a_compile_request_execute(uint64_t session, uint64_t generation, const cha
         // 编译失败时，C# 侧会用同一个 emit 通道回一段 s2a-direct-error-v1（ABI 只有状态码）。
         // 有就把 code/message 落进摘要：否则日志里只剩 rc=-1，无法判断是校验拦截还是翻译器问题。
         char reason[320] = "";
-        if (out->rc != 0 && capture.bytes && capture.len) {
-            const char *txt = (const char *)capture.bytes;
-            size_t n = capture.len < sizeof reason - 1 ? capture.len : sizeof reason - 1;
-            size_t k = 0;
-            for (size_t i = 0; i < n && k < sizeof reason - 1; i++) {
-                unsigned char ch = (unsigned char)txt[i];
-                reason[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
-            }
-            reason[k] = 0;
-        }
+        if (out->rc != 0 && capture.bytes && capture.len) error_reason(capture.bytes, capture.len, reason, sizeof reason);
         snprintf(out->summary, sizeof out->summary,
                  "compile_fn rc=%d 无结果（请求 %zu B sha256=%s）%s%s", out->rc, json_len, req_sha,
                  reason[0] ? " 原因=" : "", reason);

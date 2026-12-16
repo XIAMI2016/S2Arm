@@ -9,11 +9,12 @@ public struct SaveSyncPorts: Sendable {
     public var export: @Sendable (URL) async throws -> Bool
     /// 读一份 .s2asave 的清单（白名单文件路径 + sha256），用来算内容标识
     public var inspect: @Sendable (URL) async throws -> [SaveFile]
-    /// 用这份 .s2asave 覆盖本地存档（现成作业：先检查、恢复前自动留备份）
-    public var restore: @Sendable (URL) async throws -> Void
+    /// 用这份 .s2asave 覆盖本地存档（现成作业：先检查、恢复前自动留备份）。第二个参数 = 玩家在冲突页亲手选了这份（#3126）：
+    ///   按手动恢复处理，版本 / DLC / 账号对不上也照选的恢复；false = 自动同步，没人看过，对不上照旧拒绝
+    public var restore: @Sendable (URL, Bool) async throws -> Void
 
     public init(export: @escaping @Sendable (URL) async throws -> Bool, inspect: @escaping @Sendable (URL) async throws -> [SaveFile],
-                restore: @escaping @Sendable (URL) async throws -> Void) {
+                restore: @escaping @Sendable (URL, Bool) async throws -> Void) {
         self.export = export; self.inspect = inspect; self.restore = restore
     }
 }
@@ -112,7 +113,7 @@ public final class SaveSyncEngine: Sendable {
             try publish(localArchive, content: local!, clock: bump(seen), heads: heads)
             return .uploaded
         case .download(let remote):
-            try await take(remote, scratch: scratch, seen: seen)
+            try await take(remote, scratch: scratch, seen: seen, chosen: false)
             return .downloaded(from: remote.deviceName)
         case .conflict(let remotes):
             var choices = remotes.map { SaveSyncChoice(head: $0, deviceName: $0.deviceName, savedAt: $0.savedAt, bytes: $0.bytes, platform: $0.platform) }
@@ -125,7 +126,7 @@ public final class SaveSyncEngine: Sendable {
             // 选定后发布的新版本覆盖所有候选的向量：别的设备不再把落选的版本当新版本；两台设备同时各自选定，向量互不覆盖，仍会再问
             let all = saveClockMerged([seen] + remotes.map(\.clock))
             if let remote = picked.head {
-                try await take(remote, scratch: scratch, seen: all)
+                try await take(remote, scratch: scratch, seen: all, chosen: true)
                 let clock = bump(all)
                 do {
                     try folder.putHead(SaveHead(device: device, deviceName: deviceName, snapshot: remote.snapshot, archiveSha256: remote.archiveSha256,
@@ -171,11 +172,11 @@ public final class SaveSyncEngine: Sendable {
     }
 
     /// 下载 remote、核 sha256、走现成恢复；成功后基线 = remote（见过的向量合进它的）
-    func take(_ remote: SaveHead, scratch: URL, seen: SaveClock) async throws {
+    func take(_ remote: SaveHead, scratch: URL, seen: SaveClock, chosen: Bool) async throws {
         let incoming = scratch.appendingPathComponent("incoming.s2asave")
         try folder.download(remote, to: incoming)
         try Task.checkCancellation()
-        try await ports.restore(incoming)
+        try await ports.restore(incoming, chosen)
         store(SaveBase(content: remote.content, clock: saveClockMerged([seen, remote.clock])))
     }
 

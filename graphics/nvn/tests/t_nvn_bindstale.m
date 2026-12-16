@@ -1,7 +1,7 @@
 // 按阶段绑定沿用的旧程序被游戏释放后再换绑另一阶段（暗黑3 10-26 冷局 keys_hash 崩溃）：直接包含生产 nvn_mtl.m 调 bind_stages。
 // 期望值不跑被测实现得来：顶点阶段取绑定时那份程序的着色器（夹具里登记的 VS），片元取新程序的（FS）；旧程序对象被改成崩溃现场的野值后不能再被读。
 // 反证：子进程照旧实现那样对失效对象调 prog_get，必须死于信号（证明这个夹具真能复现崩溃，判据不会绿着失效）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 #include <spawn.h>
 #include <mach-o/dyld.h>

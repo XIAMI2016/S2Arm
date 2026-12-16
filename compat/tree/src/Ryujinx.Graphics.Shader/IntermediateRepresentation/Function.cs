@@ -11,6 +11,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         public int InArgumentsCount { get; }
         public int OutArgumentsCount { get; }
 
+        public int? HmmaVectorScratch { get; init; }
+
         public Function(BasicBlock[] blocks, string name, bool returnsValue, int inArgumentsCount, int outArgumentsCount)
         {
             Blocks = blocks;

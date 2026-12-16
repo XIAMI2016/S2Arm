@@ -1,0 +1,27 @@
+<!-- nxsh（S2Arm 着色器抽取，graphics/tools/shbake/nxsh_extract.py 的 C# 移植）编成类库：nx_unpack_lib 以别名引用它，
+     Mac 对拍控制台 nxsh_cli 仍直接编同一批 .cs。目录里有与 ue_orch / split 同名的类型，见 S2A.UeOrch.csproj 的说明。 -->
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="BaseIntermediateOutputPath">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>S2A.NxshExtract</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- obj 路径见同目录 Directory.Build.props 的开头说明 -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="nxsh/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- NxshExtract 是 internal：给同一个库里的手机入口用；控制台走源码编译，不经这条 -->
+    <InternalsVisibleTo Include="s2a_nx_unpack" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

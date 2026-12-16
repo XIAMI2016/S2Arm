@@ -112,6 +112,39 @@ import S2ArmAppleAdapter
         XCTAssertEqual(model.selectedID, "0100B")
     }
 
+    func testLibraryFolderGoneGreysEvenWithoutSnapshot() async throws {
+        // 11-30 0.6.12 候选复跑：挪走库文件夹后横幅在、款没置灰——上次的快照用不上（这里：库号为空，快照存下时就是空库号，lastKnownGames 给 nil）。
+        //   期望（手写）：快照拿不到也逐款标「未连接」，路径填当前库、清掉款文件夹；列表、选中、选中的库都不变
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("s2arm-gone-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Engine/pack/jobs"), withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("Engine/pack/jobs/main.py"))
+        let library = root.appendingPathComponent("lib"), moved = root.appendingPathComponent("lib-moved")
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        let runner = KeptRunner()
+        runner.catalog = ["games": [["id": "0100A", "name": "Alpha", "ready": true, "missing": [],
+                                     "location": ["state": "ok", "path": library.path, "folder": library.path + "/games/Alpha"]] as [String: Any],
+                                    ["id": "0100B", "name": "Beta", "ready": true, "missing": []] as [String: Any]]]
+        let model = S2ArmLauncherModel(client: JobClient(environment: JobEnvironment(
+            privateRoot: root, resources: root, library: library.path, libraryId: ""), runner: runner))
+        model.refresh()
+        for _ in 0..<300 where !model.libraryLoaded || model.loading { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.games.map(\.id), ["0100A", "0100B"])
+        XCTAssertNil(model.provider.library.lastKnownGames(), "前提：库号为空时快照用不上")
+        model.selectedID = "0100B"
+        try FileManager.default.moveItem(at: library, to: moved)
+        runner.catalogFails = true
+        model.refresh()
+        for _ in 0..<300 where model.loading || !model.libraryOffline { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.libraryOffline, "横幅在")
+        XCTAssertEqual(model.games.map(\.id), ["0100A", "0100B"], "列表不消失")
+        XCTAssertEqual(model.games.map(\.location.state), ["offline", "offline"], "快照拿不到也逐款置灰（未连接）")
+        XCTAssertEqual(model.games.map(\.location.path), [library.path, library.path])
+        XCTAssertNil(model.games[0].location.file("game.json"), "离线时不给款文件夹里的文件")
+        XCTAssertEqual(model.selectedID, "0100B"); XCTAssertEqual(model.provider.client.environment.library, library.path)
+    }
+
     func testOfflineLibraryChooseAnotherFolderLoadsTheNewOne() async throws {
         // 11-28 维护者定：离线横幅「换一个文件夹」直接走选库（同设置里「选择游戏库」）：选了新库就照常读新库，旧库的列表不再显示，也不再等旧库回来
         _ = NSApplication.shared

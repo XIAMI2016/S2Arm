@@ -55,6 +55,22 @@ INPUTS = ["runtime", "ios", "graphics", "translator", "services", "compat", "pac
 ANDROID_ENGINE_ENV = "S2A_ANDROID_ENGINE_DIR"
 
 
+
+def find_cargo():
+    """cargo：PATH → $HOME/.cargo/bin → 真实用户家目录（pwd 库，不受 HOME 影响）下的 .cargo/bin；用的是真实家目录下的 rustup 代理且
+    $HOME 下没有 .rustup → 补 RUSTUP_HOME / CARGO_HOME 进 os.environ（代理按它们找工具链）。都没有 → None（12-12：门禁步 HOME 是沙箱家目录）"""
+    import os, pwd
+    c = shutil.which("cargo")
+    if c:
+        return c
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    for h in (Path.home(), real):
+        if (h / ".cargo/bin/cargo").is_file():
+            if h == real and h != Path.home() and not os.environ.get("RUSTUP_HOME") and not (Path.home() / ".rustup").is_dir():
+                os.environ.setdefault("RUSTUP_HOME", str(real / ".rustup")); os.environ.setdefault("CARGO_HOME", str(real / ".cargo"))
+            return str(h / ".cargo/bin/cargo")
+    return None
+
 def inputs():
     """快照收哪些仓库路径：INPUTS；发版给了安卓预编引擎（S2A_ANDROID_ENGINE_DIR，android/tools/engine_template.py 产出）时再收 android/
     （安卓出包要 android/tools 的 make_pack 等）。不给就和以前一样不收。"""
@@ -367,7 +383,7 @@ def bundle(destination, developer_dir):
     )
     # 推资源包流式写手机（pack/devpush，Rust，只依赖 idevice MIT；11-06 维护者：玩家 Mac / Windows 两端都要）：tools/push_pack.py 见 S2A_PREBUILT_TOOLS/devpush/s2a-devpush 就用，
     #   不在就退回 devicectl copy。--locked：按仓库里的 Cargo.lock 取依赖，发版间不漂
-    cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+    cargo = find_cargo() or str(Path.home() / ".cargo/bin/cargo")   # PATH → $HOME → 真实用户家目录（门禁步 HOME 是沙箱家目录；12-12）
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml", "--target-dir", ROOT / "build/devpush"],
           c.logs / "devpush.log")
     # 电脑侧签程序库（pack/selfsign，Rust，只依赖 ring；0.6.0 通用壳：免费团队认的 dylib 签名系统 codesign 签不出，program_pack 用它签）

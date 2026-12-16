@@ -15,6 +15,7 @@ def apply_custom(app, games, path, games_dir):
             continue
         if item["name"]:
             e["name"] = item["name"]
+            e.pop("names", None)   # 玩家改的名字不随界面语言换（手机按 names 选名，没有才用 name）
         if item["cover"]:
             shutil.copyfile(item["cover"], app / games_dir / e["title_id"] / "icon.jpg")
             e["icon"] = f"{games_dir}/{e['title_id']}/icon.jpg"

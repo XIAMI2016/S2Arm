@@ -120,7 +120,7 @@ namespace S2A.DirectCompiler
                 "supportsShaderBarrierDivergence", "supportsShaderFloat64", "supportsShaderNonUniformIndexing",
                 "supportsTextureGatherOffsets", "supportsTextureShadowLod", "supportsVertexStoreAndAtomics",
                 "supportsViewportIndexVertexTessellation", "supportsViewportMask", "supportsViewportSwizzle",
-                "supportsIndirectParameters", "supportsDepthClipControl", "s2aVertexPull",
+                "supportsIndirectParameters", "supportsDepthClipControl", "s2aVertexPull", "s2aMaximumComputeWorkGroupInvocations",
                 "uniformBufferSetIndex", "storageBufferSetIndex", "textureSetIndex", "imageSetIndex",
                 "extraSetBaseIndex", "maximumExtraSets",
                 "maximumUniformBuffersPerStage", "maximumStorageBuffersPerStage",
@@ -132,6 +132,9 @@ namespace S2A.DirectCompiler
                 ? JsonStrict.Int(caps, "maximumVertexOutputComponents", cw, 0, int.MaxValue) : 0;
             int fragmentInput = caps.TryGetProperty("maximumFragmentInputComponents", out _)
                 ? JsonStrict.Int(caps, "maximumFragmentInputComponents", cw, 0, int.MaxValue) : 0;
+            // 只在放不下 32×32 时写（DirectProfileCompose），缺省 0 = 够用
+            int computeInvocations = caps.TryGetProperty("s2aMaximumComputeWorkGroupInvocations", out _)
+                ? JsonStrict.Int(caps, "s2aMaximumComputeWorkGroupInvocations", cw, 1, 32 * 32 - 1) : 0;
             string memory = JsonStrict.String(caps, "memoryType", cw, 31);
             SystemMemoryType memoryType = memory switch
             {
@@ -208,7 +211,8 @@ namespace S2A.DirectCompiler
                 s2aVertexPull: JsonStrict.Bool(caps, "s2aVertexPull", cw),
                 requiresLinkedVaryingInterface: false,
                 maximumVertexOutputComponents: vertexOutput,
-                maximumFragmentInputComponents: fragmentInput);
+                maximumFragmentInputComponents: fragmentInput,
+                s2aMaximumComputeWorkGroupInvocations: computeInvocations);
             int physicalShared = JsonStrict.Int(caps, "maximumComputeSharedMemorySize", cw, 1, 1 << 20);
             var parsed = BuildCaps(physicalShared);
             var translation = physicalShared < 48 * 1024 ? BuildCaps(48 * 1024) : parsed;

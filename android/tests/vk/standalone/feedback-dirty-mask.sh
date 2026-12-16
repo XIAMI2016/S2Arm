@@ -29,6 +29,7 @@ build() {   # build <输出> [backend_vulkan.c 所在目录]
 build "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'

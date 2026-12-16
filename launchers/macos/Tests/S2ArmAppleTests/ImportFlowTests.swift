@@ -106,9 +106,10 @@ import S2ArmAppleAdapter
         model.showAddGames = true
         model.importGames([source], partialResults: true)
         await waitForImport()
-        let pasteboard = NSPasteboard.withUniqueName()
-        XCTAssertTrue(ImportSheet.copyDiagnostic(try XCTUnwrap(model.pendingSources.first), to: pasteboard))
-        XCTAssertEqual(pasteboard.string(forType: .string), text)
+        // 内存剪贴板：不碰系统剪贴板（门禁机无图形会话时拿不到剪贴板服务；有图形会话时会盖掉使用者的剪贴板）
+        let clipboard = MemoryClipboard()
+        XCTAssertTrue(ImportSheet.copyDiagnostic(try XCTUnwrap(model.pendingSources.first), to: clipboard))
+        XCTAssertEqual(clipboard.text, text)
         model.backFromImportResults()
         XCTAssertEqual(ImportSheet(model: model, kind: .games).page, .selection)
         XCTAssertTrue(model.pendingImport.isEmpty)
@@ -201,4 +202,9 @@ private final class ImportRunner: JobProcessRunner {
         }
         return handle
     }
+}
+
+private final class MemoryClipboard: ClipboardWriting {
+    private(set) var text: String?
+    @discardableResult func write(_ text: String) -> Bool { self.text = text; return true }
 }

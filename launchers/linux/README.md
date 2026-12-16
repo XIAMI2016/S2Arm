@@ -1,8 +1,11 @@
 # Linux 作业文本客户端原型（#705）
 
-> 图形启动器有两套，互不覆盖：
-> - **iPhone / AppImage 版（本 PR）**：Avalonia 在 [`launcher/`](launcher/README.md)，用 Darling + Apple Metal Toolchain 出 iPhone 包；AppImage 组装在 `bundle_ios.py`，预编件在 `bundle_prepare_ios.py`，环境检查在 `pack/jobs/linuxenv_ios.py`。
-> - **与 Windows 共用的安卓版**：图形工程在 [`launchers/windows/launcher`](../windows/launcher/README.md)，Linux 发版目录（只出安卓包）由 `bundle_linux.py` / `bundle_prepare_linux.py` 组装。
+> 图形启动器只有一份：与 Windows 共用 [`launchers/windows/launcher`](../windows/launcher/README.md)，iPhone 包和安卓包都能出。
+> - 发布一个附件 `S2Arm-<版本>-linux-x64.AppImage`，由 `.github/workflows/linux-appimage.yml` 出：`build_portable.sh`（启动器与预编件）、`bundle_runtime_linux.py`（随包运行时）、`bundle_linux.py`（组装）。
+> - iPhone 包的离线着色器用随包 Darling + 玩家在设置里一键下载的 Apple Metal Toolchain；没装也能出包，出之前会问一次。只出安卓不问。
+> - `check_bundle.py` 解开成品核两种包的件齐不齐，缺一件就红、不产附件。
+> - 命令行客户端：`./S2Arm-<版本>-linux-x64.AppImage s2armctl help`。
+> - 更新：点「更新」打开新版发布页，下载新的 AppImage 换掉旧文件。游戏库、密钥、设置在 `$XDG_DATA_HOME/S2Arm`，不随程序走，0.8.3 及更早的两种 Linux 版都直接接上。
 > 本文件余下描述的是更早的文本只读原型。
 
 只消费已有 `pack/jobs/main.py` 的 `get/events/cancel`。不创建 worker、调度器或持久库，不接游戏导入、出包、安装、自动恢复或 Android 设备接口；不替代 Mac 启动器。需要 Python 3.12+；源码树运行，不安装额外依赖。

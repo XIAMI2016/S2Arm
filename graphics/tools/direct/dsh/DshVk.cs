@@ -420,6 +420,7 @@ namespace S2A.Dsh
             try
             {
                 var (j, _) = c.JobFor(stage, code, ctl);
+                if (stage == "cs") j["ordered_hmma"] = true;
                 if (storageWindow) j["storage_window_mask"] = true;
                 c.TranslateFirst(j);
                 string spv = Path.Combine(w, key + ".spv");

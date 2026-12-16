@@ -294,7 +294,7 @@ def provenance(root, manifest):
             size, head = e.read()
             records.append([f"romfs/{e.rel}", size, hashlib.sha256(head).hexdigest()])
     rules = {p.name: file_digest(p) for p in
-             (NX / "games/profile_guess.py", HERE / "profile_write.py", HERE / "nso_syms.py", HERE / "lz4blk.py",
+             (NX / "games/profile_guess.py", HERE / "profile_write.py", HERE / "nso_syms.py", HERE / "nso_image.py", HERE / "lz4blk.py",
               NX / "games/game.py", HERE / "romfs_list.py", Path(__file__))}
     return {"inputs": records, "rules": rules, "policy": PROFILE_POLICY}
 

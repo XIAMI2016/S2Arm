@@ -407,6 +407,7 @@ static void pretransform_case(const char *name, VkSurfaceTransformFlagBitsKHR or
 }
 
 static int single_pass_matrix(void) {
+    blits = clears = copies = passes = 0;
     for (unsigned i = 0; i < (no_color_attachment ? 1u : 4u); ++i) {
         VkSurfaceTransformFlagBitsKHR orientation = (VkSurfaceTransformFlagBitsKHR)(1u << i);
         pretransform_case("single-pass", orientation, orientation, i & 1u);

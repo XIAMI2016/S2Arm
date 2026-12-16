@@ -68,6 +68,28 @@ def inputs_key(repo=ROOT, rev="HEAD"):
     return hashlib.sha256(body.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
+STAGE_OK = ".stage_ok"
+
+
+def stage_key(stage):
+    """手机出包暂存（S2A_ONPHONE_STAGE，pack/onphone/stage_ios.sh，实验）的内容指纹：暂存原样拷进 App，是壳的构建输入，
+    不进编号就会内容不同的两个壳同号（12-08：换了抽取库的壳与旧诊断壳同号，装机按同号跳过、真机比不出证的是哪棵树）。
+    逐行「相对路径 \\0 内容 SHA-256」（链接记目标文本）按路径排序后再取 SHA-256；没走完（缺 .stage_ok）报错"""
+    st = Path(stage)
+    if not (st / STAGE_OK).is_file():
+        raise ShellError(f"手机出包暂存 {st} 没走完（缺 {STAGE_OK}），不出壳")
+    rows = []
+    for dp, dn, fn in os.walk(st):
+        dn.sort()
+        for n in dn + fn:
+            f = Path(dp) / n; rel = f.relative_to(st).as_posix()
+            if rel == STAGE_OK: continue
+            if f.is_symlink(): rows.append(f"{rel}\0link\0{os.readlink(f)}")
+            elif f.is_file(): rows.append(f"{rel}\0{hashlib.sha256(f.read_bytes()).hexdigest()}")
+    body = "\n".join(sorted(rows)) + "\n"
+    return hashlib.sha256(body.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
 def _identity(source_commit, inputs, chain, ios_min, ios_sdk):
     if not isinstance(source_commit, str) or not re.fullmatch("[0-9a-f]{40}", source_commit):
         raise ShellError("构建提交号要 40 位十六进制")
@@ -221,7 +243,14 @@ def _defaults(platform=None):   # 本仓库当前提交、壳输入指纹、直�
     m = re.search(r"^%s\s*[:?]?=\s*(\S+)" % ("TVOS_DEPLOYMENT_TARGET" if tv else "IPHONEOS_DEPLOYMENT_TARGET"), env, re.M)
     sdk = re.search(r"^%s\s*[:?]?=\s*(\S+)" % ("TVOS_SDK_MAJOR" if tv else "IPHONEOS_SDK_MAJOR"), env, re.M)
     pre = "tvos" if tv else ""
-    return commit, inputs_key(), dmsh_chain.version(), pre + m.group(1) if m else "", pre + sdk.group(1) if sdk else ""
+    ik = inputs_key()
+    st = os.environ.get("S2A_ONPHONE_STAGE")   # 手机出包暂存也是壳的构建输入（stage_key）：并进输入指纹
+    #   Windows / Linux 组装不出壳、手上没有暂存（暂存是 Mac 编的二进制，源码算不出），但要算出同一个壳号（核预编壳、写 engine.json shellId）：
+    #   发版把 Mac 上算好的暂存指纹经 S2A_ONPHONE_STAGE_KEY 传过去（12-13 0.8.1：Windows 组装按不带暂存算壳号，核壳不过）
+    sk = stage_key(st) if st else os.environ.get("S2A_ONPHONE_STAGE_KEY", "")
+    if sk and not re.fullmatch("[0-9a-f]{16}", sk): raise ShellError(f"S2A_ONPHONE_STAGE_KEY 要 16 位十六进制（pack/shell/manifest.py stage_key），给的是 {sk!r}")
+    if sk and not tv: ik = hashlib.sha256(f"{ik}\0onphone\0{sk}".encode()).hexdigest()[:16]   # 只进 iOS 壳（Apple TV 壳不收暂存，pack/shell_build.sh）
+    return commit, ik, dmsh_chain.version(), pre + m.group(1) if m else "", pre + sdk.group(1) if sdk else ""
 
 
 def current_id(platform=None):   # 本树该用的壳编号：出包取壳、组装核壳都用它（platform 不给按 S2A_APPLE_OS，缺省 ios）

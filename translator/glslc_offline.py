@@ -60,7 +60,7 @@ def plain_at(d, a, back=0x1000):
     e = d.find(b'\0', a)
     if e < 0: return None
     if TEXT.match(d, s, e).end() != e: return None
-    return d[s:e] if MAIN.search(d, a, e) else None
+    return bytes(d[s:e]) if MAIN.search(d, a, e) else None   # 映像是 bytearray（nso_syms.load），切片也是；源码要进集合去重，出口统一成 bytes
 
 def sources(img, back=0x40000, lab='main', seen=None):
     """模块映像里的 GLSL 源码 → [(来源, 源码)]，同一源码只留第一次（来源 = <模块>@偏移 或 <模块>#DXA@包头偏移+包内偏移）；seen 跨模块共用时去重跨模块"""
@@ -197,7 +197,8 @@ def main():
         print('GLSLC 离线编：不需要（源码不在模块里，运行时现编）', flush=True); return
     host = os.environ.get('DM_GLSLC_HOST') or os.path.normpath(os.path.join(HERE, '..', 'build', 's2arm-host'))
     if not os.path.isfile(host): red(f'没有 GLSLC 宿主 {host}（Mac：S2A_CS=1 make host 编出；Windows / Linux：设 DM_GLSLC_HOST 为 gamedec；或设 DM_GLSLC_HOST 指定）')
-    if not os.path.isfile(os.path.join(root, 'main.fixups.tsv')): red(f'{root} 里没有改写后的模块（main.fixups.tsv）：先跑改写阶段')
+    # gamedec 直接执行游戏原样的 exefs/main（上面已读过），不要改写后的模块：Windows / Linux 抽取排在改写前面（同 translator/uepak.py oodle_host_find）
+    if not os.path.basename(host).lower().startswith('gamedec') and not os.path.isfile(os.path.join(root, 'main.fixups.tsv')): red(f'{root} 里没有改写后的模块（main.fixups.tsv）：先跑改写阶段')
     ok, fail, by, J = build(srcs, host, root, out)
     if not ok: red(f'{len(srcs)} 支源码一支都没编成（glslc_tool.c 打的编译日志见上）')
     nm = {0: '顶点', 1: '片元', 2: '几何', 3: '曲面控制', 4: '曲面求值', 5: '计算'}

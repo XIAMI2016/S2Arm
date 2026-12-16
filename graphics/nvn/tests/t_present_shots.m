@@ -171,6 +171,92 @@ static char *png_new(void) {   // 新的临时 PNG 路径（/tmp；mkstemp 只�
     char *p = malloc(sizeof base + 8); snprintf(p, sizeof base + 8, "%s.png", base); return p;
 }
 
+// Compare both Metal 4 paths in the same slot. Separate destinations and a patterned source
+// make a skipped draw, wrong channel order or a retained input observable.
+API_AVAILABLE(macos(26.0), ios(26.0))
+static void check_fx_window(void) {
+    if (g_m3 || !present_fx_class()) return;
+    present_options();
+    int savedOrigin = atomic_load(&g_present_ll);
+    int fx = g_present_fx, direct = g_present_fx_direct;
+    g_present_fx = 1;
+    enum { W = 512, H = 288, OW = 768, OH = 432 };
+    id<MTLBuffer> b = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+    for (int i = 0; i < W * H; i++) ((uint32_t *)b.contents)[i] = (uint32_t)i * 0x9e3779b9u;
+    // Only cases 0 and 1 qualify. Exercise the same slot with cropping, sRGB, a flip, a view,
+    // non-private input and a letterboxed output before switching back to a direct frame.
+    for (int test = 0; test < 9; test++) {
+        int n = test == 8 ? 0 : test;
+        const int dw = n == 7 ? OW + 16 : OW;
+        nvn_be_set_present_lower_left(n == 4);
+        CHECK(present_ll() == (n == 4), "MetalFX case %d vertical flip=%d", n, present_ll());
+        MTLPixelFormat pf = n == 1 ? MTLPixelFormatBGRA8Unorm : n == 3 ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
+        td.storageMode = n == 6 ? MTLStorageModeShared : MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> src = [g_dev newTextureWithDescriptor:td];
+        id<MTLCommandBuffer> upload = [g_q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [upload blitCommandEncoder];
+        [blit copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:4*W sourceBytesPerImage:4*W*H sourceSize:MTLSizeMake(W,H,1)
+                   toTexture:src destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit endEncoding]; [upload commit]; [upload waitUntilCompleted];
+        CHECK(src && !upload.error, "MetalFX source %d upload", n);
+        if (!src || upload.error) continue;
+        if (n == 5) {
+            src = [src newTextureViewWithPixelFormat:pf];
+            CHECK(src && src.parentTexture, "MetalFX view has a parent");
+            if (!src || !src.parentTexture) continue;
+        }
+        res_add(src);
+        int crop[4] = {0, 0, n == 2 ? W/2 : W, n == 2 ? H/2 : H};
+        uint8_t *pixels[2] = {NULL, NULL};
+        for (int mode = 0; mode < 2; mode++) {
+            id<MTLTexture> dst = dst_tex(MTLPixelFormatBGRA8Unorm, dw, OH);
+            res_add(dst);
+            [g_present_alloc4[0] reset];
+            id<MTL4CommandBuffer> cb = g_present_cb[0];
+            [cb beginCommandBufferWithAllocator:g_present_alloc4[0]];
+            g_present_fx_direct = mode;
+            // 放大输出图同槽两条路共用、跨帧留着：先刷成品红，不然直读那条没画也会读到上一条路留下的同一张图（负对照：去掉直读的放大编码，原先仍全绿）
+            NvPresentFX *pre = present_fx_for(0, src, dst, crop, YES);
+            if (pre && pre->output) {
+                NSUInteger pw = pre->output.width, ph = pre->output.height;
+                id<MTLBuffer> mg = [g_dev newBufferWithLength:pw * ph * 4 options:MTLResourceStorageModeShared];
+                for (NSUInteger i = 0; i < pw * ph; i++) ((uint32_t *)mg.contents)[i] = 0xFFFF00FFu;
+                id<MTLCommandBuffer> pc = [g_q commandBuffer]; id<MTLBlitCommandEncoder> pb = [pc blitCommandEncoder];
+                [pb copyFromBuffer:mg sourceOffset:0 sourceBytesPerRow:4 * pw sourceBytesPerImage:4 * pw * ph sourceSize:MTLSizeMake(pw, ph, 1)
+                         toTexture:pre->output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [pb endEncoding]; [pc commit]; [pc waitUntilCompleted];
+                CHECK(!pc.error, "MetalFX case %d path %d output poisoned", n, mode);
+            }
+            int ok = present_encode_m4(cb, src, dst, crop, 0);
+            [cb endCommandBuffer];
+            NvPresentFX *slot = g_present_fx_slots[0];
+            id<MTLFXSpatialScalerBase> reader = slot ? slot->directScaler : nil;
+            int bound = reader && reader.colorTexture == src;
+            CHECK(ok && bound == (mode && n < 2), "MetalFX case %d path %d direct=%d", n, mode, bound);
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block NSError *error = nil;
+            id f = fb_new();
+            fb_add(f, ^(id<MTL4CommitFeedback> result) { error = result.error; dispatch_semaphore_signal(done); });
+            res_commit(); id<MTL4CommandBuffer> buffers[] = {cb}; [g_q4 commit:buffers count:1 options:f];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) {
+                fprintf(stderr, "MetalFX test timed out\n"); exit(2);
+            }
+            present_fx_release_input(slot);
+            CHECK(!error && slot && !slot->directScaler && (!reader || !reader.colorTexture), "MetalFX case %d path %d completed and released", n, mode);
+            if (!error && ok) pixels[mode] = tex_bytes(dst);
+            res_remove(dst);
+        }
+        size_t sz = (size_t)dw * OH * 4;
+        CHECK(pixels[0] && pixels[1] && memcmp(pixels[0], pixels[0]+4, sz-4) && !memcmp(pixels[0], pixels[1], sz),
+              "MetalFX case %d: %d pixels agree", n, dw * OH);
+        free(pixels[0]); free(pixels[1]); res_remove(src);
+    }
+    atomic_store(&g_present_ll, savedOrigin);
+    g_present_fx = fx; g_present_fx_direct = direct;
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     // 环境收口：本测自管 S2A_HDR / 截图与上屏诊断开关，别吃外面带进来的。DM_NVN_SHOT_OUT 例外：
@@ -209,6 +295,8 @@ int main(void) { @autoreleasepool {
         printf("%s t_present_shots：%u 项，%u 项不符\n", failures ? "✗" : "✓", checks, failures);
         return failures != 0;
     }
+
+    if (@available(macOS 26.0, iOS 26.0, *)) check_fx_window();
 
     // ---------- off 态（vi 未答过）：非 8 位窗走 present 同一平凡直通副本；8 位窗照旧 ----------
     // ① 8 位窗 grab（判定/录像同一份字节）：平凡直通、BGRA 序、alpha 透传——逐字节一致（零回归锁）

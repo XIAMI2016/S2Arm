@@ -117,6 +117,14 @@ case('Maxwell FFMA.FMZ（0 × Inf + c = c）', True, [f32(v) for a in ff for v i
                     + [maxwell_ffma_fmz(i, 4 + 3 * i, 5 + 3 * i, 6 + 3 * i) for i in range(4)]),
      [f32(5.0), f32(-1.0), f32(2.0), f32(7.0)], 'FMZ：积为 0 → 结果 = 加数 c；车道 3 = 2 × 3 + 1')
 
+# ---- #2868 Maxwell PIXLD（InstEmitMove.Pixld）：编码按 Ryujinx 解码器（InstTable 1110111111101…＝0xefe8 << 48；InstPixld：Rd 0..8、Ra 8..16、守卫 16..19、Imm8 20..28、
+#   PixMode 31..34、谓词结果 45..48）。PixMode 1 COVMASK、2 COVERED、5 MY_INDEX。画的是一个覆盖到的像素（不是辅助调用）、单采样目标、宿主按像素着色：
+#   覆盖掩码只有采样 0 一位 → 1；「覆盖到了」→ 1；本次调用的采样号 → 0。期望按这三条手写，不跑翻译器
+def maxwell_pixld(rd, mode): return 0xefe8000000000000 | 7 << 45 | mode << 31 | 7 << 16 | 255 << 8 | rd
+case('Maxwell PIXLD.COVMASK / COVERED / MY_INDEX（覆盖到的像素：1 / 1 / 0）', True, [],
+     maxwell_shader([maxwell_pixld(0, 1), maxwell_pixld(1, 2), maxwell_pixld(2, 5), maxwell_pixld(3, 5)]),
+     [1, 1, 0, 0], '单采样、按像素着色：覆盖掩码 = 采样 0 一位，覆盖 = 1，采样号 = 0（同 Ampere 0x925 #2049 口径）')
+
 # ---- BMSK / UBMSK（0x01b / 0x09b；位置 A、宽度第二源、.W = 75）：PTX bmsk —— .wrap 两者取模 32，.clamp 两者封顶 32；宽 0 → 0；超出 31 位的截掉 ----
 def bmsk(pos, width, wrap):
     if wrap: pos &= 31; width &= 31

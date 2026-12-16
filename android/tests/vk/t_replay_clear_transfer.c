@@ -138,6 +138,9 @@ static uint64_t submit_clear_xfer(queue_t *queue) {
     nvn_be_submit(queue, &handle, 1);
     const uint64_t signal = nvn_be_last_fence();
     REQUIRE(signal && nvn_be_wait(signal, 5000000000ull));
+    // 没有待落地副作用的提交，nvn_be_wait 允许领先一格、不真等；异步提交下此刻录制线程可能还没录完，
+    // 下面要读录制侧的清除计数，所以再按时间线真等到这次提交做完
+    REQUIRE(nvn_gpu_ok(nvn_gpu_fence_wait(signal, 5000000000ull, NULL)));
     memset(&commands, 0, sizeof commands);
     return signal;
 }

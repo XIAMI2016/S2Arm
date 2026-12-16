@@ -30,6 +30,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--gc-sections -Wl,--wrap=nvn_gpu_draw \
     -Wl,--wrap=nvn_gpu_set_pipe -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 rc=0
 timeout 90 "$out/test" "$out/shaders" > "$out/run.log" 2>&1 || rc=$?

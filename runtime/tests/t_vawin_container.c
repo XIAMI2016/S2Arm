@@ -9,7 +9,7 @@
 //   ① 单款（子进程，构造函数按 argv[1] 走 need_dir）：A → 32770 MB、B → 69944 MB（单款口径不变）
 //   ② 容器 {A, B} → 69944 MB；{A} → 32770 MB
 //   ③ 容器 {B, D} → 75876 MB，算完应用池放回 0xCD500000；之后容器 {B} 仍 69944 MB（D 的 9 GiB 池没带进别款）
-//   ④ 容器 {A, C}（类型 3 与 1 混装）→ 0，红行「地址空间类型不一致」；空 Games/ → 0，红行「下没有游戏」；某款缺 main.npdm → 0
+//   ④ 容器 {A, C}（类型 3 与 1 混装）→ 0，日志「地址空间类型不一致……构造期按占位占」；空 Games/ → 0，红行「下没有游戏」；某款缺 main.npdm → 0
 //   ⑤ 只读偏移表 s2a_imgpack_index：embed.py 出的包里 main 的 x1 块长 0x4000（[0xC000, 0x10000)，同 test_ship_ext EmbedExtTest 手算）；包不在 → S2A_IMG_ENOFILE
 #include "../src/native.h"
 #include "../src/imgpack.h"
@@ -133,7 +133,8 @@ int main(int argc, char **argv) {
     // ④
     snprintf(b, sizeof b, "%s/ac", tmp); bundle(b, (const char *[]){A, C}, (const int[]){0, 2}, 2);
     r = ctr(b, tmp);
-    ck(r == 0 && strstr(g_log, "地址空间类型不一致") && strstr(g_log, "类型 3") && strstr(g_log, "类型 1"), "④ 容器 {A 类型 3, C 类型 1}：0、红行「地址空间类型不一致」并列出两款类型");
+    ck(r == 0 && strstr(g_log, "地址空间类型不一致") && strstr(g_log, "类型 3") && strstr(g_log, "类型 1") && strstr(g_log, "构造期按占位占") && !strstr(g_log, "【红】"),
+       "④ 容器 {A 类型 3, C 类型 1}：0、日志「地址空间类型不一致」列出两款类型、说按占位占（不再是红行「不占窗口」）");
     if (bad) printf("  日志：%s\n", g_log);
     // ⑦ 学到的跨度在各款自己的文档根下（选游戏后 S2A_DOCS = Documents/games/<游戏号>，心跳写在那里）：构造期（S2A_DOCS 没设）要能读到。
     //   11-13 0400486024DEC000：原先按 Documents/wire/... 读、永远读不到，多款容器窗口下方一直只留 3 GB。期望按写进去的值手写
@@ -197,18 +198,38 @@ int main(int argc, char **argv) {
       // 起宿主前核占位窗口：真实需求 0 → 留着；36 位款（类型 1）→ 重占；类型 3、按本款宿主该留的 ≥ 现在留的 → 留着；该留的更少（小内存 iPad 本可多给窗口）→ 重占
       ck(s2a_window_late_keep(0, -1, 3ull << 30, 3ull << 30) == 1, "⑩ 起宿主前仍没有可算的款：占位窗口留着");
       ck(s2a_window_late_keep(69944ull << 20, 1, 3ull << 30, 3ull << 30) == 0, "⑩ 导入的是 36 位款：放掉重占");
-      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 3ull << 30) == 1 && s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 9ull << 30) == 1, "⑩ 类型 3、宿主该留的不比现在少：留着");
+      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 3ull << 30) == 1, "⑩ 类型 3、宿主该留的与现在留的一样：留着");
+      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 9ull << 30) == 0, "⑩ 类型 3、宿主该留的比现在多：放掉重占（12-15 前判留着）");
+      // 12-15 一款 Switch 2 大型 3D 游戏（池 9 GiB）iPhone 实机多款容器：容器里有一款没学到跨度，构造期整容器按不知道、宿主段留下限 6144 MB；
+      //   选中这款后按本款学到的跨度 13254 MB、应用池 9216 MB 该留 46080 MB。期望手算：窗口 = ceil(13254 × 1.25 + 2048, 1 GiB) = 19 GiB，
+      //   2^39 以下最大一块 64 GiB − 19 GiB = 45 GiB = 46080 MB；按池 64 − ceil(9 GiB + 512 MB) = 54 GiB 比它大，取 45 GiB。留 6144 ≠ 46080 → 重占
+      { uint64_t s2a_window_host_below_for_pool(uint64_t, uint64_t, uint64_t);
+        uint64_t real = s2a_window_host_below_for_pool(64ull << 30, 13254ull << 20, 9ull << 30);
+        char m[160]; snprintf(m, sizeof m, "⑩ 这款按本款学到的跨度 + 应用池该留 46080 MB：实 %llu MB", (unsigned long long)(real >> 20)); ck(real == 46080ull << 20, m);
+        ck(s2a_window_late_keep(32830ull << 20, 3, 6144ull << 20, real) == 0, "⑩ 多款容器占位留 6144 MB、这款该留 46080 MB：放掉重占"); }
       ck(s2a_window_late_keep(3285ull << 20, 3, 3ull << 30, 2ull << 30) == 0, "⑩ 按本款应用池宿主该少留（小内存 iPad 窗口本可更大）：放掉重占"); }
     // ⑫ 非空容器构造期也占位（映射重叠 D-6ZMK 等：容器里原有小款、后导入大款）。按 iPhone 实机钩子局读数建模，空洞 [0x7000000000, 0x8000000000) 64 GB、
     //   小款 A 32770 MB、大款 B 69944 MB，界面期 GC 一次保留 10 GB、落空洞里窗口外地址最低放得下的地方（实机落点紧贴构造期窗口末）。
     //   占不占位由生产 s2a_window_ctr_placeholder 定，起宿主前留不留由生产 s2a_window_late_keep 定；其余按 vawin_reserve 两条路：
     //   占位（按需）窗口 = [空洞起点 + 宿主段, 空洞顶)；不占位（放得下）= [空洞起点, + 跨度 + 尾部 2 GB)；重占成乙 = 剩下最大一段、窗口顶到那段顶。
     //   判：起宿主前别名区伸出段 [窗口末, + B) 与那 10 GB 不交叠。负对照：占位判定改回只认空容器 → 交叠、判红
-    { int s2a_window_ctr_placeholder(int, int, uint64_t, int); int s2a_window_late_keep(uint64_t, int, uint64_t, uint64_t); uint64_t s2a_window_host_below_for_pool(uint64_t, uint64_t, uint64_t);
+    { int s2a_window_ctr_placeholder(int, int, uint64_t, int, int); int s2a_window_late_keep(uint64_t, int, uint64_t, uint64_t); uint64_t s2a_window_host_below_for_pool(uint64_t, uint64_t, uint64_t);
       const uint64_t G = 1ull << 30, H0 = 0x7000000000ull, H1 = 0x8000000000ull, sA = 32770ull << 20, sB = 69944ull << 20, ui = 10 * G, TL = 2 * G;
-      ck(s2a_window_ctr_placeholder(1, 1, 0, -1) == 1 && s2a_window_ctr_placeholder(1, 0, sA, 1) == 0 && s2a_window_ctr_placeholder(0, 0, sA, 3) == 0 && s2a_window_ctr_placeholder(1, 0, 0, 3) == 0,
+      ck(s2a_window_ctr_placeholder(1, 1, 0, -1, 0) == 1 && s2a_window_ctr_placeholder(1, 0, sA, 1, 0) == 0 && s2a_window_ctr_placeholder(0, 0, sA, 3, 0) == 0 && s2a_window_ctr_placeholder(1, 0, 0, 3, 0) == 0,
          "⑫ 空容器照旧占位；36 位款、单款、算不出需求不占位");
-      int ph = s2a_window_ctr_placeholder(1, 0, sA, 3);
+      // 36 位与 39 位混装（vawin.c CTR_AST_MIXED = -2，构造期需求 0）：占位；读不到 NPDM 的坏款（-1）照旧不占。负对照：判据不认混装 → 第一项红
+      ck(s2a_window_ctr_placeholder(1, 0, 0, -2, 0) == 1 && s2a_window_ctr_placeholder(1, 0, 0, -1, 0) == 0, "⑫ 混装容器（类型 3 + 类型 1）构造期占位；读不到 NPDM 照旧不占");
+      { uint64_t bl = s2a_window_host_below_for_pool(H1 - H0, 0, 0);
+        ck(s2a_window_late_keep(sB, 3, bl, bl) == 1 && s2a_window_late_keep(sB, 1, bl, bl) == 0, "⑫ 混装容器起宿主前：选 39 位款占位窗口留着，选 36 位款放掉当场按那款重占"); }
+      // 起宿主前放掉重占（late = 1）：不论哪种容器都不再占位，按选中的款真实需求占。负对照：去掉 late 判 → 这项红
+      ck(s2a_window_ctr_placeholder(1, 0, sA, 3, 1) == 0 && s2a_window_ctr_placeholder(1, 1, 0, -1, 1) == 0 && s2a_window_ctr_placeholder(1, 0, 0, -2, 1) == 0,
+         "⑫ 起宿主前重占不再占位（全 39 位 / 空容器 / 混装）");
+      // 恢复局（D-XJC2 等 5 份）：按快照原址占的窗口 32834 MB 正是本款整个标准布局；需求按真实值时不围窗口之上，按占位 76 GiB 时把窗口之上 29.6 GB 全围掉
+      { int s2a_window_prefence_range(uint64_t, uint64_t, uint64_t, uint64_t, int, uint64_t *, uint64_t *); uint64_t lo, hi;
+        const uint64_t wb = 0x70c0000000ull, ws = 32834ull << 20;
+        ck(s2a_window_prefence_range(wb, ws, ws, H1, 0, &lo, &hi) == 0 && s2a_window_prefence_range(wb, ws, 76ull << 30, H1, 0, &lo, &hi) == 1 && lo == wb + ws && hi == H1,
+           "⑫ 恢复局窗口整块放得下：按真实需求不围窗口之上；按占位需求会把窗口末到 2^39 整段（约 28.9 GB）围掉（D-XJC2 的错）"); }
+      int ph = s2a_window_ctr_placeholder(1, 0, sA, 3, 0);
       uint64_t fit = H1 - H0, below = s2a_window_host_below_for_pool(fit, 0, 0), w0 = ph ? H0 + below : H0, w1 = ph ? H1 : H0 + sA + TL;
       uint64_t u0 = w0 - H0 >= ui ? H0 : H1 - w1 >= ui ? w1 : 0;   // 界面期 10 GB：窗口外地址最低放得下的一段（都放不下 = 落空洞外）
       uint64_t e;

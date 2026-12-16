@@ -92,7 +92,11 @@ namespace S2A.Services.Tests
             ulong q0 = session.GetPlayedSampleCount();
             var sw3 = Stopwatch.StartNew();
             while (healed && session.GetPlayedSampleCount() - q0 < 72000 && sw3.ElapsedMilliseconds < 15000) Thread.Sleep(20);
-            long p3 = Past();
+            // 播够帧数后还要读得到时钟（同 ②）：负载高时回调跟不上，会再退到无设备播放（队列停着、Past 回 long.MinValue，播放计数照涨），
+            //   这一刻只读一次就判红（12-11 main 67ae2d442 在 Mac 门禁机负载 48.6 时 ③ 读到 long.MinValue）。15 秒为卡死上限
+            long p3 = long.MinValue;
+            var sw4 = Stopwatch.StartNew();
+            while (healed && sw4.ElapsedMilliseconds < 15000 && (p3 = Past()) == long.MinValue) Thread.Sleep(10);
             Row("③ 重启（停队列）后再播 1.5 秒", "重启发生，时钟 − 交付量 在 [−96000, 0]（时间轴与交付计数一起归零）", healed ? $"重启了，{p3} 帧" : "没重启", healed && p3 != long.MinValue && p3 <= 0 && p3 >= -96000);
             bool neg = p2 > 0 || p3 > 0;
             Row("负控", "「时钟 − 交付量 > 0」不成立（读数是负的在途，不是恒 0）", neg ? "成立" : $"不成立（{p2} / {p3}）", !neg && p2 < 0 && p3 < 0);

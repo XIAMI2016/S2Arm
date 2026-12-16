@@ -44,6 +44,10 @@ typedef int boolean_t;
 #define VM_FLAGS_FIXED 0
 #define VM_FLAGS_OVERWRITE 0
 #define VM_INHERIT_NONE 0
+#ifdef __cplusplus
+extern "C"
+#endif
+void *s2a_backing_alias_remap(void *, const void *, size_t) __attribute__((weak));
 static inline int vm_remap(mach_port_t target, vm_address_t *to, uint64_t size, uint64_t mask, int flags,
                            mach_port_t source, vm_address_t from, int copy, vm_prot_t *cur, vm_prot_t *max,
                            vm_inherit_t inherit) {
@@ -53,7 +57,8 @@ static inline int vm_remap(mach_port_t target, vm_address_t *to, uint64_t size, 
     // 源须共享背书（客机提交页恒 MAP_SHARED|ANON），私源如实失败。copy=TRUE 的 COW 快照无等价物，如实拒绝。
     if (copy) return -1;
     void *dst = (void *)*to;
-    void *r = mremap((void *)from, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+    void *r = s2a_backing_alias_remap ? s2a_backing_alias_remap(dst, (void *)from, size) :
+        mremap((void *)from, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
     if (r == MAP_FAILED) {
         int e = errno ? errno : -1;
         // FIXED 失败可能已拆掉 dst 的预留：补回 PROT_NONE，目标仍不可访问（同 plat_vm_alias 失败恢复）。

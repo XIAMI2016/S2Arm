@@ -29,13 +29,14 @@ ck "② 写满 300 MB 匿名内存：足迹 ${fb} KB ≥ 250 MB" '[ "${fb:-0}" -
 ck "取不到（进程不在）退出 1（rc=${r}）" '[ $r = 1 ]'
 kill $A $B 2>/dev/null; wait $A $B 2>/dev/null; A=; B=
 # ③ 真 run_mac.sh：依赖打桩
+#   S2A_MAC_SLOTS=0：假宿主不排整机真实的 Mac 局槽（门禁步继承了局槽路径变量；槽被门禁显卡步占着时 run_mac.sh 一直让、排满 1800 秒，这一步挂 35 分钟）
 R=$T/repo; mkdir -p $R/runtime $R/tools $R/build $T/in; cp "$H/runtime/run_mac.sh" $R/runtime/; cp "$H/tools/phys_footprint.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $R/tools/; : > $T/in/main.patched.bin
 printf 'import sys\nsys.exit(0)\n' > $R/tools/mac_chain_check.py
 echo 'mac_save_prep() { :; }' > $R/tools/mac_save.sh
 printf 'host:\n\t@true\n' > $R/Makefile
 printf '#!/bin/bash\nexec %s %s "$FAKE_MODE" %s 6\n' "$PY" "$T/fake.py" "$T/big.bin" > $R/build/s2arm-host; chmod +x $R/build/s2arm-host
-o=$(FAKE_MODE=map S2A_PY=$PY S2A_MEM_MB=150 S2A_IN=$T/in S2A_SAVE_DIR= bash $R/runtime/run_mac.sh fake $T/d1 20 2>&1); r=$?
+o=$(FAKE_MODE=map S2A_MAC_SLOTS=0 S2A_PY=$PY S2A_MEM_MB=150 S2A_IN=$T/in S2A_SAVE_DIR= bash $R/runtime/run_mac.sh fake $T/d1 20 2>&1); r=$?
 ck "③ 常驻页集超 150 MB 而足迹不超：不被杀、正常收局（rc=${r}）" '[ $r = 0 ] && ! grep -q "超上限" "$T/d1/host.log" && grep -q "收局 rc=0" <<< "$o"'
-o=$(FAKE_MODE=dirty S2A_PY=$PY S2A_MEM_MB=150 S2A_IN=$T/in S2A_SAVE_DIR= bash $R/runtime/run_mac.sh fake $T/d2 20 2>&1); r=$?
+o=$(FAKE_MODE=dirty S2A_MAC_SLOTS=0 S2A_PY=$PY S2A_MEM_MB=150 S2A_IN=$T/in S2A_SAVE_DIR= bash $R/runtime/run_mac.sh fake $T/d2 20 2>&1); r=$?
 ck "③ 足迹超 150 MB：被杀判红，两个读数都打（$(grep -o '物理足迹.*' "$T/d2/host.log" | head -1)）" '[ $r = 1 ] && grep -q "物理足迹 [0-9]* KB 超上限 153600 KB（常驻页集 [0-9]* KB）" "$T/d2/host.log"'
 [ $bad = 0 ] && echo "✓ phys_footprint_test：全部通过" || { echo "✗ phys_footprint_test：有不通"; exit 1; }

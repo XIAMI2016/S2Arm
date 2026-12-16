@@ -118,6 +118,48 @@ static void binding(const char *name, NvShader *fs, tex_t *attachment, int isola
         isolated ? "different resources" : "original resource (read-only attachment)");
 }
 
+// A feedback sample addresses A, never the private duplicate-slot shadow.
+// Exercise both a masked shadow and a channel actually written through it.
+static void duplicate_feedback(prog_t *reader, prog_t *self, tex_t *a, tex_t *b, tex_t *out,
+                               const p_draw *triangle) {
+    struct { op_hdr hd; p_draw d; op_hdr end; } cmds={
+        .hd={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d=*triangle,.end={OP_END,sizeof(op_hdr)}
+    };
+    for (int write=0; write<2; write++) {
+        nvn_be_sub_begin(); state_reset(); S.prog=bind_stages(write?reader:self, 0x1f); S.tex[1][0]=1; S.tex[1][1]=2;
+        clear(a,32,64,96); clear(b,160,192,224); clear(out,0,0,0);
+        S.chmask.mask=write?0xf00:0x00f;
+        targets(a,write?b:a,write?a:out);
+        uint64_t skipped=g_rtdup_skipped, merged=g_rtdup_merged;
+        nvn_be_exec((const uint8_t *)&cmds); rp_flush(); finish();
+        CHECK(g_rtdup_skipped-skipped==(write?0:1) && g_rtdup_merged-merged==(uint64_t)write,
+              "sampled duplicate slot write=%d: skipped %llu, merged %llu",write,
+              (unsigned long long)(g_rtdup_skipped-skipped),(unsigned long long)(g_rtdup_merged-merged));
+        pixels("sampled duplicate source",a,32,160,64);
+    }
+    // The second draw unmasks the shadow. It is too late to recover the
+    // initial bytes once the pass is open, so the first draw must keep them.
+    struct {
+        op_hdr h0; p_draw d0;
+        op_hdr hm; p_bind_state m; uint32_t pad;
+        op_hdr h1; p_draw d1;
+        op_hdr end;
+    } later={
+        .h0={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d0=*triangle,
+        .hm={OP_BIND_STATE,sizeof(op_hdr)+sizeof(p_bind_state)+4},.m={.kind=2},
+        .h1={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d1=*triangle,
+        .end={OP_END,sizeof(op_hdr)}
+    };
+    chmask_st mask={.mask=0x200}; memcpy(later.m.bytes,&mask,sizeof mask);
+    nvn_be_sub_begin(); state_reset(); S.prog=bind_stages(reader, 0x1f); S.tex[1][0]=1; S.tex[1][1]=2;
+    clear(a,32,64,96); clear(b,160,192,224);
+    S.chmask.mask=0; targets(a,b,a);
+    uint64_t before=g_rtdup_skipped;
+    nvn_be_exec((const uint8_t *)&later); rp_flush(); finish();
+    CHECK(g_rtdup_skipped==before,"no skip before a later shadow write");
+    pixels("unmasked green only keeps red and blue",a,32,160,96);
+}
+
 static void automatic_cases(NvProg *reader, prog_t *reader_p, NvProg *self, prog_t *self_p,
                             tex_t *a, tex_t *b, tex_t *out, const p_draw *triangle) {
     nvn_be_sub_begin(); state_reset(); S.prog=reader_p; S.tex[1][0]=1; S.tex[1][1]=2;
@@ -395,10 +437,70 @@ static void depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b,
     }
 }
 
+// Shader declarations can be longer than the cached prefix. Keep the tail
+// in order, including the first binding beyond bit 63. Image writes and storage
+// writes are different conditions for the load-action and store-action proofs.
+static void binding_selection_test(void) {
+    NvShader *s = [NvShader new];
+    s->rf.nb = 68;
+    s->rf.b = calloc(68, sizeof *s->rf.b); REQUIRE(s->rf.b);
+    for (int i = 0; i < 68; i++) s->rf.b[i].kind = NVN_RB_SAMP;
+    s->rf.b[0].kind = NVN_RB_CBUF;
+    s->rf.b[1].kind = NVN_RB_TEX;
+    s->rf.b[2] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=NTEX};
+    s->rf.b[3] = (nvn_rbind){.kind=NVN_RB_SBUFP, .reg=3, .rw=1};
+    s->rf.b[4] = (nvn_rbind){.kind=NVN_RB_SBUFU, .reg=7};
+    s->rf.b[5] = (nvn_rbind){.kind=NVN_RB_GMEM, .reg=99};
+    s->rf.b[62] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=NTEX-1};
+    s->rf.b[63].kind = NVN_RB_UBOP;
+    s->rf.b[64].kind = NVN_RB_TEXU;
+    s->rf.b[67].kind = NVN_RB_TEX;
+    s->rf.nv=5;
+    s->rf.v[0].nvn=15; s->rf.v[1].nvn=7; s->rf.v[2].nvn=15;
+    s->rf.v[3].nvn=16; s->rf.v[4].nvn=255;
+    shader_bind_index(s);
+    CHECK(s->vertex_inputs==((1u<<15)|(1u<<7)), "only declared, valid vertex attributes, ignoring duplicates");
+    CHECK(s->fb_tex==6 && s->fb_slots==((1ull<<1)|(1ull<<62)) &&
+          s->rt_slots==(s->fb_slots|(1ull<<2)), "slot textures and bindless textures have distinct consumers");
+    CHECK(s->storage_write && !s->image_write && s->ub_slots==((1ull<<63)|0x39u),
+          "storage write, global read and uniform handle kinds");
+    bind_walk walk = {s->ub_slots,64};
+    int good=1; const int want[]={0,3,4,5,63,64,65,66,67,68};
+    for (unsigned i=0; i<sizeof want/sizeof *want; i++) good &= bind_next(&walk)==want[i];
+    CHECK(good, "binding indices stay ordered across the 64-entry prefix");
+    s->rf.b[65] = (nvn_rbind){.kind=NVN_RB_IMGU, .rw=1};
+    s->fb_tex=0; shader_bind_index(s);
+    CHECK(s->storage_write && s->image_write, "a writable image after the prefix disallows eliding loads");
+}
+// 使用已登记的两个纹理号。最后一项先读目标，再改到另一个纹理，分类不变但句柄要重取。
+static void attachment_walk_test(tex_t *target) {
+    p_set_rt saved = R.rt;
+    uint64_t old0 = S.tex[1][0], old1 = S.tex[1][1];
+    memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = target;
+    const int counts[] = {0, 1, 63, 64, 65, 96};
+    for (unsigned k = 0; k < sizeof counts / sizeof *counts; k++) {
+        int n = counts[k];
+        for (int dense = 0; dense <= 1; dense++) {
+            NvProg *pr = [NvProg new];
+            NvShader *fs = [NvShader new]; fs->stage = 1; pr->sh[1] = fs;
+            fs->rf.nb = n; fs->rf.b = calloc(n + 1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+            for (int i = 0; i < n; i++) fs->rf.b[i].kind = dense ? NVN_RB_TEX : NVN_RB_SAMP;
+            if (n) fs->rf.b[n - 1] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 1};
+            S.tex[1][0] = 2; S.tex[1][1] = 1;
+            int hit = draw_samples_rt(pr, 0);
+            S.tex[1][1] = 2;
+            CHECK(hit == (n > 0) && !draw_samples_rt(pr, 0), "attachment lookup: %d bindings, dense=%d", n, dense);
+        }
+    }
+    R.rt = saved;
+    S.tex[1][0] = old0; S.tex[1][1] = old1;
+}
+
 int main(int argc, char **argv) {
     int all=argc==2 && !strcmp(argv[1],"--snap-all");
     REQUIRE(argc==1 || all);
     @autoreleasepool {
+        binding_selection_test();
         char map[]="/tmp/t_feedback_map_XXXXXX"; int fd=mkstemp(map); REQUIRE(fd>=0); close(fd);
         char user[]="/tmp/t_feedback_user_XXXXXX"; fd=mkstemp(user); REQUIRE(fd>=0); close(fd);
         setenv("DM_NVN_SHMAP",map,1); setenv("DM_PSO_USER",user,1);
@@ -425,10 +527,12 @@ int main(int argc, char **argv) {
         tex_t a,b,first,second; make_texture(&a,pool,0); make_texture(&b,pool,65536);
         make_texture(&first,pool,131072); make_texture(&second,pool,196608);
         nvn_be_reg_tex(1,&a,NULL); nvn_be_reg_tex(2,&b,NULL);
+        attachment_walk_test(&a);
         p_draw triangle={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES, .count=3, .instances=1};
 
         if (!all) {
             automatic_cases(program,&p,self,&self_p,&a,&b,&first,&triangle);
+            duplicate_feedback(&p,&self_p,&a,&b,&first,&triangle);
             tex_t depth; memset(&depth,0,sizeof depth); depth.magic=MAGIC('T','E','X',0); depth.serial=nvn_new_serial();
             depth.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=4, .height=4, .depth=1, .levels=1};
             depth.pool=pool; depth.off=262144; depth.mem=pool->mem+262144; nvn_tex_layout(&depth.d,&depth.L); nvn_be_tex_init(&depth);
@@ -465,7 +569,7 @@ int main(int argc, char **argv) {
         NvProg *notex=[NvProg new]; notex->sh[0]=program->sh[0]; notex->sh[1]=[NvShader new];
         notex->sh[1]->rf.nb=0; notex->sh[1]->fb_tex=0;
         R.rt.n=1; R.rt.color[0]=&a; R.has_rt=1;
-        fb_prepare(notex);
+        fb_prepare(notex, draw_prep(notex));
         CHECK(program->sh[1]->fb_tex==2 && notex->sh[1]->fb_tex==1 && g_fb_n==0,
               "fb_prepare fb_tex cache: textured=%u (expect 2), untextured=%u (expect 1)",
               program->sh[1]->fb_tex, notex->sh[1]->fb_tex);

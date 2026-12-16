@@ -17,6 +17,8 @@ nvn_gpu_view rp_view_for(const tex_t *t, const view_t *v, nvn_gpu_cmd c) {
     if (out && g_nviews < 8) g_views[g_nviews++] = out;
     return out;
 }
+nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { return rp_view_for(t, v, c); }
+int rp_tex_take_zero(const tex_t *t) { (void)t; return 0; }
 void rp_view_pin_begin(void) {}
 void rp_view_pin_end(void) {}
 void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; g_writes++; }

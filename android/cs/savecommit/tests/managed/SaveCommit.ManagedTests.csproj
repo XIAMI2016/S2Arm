@@ -16,5 +16,8 @@
     <Compile Include="../../../../../compat/tree/src/Ryujinx.HLE/FileSystem/S2AHostFileSystem.cs" Link="S2AHostFileSystem.cs" />
     <Compile Include="../../AndroidDirectoryTransaction.cs" Link="AndroidDirectoryTransaction.cs" />
     <Compile Include="../../../aot/AndroidSaveCommit.cs" Link="AndroidSaveCommit.cs" Condition="'$(OmitSaveCommitRegistration)' != 'true'" />
+    <!-- f83f1efed 起登记还把存档诊断接到 logcat：编实际 LogcatTee；SaveTransfer 整个服务太重，只给登记用到的 DiagnosticLog 一个入口（SaveTransferHook.cs） -->
+    <Compile Include="../../../../core-runtime/LogcatTee.cs" Link="LogcatTee.cs" Condition="'$(OmitSaveCommitRegistration)' != 'true'" />
+    <Compile Include="SaveTransferHook.cs" Condition="'$(OmitSaveCommitRegistration)' != 'true'" />
   </ItemGroup>
 </Project>

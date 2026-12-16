@@ -9,6 +9,7 @@
   ⑤ release 不删锁文件：删了重建换 inode，同刻两份打开会各自拿锁（见 tools/flock_hold.py 头注）
   ⑥ CLI：acquire / status / release 退出码与输出（release 带 --token）
   ⑦ 取锁与留置复查的竞态：等锁期间设备被留置 → 取到 flock 也要复查出来、自己放掉并 rc=3
+  ⑧ daemons() 认持锁小进程：ps 输出里别的行在多字节中文中间被截断（非法 UTF-8）时不抛、照样取出本锁的 pid
 """
 import importlib.util, json, os, re, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
@@ -131,6 +132,24 @@ class DeviceLockTest(unittest.TestCase):
         self.assertEqual(1, len(winners), results)
         token = next(t for r, t in results if r == 0)
         self.assertEqual(0, device_lock.release(self.root, SERIAL, token=token)[0])
+
+    def test_daemons_survive_truncated_multibyte_ps(self):
+        _, lock_file, _, _ = device_lock.paths(self.root, SERIAL)
+        cut = "/tmp/局目录/脚本".encode()[:-1]   # 从「本」字三个字节中间截断：非法 UTF-8
+        out = (b"  PID ARGS\n  101 bash " + cut + b"\n"
+               b"  202 python3 flock_hold.py " + os.fsencode(lock_file) + b" 99 hold s2a\n"
+               b"  303 python3 flock_hold.py /other/device.lock 98 hold s2a\n")
+        with self.assertRaises(UnicodeDecodeError):
+            out.decode("utf-8")
+        real = device_lock.subprocess.run
+        def fake(args, **kw):
+            self.assertEqual(args[:2], ["ps", "-eo"])
+            return subprocess.CompletedProcess(args, 0, out if not kw.get("text") else out.decode("utf-8"), b"")
+        device_lock.subprocess.run = fake
+        try:
+            self.assertEqual(device_lock.daemons(self.root, SERIAL), [202])
+        finally:
+            device_lock.subprocess.run = real
 
     def test_cli(self):
         tool = str(ANDROID / "tools" / "device_lock.py")

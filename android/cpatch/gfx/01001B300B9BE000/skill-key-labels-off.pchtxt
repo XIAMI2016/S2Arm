@@ -1,0 +1,9 @@
+// 01001B300B9BE000 主程序构建号 2607A74F5DF7754CC0357B5DF7E49693（2.7.7.92380）：隐藏左下技能栏图标上的按键角标，触屏键上显示的技能图标不再带白字。
+// 来源 PR #3095（moongrant）原写在 android/native/module.c 起局改内存，按社区补丁格式改写、不进代码；位移 0x100 后行首即模块内偏移。
+// 0x41803C：原 ldr x8, [x8, #0x110]（F9408908）→ ldr x8, [x8, #0x50]（虚表里的「设可见」）；0x418040：原 mov x1, x0（AA0003E1）→ mov w1, wzr（不可见）
+@nsobid-2607A74F5DF7754CC0357B5DF7E49693
+@flag offset_shift 0x100
+
+// Hide button labels on the skill bar icons (touch keys show the icons)
+@enabled
+0041803C 082940F9E1031F2A

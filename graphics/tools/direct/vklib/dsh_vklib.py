@@ -64,9 +64,10 @@ def dotnet():
     return dn
 
 
-def fp_source():
-    """VkFp.V 从源码现算（dotnet msbuild -t:VkFpPrint，只求值不编）：开发机与发版打包用"""
-    r = subprocess.run([dotnet(), 'msbuild', PROJ, '-t:VkFpPrint', '-nologo'], capture_output=True, text=True)
+def fp_source(dotnet_exe=None):
+    """VkFp.V 从源码现算（dotnet msbuild -t:VkFpPrint，只求值不编）：开发机与发版打包用。
+    dotnet_exe：发版打包已有一份在用 SDK 时传进来（Linux 发版容器里编预编件那份），不另走安卓构建的钉版引导。只求值，不产生产物。"""
+    r = subprocess.run([dotnet_exe or dotnet(), 'msbuild', PROJ, '-t:VkFpPrint', '-nologo'], capture_output=True, text=True)
     m = re.search(r'^\s*VKFP=([0-9a-f]{16})\s*$', r.stdout, re.M)
     if r.returncode or not m: red('VkFpPrint gave no fingerprint: ' + (r.stdout + r.stderr).strip()[-400:])
     return m.group(1)

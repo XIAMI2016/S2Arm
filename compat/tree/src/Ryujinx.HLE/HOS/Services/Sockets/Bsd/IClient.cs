@@ -145,6 +145,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
 
             int newSockFd = Context(context).RegisterFileDescriptor(newBsdSocket);
 
+            // S2Arm: the fd and the table it went into (see BsdContext.RetrieveSocket)
+            Logger.Info?.Print(LogClass.ServiceBsd, $"bsd socket {netDomain}/{type} -> fd {newSockFd} in table #{Context(context).Id} (pid {Context(context).Pid})");
+
             if (newSockFd == -1)
             {
                 errno = LinuxError.EBADF;

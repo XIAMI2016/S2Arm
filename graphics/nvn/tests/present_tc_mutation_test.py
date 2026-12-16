@@ -23,7 +23,7 @@ mutations = [
     # 会话 reset 不清起点
     ('reset-keeps', 'pthread_mutex_lock(&g_tc_mu); g_tc_have = 0;', 'pthread_mutex_lock(&g_tc_mu); g_tc_have = g_tc_have + 0 * g_tc_have;', 'tc[2] == 0 && tc[3] == 0'),
     # 上屏路径没接
-    ('not-wired', '{ const uint64_t cpu = tc_thread_cpu_ns(); if (cpu) rp_present_tc_note(now, cpu); }', '{ const uint64_t cpu = tc_thread_cpu_ns(); if (cpu && 0) rp_present_tc_note(now, cpu); }', 'tc[2] + tc[3] >= 1'),
+    ('not-wired', 'const uint64_t cpu = tc_thread_cpu_ns(); if (cpu) rp_present_tc_note(now, cpu);', 'const uint64_t cpu = tc_thread_cpu_ns(); if (cpu && 0) rp_present_tc_note(now, cpu);', 'tc[2] + tc[3] >= 1'),
 ]
 sources = ['graphics/nvn/tests/t_nvn_replay.c','graphics/nvn/tests/nvn_clear_view_unused.c',
            *('graphics/nvn/replay/'+x for x in ('rp_exec.c','rp_split.c','rp_copy_t2b.c','rp_clear_tex.c','rp_draw_tex.c','rp_state.c','rp_entry.c','rp_res.c','rp_draw.c','rp_pass.c','rp_buf.c','nvn_unimpl.c')),

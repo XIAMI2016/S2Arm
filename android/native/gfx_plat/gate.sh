@@ -7,7 +7,7 @@
 # 11-11 本机实测 2 秒（111 个目标文件，不走编译缓存）。
 # 不在这里的（都已经有自己的入口，不重复）：
 #   · 回放核心单测 native-test-nvn_replay、契约签名表 native-test-nvn_backend：通用原生单测集，按改动路由跑；
-#   · nvn_gpu_* Vulkan 后端契约用例（lavapipe + 校验层）：单测 tests/android_vk_test.sh，按它文件头的「门禁只看」跑；
+#   · nvn_gpu_* Vulkan 后端契约用例（lavapipe + 校验层）：单测 tests/android_vk_test.sh、tests/android_vk_fixtures{0..7}_test.sh，按它文件头的「门禁只看」跑；
 #   · 模拟机型档 android/tests/vk/sim_tiers.sh 只能在 Linux 跑：.github/workflows/android-vk.yml；
 #   · 游戏模式的整包（C# 服务层静态链接 + APK）与真机：不在门禁里，由安卓维护方的真机回路证。
 set -euo pipefail

@@ -177,6 +177,11 @@ def _run_step(c, child, gid, platform, plan, location, followUp):
         request["target"] = plan["deviceTarget"]
     if platform == "android" and plan.get("androidSerial"):   # 出好接着装到这台已连接的手机（adb 序列号，androidDevices 列出的）
         request["installSerial"] = plan["androidSerial"]
+    if platform == "android":   # 这款玩家选了下游深度方案就显式传下去（子作业也认记下的选择，这里只是让请求自明）
+        import downstream
+        scheme = downstream.chosen(c, gid)
+        if scheme:
+            request["scheme"] = scheme
     if platform == "appletv":
         request["platform"] = "tvos"
         if sys.platform != "darwin":   # Windows 装不到电视：Apple TV 包出好接着导出安装包（.ipa，资源在 App 本体里，玩家自己签名装；tvos.export_tv）

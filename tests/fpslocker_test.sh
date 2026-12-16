@@ -11,6 +11,8 @@
 #   ⑩ 声明变量带 evaluate（#2053 旷野之息 1.9.0）：转成 evaluate_write 写到变量偏移、排在 ALL_FPS 前；没写 evaluate 的变量不出运行时条目
 #   ⑪ refresh_rate（#2580 01007EF00011E000 1.9.0）：compare + 条件 + 60 以下 → present_cap（条件地址 VARIABLE 换成 MAIN 偏移、类型取变量声明 uint8）；
 #      无条件的 refresh_rate 写、60 及以上的条件锁 → 不出运行时条目（交 S2Arm 自己的 60 帧开关）
+#   ⑫ 0100F2C0115B6000 配置的两种写法（原先整份不收，玩家以为打上了）：顶层「Addons:」下「- 路径」的标量列表；尾调用 / 调用系统库导入函数 → 跳到主程序自己的跳板
+#      b 0x9000 放在 0x1004：偏移 +0x7ffc → 0x14001FFF。另带别的文件、主程序没导入那个函数 → 整份不收、原因写明
 #   ⑦⑧ 见对应段落：_convertTickToTimeSpan() 我方实现；mov / movk 里的常量按 16 位片段
 set -u; H=$(cd "$(dirname "$0")/.." && pwd)
 python3 - "$H" <<'EOF'
@@ -210,6 +212,34 @@ if have_clang:
         ck(f'⑨ 不该不收：{e}', False)
 else:
     print('跳过 ⑨ 编码：本机没有汇编器')
+# ⑫
+def y12(addon): return miniyaml.load(f"""Addons:
+  - {addon}
+
+DECLARATIONS:
+  -
+    type: code
+    name: scene_2
+    instructions: [
+      [nop],
+      [b, _setUserInactivityDetectionTimeExtended()],
+    ]
+""")
+npdm = 'atmosphere/contents/0100000000000000/exefs/main.npdm'
+ck('⑫ 标量列表读得出，后面的段照常', y12(npdm)['Addons'] == [npdm] and y12(npdm)['DECLARATIONS'][0]['name'] == 'scene_2')
+try: miniyaml.load('A:\n  - x\n    k: 1\n'); ok = False
+except ValueError: ok = True
+ck('⑫ 标量项后面接键值：照旧报看不懂', ok)
+asked = []
+def stub(n): asked.append(n); return 0x9000
+def why(doc, s):
+    try: F.convert(doc, (0x1000, 0x2000), (0x10000, 0x20000), s); return None
+    except F.Unsupported as e: return str(e)
+ck('⑫ 主程序没导入：不收、写明函数名', 'setUserInactivityDetectionTimeExtended' in (why(y12(npdm), lambda n: None) or ''))
+ck('⑫ 另带别的文件：不收、写明文件', 'romfs/a.bin' in (why(y12('atmosphere/contents/0/romfs/a.bin'), stub) or ''))
+if have_clang:
+    w12, _ = F.convert(y12(npdm), (0x1000, 0x2000), (0x10000, 0x20000), stub)
+    ck('⑫ 跳到主程序自己的跳板', w12 == {0x1000: struct.pack('<II', 0xD503201F, 0x14001FFF)} and asked == ['_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb'])
 real_clang = F._clang_command
 F._clang_command = lambda: None
 try:

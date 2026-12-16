@@ -80,6 +80,9 @@ int s2a_program_catalogue_path(char *out, size_t n, const char *game_data);
 //   run_ver / run_build = 本 App 的版本字（S2ADisplayVersion）与提交号（S2ACommit，取前 9 位）。packed / run 各写一行（不带换行）。纯函数，只读清单
 void s2a_version_lines(const char *program_catalogue, const char *gid, const char *run_ver, const char *run_build,
                        char *packed, size_t pn, char *run, size_t rn);
+// 「更新这款」换过着色器库的包（<资源包根 game_data>/shaders/direct/updated_by.json，pack/jobs/sgrade_bf.py _install_lib 写）：写「着色器库版本：…」一行、回 1；
+//   没换过（文件不在 = 库和程序同一次出的）、读不了或不是这一款 → 0、out 为空串
+int s2a_lib_version_line(const char *game_data, const char *gid, char *out, size_t n);
 // 本款程序包（<程序包根>/<游戏号>/program/）：有清单 → 写随行目录与镜像包路径（各 S2A_LCTX_PATH 字节）、回 1；没有程序包 → 0；清单读不了 / 没这款 / 缺件 → -1。
 //   s2a_launch_ctx_resolve_game 同一套取法；多款容器构造期算地址窗口时（vawin.c s2a_window_container_need）逐款调
 int s2a_program_game_paths(const char *home, const char *gid, char *module_dir, char *images, char *why, size_t why_n);

@@ -160,6 +160,37 @@ s2a5 只在 Windows 实机重编：0004 不碰 plumesign，Windows plumesign 编
   版本号带标记、`sign` 把 `--team` 传下去、团队与 `device` 的选单只在有终端时。没打本补丁时检查程序编不过（没有 `pick_team`）。
 - 没有在多团队的真账号上实测（手上没有这样的账号）。
 
+## 0009-anisette-apple-reply-retry.patch
+
+- 现象（#3024，Mac 启动器，Windows / Linux 同一段代码）：Apple ID 登录在校验密码前失败，
+  `Anisette error: Plist serialization error ExpectedEndOfEventStream { found: String }`；玩家命令行 7 次里 1 次成功，与账号、数据目录、
+  anisette 服务器（默认 / ani.sidestore.io）都无关；失败点在 v3 开通：服务器发来「给开通起始数据」后，向苹果 POST startMachineProvisioning。
+- 原因：`3rdparty/omnisette/src/remote_anisette_v3.rs` 的开通三步（lookup、开始开通、完成开通）拿到苹果的回复不看 HTTP 状态码，直接按 plist 读，
+  读不出就整次登录中止，状态码和正文都不记；拿到 plist 后取字段一路 `unwrap`。随包 plist 1.9.0 不是二进制、也没有 XML 标记的正文按 OpenStep 文本读，
+  离线实测：HTML 错误页、两个词以上的纯文本报的正是 `ExpectedEndOfEventStream { found: String }`（合法 plist 正常；JSON、空正文、单个词各报别的错）。
+  所以那几次苹果回的是错误页，不是格式略有不同的 plist。苹果为什么拒（限流、临时故障）原文没记、没证。
+- 改法：
+  1. `apple_step_fields`（纯函数）：非 2xx → 报状态码与正文前 300 字；2xx 但不是 plist → 报「不是 plist」与解析错误、正文开头；是 plist 但缺字段 /
+     字段不是字符串 → 报缺哪条路径（原先 unwrap 崩）。
+  2. `apple_step`：三步都走它，请求失败或回复不合格时打一行 `S2A_ANISETTE_APPLE try <第几次>/3: <原因>`，等 2 秒、4 秒再发，共 3 次；
+     都不行报 `Apple did not answer the <步> provisioning step after 3 tries: <最后一次原因>`。
+  3. `Cargo.toml`：remote-anisette-v3 特性带上 tokio（time）做等待；工作区本就有 tokio，Cargo.lock 不变。
+- 检查：`check/anisette_reply_check.rs`（10 项）：合法回复取出字段（spim、lookup 两个网址）；503 报状态码不解析；200 + HTML / 两个词的纯文本报「不是 plist」；
+  缺字段、字段不是字符串、单个词都报路径；摘要至多 300 字；3 次、间隔 2 / 4 秒。没打本补丁时检查程序编不过（没有 `apple_step_fields`）。
+- 没有复现苹果回错误页的那一刻（时有时无），重试能否让这位玩家登上要看实测；下一次失败时日志里会有苹果回的状态码与原文。
+
+## 自编产物（v2.7.3-s2a9，补丁 0001～0009；s2a9 加 0009，三端都重编）
+
+| 平台 | 文件 | SHA-256 | Rust |
+|---|---|---|---|
+| Windows | plumesign-windows-x86_64.exe | b2a5cd93cbad2f37e5f453653a907fa9ad171158537e7fc9087bfa2c12cdb544 | 1.99.1 |
+| Windows | Impactor-windows-x86_64-portable.exe | a3b4294693533ba5c90cd68a0574174b337faf8997dcf256e26bacfcacb7d98d | 1.99.1 |
+| Linux | plumesign-linux-x86_64 | 295a134a69cf6dc6f6a822b248a88af6c4f9738a131da9944a6fbb586e3cc3f1 | 1.99.1 |
+| macOS | plumesign-macos-universal | aca1d1fb1b9176a50c0847c6a222fa8d7b3c2caa4684825cb7f5df4440c6b637 | 1.94.0 |
+
+三端编之前 7 支补丁检查程序（含新加的 anisette_reply_check）均全过；三端各只编了一次（Windows / Linux 源码与依赖用 `--src` / `--vendor` 离线给，
+Mac 用固定编译目录），没有重做可重复性核对。
+
 ## 自编产物（v2.7.3-s2a8，补丁 0001～0007；s2a8 加 0007，plumesign 与 Impactor 两端都重编）
 
 | 平台 | 文件 | SHA-256 | Rust |

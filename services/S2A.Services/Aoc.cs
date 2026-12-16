@@ -119,7 +119,9 @@ namespace S2A.Services
             // aoc/<idx>/ 目录在照旧现建；不在、只有 aoc/<idx>.std（标准 RomFS 镜像，同本体 romfs.std）就整个交给游戏
             string std = RomFsIndex.StdOf(dir);
             Console.Error.WriteLine($"[S2A DLC] 挂载 {id:X16} ← {std ?? dir}");
-            return RomFsIndex.ReadLog(std != null ? RomFsIndex.OpenStd(std) : Application.RomFsFromDirectory(dir), $"DLC {id:X16}");
+            IStorage data = std != null ? RomFsIndex.OpenStd(std) : Application.RomFsFromDirectory(dir);
+            // 资源替换类 mod 同本体走 RomFsMods（#3093：DLC 语音 mod 原先不叠）：DLC 只认 mods/<名>/romfs.<DLC 完整号>/，不认主程序的 romfs/
+            return RomFsIndex.ReadLog(RomFsMods.ApplyAtLaunch(data, RomFsMods.AocProgramIndex, id), $"DLC {id:X16}");
         }
     }
 }

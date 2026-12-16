@@ -35,12 +35,12 @@ int fill_facts_case(int phase, FILE *bytes, int bench) {
         rp_S.ubo[1][7].size = 4;
     }
     reads = 0;
-    fill_facts(&q, &pc, &facts, stages, 2);
+    fill_facts(&q, &pc, &facts, stages, 2, 0, 0);
     unsigned actual = reads;
     if (bench) {
         const unsigned iterations = 20000;
         clock_t start = clock();
-        for (unsigned i = 0; i < iterations; i++) fill_facts(&q, &pc, &facts, stages, 2);
+        for (unsigned i = 0; i < iterations; i++) fill_facts(&q, &pc, &facts, stages, 2, 0, 0);
         printf("phase %d: %.1f ns/fill\n", phase, (1e9 / CLOCKS_PER_SEC) * (clock() - start) / iterations);
     }
     struct s2a_input_identity id = {

@@ -12,6 +12,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/view-reuse-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -34,7 +36,7 @@ objs = {}
 
 def obj(x):
     o = OUT / ('obj_%s.o' % Path(x).stem)
-    subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
     return str(o)
 
 
@@ -43,9 +45,9 @@ def run(name, target, code, env=None):
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     src = d / Path(target).name; src.write_text(code, encoding='utf-8')
     o = d / (Path(target).stem + '.o')
-    subprocess.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
-    subprocess.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *(v for k, v in objs.items() if k != target), str(o), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180, env={**os.environ, **(env or {})})
 
 
@@ -55,7 +57,7 @@ WAYS = [{'T_VIEW_MEMO': '1', 'T_VIEW_REUSE': '0', 'T_VIEW_WAYS': '2'}, {'T_VIEW_
 WAY_MUT = [
     ('第二格从不认', 'if (e2 && !VM_KEY(e) && VM_KEY(e2))', 'if (0 && e2 && !VM_KEY(e) && VM_KEY(e2))'),
     ('没命中总占第一格', '    if (e2 && !VM_KEY(e)) e = !e->ok ? e : !e2->ok ? e2 : e->ru ? e2 : e;', '    (void)0;'),
-    ('命中不记最近用过', 'if (e2) { e->ru = 1; e2->ru = 0; if (e != &g_vm[vh])', 'if (e2) { if (e != &g_vm[vh])'),
+    ('命中不记最近用过', 'if (e2) { e->ru = 1; e2->ru = 0; if (e != &tl->vm[vh])', 'if (e2) { if (e != &tl->vm[vh])'),
     ('换掉最近用过的那格', 'e->ru ? e2 : e;', 'e->ru ? e : e2;'),
 ]
 

@@ -5,6 +5,6 @@ set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
 export DOTNET_ROOT=${DOTNET_ROOT:-$HOME/.dotnet}; export PATH=$DOTNET_ROOT:$PATH
 python3 "$H/tests/img_spec_load_test.py" || exit 1   # 作业层按文件路径加载 img.py 时找得到同目录的 romfs_img（11-16）
-python3 "$H/tests/img_test.py" || exit 1
+python3 "$H/tests/img_test.py" || exit $?
 # 出包尾段直接用 RomFS 镜像（产物根只有 romfs.std）：资源包 / 核对 / 单文件镜像 / 写 IMG 与目录形态逐字节相同（11-16）
 python3 "$H/tests/romfs_tail_img_test.py"

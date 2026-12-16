@@ -2,7 +2,7 @@
 """资源包 v2（底本旧库 tools/pack.py @main，出包线 10-19）：pack.py <输出包目录> <包内前缀>=<源目录>|<包内路径>=<源文件>|@<清单文件> …  [--check]
 例：pack.py out/acnh/pack romfs=data/acnh/romfs sysfont=data/sysfont/bin aoc=data/acnh/aoc
 产物：<输出包目录>/manifest.json（version 2、文件数、总字节、index_sha256）、index.tsv（路径<TAB>字节数<TAB>SHA-256，按参数顺序、目录内字节序）、
-  以及每个文件本身（路径 = index 里的路径）；macOS 用 APFS 克隆（clonefile，不占新空间；跨卷退回普通拷贝），Windows 用 ReFS 块克隆（tools/refs_clone.py；跨卷 / NTFS 退回拷贝、打一行黄），Linux 用独立文件复制。
+  以及每个文件本身（路径 = index 里的路径）；macOS 用 APFS 克隆（clonefile，不占新空间；跨卷退回普通拷贝），Windows 用 ReFS 块克隆（tools/refs_clone.py；跨卷 / NTFS 退回拷贝、打一行黄），Linux 用独立文件复制；RomFS 镜像 romfs.std 例外，走 pack/orch/roots.copy_file（克隆优先、没有块克隆时同卷硬链接）。
 按文件放（不切卷）：推送按单文件比 SHA-256，换包只推变了的文件（真机执行器 tools/dev_run.sh）。
 SHA-256 记在 <输出包目录>.state.tsv（路径、字节数、源 mtime 纳秒、SHA、源 inode、源 ctime 纳秒）：源字节数与 mtime 都没变、包里那份在，
   且源的 inode 与 ctime 也没变就沿用，不重读；inode / ctime 变了（换了一份同大小同 mtime 的文件、或改了内容又把 mtime 改回去——utime / tar / rsync -a / cp -p
@@ -14,7 +14,7 @@ SHA-256 记在 <输出包目录>.state.tsv（路径、字节数、源 mtime 纳�
 只跳过 macOS 垃圾（.DS_Store、._*）：游戏数据里有点开头的真文件（旧库暗黑2 CASC 的 data/.build.config 漏收 → 真机启动即返回）。
 源目录不在、旁边有 <源目录>.std（标准 RomFS 镜像，RomFS 不落散文件）：index.tsv 照旧逐文件记（与目录形态逐字节相同），包里放一份镜像克隆 <包内前缀>.std、不拆散文件。
 --check：清单最新则退出 0，否则 1（不改任何文件）。"""
-import ctypes, hashlib, json, multiprocessing as mp, os, shutil, sys
+import ctypes, hashlib, json, multiprocessing as mp, os, shutil, stat, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
 from pool_workers import process_pool_size, env_jobs   # 进程池路数（Windows 至多 61，#1332）
 from progress import Ticker   # 出包进度（S2A_PROGRESS，tools/progress.sh）：克隆 + 算 SHA 两段按文件数记
@@ -23,18 +23,19 @@ import sha256_fast   # 文件 SHA：Windows 走 CNG（hashlib 在玩家 Python �
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pkg_inputs_key import content_keyed   # 哪些源按全内容进包键（同一份判法）
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'graphics', 'nvn', 'tools'))
+import romfs_img
 import romfs_list   # 源目录遍历一律经它（tools/romfs_walk_lint.py）；目录不在、旁边有 <目录>.std 时从标准 RomFS 镜像列
 COPIED = [0]   # Windows 上没克隆成、退回整份拷贝的文件数（收尾打一行黄）
 LINKED = [0]   # Windows 上没克隆成、改用同卷硬链接的文件数
 NJ = env_jobs('J', 'S2A_JOBS')   # 并行路数（tools/cores.sh S2A_JOBS）
-if sys.platform == 'darwin':
-    libc = ctypes.CDLL('libc.dylib', use_errno=True); libc.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
 def copy_sha(src, dst):   # 整份拷贝、边拷边算 SHA-256（11-06 出包速度线：拷完再回头读一遍源算 SHA，0100F2C0115B6000 16 GB 多读一遍）→ SHA
     h = sha256_fast.new()
     with open(src, 'rb') as f, open(dst, 'xb') as g:
         for b in iter(lambda: f.read(1 << 22), b''): h.update(b); g.write(b)
     shutil.copystat(src, dst)
     return h.hexdigest()
+if sys.platform == 'darwin':
+    libc = ctypes.CDLL('libc.dylib', use_errno=True); libc.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
 MADE = set()   # 已建的包内目录（每个只 makedirs 一次）
 OUT_REFS = [None]   # 资源包目录所在卷是不是 ReFS（Windows，第一次克隆时判）
 def clone(src, dst):   # → 拷贝时顺手算出的 SHA；块克隆（不读数据）→ None，由调用方另算
@@ -55,6 +56,16 @@ def clone(src, dst):   # → 拷贝时顺手算出的 SHA；块克隆（不读�
             pass
         COPIED[0] += 1
         return copy_sha(src, dst)
+    if os.path.basename(dst) == 'romfs.std':
+        # RomFS 镜像（几到几十 GB、产物根封存不可变）：同产物根各版本、工作根的同一处 pack/orch/roots.copy_file(link_ok)——克隆优先，没有块克隆
+        #   （Linux ext4 等）同卷建硬链接，跨卷才实拷并打黄。原先 Linux 一律 shutil.copy2：12-10 一款 26 GB RomFS 的游戏资源包这一步整份再写一遍。
+        #   只给这一个：核对（verify.py）靠包与源各自独立判「包被改 / 源换了内容」，别的文件建硬链接改一处两处都变（12-11 pack_test 三条红）
+        roots_copy_file()(os.path.realpath(src), dst, link_ok=True)
+        st = os.stat(dst)
+        if st.st_nlink > 1:   # 建成了硬链接（没有块克隆）：与解包那份是同一份数据，去写权限（只读）——任何原地写都写不进去，
+            #   改坏一处等于改坏源。坏了的修法是从原件重解（一键出包每单先删解包目录、从原件重解，再共用），见下面「源镜像坏了」
+            os.chmod(dst, stat.S_IMODE(st.st_mode) & ~0o222)
+        return
     if sys.platform != 'darwin':
         shutil.copy2(src, dst)
         return
@@ -62,6 +73,19 @@ def clone(src, dst):   # → 拷贝时顺手算出的 SHA；块克隆（不读�
         e = ctypes.get_errno()
         if e not in (18, 45, 1): raise OSError(e, os.strerror(e), dst)   # EXDEV / ENOTSUP / EPERM 才退回普通拷贝
         shutil.copy2(src, dst)
+ROOTS_COPY = []
+def roots_copy_file():   # 按需载入 pack.orch.roots（只 Mac / Linux 分支用）
+    if not ROOTS_COPY:
+        # 仓库的 pack 是命名空间包（没有 __init__.py）：模块路径里只要有 pack/（本脚本目录），pack/pack.py 这个普通模块就优先于它，
+        #   import pack.orch 报「pack 不是包」（同 pack/ship_ext.py）——载入期间只留仓根、拿掉 pack/，载完还原
+        here = os.path.dirname(os.path.abspath(__file__)); saved = sys.path[:]
+        sys.path[:] = [os.path.dirname(here)] + [p for p in saved if os.path.abspath(p or '.') != here]
+        try:
+            from pack.orch.roots import copy_file
+        finally:
+            sys.path[:] = saved
+        ROOTS_COPY.append(copy_file)
+    return ROOTS_COPY[0]
 def sha_file(p):   # p：文件路径，或镜像里的一个文件 (镜像路径, 偏移, 长度, 包里那份镜像的包内路径)
     h = sha256_fast.new()
     if isinstance(p, tuple):
@@ -80,6 +104,13 @@ def sha_block(ps):
     return [sha_file(p) for p in ps]
 
 
+def scan_source(root):   # 源目录 / 旁边的标准镜像经 romfs_list 列；镜像坏了报红退出（main 里的整树遍历只遍历输出目录，提示文字放这里）
+    try:
+        return romfs_list.scan(root, stat_entries=False)
+    except romfs_img.RomfsError as e:
+        # 源镜像坏了：没有块克隆的盘上资源包的 romfs.std 与解包那份共用一份数据（clone），包里那份坏了就是源也坏了，
+        #   从源再拷一遍修不好——要从原件重解这一份（一键出包每单先删解包目录、从原件重解），重解后照旧共用
+        sys.exit(f'【红】RomFS 镜像坏了（{e}）：从原件重解后再出包（一键出包会先重解；资源包与解包那份共用一份数据，不能从同样坏掉的源再拷）')
 def main():
     if sys.platform == 'win32':
         # 管道默认使用本地代码页；进度与错误文本统一为 UTF-8。
@@ -107,7 +138,7 @@ def main():
             continue
         # 源目录不在、旁边有 <源目录>.std（标准 RomFS 镜像，RomFS 不落散文件）：条目与顺序同目录形态，字节数取镜像记的长度，
         #   修改时间 / inode / ctime 取镜像文件的（镜像换了全部重算）；包里放一份镜像克隆 <前缀>.std，不拆成散文件，index.tsv 照旧逐文件记
-        tree = romfs_list.scan(root, stat_entries=False); im = tree.image
+        tree = scan_source(root); im = tree.image
         spans, ist = (im.files(), os.stat(im.path)) if im is not None else (None, None)
         if im is not None and not spans: empty_stds[name + '.std'] = im.path
         for d, ds, fs in tree.walk():

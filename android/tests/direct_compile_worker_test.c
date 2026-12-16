@@ -1,6 +1,7 @@
 #define _GNU_SOURCE 1
 // 需求编译 worker 宿主回归 —— 同请求去重、不同请求排队、Stop 取消、
 // 超时放弃后丢弃迟到结果、可重启、pause/resume 在等待前后成对出现。
+#include "../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -262,11 +263,11 @@ static void test_workers_overlap(void) {
     CHECK(s2a_compile_worker_submit_async(19, 1, "b", 1, second, why, sizeof why) == 0,
           "submit second foreground identity while the first is running");
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 2;
     pthread_mutex_lock(&gate_mu);
     while (gate_entered < 2)
-        if (pthread_cond_timedwait(&gate_cv, &gate_mu, &deadline)) break;
+        if (s2a_cond_wait_mono(&gate_cv, &gate_mu, &deadline)) break;
     printf("parallel probe: expected compiler entries 2, observed %d before release\n", gate_entered);
     CHECK(gate_entered == 2, "distinct identities enter before either compile is released");
     gate_release = 1;
@@ -313,11 +314,11 @@ static int ordered_compile(void *ctx, uint64_t session, uint64_t generation, con
 
 static unsigned calls_for(struct schedule_gate *gate, unsigned job, int wait_for_entry) {
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 2;
     pthread_mutex_lock(&gate->mu);
     while (wait_for_entry && !gate->calls[job])
-        if (pthread_cond_timedwait(&gate->cv, &gate->mu, &deadline)) break;
+        if (s2a_cond_wait_mono(&gate->cv, &gate->mu, &deadline)) break;
     unsigned calls = gate->calls[job];
     pthread_mutex_unlock(&gate->mu);
     return calls;

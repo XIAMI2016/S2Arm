@@ -4,7 +4,7 @@
 // 场景：不带 IMAGE 标志建的 RGBA8 贴图，CPU 写过（预排布贴图 NvPkg），每轮先由 CPU 整张重写、再被计算着色器当图像写（生产 dispatch，图像槽 img_wr_note → img_wr_upgrade）。
 // 期望（不跑被测实现就能定）：可写用途只需加一次——第 1 轮升级 1 次，之后 CPU 重写只换内容、不该丢掉已加的用途：4 轮合计升级 ≤ 1 次；
 //   每轮 CPU 重写后解析出的贴图都带 ShaderWrite；每轮写完读回 = 着色器写的红色（内容对）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 extern void *h_nvnBootstrapLoader(const char *name);

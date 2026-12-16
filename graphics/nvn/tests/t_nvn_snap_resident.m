@@ -4,7 +4,7 @@
 //   判据（期望值手写）：
 //   ① 等重建时写回的贴图（g_snap_ghost_pend）、只剩幽灵表持有的贴图（g_ghost）各一张，res_add 后放进表 → 会话销毁 → 都不在常驻集、两张表 0 条
 //   反证：销毁处换回只放引用（hm_rel）→ 对应项红（仍在常驻集：常驻集强引用，每回一次快照留一批）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

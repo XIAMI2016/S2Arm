@@ -7,7 +7,7 @@
 //   同一对贴图连派发 3 轮。
 // 期望（不跑被测实现就能定）：底图建时已带渲染目标与写用途；写目标应是同一份存储的不重排视图（同 Ryujinx：存储图像用恒等通道视图），用途随底图。
 //   所以第 2、3 轮升级 0 次，3 轮合计 ≤ 1 次（MetalFX 若要底图没有的用途，只在第 1 轮升级一次）；第 2→3 轮序号表里的底图是同一个对象。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

@@ -46,7 +46,7 @@ def romfs_index_cmd(t):   # 同 tests/romfs_list_img_test.py
     if pre and os.path.isfile(pre): return f'{shlex.quote(dotnet)} {shlex.quote(pre)}', ''
     out = os.path.join(t, 'ri')
     r = subprocess.run([dotnet, 'build', str(R / 'services/romfs_index'), '-c', 'Release', '-o', out], capture_output=True, text=True)
-    if r.returncode: return None, '编 services/romfs_index 失败：' + r.stdout[-300:]
+    if r.returncode: sys.exit('【红】编 services/romfs_index 失败：' + r.stdout[-300:])   # 编不过 = 红，不是跳过（12-14：原先打「跳过」退 0，一条没跑也算绿）
     return f'{shlex.quote(dotnet)} {shlex.quote(os.path.join(out, "romfs_index.dll"))}', ''
 
 
@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='romfs readers img ') as t:
     T = Path(t)
     cmd, why = romfs_index_cmd(t)
     if not cmd:
-        print(f'跳过：{why}'); sys.exit(0)
+        print(f'跳过：{why}'); sys.exit(75)   # 75 = 环境没就绪，不当绿
     D, I = T / 'd' / 't0100@cur', T / 'i' / 't0100@cur'
     for root in (D, I):
         (root / 'exefs').mkdir(parents=True); (root / 'exefs/main').write_bytes(b'NSO0' + b'M' * 300)

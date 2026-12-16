@@ -51,21 +51,57 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         final List<Doc> games = new ArrayList<>();
         Doc keys, titleKeys;
         long gameBytes() { long n = 0; for (Doc d : games) n += d.size; return n; }
+        /** 原件全是 NUP 容器（不加密）：出包不需要 prod.keys。混着 .nsp / .xci 时它们仍要密钥解。 */
+        boolean onlyNup() { if (games.isEmpty()) return false; for (Doc d : games) if (!isNup(d.rel)) return false; return true; }
+        /** 出包前要复制进应用私有目录的 .nup 字节数（{@link PackSource#stageNup}）。 */
+        long nupBytes() { long n = 0; for (Doc d : games) if (isNup(d.rel)) n += d.size; return n; }
     }
 
     static boolean isGame(String name) {
         String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nsz") || n.endsWith(".xcz");
+        return n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nsz") || n.endsWith(".xcz")
+            || isNup(name);   // SW2 的 NUP 容器（一个文件装本体 + 更新 + DLC，不加密、不要 prod.keys）
     }
+
+    static boolean isNup(String name) { return name.toLowerCase(Locale.ROOT).endsWith(".nup"); }
 
     static Uri tree(Context c) {
         String s = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(TREE, null);
         return s == null ? null : Uri.parse(s);
     }
 
+    /**
+     * 玩家单独选过、现在还能用的 prod.keys；没选过返回 null。文件没了、读不了或内容不是密钥的，忘掉这条记录再返回 null，
+     * 开始出包就会让玩家重选（#3137：选成了游戏原件，删掉原件后每次出包都停在「找不到那个文件」，没有重选的入口）。
+     * 要读文件，只在后台线程调。
+     */
     static Uri keysDoc(Context c) {
         String s = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEYS_DOC, null);
-        return s == null ? null : Uri.parse(s);
+        if (s == null) return null;
+        Uri uri = Uri.parse(s);
+        if (isKeys(c, uri)) return uri;
+        Log.w("S2Arm", "Remembered prod.keys is gone or not a key file, asking again: " + uri);
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEYS_DOC).apply();
+        release(c.getContentResolver(), s);
+        return null;
+    }
+
+    /** 这个文档读得出、内容是 prod.keys。 */
+    static boolean isKeys(Context c, Uri uri) {
+        try (InputStream in = c.getContentResolver().openInputStream(uri)) {
+            return in != null && OnDevicePack.isKeys(in);
+        } catch (IOException | RuntimeException unreadable) {   // 文件没了 / 权限没了 / 提供方拒绝：都按不能用算
+            Log.w("S2Arm", "Cannot read key file " + uri, unreadable);
+            return false;
+        }
+    }
+
+    private static void release(ContentResolver r, String uri) {
+        try {
+            r.releasePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException alreadyGone) {
+            Log.i("S2Arm", "Old pack folder permission already gone: " + uri);
+        }
     }
 
     /** 记住玩家选的目录（或单独选的 prod.keys）：拿长期读权限，换了就放掉旧的。 */
@@ -74,13 +110,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         r.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         String old = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key, null);
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key, uri.toString()).apply();
-        if (old != null && !old.equals(uri.toString())) {
-            try {
-                r.releasePersistableUriPermission(Uri.parse(old), Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (SecurityException alreadyGone) {
-                Log.i("S2Arm", "Old pack folder permission already gone: " + old);
-            }
-        }
+        if (old != null && !old.equals(uri.toString())) release(r, old);
     }
 
     /** 给玩家看的目录名：主存储下写相对路径（Download/Switch），别的卷写「卷名：路径」。 */
@@ -170,6 +200,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
     @Override public File keys(File dir) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new OnDevicePack.Failure("建不出密钥目录：" + dir);
         Uri keys = scan.keys != null ? scan.keys.uri : keysFallback;
+        if (keys == null && scan.onlyNup()) return new File(dir, OnDevicePack.KEYS);   // 全是 NUP、不加密：不拷密钥，oneclick 按 NUP 分支跳过
         if (keys == null) throw new OnDevicePack.Failure("游戏目录里没有 " + OnDevicePack.KEYS + "，也没有单独选过");
         File out = new File(dir, OnDevicePack.KEYS);
         copy(keys, out);
@@ -187,16 +218,54 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
     }
 
     /**
+     * .nup 先复制成应用私有目录里的真实文件：guest 里的 nx_unpack（.NET）经 fd 软链打开时 CanSeek=false（实测），
+     * 随机读不了；真实文件没有这个问题。复制落在 run 目录的 src/，出包结束随 run 目录一起删。
+     */
+    @Override public void stageNup(File srcDir, OnDevicePack.Listener listener) throws IOException {
+        List<Doc> nups = new ArrayList<>();
+        for (Doc d : scan.games) if (isNup(d.rel)) nups.add(d);
+        if (nups.isEmpty()) return;
+        if (!srcDir.isDirectory() && !srcDir.mkdirs()) throw new OnDevicePack.Failure("建不出出包暂存目录：" + srcDir);
+        java.util.Set<String> used = new java.util.HashSet<>();
+        for (Doc d : nups) {
+            String base = d.rel.substring(d.rel.lastIndexOf('/') + 1);
+            String name = base;
+            for (int n = 2; used.contains(name); n++) name = n + "-" + base;
+            used.add(name);
+            File to = new File(srcDir, name);
+            listener.line(String.format(Locale.ROOT, "[复制] %s → 应用私有目录（%.1f GB，出包结束后自动删除）", d.rel, d.size / 1e9));
+            long done = 0, next = 512L << 20;
+            try (InputStream in = resolver.openInputStream(d.uri); OutputStream out = Files.newOutputStream(to.toPath())) {
+                byte[] buf = new byte[8 << 20];
+                for (int got; (got = in.read(buf)) > 0; ) {
+                    out.write(buf, 0, got);
+                    done += got;
+                    if (done >= next) { listener.line(String.format(Locale.ROOT, "  [复制] %.1f / %.1f GB", done / 1e9, d.size / 1e9)); next += 512L << 20; }
+                }
+            } catch (IOException e) {
+                throw new OnDevicePack.Failure("复制 " + d.rel + " 失败：" + e.getMessage(), e);
+            }
+            if (d.size > 0 && done != d.size) throw new OnDevicePack.Failure("复制 " + d.rel + " 不完整：" + done + " / " + d.size + " 字节");
+            listener.line(String.format(Locale.ROOT, "[复制] 完成：%s（%.1f GB）", name, done / 1e9));
+        }
+    }
+
+    @Override public long copyBytes() { return scan.nupBytes(); }
+
+    /**
      * 打开全部原件、起本地 socket 等 guest 的 fd_exec.py 连上：发一行 JSON（相对路径表，顺序同描述符）+ SCM_RIGHTS。
      * 只接一个连接；发完就关掉本进程这边的描述符（guest 收到的是各自的副本）。
      */
     @Override public String serve() throws IOException {
-        if (scan.games.isEmpty()) throw new OnDevicePack.Failure("游戏目录里没有 .nsp / .xci / .nsz / .xcz");
+        if (scan.games.isEmpty()) throw new OnDevicePack.Failure("游戏目录里没有 .nsp / .xci / .nsz / .xcz / .nup");
         if (scan.games.size() > MAX_FILES) throw new OnDevicePack.Failure("游戏目录里的原件超过 " + MAX_FILES + " 份，请只放这一款的本体、更新和 DLC");
-        FileDescriptor[] fds = new FileDescriptor[scan.games.size()];
+        // .nup 已由 stageNup 复制成 src/ 里的真实文件，不再走描述符
+        List<Doc> sent = new ArrayList<>();
+        for (Doc d : scan.games) if (!isNup(d.rel)) sent.add(d);
+        FileDescriptor[] fds = new FileDescriptor[sent.size()];
         StringBuilder json = new StringBuilder("[");
         for (int i = 0; i < fds.length; i++) {
-            Doc d = scan.games.get(i);
+            Doc d = sent.get(i);
             ParcelFileDescriptor pfd;
             try {
                 pfd = resolver.openFileDescriptor(d.uri, "r");

@@ -7,6 +7,7 @@
 //   里面的 .ncz（nsz / xcz 的压缩 NCA）由 Ncz.cs 还原成原 NCA 再交 LibHac。
 // --nacp-only：只写 ctl/control.nacp、icon.jpg、unpack.tsv（给已有产物根补元数据，不重解资源）。
 // --exefs-only：只写 exefs/ 与 unpack.tsv 就返回（普查判图形接口 / 位宽用，不解资源）。
+// --html-only：只写 html/（离线网页 HtmlDocument 内容，游戏开离线网页小程序时读），给已有产物根补上，不动别的。
 // --program-index=<n>：多程序合集（一个应用里多支程序，程序号末位 = 序号）解第 n 支：本体 / 更新清单里的 Program、Control 按内容自己的序号挑（ProgramPick.cs），
 //   unpack.tsv 的 title_id 写这支程序的程序号（应用号 + n），多程序合集另写 programs（支数）/ program_index 两行；DLC 仍按应用号认。缺省 0。
 // --romfs-image <清单> <输出镜像>：不要密钥，按清单建标准 RomFS 镜像（RomfsImageList.cs；Switch 2 镜像形态用）。
@@ -83,8 +84,9 @@ static partial class P {
     sealed class UsageError : Exception { public UsageError(string m) : base(m) { } }
     static int Main(string[] a) {
         // 输出固定 UTF-8（无 BOM）：Windows 上 .NET 控制台缺省按系统代码页（中文 Windows 为 GBK）编码，调用方按 UTF-8 读会解不开
-        //   （11-04 Windows 出包机01007EF00011E000：追加内容阶段读 --nacp-only 的中文提示报 UnicodeDecodeError）；Mac / Linux 缺省本就是 UTF-8，字节不变
-        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        //   （11-04 Windows 出包机01007EF00011E000：追加内容阶段读 --nacp-only 的中文提示报 UnicodeDecodeError）；Mac / Linux 缺省本就是 UTF-8，字节不变，所以只在 Windows 上设
+        //   （iOS 的 ConsolePal 不支持设输出编码，一设就抛 PlatformNotSupportedException、进程被 FailFast：12-07 手机出包探针真机局）
+        if (OperatingSystem.IsWindows()) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         try {
             while (true) {
                 try { return Run(a); }
@@ -107,6 +109,7 @@ static partial class P {
     // 一行红字 + 分类码（--inspect 的 stderr、完整解包的兜底共用同一份口径，两份入口说同一件事）
     static void Report(string code, string message, Exception e) {
         Console.Error.WriteLine("🔴 " + message);
+        if (code == "disk_full") foreach (Exception x in Chain(e)) if (x is DiskFullError full) { Console.Error.WriteLine(full.Note); break; }
         Console.Error.WriteLine($"【原因 {code}】");   // 与 --inspect 同形，日志聚合按「【原因 」分类
         KeyGenLine(code);
         if (Trace()) Console.Error.WriteLine(e.ToString());
@@ -116,7 +119,7 @@ static partial class P {
     // 任何没被专门接住的异常翻译成「能照做的红字 + 分类码」。分类码是给普查 / 日志聚合看的，不参与成功判定。
     //   异常链里每一个（含并行读包 AggregateException 的全部 inner）各分一次类，按 Prio 取最具体的那个（#772 F-nxunpack-leaf-first：
     //   原先只顺着第一条 inner 走到底，缺密钥 / 容器坏排在第二条时记成 internal，普查和「内部错误」混在一起）
-    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "io", "oom", "hresult", "source", "usage", "internal" };
+    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "header_unreadable", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "source_in_use", "io", "oom", "hresult", "source", "usage", "internal" };
     static (string Code, string Message) Explain(Exception e) {
         (string Code, string Message) best = ExplainOne(e); int bi = Array.IndexOf(Prio, best.Code);
         foreach (Exception x in Chain(e)) { var r = ExplainOne(x); int i = Array.IndexOf(Prio, r.Code); if (i < bi) { best = r; bi = i; } }
@@ -126,6 +129,9 @@ static partial class P {
     //   原先落进 io「读源文件失败、文件被截断」，玩家去换源文件；被拒的其实多是我们自己的解包工作目录（受控文件夹访问 / 杀毒软件拦写入）
     static bool AccessDenied(Exception x) => x is UnauthorizedAccessException ||
         x is IOException && (x.HResult == unchecked((int)0x80070005) || x.HResult == 13 || (x.Message ?? "").StartsWith("Access to the path", StringComparison.Ordinal));
+    // Windows：ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION；Unix 上 .NET 用 flock 模拟，拿不到锁是 EWOULDBLOCK（macOS 35、Linux 11）
+    static bool SharingDenied(IOException e) => OperatingSystem.IsWindows()
+        ? e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021) : e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11);
     internal static string OutDir;   // 本次输出目录（Run 里赋值）：被拒路径在它下面 = 我们自己的工作目录
     static bool InOutDir(Exception x) {   // 异常原文点名的路径在本次输出目录下
         var m = System.Text.RegularExpressions.Regex.Match(x.Message ?? "", "'([^']+)'");
@@ -142,9 +148,9 @@ static partial class P {
         return $"访问被拒绝（{first}）：被拒的是{what}。{fix}";
     }
     // .NET preserves Unix errno and wraps Windows filesystem errors in HRESULTs.
-    static bool DiskFull(IOException error) => OperatingSystem.IsWindows()
+    static bool DiskFull(IOException error) => error is DiskFullError || (OperatingSystem.IsWindows()
         ? error.HResult is unchecked((int)0x80070070) or unchecked((int)0x80070027)
-        : error.HResult == 28 || error.HResult == (OperatingSystem.IsMacOS() ? 69 : 122);
+        : error.HResult == 28 || error.HResult == (OperatingSystem.IsMacOS() ? 69 : 122));
 
     static (string Code, string Message) ExplainOne(Exception x) {
         string first = (x.Message ?? "").Split('\n')[0];
@@ -163,10 +169,18 @@ static partial class P {
                 return ("hash_mismatch", $"源文件数据哈希校验不过（{first}）：文件被改过（如合进改版资源的整合版）或损坏，换一份原版完整的文件");
             case HorizonResultException h:
                 return ("hresult", $"读内容失败（{first}）：分区表 / 内容头对不上（文件被截断或被改过），或这类内容本工具还不支持");
+            // NCA 头解不开（LibHac：「The file is not an NCA file or the header key is incorrect」，#3191）：原先并进 container_invalid 只叫玩家换文件，实际是 prod.keys 不对。
+            //   头都用同一把 header_key：同一份文件里别的内容头能解开 → 密钥是对的、是这份坏了；一个都解不开 → 两种都可能，多半是密钥
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header") && HeaderOpens() is string id:
+                return ("content_damaged", $"有内容的文件头解不开，但同一份文件里别的内容（{id[..Math.Min(8, id.Length)]}）能正常解开：密钥是对的，是文件本身损坏或不完整。请换一份原版完整的文件（XCI / NSP）再导入（{first}）");
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header"):
+                return ("header_unreadable", $"文件头解不开：多半是 prod.keys 不对或不完整，也可能是文件坏了。请先重新导出完整的 prod.keys 再导入；还不行就换一份原版完整的文件（{first}）");
             case InvalidDataException d:
                 return ("container_invalid", $"容器格式不对（{first}）：不是 xci / nsp，或包里的 .ncz 头损坏，换一份原始包");
             case ArgumentOutOfRangeException or IndexOutOfRangeException:
                 return ("out_of_range", $"读越界（{first}）：源文件被截断（NCZ 声明的长度比实际数据长），或内容号对不上；文件不完整就换一份完整的");
+            case DiskFullError full:
+                return ("disk_full", full.Player);
             case IOException io when DiskFull(io):
                 return ("disk_full", "写入内容所需的磁盘空间不足");
             case UnauthorizedAccessException or IOException when AccessDenied(x):
@@ -175,6 +189,9 @@ static partial class P {
             //   不在的是我们自己的解包工作目录时不算原件的事，照 io 报
             case FileNotFoundException or DirectoryNotFoundException when !InOutDir(x):
                 return ("source_missing", $"找不到源文件（{first}）：原件被挪走或删掉了，或它所在的磁盘没连上（外置盘掉线？）。接上那块盘、确认文件还在原位置，或把原件重新放进来再试");
+            // 别的程序独占着原件（诊断#f5eae9：原先落进 io「文件被截断、换一份完整的」，玩家去重下文件）
+            case IOException io when SharingDenied(io) && !InOutDir(x):
+                return ("source_in_use", $"打不开源文件（{first}）：另一个程序正占着它，文件本身没有坏、不用换。关掉正在用这个文件的程序（下载、网盘、压缩软件等）再试；找不到是哪个就重启电脑");
             case IOException io:   // 含 EndOfStreamException（NCZ 临时文件 / zstd 流提前结束）
                 return ("io", $"读源文件失败（{first}）：文件被截断或读不动（外置盘掉线？），换一份完整的");
             case OutOfMemoryException:
@@ -244,6 +261,12 @@ static partial class P {
             } catch (Exception) { }
         }
         return seen.Count == 0 ? "" : "标题密钥：" + string.Join("；", seen.Select(kv => $"rights id {kv.Key} {kv.Value}")) + "。";
+    }
+    // 这次给的文件里头能解开的第一份内容（header_key 对的证据）；一份都没有 → null
+    static string HeaderOpens() {
+        if (Ks == null) return null;
+        foreach (var (id, open) in Where.ToList()) try { _ = new Nca(Ks, open()).Header.ContentType; return id; } catch (Exception) { }
+        return null;
     }
     internal static string SiblingDecrypts() {
         if (Ks == null) return null;
@@ -368,15 +391,20 @@ static partial class P {
         }
         if (a.Length >= 3 && a[1] == "--inspect") return Inspect(a);
         if (a.Length < 3) {
-            Console.Error.WriteLine("用法：nx_unpack <prod.keys> <输出目录> [--nacp-only | --aoc-only | --exefs-only] [--aoc-index] [--title-id=<16 hex>] [--program-index=<0..15>] [--title-keys=<title.keys>] [--base-only] <xci/nsp…>");
+            Console.Error.WriteLine("用法：nx_unpack <prod.keys> <输出目录> [--nacp-only | --aoc-only | --exefs-only | --html-only] [--aoc-index] [--title-id=<16 hex>] [--program-index=<0..15>] [--title-keys=<title.keys>] [--base-only] <xci/nsp…>");
             Console.Error.WriteLine("测试专用：nx_unpack --test-romfs-publish <尚不存在的测试目录>");
             return 2;
         }
         var t0 = DateTime.UtcNow;
-        Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false;
+        Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false, htmlOnly = false;
         // 单测注入（tests/nx_unpack_fail_test.sh，#792）：Windows 目录改名被拦的原样异常（IOException + E_ACCESSDENIED），被拒路径在输出目录里 / 外
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") is "denied-out" or "denied-src")
             throw new IOException($"Access to the path '{(Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "denied-out" ? Path.Combine(D, "build", "extract", ".romfs-extract-40b3") : Path.Combine(Path.GetTempPath(), "src.xci"))}' is denied.", unchecked((int)0x80070005));
+        // 单测注入（D-WN5M）：真去占一个盘上放不下的输出文件
+        if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "no-room") { Directory.CreateDirectory(D); OutputSpace.Create(Path.Combine(D, "no-room.img"), 1L << 50).Dispose(); }
+        // 单测注入（诊断#f5eae9）：原件被别的程序独占时 .NET 的原样异常
+        if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "in-use")
+            using (var own = new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.None)) new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.Read).Dispose();
         var srcs = new List<string>(); ulong? selectedTitle = null; string titleKeys = null; int programIndex = 0;
         // 只解本体、不叠更新（诊断用：同一份整合包复现旧版本的问题）：--base-only 或环境 S2A_UNPACK_BASE_ONLY=1（出包流水线经环境带下来）。缺省照旧叠最新更新
         bool baseOnly = Environment.GetEnvironmentVariable("S2A_UNPACK_BASE_ONLY") == "1";
@@ -386,6 +414,7 @@ static partial class P {
             else if (a[i] == "--exefs-only") exefsOnly = true;
             else if (a[i] == "--base-only") baseOnly = true;
             else if (a[i] == "--aoc-only") aocOnly = true;
+            else if (a[i] == "--html-only") htmlOnly = true;
             else if (a[i].StartsWith("--title-keys=", StringComparison.Ordinal)) titleKeys = a[i].Substring(13);
             // 多程序合集（ProgramPick.cs）：解同一应用里第几支程序（Program / Control 按内容自己的序号挑），缺省 0
             else if (a[i].StartsWith("--program-index=", StringComparison.Ordinal)) {
@@ -399,7 +428,7 @@ static partial class P {
                 selectedTitle = title;
             } else srcs.Add(a[i]);
         }
-        if (!nacpOnly && !aocOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
+        if (!nacpOnly && !aocOnly && !htmlOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
         NczCore.TempDir = Path.GetDirectoryName(Path.GetFullPath(D.TrimEnd('/')));
         LoadTitleKeys(a[0], titleKeys);
         // 源文件坏（0 字节 / 分区表打不开）：只跳过这一个文件并点名，其余照常；本体 / 更新缺了，下面「不在给的文件里」照样报红并附上这些坏文件
@@ -482,6 +511,8 @@ static partial class P {
             return 0;
         }
 
+        // --html-only：只给已有产物根补离线网页（html/），不动别的
+        if (htmlOnly) { Directory.CreateDirectory(D); ExtractHtml(); return 0; }
         // ---- 控制数据：名称、显示版本、图标 ----
         Directory.CreateDirectory(D); string name = "", nameZh = "", dver = "";
         if (!aocOnly && ctrlId != null && Where.ContainsKey(ctrlId)) {
@@ -492,6 +523,33 @@ static partial class P {
             foreach (string lang in IconLangs) { byte[] ic = ReadAll(cfs, $"/icon_{lang}.dat"); if (ic != null) { File.WriteAllBytes(Path.Combine(D, "icon.jpg"), ic); break; } }
         }
 
+        // ---- 离线网页（HtmlDocument 内容）：游戏开「离线网页」小程序（说明书 / 操作说明 / 部分游戏的内嵌菜单）时读它，解成 <输出目录>/html/ 散文件。
+        //   更新带了同类内容就叠在本体上（同资源分区）；这份内容缺失或解不开只打黄跳过：不影响启动，真开页面时宿主按「页面不在」报具名原因
+        void ExtractHtml() {
+        string htmlBase = Cid(app, ContentType.HtmlDocument), htmlPat = pat == null ? null : Cid(pat, ContentType.HtmlDocument);
+        if (htmlBase != null || htmlPat != null) {
+            string hb = htmlBase != null && Where.ContainsKey(htmlBase) ? htmlBase : null, hp = htmlPat != null && Where.ContainsKey(htmlPat) ? htmlPat : null;
+            Stage = $"离线网页（内容 {(hb ?? hp ?? htmlBase ?? htmlPat)[..8]}）";
+            try {
+                if (hb == null && hp == null) throw new IOException("内容不在给的文件里");
+                // 更新里的这份是增量段（BKTR）才叠本体；是完整段就单用它
+                bool delta = hp != null && hb != null && IsPatchData(new Nca(Ks, Where[hp]()));
+                Func<IStorage> hopen = () => delta ? new Nca(Ks, Where[hb]()).OpenStorageWithPatch(new Nca(Ks, Where[hp]()), NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid)
+                    : new Nca(Ks, Where[hp ?? hb]()).OpenStorage(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
+                var hitems = new List<Item>(); var hfs = new RomFsFileSystem(hopen()); string hdst = Path.Combine(D, "html");
+                Walk(hfs, "/", "html", hdst, hopen, hitems);
+                foreach (Item it in hitems) {
+                    Directory.CreateDirectory(Path.GetDirectoryName(it.Dst));
+                    using var f = new UniqueRef<IFile>(); hfs.OpenFile(ref f.Ref, it.Path.ToU8Span(), OpenMode.Read).ThrowIfFailure();
+                    using var o = File.Create(it.Dst); byte[] buf = new byte[1 << 20];
+                    for (long p = 0; p < it.Size;) { f.Get.Read(out long got, p, buf.AsSpan(0, (int)Math.Min(buf.Length, it.Size - p)), ReadOption.None).ThrowIfFailure(); if (got <= 0) throw new IOException($"读不出 {it.Rel} @{p}"); o.Write(buf, 0, (int)got); p += got; }
+                }
+                Console.WriteLine($"离线网页：{hitems.Count} 个文件 {hitems.Sum(i => i.Size) >> 10} KB → html/");
+            } catch (Exception e) when (e is not LibHac.Common.Keys.MissingKeyException) {
+                Console.WriteLine($"🟡 离线网页（HtmlDocument）解不开（{e.GetType().Name}：{e.Message.Split('\n')[0]}），跳过；游戏开离线网页时会报页面不在");
+            }
+        }
+        }
         if (nacpOnly || aocOnly) {
             if (nacpOnly && !File.Exists(Path.Combine(D, "ctl", "control.nacp"))) { Console.Error.WriteLine("🔴 清单里没有控制分区（或不在给的文件里）"); return 1; }
             // 版本核对：元数据必须和输出目录里已有的 exefs 同一版本——比 main 模块的构建号（NSO 头 0x40 起 16 字节）
@@ -634,6 +692,7 @@ static partial class P {
             Console.WriteLine($"🟢 追加内容：程序号 {tid:x16}；清单里 {dlc.Count} 个，解出 {aocIdx.Count} 个（{items.Sum(i => i.Size) >> 20} MB）{string.Concat(aocRows.Select(r => "；" + r.Split('\t')[1]))}；{(DateTime.UtcNow - t0).TotalSeconds:F0} 秒");
             return 0;
         }
+        ExtractHtml();
         if (aocIndex) File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\n" + string.Concat(aocRows.Select(r => r + "\n")));
         WriteResourceManifest(Path.Combine(D, "unpack.tsv"), $"title_id\t{pid:x16}\nname\t{name}\nname_zh\t{nameZh}\ndisplay_version\t{dver}\n{vers}{multi}builds\t{string.Join(' ', builds)}\naoc\t{string.Join(',', aocIdx)}\n", romfsResult);
         int nromfs = romfsResult?.Files ?? items.Count(i => i.Rel.StartsWith("romfs/"));
@@ -669,7 +728,7 @@ static partial class P {
     static void Index(string src, bool inspect = false) {
         // 长度取打开后的流（跟随符号链接）：FileInfo(src).Length 在 Unix 上是链接自身的长度（10-26 Downloads 里指向移动硬盘的链接全当成非卡带镜像）
         string fn = Path.GetFileName(src); bool xci = false; long len;
-        using (var fh = File.OpenRead(src)) {
+        using (var fh = SourceSlice.OpenStream(src)) {
             len = fh.Length;
             if (len == 0) throw new SourceError($"{fn} 是 0 字节：源文件是空的（拷贝 / 下载没完成），换一份完整的");
             byte[] m = new byte[4]; if (len >= 0x104) { fh.Position = 0x100; fh.ReadExactly(m); xci = m.AsSpan().SequenceEqual("HEAD"u8); } }
@@ -789,6 +848,7 @@ static partial class P {
         value = v; return true;
     }
     static int HexVal(char c) => c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    static bool IsPatchData(Nca n) => n.GetFsHeader(Nca.GetSectionIndexFromType(NcaSectionType.Data, n.Header.ContentType)).IsPatchSection();
     static byte[] ReadAll(IFileSystem fs, string path) {
         using var f = new UniqueRef<IFile>(); if (fs.OpenFile(ref f.Ref, path.ToU8Span(), OpenMode.Read).IsFailure()) return null;
         f.Get.GetSize(out long n).ThrowIfFailure(); byte[] v = new byte[n]; f.Get.Read(out _, 0, v, ReadOption.None).ThrowIfFailure(); return v;
@@ -798,6 +858,8 @@ static partial class P {
                                            "Dutch", "CanadianFrench", "Portuguese", "Russian", "Korean", "TraditionalChinese", "BrazilianPortuguese" };
     // 游戏名：NACP 开头 16 个语言条目各 0x300 字节（名 0x200 + 发行商 0x100），取第一个非空；新 SDK 把这 0x3000 字节压成「u16 长度 + raw deflate」、解开是 32 × 0x300（上游 nx_extract 同法）
     // lang：0 美式英语 … 13 繁体中文、14 简体中文；该语言没填返回 null，lang<0 = 第一个非空
+    // 语言槽 → lproj 代码（同 pack/display_name.py LPROJ；只列手机 / 启动器界面会用到的，其余语言的标题不进库）
+    static readonly (int Slot, string Code)[] TitleLprojs = { (0, "en"), (1, "en-GB"), (2, "ja"), (3, "fr"), (5, "es-419"), (6, "es"), (9, "fr-CA"), (13, "zh-Hant"), (14, "zh-Hans") };
     static string TitleName(byte[] nacp, int lang) {
         byte[] t = nacp; int n = nacp[0] | nacp[1] << 8;
         if (n > 0 && n <= 0x2ffe) try {

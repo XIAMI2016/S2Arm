@@ -4,7 +4,7 @@
 //   建 1024x1024 RGBA8 私有贴图 → 私有贴图 +它的 allocatedSize；2 MB 私有缓冲 → 私有缓冲 +allocatedSize；1 MB 共享缓冲 → 其它共享缓冲 +allocatedSize；
 //   两个 8 MB 游戏池只对其中一个取 GPU 地址（进驻留集）→ 池零拷贝缓冲 +8 MB（没取地址的那个不算），先写过的 1 MB 一定在常驻里（常驻 ≥ 1 MB、≤ 8 MB）；
 //   GPU 可见的视图不重复计（贴图视图 +0）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

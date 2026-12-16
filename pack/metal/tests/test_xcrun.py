@@ -34,7 +34,7 @@ class DarlingShim(unittest.TestCase):
 
     def test_maps_absolute_paths_through_system_root(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             (root / "bin").mkdir()
             (root / "bin/metal").write_text("", encoding="utf-8")
             launcher = root / "bin/darling-run"
@@ -50,6 +50,21 @@ class DarlingShim(unittest.TestCase):
             self.assertIn(_system_root() + str(root / "x.air"), result.stdout)
             self.assertIn(str(root / "bin/metal"), result.stdout)
             self.assertIn("--root", result.stdout)
+
+    def test_resolves_symlinks_before_mapping(self):
+        """客体里解不开指向宿主绝对路径的软链：源文件、产物、HOME 经软链给进来时，交给工具的是真路径"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            env = self._fake(root)
+            (root / "real").mkdir()
+            (root / "link").symlink_to(root / "real")
+            (root / "real/x.metal").write_text("", encoding="utf-8")
+            argv = self._metal_argv(root, env, "-c", str(root / "link/x.metal"), "-o", str(root / "link/x.air"))
+            self.assertIn(_system_root() + str(root / "real/x.metal"), argv)
+            self.assertEqual(argv[argv.index("-o") + 1], _system_root() + str(root / "real/x.air"))
+            (root / "bin/darling-run").write_text("#!/usr/bin/env python3\nimport json,os\nprint(json.dumps([os.environ['HOME']]))\n", encoding="utf-8")
+            argv = self._metal_argv(root, dict(env, S2A_DARLING_HOME=str(root / "link/home")), "-c", str(root / "real/x.metal"))
+            self.assertEqual(argv, [_system_root() + str(root / "real/home")])
 
     def _fake(self, root: Path) -> dict:
         """假 Darling：darling-run 打印收到的参数，并把参数里客体路径指向的管线脚本内容原样打出（去掉 SYSTEM_ROOT 前缀读宿主文件）"""
@@ -77,7 +92,7 @@ class DarlingShim(unittest.TestCase):
     def test_metal_gets_a_minimal_sdk(self):
         """前端没有 SDK 就不把 SDK 版本写进 AIR（随包归档少 SDK Version 段、与 Mac 产物对不上）：垫片要给一份最小的"""
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             env = self._fake(root)
             argv = self._metal_argv(root, env, "-mmacosx-version-min=27.0", "-c", str(root / "x.metal"), "-o", str(root / "x.air"))
             self.assertIn("-isysroot", argv)
@@ -89,7 +104,7 @@ class DarlingShim(unittest.TestCase):
 
     def test_metal_keeps_the_callers_isysroot(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             env = self._fake(root)
             own = root / "own"; (own / "MacOSX.sdk").mkdir(parents=True)
             argv = self._metal_argv(root, env, "-isysroot", str(own / "MacOSX.sdk"), "-mmacosx-version-min=26.0", "-c", str(root / "x.metal"))
@@ -99,7 +114,7 @@ class DarlingShim(unittest.TestCase):
 
     def test_sdk_version_follows_the_deployment_target(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             env = self._fake(root)
             argv = self._metal_argv(root, env, "-mmacosx-version-min=26.0", "-c", str(root / "x.metal"))
             sdk = Path(argv[argv.index("-isysroot") + 1][len(_system_root()):])
@@ -109,7 +124,7 @@ class DarlingShim(unittest.TestCase):
         """xcrun -f metal-tt 交出的是指回本垫片的入口（调用方按路径直接执行；工具链里是 Mach-O，Linux 上直接执行报 Exec format error）"""
         negctl(self)
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             env = self._fake(root)
             found = subprocess.run([str(XCRUN), "-sdk", "macosx", "-f", "metal-tt"], capture_output=True, text=True, env=env)
             self.assertEqual(found.returncode, 0, found.stderr)
@@ -128,7 +143,7 @@ class DarlingShim(unittest.TestCase):
         """metal-tt 管线脚本里 libraries 的 path 是宿主路径：客体里看到的副本要带 SYSTEM_ROOT；别的字段不动；用完副本删掉"""
         import json
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             env = self._fake(root)
             script = root / "p.mtl4-json"
             lib = root / "m.metallib"

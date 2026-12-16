@@ -96,6 +96,13 @@ static class T
             var mm = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 7, W = 1024, H = 1024, Scale = 1 }, new WidenSession.Tex { Id = 9, W = 32, H = 32, Scale = 1 } }, push, out _);
             var mp = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 486, W = 1024, H = 512, Scale = 1 }, new WidenSession.Tex { Id = 8, W = 4, H = 4, Scale = 1 } }, push, out _);
             Check("采资源贴图 + 没放宽小渲染目标的材质笔 → 照旧按 k 铺满；离屏层 + 占位小图 → 原尺寸居中", "ScaleK CenterNative", $"{mm} {mp}");
+            // 12-09 #2905 天空后处理：全屏笔只采查找表（渲染目标，但形状不像横屏画面）→ 是整幅画面处理，按 k 铺满，不原尺寸居中。
+            //   手算期望：256×256 散射表 / 256×16 调色条 / 512×1024 竖图 → ScaleK；对照 1024×512（2:1 横屏形）仍 CenterNative（上面已核）
+            s.Texture(30, 256, 256, 1, WidenSession.UseRt); s.Texture(31, 256, 16, 1, WidenSession.UseRt); s.Texture(32, 512, 1024, 1, WidenSession.UseRt);
+            var lq = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 30, W = 256, H = 256, Scale = 1 } }, push, out _);
+            var ls = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 31, W = 256, H = 16, Scale = 1 } }, push, out _);
+            var lt = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 32, W = 512, H = 1024, Scale = 1 } }, push, out _);
+            Check("全屏笔只采查找表形状的渲染目标（方 / 细长条 / 竖）→ 按 k 铺满，不当离屏层", "ScaleK ScaleK ScaleK", $"{lq} {ls} {lt}");
         }
         // 游戏自己出宽图（第二层，Ui 模式）：宿主不放宽渲染目标，游戏的场景层按宽尺寸画（11-02 维护者 测试设备1 塞尔达：场景 1564×720 不属 16:9 一族、登记过渲染目标）。
         //   上屏目标 1 按屏幕比视口 1564×720 画（原生宽区域）、只采样场景层 50 的一笔 → 不收进原尺寸居中（期望 ScaleK，同 968a20ebe 之前）；改前是 CenterNative，整幅场景缩成中间 1/k
@@ -286,6 +293,270 @@ static class T
             Check("读法文本：按槽号升序、映射不到的跳过", "1:0,2;4:*", SpirvCbufUseText.Format(new[] { u9, u5, u3 }, map));
             var p = SpirvCbufUseText.Parse("0:0,1;2:*;bad;30:1", 18);
             Check("读法文本解析：槽 0 读 0、1，槽 1 不读，槽 2 动态，越界项跳过", "True True False True", $"{p[0].Contains(0) && p[0].Contains(1) && !p[0].Contains(2)} {p[1] == null} {p[0].Dynamic} {p[2].Dynamic}");
+        }
+
+        // 不同的图共用低位。交错查询、追加和清除内容标记，再复用图号，尺寸和来历分别核对。
+        {
+            var f = new WidenFrame(new WidenRewriter(2346f / 1080));
+            const uint low = 4095, high = uint.MaxValue, empty = 8191;
+            f.OnCreateTexture(low, 1280, 720);
+            f.OnCreateTexture(high, 1564, 720);
+            f.MarkBands(low);
+            f.OnCopyPageSource(high, true);
+            f.OnTargetFilled(high, 320, 180, true);
+            string State(uint id) => $"{f.IsWide(id)} {f.IsNative(id)} {f.IsBands(id)} {f.IsPageSource(id)} {f.IsScreenCopy(id)}";
+            Check("采样图来历：高编号和低编号不串", "False True False True True | True False True False False", $"{State(high)} | {State(low)}");
+            Check("采样图来历：同槽的未登记编号", "False False False False False", State(empty));
+            f.OnTargetCleared(high);
+            Check("采样图来历：清屏去掉内容标记并保留原生尺寸", "False True False False False", State(high));
+            f.OnReleaseTexture(low);
+            f.OnCreateViewTall(high, 1280, 720, 880);
+            Check("采样图来历：同号竖向视图取代原生图", "False False False False False | True False False False False", $"{State(low)} | {State(high)}");
+            f.OnFixedTexture(high);
+            Check("采样图来历：改成定宽图不留加高标记", "False False False False False", State(high));
+        }
+
+        // 不同绑定可以携带相同常量。只可复用逐字节相同且镜头状态未变的整段未命中。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] same = new byte[256], dst = new byte[256];
+            f.OnGuestBound(1, 0, same);
+            long before = f.ScanBytes;
+            f.OnGuestBound(2, 256, same);
+            Check("直连整段筛查：重复的空常量不重复扫描", true, before > 0 && f.ScanBytes == before);
+            byte[] collision = new byte[256];
+            B(Proj()).CopyTo(collision, 0);
+            var words = MemoryMarshal.Cast<byte, uint>(collision.AsSpan());
+            for (int i = 0; i < 16; i++) words[^1] = unchecked(words[^1] - words[i]);   // 字和仍为零
+            f.OnGuestBound(3, 0, collision);
+            Check("直连整段筛查：长度和字和相同、内容不同的投影必须命中", true,
+                f.Emit(3, 0, collision, dst) > 0 && BitConverter.ToSingle(dst) == P00 / K);
+            f.OnGuestBound(4, 0, collision);
+            Check("直连整段筛查：有效投影在另一缓冲也要登记", true, f.Emit(4, 0, collision, dst) > 0);
+            // 长度加字和相同，依次让同一缓存槽装入短段、长段、短段。命中放在扩容后的最后一个窗口。
+            byte[] tiny = new byte[64], large = new byte[1024], output = new byte[1024];
+            BitConverter.TryWriteBytes(tiny, 1024 - 64);
+            f.OnGuestBound(8, 0, tiny);
+            f.OnGuestBound(9, 0, large);
+            B(Proj()).CopyTo(large, 960);
+            var largeWords = MemoryMarshal.Cast<byte, uint>(large.AsSpan());
+            for (int i = 240; i < 256; i++) largeWords[0] = unchecked(largeWords[0] - largeWords[i]);
+            f.OnGuestBound(10, 0, large);
+            Check("直连整段筛查：同槽扩容后仍核对最后一个投影", true,
+                f.Emit(10, 0, large, output) > 0 && BitConverter.ToSingle(output, 960) == P00 / K);
+            f.OnGuestBound(11, 0, tiny);
+            Check("直连整段筛查：缩短后不继承长段末尾的命中", 0, f.Emit(11, 0, tiny, output));
+        }
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] coefficients = new byte[256], dst = new byte[256];
+            B(P00, P11).CopyTo(coefficients, 0);
+            f.OnGuestBound(5, 0, coefficients);
+            Check("直连整段筛查：尚未看到镜头，独立系数对不改写", 0, f.Emit(5, 0, coefficients, dst));
+            f.OnGuestBound(6, 0, B(Proj()));
+            f.OnGuestBound(7, 0, coefficients);
+            Check("直连整段筛查：镜头出现后同一段字节重判", true,
+                f.Emit(7, 0, coefficients, dst) > 0 && MathF.Abs(BitConverter.ToSingle(dst) - P00 / K) < 1e-6f);
+        }
+
+        // 位图每字 64 粒，每页 256 粒；连续的边缘只在真正的空隙处分段。
+        {
+            var sh = new CbufShadow(); var runs = new List<(int, int)>();
+            sh.Cover(8, 0, 8192); sh.Cover(8, 12288, 4096);
+            sh.Write(8, 0, new byte[16384], runs, out var b);
+            string Query(int a, int z) { CbufShadow.EdgeRuns(b, a, z, runs); return string.Join(" ", runs); }
+            CbufShadow.MarkEdges(b, 976, 1072);
+            CbufShadow.MarkEdges(b, 4048, 4144);
+            CbufShadow.MarkEdges(b, 8177, 12307);
+            Check("上传边缘跨字、跨页、跳过无影子的页，首尾截在查询范围", "(989, 1072) (4048, 4144) (8176, 8192) (12288, 12291)", Query(989, 12291));
+            Check("空查询不报半粒", "", Query(1013, 1013));
+            CbufShadow.MarkEdges(b, 1024, 4144);
+            Check("重新上传中间清空、两端保留", "(976, 1072) (4096, 4144)", Query(0, 4200));
+            for (int i = 5120; i < 7168; i += 64) CbufShadow.MarkEdges(b, i, i + 64);
+            Check("连过全满的两个字，末位 63 仍可见", "(5120, 7168)", Query(5000, 7200));
+            CbufShadow.MarkEdges(b, 5120, 7168);
+            Check("不能顺带清掉本次上传外的边缘", "(4096, 4144) (5120, 5168) (7120, 7168)", Query(4080, 7300));
+            sh.InvalidateAll();
+            CbufShadow.MarkEdges(b, 960, 1088);
+            Check("相邻粒还未知时，对齐上传不立边缘", "", Query(960, 1088));
+            CbufShadow.MarkEdges(b, 961, 1087);
+            Check("半粒上传头尾各覆盖四粒、首尾相接", "(960, 1088)", Query(960, 1088));
+        }
+
+        // 两处有相同的改动和边缘；只省去识别，影子、改动版本仍要更新。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[576];
+            f.OnGuestBound(1, 0, data);
+            f.OnGuestBound(2, 128, data);
+            data[224] = 7;
+            f.OnGuestBound(1, 0, data);
+            long scan = f.ScanBytes;
+            f.OnGuestBound(2, 128, data);
+            Check("分段筛查：同一镜头下重复的区间和内容免重扫", scan, f.ScanBytes);
+            byte[] read = new byte[data.Length];
+            Check("分段筛查：复用未命中仍更新影子", true, f.Shadow.Get(2).ReadKnown(128, read) && data.AsSpan().SequenceEqual(read));
+        }
+        // 内容每笔更换时少存快照。整段和增量各自限频；少查表不能漏掉实际的改写，也不能永远关掉复用。
+        foreach (bool whole in new[] { true, false })
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            var changed = new List<(int Lo, int Hi)>();
+            byte[] data = new byte[256], dst = new byte[256];
+            ulong id = 0;
+            string what = whole ? "整段" : "增量";
+            long Submit(bool all, int value, bool projection = false)
+            {
+                Array.Clear(data);
+                ++id;
+                if (!all)
+                {
+                    f.Shadow.Cover(id, 0, data.Length);
+                    f.Shadow.Write(id, 0, data, changed, out _);
+                }
+                if (projection) B(Proj()).CopyTo(data, 128);
+                else BitConverter.TryWriteBytes(data.AsSpan(128), value);
+                long before = f.ScanBytes;
+                f.OnGuestBound(id, 0, data);
+                return f.ScanBytes - before;
+            }
+            for (int i = 1; i <= 64; i++) Submit(whole, i);
+            Submit(whole, 65);
+            Check(what + "低复用：接下来的相同内容仍直接扫描", true, Submit(whole, 65) > 0);
+            Submit(!whole, 66);
+            Check(what + "低复用：另一种扫描照常命中", 0L, Submit(!whole, 66));
+            Submit(whole, 0, true);
+            Check(what + "低复用：仍识别完整投影", true, f.Emit(id, 0, data, dst) > 0 && BitConverter.ToSingle(dst, 128) == P00 / K);
+            for (int i = 0; i < 64; i++) Submit(whole, 67);
+            Submit(whole, 68);
+            Check(what + "低复用：重新命中后恢复逐笔查询", 0L, Submit(whole, 68));
+        }
+        // 小缓冲只改头或尾一粒，重判一个窗口比复制整段快。相同输入换缓冲时也直接判。
+        foreach (int edge in new[] { 0, 240 })
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[256];
+            f.OnGuestBound(1, 0, data); f.OnGuestBound(2, 0, data);
+            data[edge] = 1;
+            f.OnGuestBound(1, 0, data);
+            long scanned = f.ScanBytes;
+            f.OnGuestBound(2, 0, data);
+            Check("首尾一粒直接重判，不存全段快照 " + edge, true, f.ScanBytes > scanned);
+        }
+        // 变动向量和相对区间相同，邻居不同。用变动段选槽后仍要比较完整的候选字节。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[576], dst = new byte[576], proj = B(Proj());
+            var changed = new List<(int Lo, int Hi)>();
+            for (ulong id = 1; id <= 2; id++)
+            {
+                Array.Clear(data);
+                if (id == 2) proj.AsSpan(16).CopyTo(data.AsSpan(304));
+                f.Shadow.Cover(id, 0, data.Length);
+                f.Shadow.Write(id, 0, data, changed, out _);
+                proj.AsSpan(0, 16).CopyTo(data.AsSpan(288));
+                f.OnGuestBound(id, 0, data);
+                int hits = f.Emit(id, 0, data, dst);
+                Check("增量按变化段选槽：相邻字节不同仍分开判 " + id, true,
+                    id == 1 ? hits == 0 : hits > 0 && BitConverter.ToSingle(dst, 288) == P00 / K);
+            }
+        }
+        // 最终字节一样，但首次只需判后半段，另一个缓冲要判前面的投影。片段的未命中不能替整段作答。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[576], dst = new byte[576];
+            B(Proj()).CopyTo(data, 32);
+            var changed = new List<(int Lo, int Hi)>();
+            byte[] prior = (byte[])data.Clone(); prior[288] = 42; prior[416] = 19;
+            f.Shadow.Cover(3, 0, prior.Length); f.Shadow.Write(3, 0, prior, changed, out _);
+            f.OnGuestBound(3, 0, data);
+            Check("分段筛查：只改后半段时没有投影命中", 0, f.Emit(3, 0, data, dst));
+            // 后两个区间一样，进入同一个散列槽，只有完整的区间序列能区分。
+            Array.Clear(prior, 32, 64);
+            f.Shadow.Cover(4, 0, data.Length); f.Shadow.Write(4, 0, prior, changed, out _);
+            f.OnGuestBound(4, 0, data);
+            Check("分段筛查：改动区间不同，前面的投影仍要识别", true, f.Emit(4, 0, data, dst) > 0 && BitConverter.ToSingle(dst, 32) == P00 / K);
+        }
+
+        // 同一改写命中只覆盖当前绑定的一部分。按绑定与命中的交集逐字节比，不能凭整处投影命中就复制整个绑定。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            var src = new byte[65536];
+            B(Proj()).CopyTo(src, 16);
+            B(Proj()).CopyTo(src, 256);
+            f.OnGuestBound(9, 0, src);
+            var expected = new byte[src.Length];
+            int hits = f.Emit(9, 0, src, expected);
+            Check("直连出数对照：两处投影都需要改写", true, hits == 2 && BitConverter.ToSingle(expected, 16) == P00 / K && BitConverter.ToSingle(expected, 256) == P00 / K);
+            var dst = new byte[src.Length];
+            Array.Fill(dst, (byte)0xD3);
+            Check("直连出数：绑定只覆盖投影未动的尾部，暂存不动", true, f.Emit(9, 40, src.AsSpan(40, 40), dst) == 0 && dst.AsSpan().IndexOfAnyExcept((byte)0xD3) < 0);
+            Check("直连出数：整段已是所需字节时不拷贝", true, f.Emit(9, 0, expected, dst) == 0 && dst.AsSpan().IndexOfAnyExcept((byte)0xD3) < 0);
+            Check("直连出数：同值不需要暂存", 0, f.Emit(9, 0, expected, Span<byte>.Empty));
+            var mixed = (byte[])expected.Clone();
+            mixed[257] ^= 1;
+            Check("直连出数：首处相同、后面一位不同，仍给完整副本", true, f.Emit(9, 0, mixed, dst) > 0 && dst.AsSpan().SequenceEqual(expected));
+            Check("直连出数：截取单个变化字节", true, f.Emit(9, 257, mixed.AsSpan(257, 1), dst) == 1 && dst[0] == expected[257]);
+            Check("直连出数：没有改变命中表，原输入仍需改写，短暂存仍报错", -1, f.Emit(9, 0, src, dst.AsSpan(1)));
+        }
+
+        // 读法前 64 个 vec4 的位图与高位读法必须共同覆盖跨界投影。只读相邻一项不能算作命中。
+        {
+            bool Sees(int first, string slots)
+            {
+                var s = new WidenSession(2346, 1080, true, false, false);
+                s.Texture(1, 1568, 720, 1, WidenSession.UseRt);
+                s.Targets(1, 0);
+                nint ptr = Pinned(2048, out byte[] data, out int start);
+                B(Proj()).CopyTo(data, start + 16 * first);
+                s.CbufBind(0, 0, ptr, 2048);
+                int[] shader = { s.Shader("0:" + slots, false), 0, 0, 0, 0, 0 };
+                var tex = new[] { new WidenSession.Tex { Id = 11, W = 1024, H = 1024, Scale = 1 } };
+                s.Draw(0, 1568, 720, 1, shader, WidenSession.DrawColor, tex, stackalloc float[4], out _);
+                GC.KeepAlive(data);
+                return s.Frame.DrawReadCam;
+            }
+            Check("直连读法：首位、末位、前 64 项之外、相邻未覆盖", "True True True False",
+                $"{Sees(0, "0")} {Sees(60, "63")} {Sees(64, "64")} {Sees(60, "0,64")}");
+            Check("直连读法：投影跨过 63/64 边界、动态下标、仅在两侧读", "True True True False",
+                $"{Sees(62, "1,64")} {Sees(62, "63,63")} {Sees(66, "*")} {Sees(62, "0,61,66")}");
+        }
+
+        // 同一槽下次绘制的投影还在原处，但旁边的绑定给命中表增删了条目。前一个投影的末端恰好是这里的起点。
+        {
+            var s = new WidenSession(2346, 1080, true, false, false);
+            s.Texture(1, 1568, 720, 1, WidenSession.UseRt);
+            s.Frame.OnRenderTargets(1, 0);
+            nint ptr = Pinned(4096, out byte[] data, out int start);
+            if (((long)ptr & 0xffffff) + 768 > 1 << 24) { ptr += 1024; start += 1024; }   // 三槽同一个影子键
+            var tex = new[] { new WidenSession.Tex { Id = 7, W = 1024, H = 1024, Scale = 1 } };
+            int[] shader = { s.Shader("17:0,1,2,3", false), 0, 0, 0, 0, 0 };
+            byte[] scratch = new byte[256];
+            void Set(int slot, int off, bool on)
+            {
+                int at = start + off + (off == 0 ? 192 : 0);
+                if (on) B(Proj()).CopyTo(data, at); else Array.Clear(data, at, 64);
+                s.CbufBind(0, slot, ptr + off, 256);
+            }
+            string Read()
+            {
+                Span<float> push = stackalloc float[4];
+                var m = s.Draw(0, 1568, 720, 1, shader, WidenSession.DrawColor, tex, push, out _);
+                int changed = s.CbufEmit(0, 17, scratch);
+                return $"{m} {changed} {BitConverter.ToSingle(scratch):F6}";
+            }
+            Set(1, 0, true); Set(17, 256, true); Set(2, 512, true);
+            string want = $"Hor 1 {P00 / K:F6}";
+            Check("直连命中定位：只读末槽，左邻恰好在起点结束", want, Read());
+            Set(1, 0, false);
+            Check("直连命中定位：删左邻后本项前移", want, Read());
+            Set(1, 0, true);
+            Check("直连命中定位：插左邻后本项后移", want, Read());
+            Set(17, 256, false); Read();
+            Check("直连命中定位：本项删掉后，右邻从绑定末端开始，不改写", 0, s.CbufEmit(0, 17, scratch));
+            Set(17, 256, true);
+            Check("直连命中定位：补回本项重新出数", want, Read());
+            GC.KeepAlive(data);
         }
 
         // 动森形状（只管界面层）：界面投影（16:9 透视，手算 P00/K）在游戏内存里；画到 600×300 离屏界面贴图要原值，画到 1568×720 原生宽目标要改写值
@@ -879,6 +1150,41 @@ static class T
             float[] wv2 = new float[16];
             Check("界面画布：逐窗口路径同样认", true, new WidenRewriter(A0) is var rw3 && rw3.QuickWindow(cv) && rw3.RewriteWindow(cv, wv2, out var kc, out _) && kc == WidenKind.UiOrtho);
         }
+        // 画布宽高和偏移只占两个向量。后一个常量独立，不能决定它是否被认出或被一并登记。
+        {
+            var use = new CbufUse { Binding = 0, Dynamic = true };
+            byte[] canvas = B(2f / 1280, -2f / 720, 0, 0, 2f / 1280, -2f / 720, -640, -360);
+            var f = new WidenFrame(new WidenRewriter(A0));
+            f.OnGuestBound(1, 0, canvas);
+            Check("恰好 32 字节的画布", true, f.ReadsUiOrtho(1, 0, 32, use));
+            var together = new byte[96]; canvas.CopyTo(together, 0); B(Proj()).CopyTo(together, 32);
+            var buf = f.OnGuestBound(2, 0, together);
+            var dst = new byte[96];
+            Check("画布紧接投影，两笔分别登记，投影照改", true, buf.HitCount == 2 && f.ReadsUiOrtho(2, 0, 32, use)
+                && f.Emit(2, 0, together, dst) == 2 && dst.AsSpan(0, 32).SequenceEqual(canvas) && BitConverter.ToSingle(dst, 32) == P00 / K);
+            f.OnGuestBound(3, 0, new byte[96]);
+            f.OnGuestBound(3, 0, together);
+            Check("增量上报 32 字节画布不吞掉投影", true, f.ReadsUiOrtho(3, 0, 32, use)
+                && f.Emit(3, 0, together, dst) == 2 && dst.AsSpan(0, 32).SequenceEqual(canvas) && BitConverter.ToSingle(dst, 32) == P00 / K);
+            var separate = new byte[96]; B(Proj()).CopyTo(separate, 32);
+            f.OnGuestBound(4, 0, separate); f.OnGuestBound(4, 0, separate);
+            f.OnGuestBound(4, 0, together);
+            Check("后半段已有命中，前半段仍可登记画布", true, f.ReadsUiOrtho(4, 0, 32, use));
+            var tail = new byte[64]; canvas.CopyTo(tail, 0);
+            B(float.NaN, 3, 5, 7, 11, 13, 17, 19).CopyTo(tail, 32);
+            f.OnGuestBound(5, 0, tail);
+            Check("无关数据含非有限数不影响前面的画布", true, f.ReadsUiOrtho(5, 0, 32, use) && !f.ReadsUiOrtho(5, 32, 32, use));
+            for (int i = 0; i < 2; i++)
+            {
+                ulong key = (ulong)(8 + i);
+                f.OnBufferData(key, i * 16, canvas.AsSpan(i * 16, 16), dst);
+                f.OnBufferData(key, (1 - i) * 16, canvas.AsSpan((1 - i) * 16, 16), dst);
+                Check("画布分两段上传，顺序 " + i, true, f.ReadsUiOrtho(key, 0, 32, use));
+            }
+            var invalid = (byte[])canvas.Clone(); BitConverter.GetBytes(-639f).CopyTo(invalid, 24);
+            f.OnGuestBound(20, 0, invalid);
+            Check("偏移不在画布中心时不能登记", false, f.ReadsUiOrtho(20, 0, 32, use));
+        }
         // 正交投影的逆（10-22 暗黑2 营地，回放取的真实数值：逆投影 c[17..20] 按行存放 = diag(1/P00, 1/P11, 9990) + z 平移 −10000，列存读 w 行 = 0001）：
         // 光照遮罩用 c[17].x 把屏幕 x 换回视空间，没改 → 光斑横向拉宽 k 倍。期望按构造：先认过正交投影 P（签名 P00 = 0.0254535、P11 = 0.0452507）后，逆投影 [0] = 39.2873·K、其余不动；
         // 没认过镜头不改；对角 16:9 但对不上签名的贴图变换 diag(0.025, 0.125, 0.05) 不改；改写过的再过一遍不再命中（幂等）
@@ -976,15 +1282,38 @@ static class T
             Check("另一台视角不同的镜头：非均匀缩放 WVP 不改", false, r.Rewrite(B(Mul(Mul(P3, V3), W)), 0, d3));
             Check("另一台视角不同的镜头：均匀缩放 1.35 的 WVP 不改", false, r.Rewrite(B(Mul(Mul(P3, V3), Wu)), 0, d3));
             Check("同一镜头换了位置 / 朝向（V3）后：非均匀缩放 WVP 仍认", true, r.Rewrite(B(Mul(Mul(P, V3), W)), 0, d3));
+            // 即使深度系数相同，矩阵判定读过镜头的逆矩阵时，换视角必须重判。
+            {
+                var f = new WidenSession(2346, 1080, false, true, false).Frame;
+                for (int i = 0; i < 8; i++)
+                {
+                    float[] p = (float[])P.Clone();
+                    p[0] *= 1 + i * 0.01f; p[5] *= 1 + i * 0.01f;
+                    f.OnGuestBound((ulong)i + 1, 0, B(p));
+                }
+                byte[] w = B(Mul(Mul(P3, V3), W));
+                f.OnGuestBound(71, 0, w);
+                Check("不同镜头下非均匀缩放矩阵不改", 0, f.Emit(71, 0, w, d3));
+                f.OnGuestBound(72, 0, B(P3));
+                f.OnGuestBound(73, 0, w);
+                Check("原检查依赖镜头逆矩阵，同深度新镜头仍重判", true, f.Emit(73, 0, w, d3) > 0);
+                byte[] other = B(M2);
+                f.OnGuestBound(74, 0, other);
+                Check("另一深度映射尚未登记时不改", 0, f.Emit(74, 0, other, d3));
+                f.OnGuestBound(75, 0, B(P2));
+                f.OnGuestBound(76, 0, other);
+                Check("深度映射改变，原先的非均匀缩放矩阵重判", true, f.Emit(76, 0, other, d3) > 0);
+            }
             // 稳态零分配：每轮先认视图投影（相机 C 更新、逆矩阵作废），再按深度映射认非均匀缩放矩阵（原地重求逆）
             byte[] bv = B(VP), bm = B(M), ov = new byte[64], om = new byte[64];
-            for (int i = 0; i < 50; i++) { r.Rewrite(bv, 0, ov); r.Rewrite(bm, 0, om); }
+            // 两个窗口相减会把预热尾部的一次分配算成负数，也会抵消两段中同样的分配。
+            // 两种编译档在前 1000 轮里各量到过一次 2176 字节，之后 11000 轮均为零。
+            for (int i = 0; i < 2000; i++) { r.Rewrite(bv, 0, ov); r.Rewrite(bm, 0, om); }
             long g0 = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 1000; i++) { r.Rewrite(bv, 0, ov); r.Rewrite(bm, 0, om); }
-            long g1 = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 3000; i++) { r.Rewrite(bv, 0, ov); r.Rewrite(bm, 0, om); }
             long g2 = GC.GetAllocatedBytesForCurrentThread();
-            Check("深度映射路径稳态零分配（每轮认视图投影 + 认非均匀缩放矩阵；3000 轮窗口减 1000 轮窗口再 ÷2000）", 0L, ((g2 - g1) - (g1 - g0)) / 2000);
+            Check("深度映射路径稳态零分配（连续 1000 轮再 3000 轮，合计字节）", 0L, g2 - g0);
             float[] T = new float[16]; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) T[j * 4 + i] = M[i * 4 + j];
             byte[] dt = new byte[64];
             Check("按深度映射：列存同样命中，[0] = 原值 / K", M[0] / K, r.Rewrite(B(T), 0, dt) ? Fl(dt)[0] : float.NaN);
@@ -1090,6 +1419,21 @@ static class T
             int len = r.RewriteFloats(new float[] { 640, 360, 1f / 640, 1f / 360 }, true, fw, out WidenKind kind);
             Check("逐单元判（只扫变了的）同样认屏幕尺寸", "16 ScreenSize 782", $"{len} {kind} {fw[0]}");
         }
+        // 镜头首系数和倒数都可接近 1，两个筛选区间重叠时，中间没有可排除的空隙。
+        {
+            var r = new WidenRewriter(A0);
+            byte[] dst = new byte[64];
+            foreach (float x in new[] { 0.8f, 1.2f, 0.9999f, 1f, 1.0001f })
+            {
+                float[] proj = Proj(); proj[0] = x; proj[5] = x * (16f / 9f);
+                r.Rewrite(B(proj), 0, dst);
+                r.PrepareFloatFilter();
+                Check($"浮点筛查：P00 = {x} 及倒数都保留", true,
+                    r.QuickFloat(x, 0, false) && r.QuickFloat(1 / x, 0, false) &&
+                    r.Rewrite(B(x, proj[5]), 0, dst) && r.Rewrite(B(1 / x, 1 / proj[5]), 0, dst));
+            }
+        }
+
         // 签名表满时淘汰最久没见到的（10-23 暗黑2 营地：一批新签名按先进先出挤掉每帧都在用的世界镜头，那一帧火光按拉伸画）
         {
             var r = new WidenRewriter(A0); byte[] d0 = new byte[64];
@@ -1103,6 +1447,25 @@ static class T
             Check("刚见过的主镜头没被挤掉：它的相机系数对照样认出", true, r.Rewrite(pair, 0, dst));
             byte[] pair1 = B(1 / (1.5f * 9f / 16f), 1 / 1.5f, 0, 0), dst1 = new byte[pair1.Length];
             Check("最久没见到的（第一台别的镜头）被挤掉：系数对不再认", false, r.Rewrite(pair1, 0, dst1));
+        }
+        // 签名表满后只换同一深度映射的视野角。旧的矩阵未命中仍有效，浮点系数必须用新镜头再判。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            for (int i = 0; i < 8; i++)
+            {
+                float[] cam = Proj();
+                cam[5] = 1.5f + 0.1f * i; cam[0] = cam[5] * 9f / 16;
+                f.OnGuestBound((ulong)i + 1, 0, B(cam));
+            }
+            byte[] data = new byte[256], dst = new byte[256];
+            B(P00, P11).CopyTo(data, 16);
+            f.OnGuestBound(50, 0, data);
+            Check("旧视野角下系数对不匹配", 0, f.Emit(50, 0, data, dst));
+            long reused = f.MatrixReuseBytes;
+            f.OnGuestBound(51, 0, B(Proj()));
+            f.OnGuestBound(52, 0, data);
+            Check("只变视野角，省去同内容的矩阵复检", 256L, f.MatrixReuseBytes - reused);
+            Check("同内容中独立系数跟随新视野角", true, f.Emit(52, 0, data, dst) == 1 && MathF.Abs(BitConverter.ToSingle(dst, 16) - P00 / K) < 1e-6f);
         }
         // 缓冲内偏移：数据从缓冲偏移 8 开始，矩阵在缓冲偏移 16（数据内偏移 8）
         {
@@ -1599,6 +1962,20 @@ static class T
                 return f;
             }
             float[] rows = Rows(1, -959.5f, -539.5f);
+            // 射线在前，首个投影在后。是否有镜头要等这次上传的矩阵判完再看。
+            {
+                var f = new WidenFrame(new WidenRewriter(A0));
+                f.OnCreateTexture(2, 1920, 1080);
+                Check("没有镜头时不匹配射线步长", false, f.Rewriter.RayBasis(rows, rows.AsSpan(4), out _, out _, out _, out _));
+                byte[] data = new byte[128], output = new byte[128];
+                B(rows).CopyTo(data, 0); B(Proj()).CopyTo(data, 64);
+                f.OnGuestBound(1, 0, data);
+                int n = f.Emit(1, 0, data, output);
+                Check("同笔新镜头可供前面的射线使用", true, n == 3 && f.Rewriter.Stats.PixelRay == 1 && f.Rewriter.Stats.PixelStep == 1
+                    && MathF.Abs(BitConverter.ToSingle(output, 48) - (rows[12] - 213 * rows[0])) < 1e-5f);
+                Check("镜头匹配的画布尺寸", true, f.Rewriter.RayBasis(rows, rows.AsSpan(4), out int w, out int h, out _, out _) && w == 1920 && h == 1080);
+                Check("不正交的步长不匹配，失败时不带出尺寸", true, !f.Rewriter.RayBasis(rows, rows, out w, out h, out _, out _) && w == 0 && h == 0);
+            }
             WidenFrame Fr() { var f = new WidenFrame(new WidenRewriter(A0)); f.OnCreateTexture(2, 1920, 1080); f.OnBufferData(9, 0, B(Proj()), new byte[64]); return f; }
             var fr = Fr(); byte[] dst = new byte[64];
             bool sent = fr.OnBufferData(7, 0, B(rows), dst);
@@ -1977,8 +2354,11 @@ static class T
             Check("整屏副本：61×540 局部裁拷不算（16:9 应 960 宽、屏幕比应 1173 宽）", false, g.IsScreenCopy(5));
             g.OnTargetCleared(4);
             Check("整屏副本：游戏清掉目标后不再是", false, g.IsScreenCopy(4));
+            g.NoteComposited(3);
+            g.NoteComposited(4);
             g.OnReleaseTexture(3);
             Check("整屏副本：释放后不再是", false, g.IsScreenCopy(3));
+            Check("同帧复用目标编号：新图不能继承旧图的全屏合成标记，旁边的图仍有标记", "False True", $"{g.Composited(3)} {g.Composited(4)}");
             var off = new WidenFrame(new WidenRewriter(16f / 9f)) { GameWide = true };
             Check("16:9 屏幕（宽屏关）：没有整屏画面这回事", false, off.IsScreenAspect(1280, 720));
 
@@ -2859,7 +3239,6 @@ static class T
             Check("页来源：采样从没当过目标的 1280×720 CPU 图片 → 起页", "True", $"{m2 == ViewportMode.Page}");
         }
         DirectSession();
-        Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         // 只比更新段（CbufShadow.WriteRanges，11-02 怪猎直连宽屏胶水按影子续拼的更新段喂核心）：与整段比（Write）逐项相同；前提不满足退回 false
         {
             const ulong KA = 7; const int N = 4096;
@@ -2920,6 +3299,7 @@ static class T
             Check("按更新段绑：改深度项后仍改写 P00 = P00 / K（手算 1.3579951 / 1.221875）、[10] 是新值 −1.0004", $"{P00 / K:F5} -1.00040", $"{Fl(e2)[0]:F5} {Fl(e2)[10]:F5}");
             Check("按更新段绑：改前两会话出数相同且有改写", true, n1 == n2 && n1 > 0);
         }
+        Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         return fails;
     }
 }

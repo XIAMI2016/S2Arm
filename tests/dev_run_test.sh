@@ -9,6 +9,7 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 export S2A_DISK_HELD=1   # 工作盘准入闸（tools/disk_admit_gate.sh）由 disk_admit_test 测；本测不读真盘、不写真账
 export S2A_DEVICES_NO_LOCAL=1 S2A_MACHINE_NO_LOCAL=1 S2A_VISION_BRIDGE=0   # 驾驶员桥缺省关（它局中拉信箱文件）；只在专验它的用例里开
 export S2A_TEST_ROOT=$T/lock S2A_DEVICE_NO_USB_CHECK=1 FAKE_DEV=$T/dev
+export FAKE_OWNER=$$   # 假 App 盯着本单测：本单测被强杀时它自己退（tests/fake_app.py _owner_watch）
 export S2A_OWNPLAY_DIR=$T/ownplay S2A_BOARD=$T/board.tsv S2A_SCHED_DIR=$T/sched S2A_PSO_SEED_DIR=$T/pso_seed S2A_DEVICE_LEDGER=$T/ledger.tsv   # 非测试局日志抢救 / 首遇现编报 / 管线种子来源：只写临时目录，不碰真记分板、收件箱与 pso_seed/
 # 停顿判据缺省 10 秒（同真机缺省）：本机负载高时假 App（python）会被饿住 2–3 秒不出帧，判据 2 秒会把别的用例误判「出图停在」（10-22 晚实测）；
 #   只有专验停帧的用例（stall / livef / gpuslow）各自显式设短
@@ -31,7 +32,9 @@ grp() {   # grp <组名>：建本组环境（作业目录从模板复制），�
   G=$T/g_$1; mkdir -p $G/lock $G/dev; cp -R $T/job $G/job; J=$G/job
   export S2A_TEST_ROOT=$G/lock FAKE_DEV=$G/dev SW_DEVLOCK_HIST=$G/h.tsv SW_DEVLOCK_WD_LOG=$G/wd.log; DV=$G/dev/00000000-0000-0000-0000-000000000001
 }
-run() { local o; o=$(timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
+# 虚拟时钟（12-11 去墙钟）：每局一个从 0 开始的时钟文件（放本组目录 ${G}：各组并行、计数各自从 1 起，放 $T 会撞名共用一个时钟），执行器 / 假 devicectl / 假 App 锁步推进，时序判据不随机器负载漂（门禁机上 7 天红过 14 次，全是这类）
+CLKN=0
+run() { local o; CLKN=$((CLKN + 1)); echo 0 > "$G/clock_$CLKN"; o=$(S2A_DR_CLOCK=$G/clock_$CLKN timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; echo "    $RES"; printf '%s\n' "$LOG" | tail -8 | sed 's/^/    | /'; fi; }
 
 g_incr() { grp incr   # 增量装包 / 推送：同一台假设备上依次跑
@@ -152,6 +155,10 @@ g_restart() { grp restart   # 进程内重启（11-04 维护者转 Windows 出�
   echo ACT_S=2 >> $J/job.env; FAKE_SCENE=restart MARK_AT=60 run
   ck "MARK 后进程内重启、帧号归零 → done（按重启分段累计帧号，不判「窗口内没出新帧」）" '[[ $RES == RESULT=done* ]] && grep -q "收局：窗口" $OUT/run.log && ! grep -q "没出新帧" $OUT/run.log'
   [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "重启局进统一账本：窗口列「重启后段」（MARK 在重启前，读数取重启后那段）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$7==\"重启后段\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
+g_starve() { grp starve   # 去墙钟（12-11）：假 App 每 30 帧被饿住 3 秒真实时间（FAKE_REAL_LAG，模拟满载机器），停顿判据 2 秒、窗口 4 秒 → 照常 done。
+  #   时序判据走虚拟时钟（S2A_DR_CLOCK）：饿住期间执行器拉文件等假 App 追上，虚拟时间不走，不会误判停帧；改回读真实时间就红（12-11 旧版注入同样饿住：lag / restart 两组红）
+  sed_edit 's/^ACT_S=1$/ACT_S=4/' $J/job.env; FAKE_REAL_LAG=3 S2A_STALL_S=2 MARK_AT=5 run
+  ck "假 App 中途被饿住 3 秒（> 停顿判据 2 秒）→ 不判停帧、照常 done" '[[ $RES == RESULT=done* ]] && ! grep -q "出图停在" $OUT/run.log'; }
 g_nomark() { grp nomark; sed_edit 's/^ARRIVE_S=30$/ARRIVE_S=3/' $J/job.env; FAKE_SCENE=nomark run; ck "没 MARK → 红（没到达代表场景）" '[[ $RES == RESULT=red*没到达* ]]'
 [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "没 MARK 的红局也进统一账本：本局目录一行、结果 red、窗口「整局」（tools/device_ledger.py）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$6==\"red\" && \$7==\"整局\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
 g_guard() { grp guard   # 起局前的拦截：都不该起局
@@ -227,6 +234,7 @@ ck "心跳也停 → 满 3 倍判据判红、原因写明「host.log 也 N 秒�
 sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_HB_EVERY=7 FAKE_STALL_NO_HB=1 FAKE_STALL_CHATTER=1 S2A_STALL_S=2 FAKE_SCENE=stall FAKE_STALL_RESUME_S=4 run
 ck "心跳迟到 4 秒（期间别的行照常写）、之后恢复出帧 → 不判停、照常 done（实得：${RES:0:60}）" '[[ $RES == RESULT=done* ]] && ! grep -q "【红】出错即停：出图停在" $OUT/run.log'; }
 g_recheck() { grp recheck   # 判红前重读的截止保护（维护方 A3 第 6 条）：拉取超时按测试段剩余秒数截短，剩余 ≤ 0 不重读
+now() { date +%s; }   # 摘出来的函数用执行器的时钟函数 now（12-11 去墙钟）；本组只测截短逻辑，用真实秒
 eval "$(sed -n '/^frame_now() {/,/^}/p' $H/tools/dev_run.sh)"
 eval "$(sed -n '/^reframe() {/,/^}/p' $H/tools/dev_run.sh)"
 eval "$(sed -n '/^freshmark() {/p' $H/tools/dev_run.sh)"; HB0=0; HG_T=0   # reframe 拉到新副本后调它记心跳（原先没摘，报 freshmark: command not found）
@@ -303,6 +311,13 @@ H0=$DV/apps/com.s2arm.test/Documents; { cat $H0/host.log; echo '[s2a] 维护者 
 n=$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l); run; d2=$(printf '%s\n' "$LOG" | sed -n 's/.*存 \([^；]*\)；首遇.*/\1/p' | tail -1)   # 存到哪个目录以本局日志为准（同一分钟建的目录按修改时间排不可靠）
 ck "首行相同、内容不同（手玩局）→ 认出、存新目录，host.log 带手玩那行、frames.tsv 一并存" '[[ $RES == RESULT=done* ]] && [ "$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l)" -eq $((n + 1)) ] && grep -q "维护者 手玩 v3 进局" $d2/host.log && grep -q "32700" $d2/frames.tsv'
 n=$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l); DEPLOY_ONLY=1 run; ck "只部署：机上还是测试局那份 → 不存（只部署也走抢救，不误报）" '[ "$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l)" -eq "$n" ]'; }
+g_orphan() { grp orphan   # 单测被 SIGKILL 后，它起的假 App 5 秒内自己退；停着不走的时钟 = 现场漏收的那种（12-13）
+  local d=$T/g_orphan/o p; mkdir -p $d; echo 0 > $d/clock
+  bash -c 'FAKE_OWNER=$$ S2A_DR_CLOCK=$0/clock S2A_PACK_APPLY_ONLY=1 FAKE_APPLY=slow FAKE_DOCS=$0 python3 "$1" > /dev/null 2>&1 & echo $! > $0/pid; while :; do sleep 1; done' $d "$H/tests/fake_app.py" & local o=$!
+  for _ in $(seq 100); do ls $d/clock.ack.* > /dev/null 2>&1 && break; sleep 0.2; done
+  p=$(cat $d/pid); ck "单测还在时假 App 照常活着" 'sleep 2; kill -0 $p 2>/dev/null'
+  kill -9 $o; wait $o 2>/dev/null; for _ in $(seq 25); do kill -0 $p 2>/dev/null || break; sleep 0.2; done
+  ck "单测被强杀后假 App 自己退" '! kill -0 $p 2>/dev/null'; kill -9 $p 2>/dev/null; }
 g_alt() { grp alt   # 同局交替 S2A_ALT（runtime/src/alt.c）：轮询 0.2 秒 → 护边前 1 秒、后 1+2 = 3 秒；段长 6 秒 → 第 k 段采样点 a = 6k+1、b = 6k+3（距 MARK 秒）
 mkdir -p $G/bin; printf '#!/bin/sh\nd=$(date +%%s); echo $d >> %s/pwcalls.log\nprintf "<?xml version=\\"1.0\\"?><plist version=\\"1.0\\"><dict><key>IORegistry</key><dict><key>PowerTelemetryData</key><dict><key>AccumulatedSystemLoad</key><integer>%%s</integer><key>SystemLoadAccumulatorCount</key><integer>%%s</integer></dict></dict></dict></plist>\\n" $((d*4000)) $d\n' $G > $G/bin/idevicediagnostics; chmod +x $G/bin/idevicediagnostics
 echo ACT_S=14 >> $J/job.env
@@ -332,11 +347,33 @@ rm -f $DV/drop_count; FAKE_DROP=s.dat FAKE_DROP_N=2 run; ck "连漏两次 → RE
 g_prune() { grp prune   # 装包 / 推包前机上空间不够 → 卸 24 小时以上的我方 App 腾空间（11-06 维护者），本局的包不卸
   #   期望（按规则手写）：假设备上另有 io.s2arm.zz（没有装机记录、容器没文件）；ideviceinfo 报可写 1000 字节 → prune.log 有「卸 io.s2arm.zz」、run.log 有「腾空间」；
   #   本局包名照常装上、没被卸
-  run; mkdir -p $DV/apps/io.s2arm.zz; echo file:///x/zz/ > $DV/apps/io.s2arm.zz/url
+  #   卸前要先备好存档（12-14 起）：zz 里放一份单款包存档，假 s2a-devpush 直接读假设备目录；另放一份「暂停标记」验「有标记就一款不卸」。
+  #   标记路径用 S2A_DEV_PRUNE_PAUSED 指到本用例目录：不指的话会读到这台机器上真的那份（12-14 main 因此连红）
+  run; mkdir -p $DV/apps/io.s2arm.zz/Documents/SaveData/0; echo file:///x/zz/ > $DV/apps/io.s2arm.zz/url; echo 存档 > $DV/apps/io.s2arm.zz/Documents/SaveData/0/s.dat
+  cat > $G/devpush <<'DP'
+#!/usr/bin/env python3
+import os, shutil, sys
+_, _, bid, op, *a = sys.argv; B = os.path.join(os.environ["FAKE_DV"], "apps", bid)
+if op == "ls":
+    p = os.path.join(B, a[0])
+    if not os.path.isdir(p): sys.exit(1)
+    print("\n".join(sorted(os.listdir(p))))
+elif op == "ls-tree":
+    for r in a:
+        if not os.path.isdir(os.path.join(B, r)): print(f"M\t{r}"); continue
+        for d, ds, fs in os.walk(os.path.join(B, r)):
+            print("D\t" + os.path.relpath(d, B)); [print(f"F\t{os.path.getsize(os.path.join(d, f))}\t{os.path.relpath(os.path.join(d, f), B)}") for f in fs]
+elif op == "get-tree": shutil.copytree(os.path.join(B, a[0]), a[1], dirs_exist_ok=True); print("拉回 1 个文件、2 个目录")
+else: sys.exit(3)
+DP
   echo "file 1 再改" > $J/pack/romfs/f1.bin; mkpack $J/pack
-  printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo; PATH=$G:$PATH S2A_PRUNE_ROOTS=$G/rec S2A_SAVE_BACKUP_DIR=$G/bk run
+  printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo $G/devpush
+  prun() { FAKE_DV=$DV S2A_DEVPUSH=$G/devpush S2A_DEV_PRUNE_PAUSED=$G/paused PATH=$G:$PATH S2A_PRUNE_ROOTS=$G/rec S2A_SAVE_BACKUP_DIR=$G/bk run; }
   BB=$(sed -n 's/^BUNDLE=//p' $J/job.env)
-  ck "空间不够 → 卸旧的我方 App 腾空间（prune.log：$(grep -o '^卸 [^（]*' $OUT/prune.log 2> /dev/null | tr '\n' ' ')）、本局包 ${BB} 还在" '[ ! -d $DV/apps/io.s2arm.zz ] && grep -q "^卸 io.s2arm.zz" $OUT/prune.log && grep -q "腾空间" $OUT/run.log && [ -d $DV/apps/$BB ]'; }
+  echo 单测暂停 > $G/paused; prun
+  ck "有暂停标记 → 空间不够也一款不卸，日志写明" '[ -d $DV/apps/io.s2arm.zz ] && grep -q "腾空间已暂停" $OUT/run.log'
+  rm $G/paused; prun
+  ck "空间不够 → 卸旧的我方 App 腾空间（prune.log：$(grep -o '^卸 [^（]*' $OUT/prune.log 2> /dev/null | tr '\n' ' ')）、本局包 ${BB} 还在、存档已备份" '[ ! -d $DV/apps/io.s2arm.zz ] && grep -q "^卸 io.s2arm.zz" $OUT/prune.log && grep -q "腾空间" $OUT/run.log && [ -d $DV/apps/$BB ] && [ "$(cat $G/bk/*/keep/tree/Documents/SaveData/0/s.dat)" = 存档 ]'; }
 g_space() { grp space; run
 echo "file 1 改" > $J/pack/romfs/f1.bin; mkpack $J/pack
 printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo; PATH=$G:$PATH run
@@ -398,7 +435,7 @@ g_stream() { grp stream
 }
 # 起组顺序按用时从长到短（11-14 慢单测提速：最长的 stale ≈ 100 秒、hang ≈ 90 秒原先排在第 6 / 22 位，限 8 组并行时它们起得晚、最后单独拖尾；
 #   长组先起、短组填空，墙钟贴近「总组秒数 / 并行数」）。组集合不变，新组按实测用时插进对应位置
-GS=${DEV_RUN_GROUPS:-"stale hang incr apcrash lag apq ${S2A_PRIVATE_TOOLS:+prune }dlib livef shot ownplay alt gpuhang space con procs vbr own shc screen pso smoke wire trunc stream stalepush vkspv vpush psod stall restart stall2 nomark crash gc batt recheck guard"}   # 单跑某组：DEV_RUN_GROUPS=hang
+GS=${DEV_RUN_GROUPS:-"stale hang incr starve apcrash lag apq ${S2A_PRIVATE_TOOLS:+prune }dlib livef shot ownplay alt gpuhang space con procs vbr own shc screen pso smoke wire trunc stream stalepush vkspv vpush psod stall restart stall2 nomark crash gc batt recheck guard orphan"}   # 单跑某组：DEV_RUN_GROUPS=hang
 # 组并行限流（11-02 体验线定因：每组执行器按 0.2 秒轮询、每轮起一个 python 假 devicectl，单份约 150 个滚动短命进程；
 #   30 组全并行、门禁里两三份并发把 gate-host 负载顶到 200+）：同时最多 DEV_RUN_PAR 组，缺省核数 × 2/3（2–8；本机 18 核 / gate-host 12 核都是 8）。
 #   同负载实测（本机）：全并行 84 秒、子孙进程峰值 244 → 限 8 组 82 秒、峰值 82；限 6 组 93 秒、峰值 60。轮询间隔不动（alt / lag 等组的时序断言按 0.2 秒算）
@@ -408,5 +445,5 @@ d=$( { tr ' ' '\n' <<< "$GS" | grep .; } | sort | uniq -d; grep -o '^g_[a-z0-9_]
 for g in $GS; do while [ "$(jobs -rp | wc -l)" -ge "$NP" ]; do sleep 0.2; done; ( g_$g ) > $T/out_$g 2>&1 & done; wait
 for g in $GS; do cat $T/out_$g; done; grep -q '^不通' $T/out_* && bad=1
 for g in $GS; do grep -q '^通' $T/out_$g || { echo "不通 组 $g 一条结果都没出（组脚本中途出错？）"; tail -3 $T/out_$g | sed 's/^/    | /'; bad=1; }; done   # 组脚本自己出错时没有「不通」行，不能算绿
-for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
+for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; [ -n "${DEV_RUN_KEEP:-}" ] && echo "保留 $T" || rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
 [ $bad = 0 ] && echo "dev_run 单测全过" || { echo "dev_run 单测有不通"; exit 1; }

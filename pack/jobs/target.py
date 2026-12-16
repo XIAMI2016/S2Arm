@@ -24,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # GPU 要 Apple7 及以上（A14 / M1 起，架构号 g13 起）；系统 iOS / iPadOS 18 起（10-26 维护者，依据 10-24 定的直连下限 iOS 18 / macOS 15）：
@@ -195,6 +196,24 @@ def _row(d, dev_dir, with_link=False):
 def cable_first(rows):
     """装机对象：有数据线连着的就只算线连的；同一网络上配对过的别的手机不算「连了两台」（11-08 单壳线：Spare-host 上 Duo 插线，测试设备2 经网络配对可见）。没有线连的才看网络的"""
     return [r for r in rows if r.get("wired")] or rows
+
+
+PROBE_LOG = "device-probe.log"   # 日志目录（logs/，诊断包整目录收）下：设备探测每次读不到记一行
+PROBE_LOG_MAX = 256 * 1024
+
+
+def probe_failed_note(c, rc, why, raw, seconds):
+    """设备探测读不到设备列表时记一行（#2715：玩家处偶发读不到、维护者环境没复现）：时间、devicectl 退出码、耗时、原因、devicectl 原文前 400 字。
+    启动器连续读不到清空设备列表时在同一个文件补一行汇总（S2ArmLauncherModel.refreshTargets）。超过 256 KB 换一份（上一份改名 device-probe-old.log，诊断包照收）。写不了不影响探测"""
+    try:
+        path = c.logs / PROBE_LOG
+        if path.exists() and path.stat().st_size > PROBE_LOG_MAX:
+            os.replace(path, path.with_name("device-probe-old.log"))
+        text = " ".join(str(raw or "").split())[:400]
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t读不到\trc={rc}\t{seconds:.1f}s\t{why}\t{text}\n")   # 非玩家句（诊断日志）
+    except OSError:
+        pass
 
 
 def device_list(c, timeout=60):
@@ -392,7 +411,10 @@ def probe(c):
         #   读不到设备列表（超时 / 组件没装好）时 connectedError 带原因：界面说「读不到」而不是「没插」——玩家插着线却被说没看到 iPhone（11-11 玩家反馈）
         rows, why = [], ""
         if not c.r.get("quick"):
-            devices, why, _, _ = device_list(c)
+            t0 = time.monotonic()
+            devices, why, rc, raw = device_list(c)
+            if why:
+                probe_failed_note(c, rc, why, raw, time.monotonic() - t0)
             rows = [_row(d, env["DEVELOPER_DIR"], True) for d in devices if _keep_device(d)]
         return dict(connected=rows, connectedError=why, models=models(env["DEVELOPER_DIR"]), osChoices=os_choices(env))
     except TargetError as e:

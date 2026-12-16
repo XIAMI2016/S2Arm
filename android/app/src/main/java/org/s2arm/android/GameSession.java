@@ -500,6 +500,9 @@ final class GameSession implements AutoCloseable {
     static File userRoot(File privateRoot) { return new File(privateRoot, "user/0"); }
     static File saveRoot(File privateRoot, String titleId) { return new File(userRoot(privateRoot), "saves/" + titleId); }
 
+    /** state 目录下金手指的子目录名：金手指面板（CheatsPanel）与库页删游戏共用这一处（库页不依赖界面类）。 */
+    static final String CHEATS_DIR = "cheats";
+
     /** 这款起局时交给原生层的 state 目录（安卓的 S2A_DOCS，runtime.c 绑定）：起局与库页导入 mod（GameMods）共用这一处算法。 */
     static File stateDir(File privateRoot, String titleId) throws IOException {
         return prepareState(privateRoot, userRoot(privateRoot), saveRoot(privateRoot, titleId));

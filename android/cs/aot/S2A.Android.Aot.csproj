@@ -66,5 +66,6 @@
     <TrimmerRootAssembly Include="S2A.Services" />
     <TrimmerRootAssembly Include="Ryujinx.Graphics.Vulkan" />
     <TrimmerRootAssembly Include="S2A.DirectCompiler" />
+    <RdXmlFile Include="$(RepoRoot)services/aot/rd.xml" />   <!-- 金手指：Ryujinx 金手指编译器按宽度现造的泛型实例（同 iOS services/aot/S2A.Aot.csproj；漏了安卓金手指全报「指令有误」#3025） -->
   </ItemGroup>
 </Project>

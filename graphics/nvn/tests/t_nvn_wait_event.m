@@ -16,7 +16,7 @@
 //   ⑨ 一帧的提交共用命令分配器（照 nxnative，MIT）：闸住 GPU（等一个 CPU 还没写的事件），同一帧再录 24 个提交（三倍于池）→ 都录完、等 GPU 换分配器 0 次、共用 ≥ 23 次、
 //      不计数的提交不取计数缓冲（环不变）；放开闸后全部完成。改前第 9 个提交在池满处等 GPU，而 GPU 停在闸上，单测被 alarm 杀掉
 //   ⑩ 计数缓冲环：24 个在途计数提交各取一个互不相同的环缓冲；它们完成后下一个复用，环不再长
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

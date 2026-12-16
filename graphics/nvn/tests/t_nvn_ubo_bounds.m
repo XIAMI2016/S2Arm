@@ -195,8 +195,9 @@ int main(void) {
         draw(&tri, NULL);
         // Switch only UBO binding to short 16B buffer -> hits args_ubo_patchable!
         uint64_t patch_before = g_stat_args_patch;
-        S.ubo[1][11] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)ubo_short, .size = 16};
-        g_args_ubo[1] = 1;
+        p_bind_buf short11 = {1, 11, (uint64_t)(uintptr_t)ubo_short, 16};
+        state_op(OP_BIND_UBO, &short11, sizeof short11);
+        CHECK(g_args_ubo[1] == (1u << 11), "rebinding cb11 marks slot 11");
         draw(&tri, NULL);
         uint64_t fence = nvn_be_sub_commit();
         int waited = nvn_be_wait(fence, 10000000000ull);

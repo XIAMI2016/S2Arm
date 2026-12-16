@@ -50,6 +50,22 @@ class PrivateTmpSweep(unittest.TestCase):
             self.assertTrue(p.is_dir(), p)
         self.assertTrue(link.is_symlink()); self.assertTrue((self.c.private / "tmpfile0000").is_file())
 
+    def test_android_work_left_in_library(self):
+        """安卓出包建在 <库>/Android/<程序号>/ 里的临时根与临时交付目录（#3141）：一天没动的删，刚动过的、交付物、别的文件夹留"""
+        def make(rel, age):
+            p = self.c.library / rel
+            (p / "t@v1").mkdir(parents=True)
+            (p / "t@v1/romfs.std").write_bytes(b"x")
+            for q in (p / "t@v1", p):
+                os.utime(q, (self.now - age,) * 2)
+            return p
+        gid = "Android/0100ABCD00000000/"
+        gone = [make(gid + ".android-roots-abcd1234", 2 * DAY), make(gid + ".android-delivery-abcd1234", 2 * DAY)]
+        kept = [make(gid + ".android-roots-wxyz9876", 3600), make(gid + "android-delivery", 2 * DAY), make(gid + "roots", 2 * DAY),
+                make("Android/别的/.android-roots-abcd1234", 2 * DAY)]
+        self.assertEqual(library.sweep_private_tmp(self.c, now=self.now), 2)
+        self.assertEqual([p.exists() for p in gone + kept], [False] * 2 + [True] * 4)
+
     def test_busy_library_removes_nothing(self):
         old = self.make("tmpsgboeyr4", 2 * DAY)
         for busy in ("execution", "auto-heavy"):

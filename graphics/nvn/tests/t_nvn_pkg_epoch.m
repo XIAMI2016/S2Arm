@@ -2,7 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // Real virtual-pool mapping, production draw / RT resolution and independent
 // GPU readback. Padding writes share a dirty page, but no texture byte changes.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 extern void *h_nvnBootstrapLoader(const char *);

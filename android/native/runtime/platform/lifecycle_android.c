@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "../../../../runtime/include/s2a_mono_wait.h"
 #include "lifecycle_android.h"
 #include "native.h"
 #if !defined(S2A_UNIT_TEST) && __has_include(<android/log.h>)
@@ -258,13 +259,13 @@ void s2a_android_shutdown_vm_low(void) {
     int error = pthread_create(&thread, NULL, shutdown_vm_low, NULL);
     if (error) { LOG("【黄】地址余量 [收局]：诊断线程起不来 errno=%d，跳过（不影响收局）", error); return; }
     pthread_detach(thread);
-    struct timespec deadline;   // pthread_cond_timedwait 缺省按 CLOCK_REALTIME
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    struct timespec deadline;   // 单调钟截止（runtime/include/s2a_mono_wait.h：墙钟跳变不影响）
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_nsec += SHUTDOWN_VM_LOW_MS * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_vm_low_lock);
     int timed_out = 0;
-    while (!g_vm_low_done && !timed_out) timed_out = pthread_cond_timedwait(&g_vm_low_cond, &g_vm_low_lock, &deadline) == ETIMEDOUT;
+    while (!g_vm_low_done && !timed_out) timed_out = s2a_cond_wait_mono(&g_vm_low_cond, &g_vm_low_lock, &deadline) == ETIMEDOUT;
     int done = g_vm_low_done;
     pthread_mutex_unlock(&g_vm_low_lock);
     if (!done) LOG("【黄】地址余量 [收局]：读 /proc/self/maps 超过 %d ms 没读完（mmap_lock 竞争），不等、收局继续", SHUTDOWN_VM_LOW_MS);

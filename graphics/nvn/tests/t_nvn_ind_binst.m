@@ -4,7 +4,7 @@
 // GPU indirect draw baseInstance -> c0 + 0x644 copy (nvn_mtl.m binst_run / binst_take):
 // Tests real public NVN recording -> Metal 4 & Metal 3 replay -> GPU readback.
 // Also serves as negative control that shaders with drv_read[0] == 0 still use mdx_next.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <sys/wait.h>
 
@@ -203,7 +203,16 @@ static int child(int metal3) {
     const uint32_t want_pts = 0x44ffe000u;   // 2047.0f
     const uint32_t sent[4] = {0x0055aa00u, 0x0055aa01u, 0x0055aa02u, 0x0055aa03u};
 
-    // Case 1 + Case 2: back-to-back GPU-written indirect draws (array + indexed + array) then direct instanced draw in ONE pass.
+    // 只录直接绘制时不建间接参数遮罩的预扫描。
+    begin_rec();
+    draw_state(&rt);
+    API(nvnCommandBufferBindProgram)(&commands, p_c0, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    API(nvnCommandBufferBindStorageBuffer)(&commands, NVN_SHADER_STAGE_VERTEX, 0, ssbo_addr, SSBO_SIZE);
+    API(nvnCommandBufferDrawElementsInstanced)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, 3, ib_addr + 9 * 4, 0, 5, 1);
+    submit_and_finish();
+    VERIFY(!g_indirect_seen && !nvn_cmd_indirect_recorded() && g_mdx_pre_ep == ~0ull && !g_mdx_runs, "M%d direct draws leave indirect prepass idle", metal3 ? 3 : 4);
+
+    // Case 1 + Case 2: one direct draw, then back-to-back GPU-written indirect draws (array + indexed + array) then direct instanced draw in ONE pass.
     uint32_t *ind = (uint32_t *)(storage + IND_OFF);
     // Word offsets: 0..3 arr0, 8..12 idx1, 16..19 arr2, all poisoned with stale CPU baseInstance 0x0badf00d
     uint32_t stale0[4] = {3, 1, 0, 0x0badf00du}; memcpy(ind + 0, stale0, 16);
@@ -219,6 +228,7 @@ static int child(int metal3) {
     API(nvnCommandBufferClearColorui)(&commands, 0, sent, 0xf);
     API(nvnCommandBufferBindProgram)(&commands, p_c0, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
     API(nvnCommandBufferBindStorageBuffer)(&commands, NVN_SHADER_STAGE_VERTEX, 0, ssbo_addr, SSBO_SIZE);
+    API(nvnCommandBufferDrawElementsInstanced)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, 3, ib_addr + 9 * 4, 0, 5, 1);
     API(nvnCommandBufferDrawArraysIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, ind_addr + 0 * 4);
     API(nvnCommandBufferDrawElementsIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, ib_addr, ind_addr + 8 * 4);
     API(nvnCommandBufferDrawArraysIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, ind_addr + 16 * 4);
@@ -323,6 +333,26 @@ static int child(int metal3) {
     VERIFY(pass_z == 1, "M%d Case 5 mid-pass direct + barrier + indirect + MultiDraw stays in 1 pass (got %llu)", metal3 ? 3 : 4, (unsigned long long)pass_z);
     VERIFY(pix(0)[0] == 3 && pix(1)[0] == 77 && pix(2)[0] == 31 && pix(3)[0] == 63 && pix(4)[0] == sent[0],
            "M%d Case 5 zero-split pix={%u, %u, %u, %u, %#x} (want {3, 77, 31, 63, sent})", metal3 ? 3 : 4, pix(0)[0], pix(1)[0], pix(2)[0], pix(3)[0], pix(4)[0]);
+
+    // 首次遇到需转换为索引绘制的间接三角扇。直接画像素 0，后面的间接绘制取 GPU 写入的 first=6 画像素 2。
+    VERIFY(g_indirect_seen == NVN_INDIRECT_MASK && nvn_cmd_indirect_recorded() == NVN_INDIRECT_MASK,
+           "M%d ordinary indirect draws do not need a conversion scan", metal3 ? 3 : 4);
+    uint64_t pass_f = g_stat_pass, old_ixc = g_ixc_runs;
+    begin_rec();
+    const uint32_t fan_args[] = {3, 1, 6, 0};
+    gpu_write_words(p_cs, ind_addr, cfg_addr, 192, fan_args, 4);
+    draw_state(&rt);
+    API(nvnCommandBufferClearColorui)(&commands, 0, sent, 0xf);
+    API(nvnCommandBufferBindProgram)(&commands, p_plain, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    API(nvnCommandBufferDrawArrays)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    API(nvnCommandBufferDrawArraysIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLE_FAN, ind_addr + 192 * 4);
+    submit_and_finish();
+    VERIFY(g_indirect_seen == (NVN_INDIRECT_MASK | NVN_INDIRECT_CONVERT), "M%d both kinds active", metal3 ? 3 : 4);
+    pass_f = g_stat_pass - pass_f;
+    copy_row0(&rt, rb_addr);
+    VERIFY(g_ixc_runs > old_ixc && pass_f == 1 && pix(0)[0] == 0xc0000001u && pix(1)[0] == sent[0] && pix(2)[0] == 0xc0000001u,
+           "M%d first indirect fan converted before opening pass, passes=%llu pix={%#x, %#x, %#x}",
+           metal3 ? 3 : 4, (unsigned long long)pass_f, pix(0)[0], pix(1)[0], pix(2)[0]);
 
     nvn_be_drain();
     printf("%s Metal %d: %u checks, %u failures\n", failures ? "FAIL" : "PASS", metal3 ? 3 : 4, checks, failures);

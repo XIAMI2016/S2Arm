@@ -26,6 +26,15 @@ DOC = re.compile(r'^docs/|\.md$|^\.github/ISSUE_TEMPLATE/')   # 与 tools/gate_p
 # 无钩子路径（过渡用）：列在这里的前缀改到了不算表外、不触发钩子全跑，test_wired 也跳过其中单测的接线检查。
 #   11-11 旧安卓三钩子删除时放过 android/；11-20 新钩子 android/gate.sh（门禁路由：android/，跑 android/test.sh）接上、旧回放层源码已删，清空。
 NOHOOK = ()
+# 不归任何门禁钩子的路径（12-10：表外路径会让「钩子 10/10 + iOS 编译」全跑，而全跑的钩子根本不编不测它们）：
+#   仓库元数据（许可 / 署名 / 属性 / 代码属主 / CI 工作流）不是代码；Linux / Windows 启动器由各自平台 CI（.github/workflows）与点名它们的
+#   tests/*_test.sh 管，Mac 钩子不碰。单测照旧按改动清单选（tests 档读原始清单，不受这里影响）
+OTHER = re.compile(r'^(LICENSE|NOTICE|\.gitattributes|\.github/CODEOWNERS)$|^\.github/workflows/|^launchers/(linux|windows)/')
+
+
+def is_code(f):
+    """改动里算「代码」的（会让路由点到的钩子跑、表外的让钩子全跑）：本线目录、文档、不归钩子的路径以外"""
+    return f.startswith('tests/visual/') or not (DOC.search(f) or OTHER.search(f) or f.startswith(LOCAL + ('scripts/',) + NOHOOK))
 
 # 独立测试的显式覆盖合同（#925）：已有 shell 引用推导不解析 MSBuild 项目，
 # 中文说明中的 .cs 名字也不是可用的路径通配。按测试消费者合同登记，不能仅凭同名猜。
@@ -420,7 +429,7 @@ def main():
         if ps is None: own = [f for f in changed if f.startswith(os.path.dirname(h) + '/')]   # 表里没登记的钩子：每次都跑，「负责的」按它自己的目录算
         else:
             known = [p for _, q in load_table() for p in q]
-            code = [f for f in changed if f.startswith('tests/visual/') or not (DOC.search(f) or f.startswith(LOCAL + ('scripts/',) + NOHOOK))]
+            code = [f for f in changed if is_code(f)]
             own = hit(changed, ps) + [f for f in code if not hit([f], known) and f not in hit(changed, ps)]   # 表外代码路径让全部钩子跑，也算
         if own: print('\n'.join(own))
         return
@@ -429,7 +438,7 @@ def main():
     table = load_table()
     hooks_all = sorted(f for f in files if f.endswith('/gate.sh') and f != 'tools/gate.sh' and f.count('/') <= 3)
     known = [p for _, ps in table for p in ps]
-    code = [f for f in changed if f.startswith('tests/visual/') or not (DOC.search(f) or f.startswith(LOCAL + ('scripts/',) + NOHOOK))]   # 代码改动（本线目录与文档以外）
+    code = [f for f in changed if is_code(f)]   # 代码改动（本线目录与文档以外）
     unknown = [f for f in code if not hit([f], known)]   # 表里没列到的代码路径 → 钩子全跑
     if mode == 'tests':
         table = cover_table(tests, files, by_name)

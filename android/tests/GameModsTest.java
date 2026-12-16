@@ -154,6 +154,23 @@ public final class GameModsTest {
         demand(tree(home).equals(set("multi - Fix", "multi - Fix/romfs", "multi - Fix/romfs/f.bin",
             "multi - HD Textures", "multi - HD Textures/romfs", "multi - HD Textures/romfs/t.bin")), "ryujinx layout " + tree(home));
 
+        // 这款的 DLC（#3093：DLC 语音 mod）：DLC 号 = 应用号低 12 位清零 + 0x1000 + 序号 → 存成 <名字>/romfs.<DLC 号>；隔两档的号不是这款的 DLC，当别的游戏不收
+        home = freshHome("aoc");
+        String dlc = String.format("%016X", (Long.parseUnsignedLong(GID, 16) & ~0xFFFL) + 0x1000L + 1);
+        String far = String.format("%016X", (Long.parseUnsignedLong(GID, 16) & ~0xFFFL) + 0x2000L + 1);
+        r = importZip(home, zip("Voice.zip", entries(
+            "atmosphere/contents/" + GID + "/romfs/a.bin", "main",
+            "atmosphere/contents/" + dlc.toLowerCase() + "/romfs/voice/a.bin", "dlc",
+            "atmosphere/contents/" + far + "/romfs/a.bin", "far")));
+        String dname = "Voice-" + dlc;
+        demand(r.imported.equals(List.of("Voice", dname)) || r.imported.equals(List.of(dname, "Voice")), "dlc imported " + r.imported);
+        demand(r.notes.equals(List.of(msg(GameMods.Kind.OTHER_GAME, "atmosphere/contents/" + far, far))), "far id not this game's dlc " + r.notes);
+        demand(tree(home).equals(set("Voice", "Voice/romfs", "Voice/romfs/a.bin",
+            dname, dname + "/romfs." + dlc, dname + "/romfs." + dlc + "/voice", dname + "/romfs." + dlc + "/voice/a.bin")), "dlc layout " + tree(home));
+        demand(new String(Files.readAllBytes(home.resolve(dname + "/romfs." + dlc + "/voice/a.bin")), StandardCharsets.UTF_8).equals("dlc"), "dlc content");
+        demand(GameMods.listing(home.toFile()).stream().anyMatch(m -> m.name.equals(dname) && m.files == 1), "listing counts romfs.<dlc> files");
+        demand(GameMods.isAocOf(dlc, GID) && !GameMods.isAocOf(far, GID) && !GameMods.isAocOf(GID, GID), "isAocOf");
+
         // <名字>/romfs、只有 romfs/、romfs 里再套 romfs
         home = freshHome("plain");
         demand(importZip(home, zip("solo.zip", entries("MyMod/romfs/x", "1"))).imported.equals(List.of("solo")), "<name>/romfs single → archive name");

@@ -1,0 +1,7 @@
+# 单测 / 门禁步用到、出包与改写器不用的 Python 第三方包：版本钉死，与出包依赖分开（tools/rewriter-requirements.txt 由 wide_scan.py 启动时核，测试包不该让出包报红）。
+# 解释器同 S2A_PY（门禁各台在台配置里给）；体检 tools/doctor.sh 按发行包名（不是导入名：pycryptodome 导入是 Crypto）核版本。
+# 装 / 补：<S2A_PY> -m pip install -r tools/test-requirements.txt
+# 用处：pycryptodome → tests/ue_pak_source_test.sh（手拼 AES 加密 pak）；oead → graphics/tools/nxfmt.py 及其单测；unicorn → ohos/tests、tests/cpatch_twopath_test.sh
+pycryptodome==4.2.0
+oead==1.3.0
+unicorn==2.1.4

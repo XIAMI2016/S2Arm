@@ -46,6 +46,7 @@ STUBS = {
  public class Activity extends Context {
   public static final java.util.List<Intent> started=new java.util.ArrayList<>();
   public static int finishes,contentViews;
+  protected void attachBaseContext(Context base){}
   protected void onCreate(Bundle b){}
   public void startActivity(Intent i){started.add(i);}
   public void finish(){finishes++;}
@@ -57,6 +58,8 @@ STUBS = {
  public class GameActivity { public static int pid; static int runningPid(Context c){return pid;}
  public static final String ICON_RESUME_EXTRA="s2arm.icon_resume"; }''',
 'org/s2arm/android/LibraryActivity.java': '''package org.s2arm.android; public class LibraryActivity {}''',
+# App 界面语言（UiLanguageSettings）另有 ui_language_settings_test：这里只原样交回 context
+'org/s2arm/android/UiLanguageSettings.java': '''package org.s2arm.android; final class UiLanguageSettings { static android.content.Context wrap(android.content.Context base) {return base;} }''',
 'org/s2arm/android/IconEntryProbe.java': '''package org.s2arm.android;
 import android.app.Activity; import android.content.Intent;
 public class IconEntryProbe {

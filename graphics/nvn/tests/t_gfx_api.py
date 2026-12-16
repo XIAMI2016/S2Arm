@@ -4,7 +4,7 @@
 # 用法：python3 graphics/nvn/tests/t_gfx_api.py
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
-from gfx_api import classify, features, vk_lookup, gl_driver, nvn_module, gl_also, romfs_glsl, RO_LOOKUP
+from gfx_api import classify, features, vk_lookup, gl_driver, nvn_module, gl_also, vk_also, romfs_glsl, RO_LOOKUP
 import struct, tempfile
 
 def F(**k):
@@ -133,6 +133,23 @@ GCASES = [
 for name, f, want in GCASES:
     got, why = gl_also(f); ok = got == want; fails += not ok; CASES.append(None)
     print(f'  {"过" if ok else "败"} gl_also {name}：期望 {want}，得 {got}（{why}）')
+# vk_also（NVN 款另带 Vulkan，直连出库再出一份 vk/ 着色器库）：12-10 D-EFMQ 一款 SDLGPU 引擎的游戏——main 导入 nvnBootstrapLoader，引擎实际走 Vulkan。
+#   期望按模块头三条（main 导入 vk* / 别的模块导入 vk* / main 按名取 vkGetInstanceProcAddr）任一条手写；其他模块只在前两条不中时才读
+vk_read = []
+def others(lst):
+    def g():
+        for m in lst: vk_read.append(m[0]); yield m
+    return g
+VCASES = [
+    ('main 另导入 vk*（SDLGPU 形态）', F(nvn=True, vk=40), others([]), 1, False),
+    ('main 按名取 vkGetInstanceProcAddr', F(nvn=True, vk_name=True), others([]), 1, False),
+    ('subsdk 导入 vk*', F(nvn=True), others([('subsdk0', set(), {'nvnBootstrapLoader'}), ('subsdk1', set(), {'vkCreateInstance', 'vkQueueSubmit'})]), 1, True),
+    ('纯 NVN 款：别的模块也只有 nvn', F(nvn=True), others([('subsdk0', set(), {'nvnBootstrapLoader', 'vkx_not_vulkan'})]), 0, True),
+    ('主类别是 vulkan：不另出，Vulkan 分支本来就出', F(vk=100), others([('subsdk0', set(), {'vkCreateInstance'})]), 0, False),
+]
+for name, f, oth, want, want_read in VCASES:
+    vk_read.clear(); got, why = vk_also(f, oth); read = bool(vk_read); ok = got == want and read == want_read; fails += not ok; CASES.append(None)
+    print(f'  {"过" if ok else "败"} vk_also {name}：期望 {want}（读其他模块 {want_read}），得 {got}（读 {read}；{why}）')
 # romfs_glsl（审计 #1534 P1-97）：romfs 明文里找 #version 不把整文件读进 Python 堆（原先 h.read()：几 GB 的资源文件抛 MemoryError、判法进程退出、刷新停在 direct）。
 #   造 64 MiB 的两个文件：一个全 0（没有 GLSL），一个只在最末尾写「#version 330」；期望：前者 0、后者 1，且两次扫描 Python 堆峰值都 < 8 MiB
 #   （整文件读至少 64 MiB；8 MiB 由文件大小定，不由实现推出）；另有空文件夹在里面，不抛错

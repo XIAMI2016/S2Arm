@@ -9,6 +9,9 @@ import subprocess
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 
 def block(text, marker):
@@ -80,7 +83,7 @@ def main():
     (a.out / 'NuGet.Config').write_text('<configuration><packageSources><clear /></packageSources></configuration>')
     results = []
     for name, cmd in [('build', [a.dotnet, 'build', str(a.out / 'Proof.csproj'), '-c', 'Release', '--configfile', str(a.out / 'NuGet.Config')]), ('run', [a.dotnet, str(a.out / 'bin/Release/net10.0/Proof.dll')])]:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(cmd, capture_output=True, text=True, **dotnet_timeout.kw(cmd, 120))
         (a.out / (name + '.log')).write_text(r.stdout + r.stderr)
         results.append({'command': cmd, 'exit': r.returncode})
         if r.returncode:

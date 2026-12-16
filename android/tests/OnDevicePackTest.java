@@ -69,6 +69,10 @@ public final class OnDevicePackTest {
         @Override public void line(String t) { lines.add(t); }
     }
 
+    private static boolean isKeys(String text) throws java.io.IOException {
+        return OnDevicePack.isKeys(new java.io.ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
     public static void main(String[] args) throws Exception {
         File root = Files.createTempDirectory("s2a-odpack").toFile();
 
@@ -82,6 +86,19 @@ public final class OnDevicePackTest {
         String[] left = packOut.list();
         eq(left == null ? -1 : left.length, 1, "上次留下的全删了，只剩新目录");
         check(outside.isFile(), "外指符号链接没被跟随：外面的文件还在");
+
+        // 选的文件是不是 prod.keys：只认内容（#3137：选成游戏原件也照记，删掉原件后再也出不了包）
+        String hex = "00112233445566778899aabbccddeeff";
+        check(isKeys("; 注释\r\nheader_key = " + hex + hex + "\r\n"), "带注释、CRLF 的密钥文件认得");
+        check(isKeys("\ufeffmaster_key_00=" + hex + "\nMASTER_KEY_01 = " + hex.toUpperCase(java.util.Locale.ROOT)), "带 BOM、大写的密钥文件认得");
+        check(!isKeys(hex + " = " + hex + "\n"), "title.keys（行名是权利号）不算");
+        check(!isKeys(""), "空文件不算");
+        check(!isKeys("header_key = 12\n"), "值太短的不算");
+        long[] read = {0};
+        check(!OnDevicePack.isKeys(new java.io.InputStream() {
+            @Override public int read() { read[0]++; return 0xA5; }
+        }), "没有尽头的二进制内容不算");
+        check(read[0] <= (1 << 20) + 8192, "最多读 1 MB，不整份读游戏原件：读了 " + read[0]);
 
         // ③ 参数
         PackPayload p = new PackPayload(new File(root, "env"));
@@ -206,6 +223,7 @@ public final class OnDevicePackTest {
             if (noKeys) throw new OnDevicePack.Failure("游戏目录里没有 prod.keys，也没有单独选过");
             return write(new File(dir, "prod.keys"), "k");
         }
+        @Override public void stageNup(File srcDir, OnDevicePack.Listener listener) { }
         @Override public String serve() { served++; return "sock"; }
     }
 

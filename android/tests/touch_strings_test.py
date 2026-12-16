@@ -30,6 +30,12 @@ KEYS = [
     "touch_edit_save",
     "touch_edit_default",
     "touch_edit_cancel",
+    "touch_key_title",
+    "touch_key_size",
+    "touch_key_opacity",
+    "touch_key_hide",
+    "touch_key_reset",
+    "touch_key_hint",
     "touch_layout_load_failed",
     "touch_layout_save_failed",
 ]

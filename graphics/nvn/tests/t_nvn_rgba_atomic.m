@@ -7,7 +7,7 @@
 //   ③ GPU：经图像槽那张纹理原子 OR 之后，经 RGBA8 那张读回：(0,0) = 0x01020304 | 0x10203040 = 0x11223344（字节 44 33 22 11），(1,0) 仍 0x01020304（升级拷贝保住原内容）
 //   ④ 底层 R32 存储在驻留集里；RGBA8 视图退休（贴图对象 Finalize 后共享表仍持有它；它所在的池销毁、共享表放掉它）→ 围栏后底层存储随之出驻留集
 // 负对照（11-05 手工做过，写在报告里）：去掉 img_atomic_prepare 里的 RGBA8 升级那段 → ① 返回 0、② ③ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 // GPU 完成等待上限 30 秒（原 10 秒：负载高时只会更慢，等不到 REQUIRE 判红）
 
 static unsigned checks, fails;

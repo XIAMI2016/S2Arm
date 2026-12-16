@@ -7,6 +7,7 @@
 // 带 GPU 时长上报（API 35 reportActualWorkDuration2）和图形管线会话（API 36）。按同一帧的完成证据上报。
 #include "adpf_hint.h"
 #include "system_tuning.h"
+#include "capacity_affinity.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -660,7 +661,21 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     }
     const uint64_t elapsed = now - began;
     if (elapsed > (uint64_t)INT64_MAX || !backend_init()) { pthread_mutex_unlock(&mu); return; }
-    const int cap = backend_caps();
+    s2a_capacity_note_present(now);   // capacity_affinity.cpp 与本文件同进 core-link；宿主单测由替身给
+    int cap = backend_caps();
+#ifndef S2A_ADPF_TEST
+    if (cap & CAP_PIPELINE) {
+        static int force_pipeline = -1;
+        if (force_pipeline < 0) {
+            char v[PROP_VALUE_MAX] = {0};
+            force_pipeline = (__system_property_get("debug.s2a.adpf_pipeline", v) > 0 && v[0] == '1') ? 1 : 0;
+            if (!force_pipeline) {
+                ADPF_LOG("[s2a-adpf] using plain CPU-only ADPF (avoids GPU-clock false CPU boost; set debug.s2a.adpf_pipeline=1 to force)");
+            }
+        }
+        if (!force_pipeline) cap &= ~CAP_PIPELINE;
+    }
+#endif
     const int64_t tight_target = s2a_adpf_target_ns(target_ns);
     int64_t adpf_target = tight_target;
     // Adaptive headroom for 60 FPS (<=20ms period): ignore harmless 1-2ms Choreographer vsync jitter
@@ -671,14 +686,17 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         adpf_prev_end_ns = now;
         const uint64_t late_wall = (uint64_t)target_ns + 4000000ULL;
         const uint64_t heavy_work = (uint64_t)(target_ns * 9 / 10);
-        const int is_late = (frame_wall_ns > late_wall && frame_wall_ns < 200000000ULL);
+        // v4.0: Do NOT ignore >200ms loading freezes or render-thread switches (Character Select A -> Act 1)!
+        const int is_stall = (frame_wall_ns > 40000000ULL) || (session && session_tid != tid);
+        const int is_late = (frame_wall_ns > late_wall);
         // Measure REAL active CPU work (not wall-clock elapsed which includes 5.5ms VSync sleep!)
         const uint64_t work_probe = cpu_delta > 0 ? cpu_delta : elapsed;
         if (work_probe > heavy_work) adpf_heavy_streak++;
         else adpf_heavy_streak = 0;
-        if (is_late || adpf_heavy_streak >= 2) {
+        if (is_stall || is_late || adpf_heavy_streak >= 2) {
             adpf_calm_streak = 0;
-            adpf_burst_left = ADPF_BURST_HOLD;
+            if (is_stall) adpf_burst_left = 45;
+            else if (adpf_burst_left < ADPF_BURST_HOLD) adpf_burst_left = ADPF_BURST_HOLD;
         } else if (adpf_burst_left > 0) {
             adpf_burst_left--;
         } else if (adpf_calm_streak < ADPF_CALM_WARMUP) {
@@ -693,7 +711,12 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         adpf_burst_left = 0;
         adpf_heavy_streak = 0;
     }
-    if (session && session_tid != tid) close_locked();
+    if (session && session_tid != tid) {
+        adpf_calm_streak = 0;
+        adpf_burst_left = 45;
+        adpf_target = tight_target;
+        close_locked();
+    }
     if (session && threads_dirty && !(cap & CAP_THREADS)) close_locked();   // API 33 没有 setThreads：换成员只能重建
     if (!session) {
         if (create_failures >= MAX_CREATE_FAILURES) { pthread_mutex_unlock(&mu); return; }

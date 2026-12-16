@@ -14,6 +14,8 @@ import sys
 import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--dotnet', type=Path)
@@ -63,7 +65,7 @@ ET.ElementTree(project).write(producer, encoding='unicode')
 
 def run(command, log, env=None):
     with (out / log).open('w') as stream:
-        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, timeout=150, env=env)
+        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, **dotnet_timeout.kw(command, 150, env))
     if result.returncode:
         print((out / log).read_text())
         raise SystemExit(result.returncode)
@@ -91,3 +93,11 @@ for key in ['LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH']:
 run([args.dotnet, out / 'tests/bin/Control.Tests/debug/Control.Tests.dll'], 'test.log',
     dict(os.environ, S2A_TEST_ADMISSION_PROBE='1') if args.admission_probe else None)
 print((out / 'test.log').read_text(), end='')
+# 12-15 门禁洞：退出 0 还要见到测试程序自己的两行 PASS（单线程部分 + 拆线程部分，各自断言数 > 0）；0 用例 / Main 前退出原先判过
+if not args.admission_probe:
+    import re
+    log = (out / 'test.log').read_text()
+    if not (re.search(r'^PASS: [1-9][0-9]* production Runtime backing handshake assertions', log, re.M)
+            and re.search(r'^PASS: [1-9][0-9]* threaded-renderer assertions', log, re.M)):
+        print('【红】Control.Tests 退出 0 但没有两行收尾 PASS（production Runtime backing handshake / threaded-renderer）——用例没跑到或提前退出')
+        raise SystemExit(1)

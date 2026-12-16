@@ -26,7 +26,7 @@
 //      放掉的那一对下次首遇照旧在后台重建。预热时 / 登记时先取基础管线到预热线就停（pb_prefetch_full），不为先取占掉游戏首遇要用的额度
 //   ⑦ 网格管线（g_pso_mtk，nvn_geometry.inc）同样计入常驻条数、超额时一起按最久没用先放（在 g_pso_mtk_lock 下；在建占位、拒建记录不算也不放）。
 //      放掉时一并从首画记录 g_mtk_drawn 与名字表 g_mtk_names 里去掉（两处都强引用管线，不去掉对象放不掉）；下次首遇照旧在后台重建
-// 由 nvn_mtl.m 在 g_cps / g_cps_se 之后包含；渲染那半在 pso_get_vs_ptr 之前已前向声明（pb_touch_r / pb_tick）
+// 由 nvn_mtl.m 在 g_cps / g_cps_se 之后包含；渲染那半在 pso_get_vs_ptr 之前已前向声明（pb_lookup_r / pb_tick）
 #define PB_KEEP_FRAMES 240   // 这么多帧内用过的不放（约 4–8 秒；在途命令缓冲最多几帧）
 #define PB_LOW_PCT 85        // 超额时放到额度的这个比例
 #define PB_WARM_PCT 70       // 预热到额度的这个比例就停
@@ -97,12 +97,20 @@ static nvn_hmap g_pb_use_r = {.klen = sizeof(pso_key)}, g_pb_use_c = {.klen = si
 static nvn_hmap g_pb_gone_r = {.klen = sizeof(pso_key)}, g_pb_gone_c = {.klen = sizeof(void *)}, g_pb_gone_s = {.klen = sizeof(cps_se_key)};   // 放掉过的键
 static uint64_t g_pb_evicted, g_pb_rebuilt, g_pb_ticks_over; static _Atomic uint64_t g_pb_warm_stopped;
 static uint64_t g_pb_frame = UINT64_MAX;
-static inline void pb_touch(nvn_hmap *use, const void *k) { nvn_hm_put(use, k, (void *)(uintptr_t)(atomic_load(&g_cur_frame) + 1)); }
+static inline void *pb_frame_tag(void) { return (void *)(uintptr_t)(atomic_load(&g_cur_frame) + 1); }
+static inline void pb_touch(nvn_hmap *use, const void *k) { nvn_hm_put(use, k, pb_frame_tag()); }
 static inline void pb_built(nvn_hmap *use, nvn_hmap *gone, const void *k) {   // 刚插进表：记用到；放掉过的又建了 = 淘汰后重建
     pb_touch(use, k);
     if (gone->n && nvn_hm_del(gone, k)) g_pb_rebuilt++;
 }
-static void pb_touch_r(const pso_key *k) { pb_touch(&g_pb_use_r, k); }
+// 命中后记录最近使用帧。对象仍由 g_pso 持有，不保存跨查询的借用指针。
+static void *pb_lookup_r(const pso_key *k) {
+    void *pipeline;
+    if (!nvn_hm_get_and_mark(&g_pso, &g_pb_use_r, k, sizeof *k, pb_frame_tag(), &pipeline))
+        MLOG("【红】 incompatible pipeline usage tables: pipeline key %u, use key %u, expected %zu",
+             g_pso.klen, g_pb_use_r.klen, sizeof *k);
+    return pipeline;
+}
 static void pb_built_r(const pso_key *k) { pb_built(&g_pb_use_r, &g_pb_gone_r, k); }
 static uint32_t g_pb_cfail;   // 计算表里的失败记录（NSNull）条数：不是管线、不占额度（pb_cfail_note，失败记录永不删）
 static void pb_cfail_note(void) { g_pb_cfail++; }

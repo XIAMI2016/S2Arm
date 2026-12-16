@@ -80,6 +80,17 @@ static int mem_read(uint64_t a, void *out, size_t n) {
     return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
 #endif
 }
+#include "reg_raw.inc"   // 崩溃时寄存器指向的原始内存（三端共用：苹果在下面完整报告里调 s2a_reg_raw，安卓 / 鸿蒙在 crash_android_fatal.inc 致命行之后）
+static int s2a_rr_in_module(uint64_t a) { return module_of((void *)(uintptr_t)a) != NULL; }
+#if !(defined(__ANDROID__) || defined(__OHOS__))
+static int s2a_rr_mem_read(uint64_t a, void *out, size_t n) { return mem_read(a, out, n); }
+// 苹果没有 /proc/self/maps：可读性由内核读（vm_read_overwrite）本身判，读不到回失败、不缺页
+void s2a_reg_raw(const uint64_t x[29], uint64_t sp) {
+    static char b[S2A_REG_RAW_CAP];
+    size_t n = s2a_reg_raw_fmt(b, sizeof b, x, sp, s2a_rr_in_module, NULL, s2a_rr_mem_read);
+    if (n) { ssize_t w = write(g_s2a_logfd, b, n); (void)w; }
+}
+#endif
 uint64_t s2a_call_target(uint64_t site, uint64_t *slot) {
     uint32_t w, st[2]; *slot = 0;
     if ((site & 3) || !mem_read(site, &w, 4) || (w & 0xFC000000u) != 0x94000000u) return 0;
@@ -286,6 +297,8 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
     android_crash_fatal(sig, si, u);
 }
 static void android_install(void) {
+    s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段：排除游戏模块地址、且只在 pc 落在游戏模块时打（crash_android_fatal.inc）
+    s2a_fatal_guest_pc = s2a_rr_in_module;
     s2a_android_fault_dispatch_reset();
     for (size_t i = 0; i < S2A_ANDROID_FATAL_SIGNAL_COUNT; ++i) {
         s2a_android_fatal_remember(s2a_android_fatal_signals[i], on_crash);
@@ -431,6 +444,7 @@ static void null_jump_note(ucontext_t *uc) {
 int s2a_va_short_last(uint64_t fa, int *num, uint64_t *a, uint64_t *n, uint64_t *count) __attribute__((weak));
 uint64_t s2a_guest_x18_now(void) __attribute__((weak));   // thread.c
 int s2a_phys_unmap_hit(uint64_t fa, uint64_t *a, uint64_t *n, uint64_t *back, uint64_t *ago_ms, uint64_t *total) __attribute__((weak));   // svc_mem.c
+int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) __attribute__((weak));   // snapshot.c（苹果平台；D-CC27 映射对账）
 static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
     if (sig != SIGBUS && sig != SIGSEGV) return;
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr, esr = uc->uc_mcontext->__es.__esr; const char *rw = (esr >> 6 & 1) ? "写" : "读";
@@ -445,6 +459,11 @@ static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
             LOG("出事地址 %#llx 在游戏自己解除的物理映射段里：倒数第 %llu 次 UnmapPhysicalMemory %#llx +%#llx（%llu ms 前；本局共解除 %llu 次）——游戏拿着已释放内存的指针",
                 (unsigned long long)fa, (unsigned long long)back, (unsigned long long)a, (unsigned long long)n, (unsigned long long)ago, (unsigned long long)total);
         else if (s2a_phys_unmap_hit) LOG("出事地址 %#llx 不在最近 %llu 次 UnmapPhysicalMemory 的段里（本局共解除 %llu 次）", (unsigned long long)fa, (unsigned long long)(total < 32 ? total : 32), (unsigned long long)total); }
+    {   // 恢复局：出事地址在快照那一刻是什么（D-CC27：恢复后 128 MB 块从没打开、游戏读它 SIGBUS，定不了是恢复漏开还是指针本身不对）
+        uint64_t lo = 0, hi = 0; uint32_t p = 0; int k = s2a_snap_region_at ? s2a_snap_region_at(fa, &lo, &hi, &p) : -1;
+        if (k == 1) LOG("【红】出事地址 %#llx 快照时能访问：落在快照时的块 [%#llx, %#llx) 权限 %c%c%c——恢复没把它照原样打开", (unsigned long long)fa, (unsigned long long)lo,
+                        (unsigned long long)hi, p & VM_PROT_READ ? 'r' : '-', p & VM_PROT_WRITE ? 'w' : '-', p & VM_PROT_EXECUTE ? 'x' : '-');
+        else if (k == 0) LOG("出事地址 %#llx 快照时也不能访问（不在快照时的可访问块里）：不是恢复漏开，指针本身指错了地方", (unsigned long long)fa); }
     // 游戏的 x18 在线程槽里（iOS 不许用 x18，补丁区转接代码从槽里取、用完写回）：补丁区里崩时出事指针常是它（诊断#ff9a04）
     if (s2a_guest_x18_now) LOG("游戏 x18（线程槽）= %#llx", (unsigned long long)s2a_guest_x18_now());
     vm_address_t r = (vm_address_t)fa; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt;
@@ -725,6 +744,7 @@ static void on_crash(int sig, siginfo_t *si, void *ctx) {
     code_note(pc, lr, fp, uc->uc_mcontext->__ss.__x);
     fault_region_note(sig, si, uc);
     reg_objects(uc);
+    s2a_reg_raw(uc->uc_mcontext->__ss.__x, uc->uc_mcontext->__ss.__sp);
     null_jump_note(uc);
     { uint64_t ht, hl, fs, fh; int fn; s2a_low_holes(&ht, &hl); s2a_fd_usage(&fn, &fs, &fh);   // 资源耗尽类崩溃先看这两样：低区地址 / 文件句柄
       LOG("崩溃时余量：低区空洞合计 %llu MB、最大一块 %llu MB；文件句柄已开 %d 个，软上限 %llu、硬上限 %llu", (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), fn, (unsigned long long)fs, (unsigned long long)fh);

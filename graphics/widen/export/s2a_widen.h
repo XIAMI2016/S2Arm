@@ -158,6 +158,10 @@ int s2a_widen_page_rows(int32_t rows[4]);
 int64_t s2a_widen_state_gen(void);
 // 返回 mode（同 out->mode）。
 int s2a_widen_draw(const s2a_widen_draw_in *in, s2a_widen_draw_out *out);
+// 与 draw 同一步返回各绘制阶段本笔已知出数为 0 的槽（位图）、片元纵向倍率和版本。
+// no_hit 只对本笔、下一次改变绑定或改写状态之前有效。位为 0 的槽仍按原规则取出数。
+typedef struct { int64_t gen; float frag_scale_y; uint32_t no_hit[5]; } s2a_widen_emit_info;
+int s2a_widen_draw_info(const s2a_widen_draw_in *in, s2a_widen_draw_out *out, s2a_widen_emit_info *info);
 // 写深度 3D 笔旁路（游戏自出宽图、原生宽场景目标、开深度测试且写深度；按目标学习放行、每张目标每帧至少一笔照走全量）：1 = 已按 ScaleK、出数 0 处理（out 同 s2a_widen_draw），0 = 照走 s2a_widen_draw
 int s2a_widen_draw_light(const s2a_widen_draw_in *in, s2a_widen_draw_out *out);
 

@@ -9,7 +9,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
 case "$mode" in
-    ''|--negative-synth|--negative-fetch|--negative-output|--negative-fout-adapt|--negative-clip-control) ;;
+    ''|--link-pad|--negative-link-pad|--negative-link-pad-alpha|--negative-synth|--negative-fetch|--negative-output|--negative-fout-adapt|--negative-clip-control) ;;
     --negative-zremap-off|--negative-zremap-raw|--negative-zremap-memo|--negative-zremap-helper|--negative-zremap-formula|--negative-zremap-warm-raw) ;;
     *) exit 64 ;;
 esac
@@ -20,7 +20,7 @@ if [ -z "$mode" ]; then
     python3 "$repo/android/tests/vs_depth_remap_test.py"
 fi
 glslc_bin=${GLSLC:-glslc}
-for s in libpack_depth.vert libpack_clip_control.vert libpack_support.frag; do
+for s in libpack_depth.vert libpack_clip_control.vert libpack_support.frag libpack_link_pad.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
 done
 spirv-as --target-env vulkan1.1 "$repo/android/tests/vk/shaders/libpack_vsdepth_remap.vert.spvasm" -o "$out/shaders/libpack_vsdepth_remap.vert.spv"
@@ -82,7 +82,17 @@ if [[ "$mode" == --negative-* ]]; then
     python3 - "$repo" "$out" "$mode" <<'PY'
 import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-if mode == '--negative-synth':
+if mode in ('--negative-link-pad', '--negative-link-pad-alpha'):
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    if mode == '--negative-link-pad':
+        before, after = 'if (!link_ok && stages == 3u)', 'if (0 && !link_ok && stages == 3u)'
+    else:
+        header = (repo / 'android/native/direct/spirv_vs_link_pad.h').read_text()
+        anchor = 'values[n], zero, zero, zero, one)'
+        assert header.count(anchor) == 1
+        (out / 'spirv_vs_link_pad_mutant.h').write_text(header.replace(anchor, 'values[n], zero, zero, zero, zero)'))
+        before, after = '"direct/spirv_vs_link_pad.h"', '"spirv_vs_link_pad_mutant.h"'
+elif mode == '--negative-synth':
     path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
     before, after = 'if (stages != 0x1 && stages != 0x3 && stages != 0x7) {', 'if (stages != 0x3 && stages != 0x7) {'
 elif mode == '--negative-output':
@@ -131,6 +141,7 @@ assert s.count(before) == 1, 'mutation anchor changed: ' + mode
 (out / name).write_text(s.replace(before, after))
 PY
     case "$mode" in
+        --negative-link-pad|--negative-link-pad-alpha) src[4]="$out/nvk_shader_mutant.c"; args=(--link-pad) ;;
         --negative-synth) src[6]="$out/libpack_mutant.c" ;;
         --negative-fetch) src[4]="$out/nvk_shader_mutant.c" ;;
         --negative-output) src[4]="$out/nvk_shader_mutant.c"; args=(mrt-float) ;;
@@ -145,11 +156,20 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkCreateGraphicsPipelines -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 # Keep the CI layer settings (including shader access checks) when supplied.
-if [ -n "${VK_LAYER_SETTINGS_PATH:-}" ]; then
-    export VK_LAYER_VALIDATE_SYNC=1
-else
-    export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+export VK_LAYER_VALIDATE_SYNC=1
+if [ -z "$mode" ] || [ "$mode" = --link-pad ]; then
+    python3 "$repo/android/tests/spirv_vs_link_pad_test.py"
+    for arm in --link-pad --link-pad-zremap; do
+        timeout 120 "$binary" "$out/shaders" "$arm" > "$log" 2>&1 || { cat "$log"; exit 1; }
+        cat "$log"
+        grep -qE '^link pad zremap=[01] rgba=0,0,0,1 pixels=16/16 compiler=0$' "$log"
+        if grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
+    done
+    bash "$0" --negative-link-pad
+    bash "$0" --negative-link-pad-alpha
+    if [ "$mode" = --link-pad ]; then exit 0; fi
 fi
 set +e
 timeout 120 "$binary" "$out/shaders" "${args[@]}" > "$log" 2>&1
@@ -167,6 +187,8 @@ if [ -n "$mode" ]; then
         if ! grep -qx 'libpack clip control: failures=1' "$log"; then cat "$log"; exit 1; fi
     fi
     case "$mode" in
+        --negative-link-pad) expect='link pad: missing input stays on LibPack' ;;
+        --negative-link-pad-alpha) expect='link pad: FS reads exact xyzw default' ;;
         --negative-zremap-memo) expect='zremap: the raw memo did not feed the patched VS' ;;
         --negative-zremap-warm-raw) expect='zremap: no DCC refuses the raw near=-w warm variant' ;;
         --negative-zremap-raw)
@@ -177,7 +199,7 @@ if [ -n "$mode" ]; then
     esac
     if [[ $mode == --negative-output ]]; then expect='MRT admission: compatible=0 rc=0 compiler=0'; fi
     if [[ $mode == --negative-fout-adapt ]]; then expect='MRT admission: compatible=1 rc=0 compiler=1'; fi
-    if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q "FAIL .*: $expect" "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
+    if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q "FAIL .*: $expect" "$log" || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
     echo '【负对照开始】'
     echo "libpack-vsdepth $mode: PASS（撤改后红在「${expect}」）"
     echo '【负对照结束】'

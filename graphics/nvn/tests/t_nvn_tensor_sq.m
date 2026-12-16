@@ -17,7 +17,7 @@
 // 每种情形顶替两次、读第二次的输出：新建的 MetalFX 空间放大器（Metal 4）头一次编码约 1/10 写出全 0（11-05 改前代码同样复现：同格式第二个提交里新建放大器 40 次 4 次全 0，
 //   是既有现象、不归本单测管，记在 docs/坑记录.md），第二次起稳定
 // 负对照（11-05 手工做过，写进报告）：把 tensor_standin 里 in 的取法改回恒为 c（= 改前）→ ① 红（实测输出 0.484 / 0.244 / 1.94、①/② = 1 / 1 / 1）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

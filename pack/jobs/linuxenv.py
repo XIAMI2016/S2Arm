@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Linux 启动器「准备这台电脑」的只读检查（Windows 的 winenv.py 那一份的 Linux 版）。
 
-只看宿主，不下载、不安装、不改设置。Linux 只出安卓包：Apple 的 Metal 编译工具只许在 Apple 电脑上用，
-所以这里没有 Metal / iOS 壳那几项（iPhone / iPad / Apple TV 包请用 Mac 或 Windows 出）。输出结构同 winenv.py
-（schema / ready / checks[]：id、name、status、message、source、code、action、url、blocking），启动器的 EnvironmentReport 照读。
+只看宿主，不下载、不安装、不改设置。iPhone 包和安卓包同一份报告：Darling / Metal 工具链缺了只提示，其余照旧按缺就挡。
+输出结构同 winenv.py（schema / ready / checks[]：id、name、status、message、source、code、action、url、blocking），启动器的 EnvironmentReport 照读。
 
   python3 pack/jobs/linuxenv.py --json --request request.json
 """
@@ -21,6 +20,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 ZSTD_WANT = "1.5.7"
+APPLE_DOWNLOAD = "https://developer.apple.com/download/all/?q=metal%20toolchain"
 
 
 def _text(value) -> str:
@@ -41,6 +41,34 @@ def _item(id: str, name: str, status: str, message: str, *, source: str, code=No
         "blocking": bool(status != "ok" if blocking is None else blocking),
         "detected": detected,
     }
+
+
+_METAL_TOOLCHAIN = None
+
+
+def _metal():
+    """Metal 工具链目录与版本的唯一来源 pack/metal/toolchain.py（作业层在 pack/jobs，它在上一级）：按文件路径加载，
+    同 core._pkg_srcs——Mac 应用照 python -B -I 起作业层，引擎根不在 sys.path 里，不能顶层 from pack.metal import"""
+    global _METAL_TOOLCHAIN
+    if _METAL_TOOLCHAIN is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("s2a_metal_toolchain", Path(__file__).resolve().parents[1] / "metal/toolchain.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _METAL_TOOLCHAIN = mod
+    return _METAL_TOOLCHAIN
+
+
+def _toolchain() -> Path:
+    return _metal().default_root()
+
+
+def _darling() -> str | None:
+    install = Path(os.environ.get("S2A_DARLING_INSTALL") or Path.home() / ".local/share/S2Arm/darling")
+    launcher = install / "bin/darling-run"
+    if launcher.is_file() and (install / "libexec/darling").is_dir():
+        return str(launcher)
+    return shutil.which("darling-run")
 
 
 def _free_bytes(path: Path) -> int:
@@ -73,6 +101,37 @@ def _check(request: dict) -> list[dict]:
     checks.append(_item(
         "python", "Python", "ok" if good_python else "mismatch",
         f"{platform.python_version()}（要 ≥ 3.12）", source="sys.version", blocking=True))
+
+    # Darling / Metal 只管 iPhone、iPad、Apple TV 包的离线着色器，安卓包完全不用：环境检查只提示、不挡（同 Windows winenv.py 的 IPA_ONLY）；
+    #   点出这类包时启动器提示先装、装好接着出，作业层开工前再核（oneclick_win.metal_gate，12-15 #3235）
+    darling = _darling()
+    checks.append(_item(
+        "darling", "Darling（运行 Apple Metal 工具）",
+        "ok" if darling else "missing",
+        f"{darling}" if darling else "没找到 darling-run（bin/darling-run + libexec/darling）；缺它出的 iPhone 包不带离线着色器",
+        source="S2A_DARLING_INSTALL / PATH", code=None if darling else "tool_missing",
+        action=None if darling else "安装 Linux 版的 Darling standalone（AppImage 自带）",
+        blocking=False, detected=darling))
+
+    root = _toolchain()
+    bad = _metal().mismatches(root)
+    ready_metal = not bad
+    checks.append(_item(
+        "metal", "Apple Metal 工具链",
+        "ok" if ready_metal else "missing",
+        f"{root}" if ready_metal else f"{root} 里的 metal / air-lld 不是 MetalToolchain {_metal().VERSION}（{'、'.join(bad)}）；需要重新下载",
+        source="S2A_METAL_TOOLCHAIN", code=None if ready_metal else "tool_missing",
+        action=None if ready_metal else "在设置里点“下载并安装离线着色器”，自动下载",
+        url=None if ready_metal else APPLE_DOWNLOAD,
+        blocking=False, detected=str(root)))
+
+    shell = Path(request.get("shell") or os.environ.get("S2A_SHELL") or "")
+    shell_ok = bool(shell) and (shell / "manifest.json").is_file() and (shell / "root").is_dir()
+    checks.append(_item(
+        "shell", "预编 iOS 壳", "ok" if shell_ok else "missing",
+        str(shell) if shell_ok else "没有 manifest.json / root/；需要随应用带的 Shell/",
+        source="request.shell / S2A_SHELL", code=None if shell_ok else "tool_missing",
+        blocking=True, detected=str(shell) if shell else None))
 
     fonts = _fonts()
     bfttf = sorted(fonts.glob("*.bfttf")) if fonts and fonts.is_dir() else []

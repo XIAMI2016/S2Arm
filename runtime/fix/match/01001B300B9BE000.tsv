@@ -1,0 +1,43 @@
+# 01001B300B9BE000 2.7.7.92380 main 2607a74f5df7754cc0357b5df7e49693：任务环与四个原子小函数的内存屏障（来自社区 PR #3143，我方在这一版原件上逐字核过）
+# 现象：连续玩约 1.5 小时后工作线程崩在 main+0x1383a8（读 0x70，基址寄存器是 0）。崩溃现场：主线程正等一批新任务，工作线程执行的却是 1024 格之前留下的
+#   旧任务，它的参数在早已返回的栈上。
+# 过程：任务环 1024 格。入队（main+0x515f70）先写任务格、dmb ish、再写写下标（main+0x515fc4），次序是对的。取任务的两处（工作线程 main+0x515b60、
+#   等待方 main+0x5160d0）是「读读下标、dmb ish、读写下标、比较、读任务格」：写下标与任务格两次读取之间没有屏障，两者也没有地址依赖，
+#   乱序深的核心会先把任务格读成旧值、再读到新的写下标，随后的独占比较只核读下标，认不出来。Switch 的 Cortex-A57 上基本碰不到。
+# 修法：取任务两处把算下一个读下标的六条（有符号取模）换成 dmb ish + 两条无符号取模 + 三条空指令，多出来的屏障正好落在两次读取之间。
+#   等待方把状态写成 1、下两条就改写成 3，中间没人能用到 1：这一对换成 dmb ish + 空指令，之前的入队先于状态 3 可见。
+# 四个原子小函数（整数 / 浮点的存、取）屏障方向同样反了：存是「存、屏障」，缺前面那道；取是「屏障、取」，缺后面那道。
+#   原有的屏障都留着，只补缺的那一道：整数存换 stlr、整数取换 ldar；浮点没有带次序的指令，往后挪一条，用函数后面 16 字节对齐的补位字放 ret
+#   （补位字没有跳转目标，核过全模块）。补完是原来次序的超集，不会放松任何一处。
+# 写成一组：六个函数指纹各自唯一、原字逐字全对才打，一处不符整组不打；别的版本核过再加进 checked。
+group 01001B300B9BE000-barrier
+checked 2607a74f5df7754c
+match	f45d050	main	0xc	a8b75ec9d9d90441ea6a82e94039d756db4065563d1b3603c1e8e87d47f9d13c
+c	main	+0x0	word	b9000001	889ffc01	# 整数存：str w1, [x0] → stlr w1, [x0]（后面原有的 dmb ish 不动）
+match	f45d060	main	0xc	057431fe83ebc5710101e6208f6a4b264fb1103dbbeb5ff889984e802f25e850
+c	main	+0x4	word	b9400000	88dffc00	# 整数取：ldr w0, [x0] → ldar w0, [x0]（前面原有的 dmb ish 不动）
+match	f45d070	main	0xc	0cc2b2b8797ef8b6b48ce455d2269d01bbc76b836badb4629162f887df6c2ccb
+c	main	+0x0	word	bd000000	d5033bbf	# 浮点存：补前面的 dmb ish
+c	main	+0x4	word	d5033bbf	bd000000	# str s0, [x0]
+c	main	+0x8	word	d65f03c0	d5033bbf	# 原有的 dmb ish
+c	main	+0xc	word	00000000	d65f03c0	# 补位字 → ret
+match	f45d080	main	0xc	f3c0b7a8a8d34a12d58e38c1c465e6685379047875cbeceba44fd3c11c023479
+c	main	+0x8	word	d65f03c0	d5033bbf	# 浮点取：补后面的 dmb ish
+c	main	+0xc	word	00000000	d65f03c0	# 补位字 → ret
+match	f515b60	main	0x13c	e0684a501dae2664e2deac14591e4e2d956ea25e50ed5ee9d8fdde5621f47378
+c	main	+0x9c	word	11000569	d5033bbf	# 工作线程取任务：add w9, w11, #1 → dmb ish（写下标已读到、任务格未读之间）
+c	main	+0xa0	word	1110016a	1100056c	# → add w12, w11, #1
+c	main	+0xa4	word	7100013f	1200258c	# → and w12, w12, #0x3ff（读下标只在 0–1023，同原来的有符号取模）
+c	main	+0xa8	word	1a8bb54a	d503201f	# → nop
+c	main	+0xac	word	1216554a	d503201f	# → nop
+c	main	+0xb0	word	4b0a012c	d503201f	# → nop
+match	f5160d0	main	0xf4	1c1a7ddc0f51de6dd277fe58da4dcee3c2667e8bb46e808a453b7df618a998f9
+c	main	+0x30	word	320003e8	d5033bbf	# 等待方：mov w8, #1 → dmb ish（之前的入队先于状态 3 可见）
+c	main	+0x34	word	b9000268	d503201f	# str w8, [x19]（状态 1，随即被 3 覆盖）→ nop
+c	main	+0x84	word	11000569	d5033bbf	# 等待方取任务：add w9, w11, #1 → dmb ish（写下标已读到、任务格未读之间）
+c	main	+0x88	word	1110016a	1100056c	# → add w12, w11, #1
+c	main	+0x8c	word	7100013f	1200258c	# → and w12, w12, #0x3ff（读下标只在 0–1023，同原来的有符号取模）
+c	main	+0x90	word	1a8bb54a	d503201f	# → nop
+c	main	+0x94	word	1216554a	d503201f	# → nop
+c	main	+0x98	word	4b0a012c	d503201f	# → nop
+end

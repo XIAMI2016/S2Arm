@@ -182,7 +182,7 @@ static int nvn_be_shutdown_session_body(void) {
     nvn_hm_clear(&g_pso_fail, hm_rel); nvn_hm_clear(&g_pso_retry, hm_rel);
     ir_clear(); nvn_hm_clear(&g_rt_seen, NULL); nvn_hm_clear(&g_rt_seen_mem, NULL); nvn_hm_clear(&g_rt_fresh, NULL);
     g_rt_history_frame = 0; g_rt_history_valid = 0;
-    for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].ps = nil; g_pp[i].used = g_pp[i].done = g_pp[i].late = 0; }
+    for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].ps = nil; g_pp[i].used = g_pp[i].done = g_pp[i].stuck = 0; }
     g_geo_program = nil; g_pso_fsfn = nil; g_pso_lmap = NULL;
     g_prog_last = nil; g_prog_last_ptr = NULL; g_prog_last_serial = g_prog_last_gen = 0;
     memset(&g_bind_cache, 0, sizeof g_bind_cache);
@@ -198,6 +198,7 @@ static int nvn_be_shutdown_session_body(void) {
     memset(g_ubc, 0, sizeof g_ubc); // counters stay monotonic for the idle host worker
     memset(g_gw, 0, sizeof g_gw); g_gw_all = 0;
     g_ixc_n = g_wide_n = g_mdx_n = g_nlc = 0; g_mdx_stop = NULL;
+    g_mdx_pre_n = g_mdx_pre_rem = g_indirect_seen = 0;
     memset(&g_mdxc, 0, sizeof g_mdxc);
     free(g_sdx); free(g_sdx_tmp); free(g_sdx_op); free(g_rtx_seq); free(g_drx_seq);
     g_sdx = g_sdx_tmp = NULL; g_sdx_op = NULL; g_rtx_seq = g_drx_seq = NULL;
@@ -281,6 +282,8 @@ static int nvn_be_shutdown_session_body(void) {
     g_link20_last = 0; g_link20_n = 0; g_link20_sample = g_link20_reported = 0;
     memset(g_link20_ns, 0, sizeof g_link20_ns); atomic_store(&g_link20_unavailable, 0);
     g_link_tick_ns = g_link_tick_n = g_link_dropped = g_link_held = g_link_started_tick = 0;   // 拍号与「上一帧开工拍号」一起从 0 起，否则新局每帧等满超时锁 30 帧
+    // 未写出的首用记录不跨局。旧局已写完或正在等提交线程写出时，新局也要重新采集。
+    ffrec_clear(); g_warm_mk = 0; atomic_store(&g_ffrec_st, 1);
     g_xv_npresent = 0; g_cur_frame = 0; g_present_n = 0; g_stat_pass = g_stat_draw = 0;
     g_nshotq = 0; g_td_list = nil; g_td_frames = nil;
     free(g_td_owned_path); g_td_owned_path = NULL;

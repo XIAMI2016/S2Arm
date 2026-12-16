@@ -4,10 +4,15 @@
   python3 android/tools/gate_keys.py keys    → 9 个键，一行一个
   python3 android/tools/gate_keys.py plan    → test.sh 行号<TAB>键<TAB>步（静态枚举）
   python3 android/tools/gate_keys.py check   → 自检：每步恰好一个键、没有陈旧规则、生产 / 消费 $out 产物同键、9 键都有步
+  python3 android/tools/gate_keys.py inputs  → 每键一行「键<TAB>输入…」（gate.sh GATE_HOOK_LIST=inputs 交门禁算各子步的键）
 运行时归键在 android/tools/gate_step.sh（s2a_gate_key_of），与这里的 key_of 同一口径，单测逐步核两边一致。
 各键的输入不分开声明，都是整个钩子路由（android/gate.sh「# 门禁路由：」）：11-26 Linux 门禁机按文件访问时间实测各键读到的仓库文件，
   文本闭包要补齐 test.sh 步外代码、host_link 按通配补链、cmake 路径模板、MSBuild 自动读的根配置等才不漏，补齐后公共前置的闭包
-  已覆盖 android/ 1649 个文件中的 1635 个——不漏的声明下任何 android/ 改动都是 9 键全跑，按键挑输入省不下东西，只增加漏跑风险。"""
+  已覆盖 android/ 1649 个文件中的 1635 个——不漏的声明下任何 android/ 改动都是 9 键全跑，按键挑输入省不下东西，只增加漏跑风险。
+  例外 DEPS_KEYS（12-12，replay）：子步全是纯宿主 C 的变异测试 / 回放核心测试，不读 $out、不碰 cmake / MSBuild；近 48 小时 138 笔
+  触发它的合入里只有 43 笔碰到它编的源。声明只写「子步脚本 + 钩子脚手架（test.sh / gate.sh 及其 source / bash 调的脚本）」，由这里从脚本解析出来；
+  C 依赖由 android/tools/ccdeps 包装在编译时写 .d、Python 读的文件由门禁实读采到，门禁「实读补学」并进键（按钩子脚本版本只增不减；
+  加了新依赖的那笔必然改到已在键里的文件、先触发一跑、跑完即学进），不手抄名单。"""
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -87,6 +92,46 @@ def steps_plat(path=TEST_SH):
     return out
 
 
+DEPS_KEYS = ('replay',)
+SCAFFOLD = ('android/gate.sh', 'android/test.sh', 'android/tools/gate_step.sh', 'android/tools/gate_keys.py', 'android/tools/gate_keys.tsv',
+            'android/tools/ccdeps/cc', 'android/tools/ccdeps/clang', 'android/tools/ccdeps/gcc')
+_SRC = re.compile(r'(?:^|[\s;&|(])(?:source|\.|bash)\s+"?((?:\$\{?(?:android_dir|repo_dir)\}?/|android/|tools/)[^"\s;)|&]+)')
+
+
+def sh_closure(paths):
+    """脚本闭包：.sh 里 source / . / bash 调的仓库内脚本（$android_dir/ → android/、$repo_dir/ → 根），递归；只留存在的文件。
+    钩子脚手架（test.sh / gate.sh / gate_step.sh）里 s2a_gate_step 那几行是各键的步、不跟（只跟它自己 source 的与步外 bash 调的，如 jdk17.sh）"""
+    out, todo = set(), list(paths)
+    while todo:
+        f = todo.pop()
+        if f in out or not os.path.isfile(f): continue
+        out.add(f)
+        if f.endswith('.sh'):
+            text = open(f, encoding='utf-8', errors='replace').read()
+            if f in SCAFFOLD: text = '\n'.join(l for l in text.split('\n') if 's2a_gate_step' not in l)
+            for m in _SRC.finditer(text):
+                t = re.sub(r'\$\{?android_dir\}?/', 'android/', m.group(1)); t = re.sub(r'\$\{?repo_dir\}?/', '', t)
+                todo.append(t)
+    return out
+
+
+def key_inputs(key, rules=None):
+    """DEPS_KEYS 里的键：该键各步命令里的 .py / .sh 脚本 + 钩子脚手架，连同它们 source / bash 调的脚本（sh_closure）→ 排好序的路径表；
+    别的键 → None（用整个钩子路由）"""
+    if key not in DEPS_KEYS: return None
+    rules = rules or load_table()
+    scripts = [t for _, c, _ in steps_plat() if key_of(c, rules)[0] == key for t in c.split() if t.endswith(('.py', '.sh'))]
+    # 子步脚本里以字面量写出、仓库里存在的文件（编出来的测试程序读的表，如 docs/直连_Vulkan回放接线表.tsv：不经 Python、不经编译器，实读采不到）
+    lit = {m for f in scripts if os.path.isfile(f) for m in re.findall(r"""['"]([\w./+\u4e00-\u9fff-]+\.\w+)['"]""", open(f, encoding='utf-8', errors='replace').read())
+           if '/' in m and os.path.isfile(m)}
+    return sorted(sh_closure([*SCAFFOLD, *scripts]) | lit)
+
+
+def route():
+    """android/gate.sh 全部「# 门禁路由：」行拼起来（同 gate.sh 原先 sed | tr）"""
+    return ' '.join(l[len('# 门禁路由：'):].strip() for l in open('android/gate.sh', encoding='utf-8') if l.startswith('# 门禁路由：'))
+
+
 def key_of(cmd, rules):
     for k, frag, n in rules:
         if frag in cmd: return k, n
@@ -122,6 +167,13 @@ def check(tsv=TABLE, test_sh=TEST_SH):
     return st, keyed, bad
 
 
+def main_keys():
+    import platform as _pf
+    rules = load_table()
+    have = {key_of(c, rules)[0] for _, c, pl in steps_plat() if pl is None or pl == _pf.system()}
+    return [k for k in KEYS if k in have]
+
+
 def main(argv):
     cmd = argv[0] if argv else ''
     if cmd == 'keys':
@@ -134,6 +186,12 @@ def main(argv):
         rules = load_table()
         have = {key_of(c, rules)[0] for _, c, pl in steps_plat() if pl is None or pl == want}
         print('\n'.join(k for k in KEYS if k in have)); return 0
+    if cmd == 'inputs':
+        rules, r = load_table(), route()
+        for k in main_keys():
+            ks = key_inputs(k, rules)
+            print(f'{k}\t{r if ks is None else " ".join(ks)}')
+        return 0
     if cmd == 'plan':
         rules = load_table()
         for ln, c in steps(): print(f'{ln}\t{key_of(c, rules)[0] or "?"}\t{c}')

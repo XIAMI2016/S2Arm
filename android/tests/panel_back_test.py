@@ -36,7 +36,17 @@ def method(source, signature):
 SCAFFOLD = r'''
 import java.util.*;
 class android {
-    static class os { static class Build { static class VERSION { static int SDK_INT=36; } } }   // 测试改它走版本判断两边
+    static class os {
+        static class Build { static class VERSION { static int SDK_INT=36; } }   // 测试改它走版本判断两边
+        static class SystemClock { static long now=100000; static long elapsedRealtime() { return now; } }   // #2920 双按确认的时钟，测试拨它
+    }
+    static class widget {   // #2920 「再按一次退出」提示：记下弹了几次、撤了几次
+        static class Toast {
+            static final int LENGTH_SHORT=0; static int shown, cancelled;
+            static Toast makeText(Object context, int text, int length) { return new Toast(); }
+            void show() { shown++; } void cancel() { cancelled++; }
+        }
+    }
     static class view {
         static class View {
             static final int VISIBLE=0, GONE=8;
@@ -56,6 +66,7 @@ class android {
         }
     }
 }
+class R { static class string { static final int game_back_confirm=1; } }
 class Build extends android.os.Build {}   // MainActivity 里写的是 import 过的 Build
 class ActivityBase { int defaultBacks; public void onBackPressed() { defaultBacks++; } }   // 系统缺省返回 = 退出本页
 class Params { int marginEnd; void setMarginEnd(int m) { marginEnd=m; } }
@@ -79,7 +90,9 @@ public class PanelBackFixture {
         @@LIB_BACK_PRESSED@@
     }
     static class GameFixture extends ActivityBase {
-        boolean gameMode=true;
+        boolean gameMode=true, gameStopping;
+        final org.s2arm.android.BackExitGuard backExitGuard=new org.s2arm.android.BackExitGuard();   // 真状态机（BackExitGuard.java 同编）
+        android.widget.Toast backExitToast;
         TouchPad touchPad=new TouchPad();
         List<String> events=new ArrayList<>();
         void endTouchEdit() { touchPad.editing=false; events.add("end_edit"); }
@@ -114,10 +127,17 @@ public class PanelBackFixture {
 
         GameFixture g=new GameFixture(); g.touchPad.editing=true; g.onGameBack();
         check(g.events.equals(List.of("end_edit","load_layout")), "in game, back while editing touch buttons cancels the edit only: " + g.events);
-        g.events.clear(); g.onGameBack();
-        check(g.events.equals(List.of("stop")), "in game, back when not editing stops the game: " + g.events);
-        g.touchPad=null; g.events.clear(); g.onGameBack();
-        check(g.events.equals(List.of("stop")), "in game, back without touch pad stops the game: " + g.events);
+        // #2920 再按一次退出：第一下只弹提示不退；窗口（2 秒）内第二下才退、提示撤掉；过了窗口重新算第一下；已在退出中不再处理
+        g.events.clear(); android.widget.Toast.shown=0; android.widget.Toast.cancelled=0; g.onGameBack();
+        check(g.events.isEmpty() && android.widget.Toast.shown==1, "in game, first back when not editing only shows the prompt: " + g.events);
+        android.os.SystemClock.now+=500; g.onGameBack();
+        check(g.events.equals(List.of("stop")) && g.backExitToast==null && android.widget.Toast.cancelled==1, "in game, second back within the window stops the game: " + g.events);
+        g.touchPad=null; g.events.clear(); android.os.SystemClock.now+=5000; g.onGameBack(); android.os.SystemClock.now+=2500; g.onGameBack();
+        check(g.events.isEmpty() && android.widget.Toast.shown==3, "in game, a second back after the window starts over (prompt again, no stop): " + g.events);
+        android.os.SystemClock.now+=300; g.onGameBack();
+        check(g.events.equals(List.of("stop")), "in game, back without touch pad stops the game on the second press: " + g.events);
+        g.events.clear(); g.gameStopping=true; g.onGameBack(); g.onGameBack();
+        check(g.events.isEmpty(), "in game, back while already stopping does nothing: " + g.events);
         // API 30–33：不建回调对象、不登记；返回走 onBackPressed，面板开着先收面板，游戏里同 onGameBack
         //   （30–32 没有回调接口；33 有接口，但 activity 级 enableOnBackInvokedCallback 34 起才生效，登记了也不被调用）
         for (int api : new int[]{30, 33}) {
@@ -133,8 +153,8 @@ public class PanelBackFixture {
             check(o.defaultBacks==1, at + "back with the panel closed leaves the page");
             GameFixture g30=new GameFixture(); g30.touchPad.editing=true; g30.onBackPressed();
             check(g30.events.equals(List.of("end_edit","load_layout")) && g30.defaultBacks==0, at + "in-game back cancels the touch edit first: " + g30.events);
-            g30.events.clear(); g30.onBackPressed();
-            check(g30.events.equals(List.of("stop")) && g30.defaultBacks==0, at + "in-game back stops the game: " + g30.events);
+            g30.events.clear(); g30.onBackPressed(); android.os.SystemClock.now+=500; g30.onBackPressed();
+            check(g30.events.equals(List.of("stop")) && g30.defaultBacks==0, at + "in-game back pressed twice stops the game: " + g30.events);
             g30.gameMode=false; g30.events.clear(); g30.onBackPressed();
             check(g30.events.isEmpty() && g30.defaultBacks==1, at + "outside game mode back is the default");
         }
@@ -189,7 +209,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='s2a-panel-back-') as temp:
         harness = Path(temp) / 'PanelBackFixture.java'
         harness.write_text(harness_src, encoding='utf-8')
-        subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', temp, str(harness)], check=True)
+        subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', temp, str(harness), str(app / 'java/org/s2arm/android/BackExitGuard.java')], check=True)
         rc = subprocess.run([a.java, '-cp', temp, 'PanelBackFixture']).returncode
     return 1 if bad or rc else 0
 

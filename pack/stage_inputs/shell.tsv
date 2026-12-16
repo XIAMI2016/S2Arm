@@ -168,6 +168,7 @@
 入	pack/display_name.py
 入	pack/jobs/cache_retention.py
 入	pack/jobs/errors.py
+入	pack/onphone/inproc.py
 入	pack/pkg_srcs.py
 入	pack/shell/manifest.py
 入	pack/shell_build.sh
@@ -215,6 +216,7 @@
 入	tools/module_order.py
 入	tools/nospace.sh
 入	tools/toolchain.env
+入	tools/pathfix.mk
 入	tools/vp9hw.sh
 入	tools/weak_link_decl.py
 外	.gitignore	出壳过程里 git 命令读的忽略规则，不影响壳内容
@@ -242,6 +244,7 @@
 不	tests/det_host_queue.c
 不	tests/det_mring_wrap.c
 不	tests/fit_judge_test.c
+不	tests/fix_lock_run.c
 不	tests/loader_jumpslot.c
 不	tests/loader_order.c
 不	tests/loader_ro_lookup.c

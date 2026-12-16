@@ -9,7 +9,7 @@
 //   ③ 2D 数组颜色清除、不带视图：四层全清     ④ 视图从第 1 层起（层数 0 = 到底）：清 1-3
 //   ⑤ 视图第 1 层起两层：清 1-2              ⑥ 对照：普通 2D 目标，一层（修前修后都对，证明框架本身没问题）
 // 反证：DM_NVN_LAYER_CLEAR=0（关掉 layer_clears）→ ① ③ ④ ⑤ 红（只清到挂上的那一层）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

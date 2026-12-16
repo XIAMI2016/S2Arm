@@ -1,7 +1,7 @@
 #!/bin/bash
 # 拉取基础管线随包归档单测（graphics/tools/direct/base_pipelines.py + pack/stage_direct_cpso.sh；要本机 Metal 工具链与 Metal 4 GPU，约 30 秒）：bash graphics/tools/direct/tests/t_base_pipelines.sh
 # 夹具：合成直连库目录。库容器（lib.idx + lib.000.pak，格式同 graphics/nvn/lib_pack_core.inc）：
-#   顶点键 A、B、N、L 各有种类 55 拉取库（入口 main0_d，另带一个 main0_z 当别的入口作反证，不带 [[stage_in]]，A 与 B 的 main0_d 函数体不同）与反射（种类 1）：A、B 带 pull {main0_d, depth runtime, slot 16}，
+#   顶点键 A、B、N、L 各有种类 55 拉取库（入口 main0_d；B 是批库形状（12-09 起 _bp 按批合编）：库里只有 s<B>_main0_d，出包要按库里的带前缀名建、随包文件名仍按 main0_d，另带一个 main0_z 当别的入口作反证，不带 [[stage_in]]，A 与 B 的 main0_d 函数体不同）与反射（种类 1）：A、B 带 pull {main0_d, depth runtime, slot 16}，
 #   N 没有 pull，L 带 pull 但 writes_layer；片元键 P、Q、R 的种类 0 指向同一段批库（s<P>_main0 不声明函数常量、s<Q>_main0 声明一个带缺省的常量、s<R>_main0 不用），
 #   反射 fn_prefix「s<键>_」+ entry main0。对的两个来源（base_pipelines.py read_pairs：并集、去重）：
 #   离线配对表 shader_pairs.tsv：A P（两边都有）、B Q（只在配对表）、一行 # 注释、再一行 B Q（重复）；
@@ -40,9 +40,9 @@ MAJ=$(sw_vers -productVersion | cut -d. -f1)
 A=00000a0000000001 B=00000b0000000002 N=00000e0000000005 L=00000f0000000006 P=00000c0000000003 Q=00000c0000000004 R=00000c0000000007 M=00000d0000000008
 F=$T/fx/shaders/direct; FI=$T/fxi/shaders/direct; mkdir -p "$F/b-t1" "$FI/b-t1"   # FI：同一夹具的 iPhone 版（库按 iphoneos 编，⑦ 用：iOS 的 metal-tt 不收 Mac 库）
 SDK=macosx MIN=-mmacosx-version-min=15.0 SUF=
-bp() {   # 拉取库：main0_d 读槽 16 的 float4 数组（乘 $2），main0_z 另一个函数体（别的入口，反证用）
+bp() {   # 拉取库：main0_d 读槽 16 的 float4 数组（乘 $2），main0_z 另一个函数体（别的入口，反证用）；给了 $3 = 批库形状，main0_d 的库内名改成 $3（host_name，同 Unity.VarSrc）
   printf '#include <metal_stdlib>\nusing namespace metal;\nstruct VO { float4 p [[position]]; float4 a [[user(locn0)]]; };\n' > "$T/$1.metal"
-  printf 'vertex VO main0_d(constant float4 *dm_lay [[buffer(16)]], uint v [[vertex_id]]) { VO o; o.p = float4(dm_lay[v].xy, 0, 1); o.a = dm_lay[v] * %s; return o; }\n' "$2" >> "$T/$1.metal"
+  printf 'vertex VO main0_d%s(constant float4 *dm_lay [[buffer(16)]], uint v [[vertex_id]]) { VO o; o.p = float4(dm_lay[v].xy, 0, 1); o.a = dm_lay[v] * %s; return o; }\n' "${3:+ [[host_name(\"$3\")]]}" "$2" >> "$T/$1.metal"
   printf 'vertex VO main0_z(constant float4 *dm_lay [[buffer(16)]], uint v [[vertex_id]]) { VO o; o.p = float4(dm_lay[v].xy, 0.5, 1); o.a = dm_lay[v]; return o; }\n' >> "$T/$1.metal"
   xcrun -sdk $SDK metal $MIN -c "$T/$1.metal" -o "$T/$1$SUF.air" && xcrun -sdk $SDK metallib "$T/$1$SUF.air" -o "$T/$1$SUF.metallib"; }
 cat > "$T/fb.metal" <<EOF
@@ -56,7 +56,7 @@ fragment float4 s${Q}_main0(F0 i [[stage_in]]) { if (at_on && i.a.w < 0.5) disca
 fragment float4 s${R}_main0(F0 i [[stage_in]]) { return i.a.zyxw; }
 EOF
 fx() {   # 按 $SDK 编夹具库、写库容器与两张表到 $1
-bp vA 1.0 && bp vB 2.0 && bp vN 3.0 && bp vL 4.0 || die "夹具拉取库编不出"
+bp vA 1.0 && bp vB 2.0 "s${B}_main0_d" && bp vN 3.0 && bp vL 4.0 || die "夹具拉取库编不出"
 xcrun -sdk $SDK metal $MIN -c "$T/fb.metal" -o "$T/fb$SUF.air" && xcrun -sdk $SDK metallib "$T/fb$SUF.air" -o "$T/fb$SUF.metallib" || die "夹具批库编不出"
 F=$1
 : > "$F/shader_map.tsv"   # 没有计算键：⑥ 阶段里计算管线那半出 0 支
@@ -98,21 +98,36 @@ pe=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import base_pipeli
 print(" ".join(str(b.pull_entry(p)) for p in ({"entry": "main0_d", "depth": "runtime", "slot": 16}, {"entry": "main0", "entry_z": "main0_z", "slot": 16}, {"entry": "main0", "slot": 16},
       {"entry": "main0_d", "slot": 16}, {"entry": "main0_d", "depth": "runtime", "slot": 17}, {"entry": "main0", "depth": "runtime", "slot": 16}, None)))' "$H/graphics/tools/direct")
 ck "⓪ pull_entry：新包 main0_d、旧包 main0 两种写法、缺 depth / 槽 17 / main0 带 depth / 没有 pull 不出（实：${pe}）" '[ "$pe" = "main0_d main0 main0 None None None None" ]'
+# ⓪b 覆盖对不出（12-10：单阶段程序的顶点着色器在配对表里配的是覆盖片元，给翻译器 vs_pad 用，设备按真实片元取随包归档、查不中）：
+#   shader_map.tsv：顶点 U 来源「…#UE5」（单阶段）、顶点 A 来源「…#BNSH@0x10」；配对表 U×P、U×Q、A×P → 只出 A×P，读数记覆盖对 2；三处 SINGLE_STAGE 标记一致
+mkdir -p "$T/cov"; U=00000000000000AA
+printf 'vs_game.bin\t0\tvertex\t%s\t/a.ushaderbytecode#UE5\nvs_game.bin\t1\tvertex\t%s\t/b.bfsha#BNSH@0x10\n' $U $A > "$T/cov/shader_map.tsv"
+printf '%s\t%s\n%s\t%s\n%s\t%s\n' $U $P $U $Q $A $P > "$T/cov/shader_pairs.tsv"
+cv=$(python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import base_pipelines as b
+p, s = b.read_pairs(Path(sys.argv[2])); print(p == [(sys.argv[3], sys.argv[4])], s)' "$H/graphics/tools/direct" "$T/cov" $A $P)
+ck "⓪b 单阶段顶点的覆盖对不出、真实对照出、读数记覆盖对 2（实：${cv}）" '[ "$cv" = "True {'"'"'只在配对表'"'"': 1, '"'"'只在种子'"'"': 0, '"'"'两边都有'"'"': 0, '"'"'覆盖对（单阶段程序，不出）'"'"': 2}" ]'
+ss=$(python3 -c 'import re, sys, ast
+py = ast.literal_eval(re.search(r"^SINGLE_STAGE = (\(.*?\))", open(sys.argv[1], encoding="utf-8").read(), re.M).group(1))
+bp = ast.literal_eval(re.search(r"^SINGLE_STAGE = (\(.*?\))", open(sys.argv[2], encoding="utf-8").read(), re.M).group(1))
+cs = tuple(re.findall(r"\"([^\"]+)\"", re.search(r"SINGLE_STAGE = \{([^}]*)\}", open(sys.argv[3], encoding="utf-8").read()).group(1)))
+print(py == bp == cs, len(py))' "$H/translator/shader_split.py" "$H/graphics/tools/direct/base_pipelines.py" "$H/pack/onphone/native_extract/split/Readers2.cs")
+ck "⓪b 三处单阶段标记一致（shader_split.py / base_pipelines.py / Readers2.cs，实：${ss}）" '[ "$ss" = "True 7" ]'
 # ① ①b ②
-o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 2>&1); r=$?
+o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 --count "$T/o1.count" 2>&1); r=$?
 ck "① 退出 0、恰好 A×P / B×Q / A×Q / B×P 4 个设备名 + 预热对两份、没有 .lzfse（实：$(ls "$T/o1" 2> /dev/null | tr '\n' ' ')）" '[ $r = 0 ] && [ "$(ls "$T/o1" | sort)" = "$(want)" ]'
 ck "① 读数：7 对（只在配对表 1、只在种子 5、两边都有 1）、跳过 3、出 4 对、原样不压（$(tail -1 <<< "$o" | cut -c1-200)）" \
    '[[ "$(tail -1 <<< "$o")" == *"着色器对 7 对（只在配对表 1、只在种子 5、两边都有 1；跳过：顶点没有拉取库 1、写层号 1、片元不在库里 1），出 4 对"* ]] && [[ "$(tail -1 <<< "$o")" == *"原样不压"* ]]'
+ck "①c --count 往输出目录外的文件追加「目录名 \\t 出 \\t 共」= o1 4 4（出 4 对、共 = 要编的 4 对：读数里跳过的 3 对不出也不算缺；实：$(tr '\t' ' ' < "$T/o1.count" 2> /dev/null)）" '[ "$(cat "$T/o1.count")" = "$(printf "o1\t4\t4")" ]'
 ck "①b A×P 的归档只带本对函数：有 s<P>_main0，没有 s<Q>_main0 / s<R>_main0 / main0_z；读数「按整段库带函数 0 次」" \
    'grep -aq "s${P}_main0" "$T/o1/$FAP" && ! grep -aq "s${Q}_main0" "$T/o1/$FAP" && ! grep -aq "s${R}_main0" "$T/o1/$FAP" && ! grep -aq "main0_z" "$T/o1/$FAP" && [[ "$(tail -1 <<< "$o")" == *"按整段库带函数 0 次"* ]]'
 ck "② A×P：命中、能特化（$(probe "$T/o1/$FAP" A main0_d $P)）" '[ "$(probe "$T/o1/$FAP" A main0_d $P)" = "hit=1 spec=1" ]'
 ck "② A×Q（片元声明函数常量 → 特化描述）：命中、能特化（$(probe "$T/o1/$FAQ" A main0_d $Q)）" '[ "$(probe "$T/o1/$FAQ" A main0_d $Q)" = "hit=1 spec=1" ]'
-ck "② B×P：命中、能特化（$(probe "$T/o1/$FBP" B main0_d $P)）" '[ "$(probe "$T/o1/$FBP" B main0_d $P)" = "hit=1 spec=1" ]'
-ck "② B×Q（只在配对表的对）：命中、能特化（$(probe "$T/o1/$FBQ" B main0_d $Q)）" '[ "$(probe "$T/o1/$FBQ" B main0_d $Q)" = "hit=1 spec=1" ]'
+ck "② B×P：命中、能特化（$(probe "$T/o1/$FBP" B "s${B}_main0_d" $P)）" '[ "$(probe "$T/o1/$FBP" B "s${B}_main0_d" $P)" = "hit=1 spec=1" ]'
+ck "② B×Q（只在配对表的对）：命中、能特化（$(probe "$T/o1/$FBQ" B "s${B}_main0_d" $Q)）" '[ "$(probe "$T/o1/$FBQ" B "s${B}_main0_d" $Q)" = "hit=1 spec=1" ]'
 wprobe() { "$T/probe" "$1/s2a_warm.mtl4archive" "$1/s2a_warm.metallib" s2a_warm_v "$1/s2a_warm.metallib" s2a_warm_f u 1 2>> "$T/probe.err"; }
 ck "② 首查预热对按设备描述命中（$(wprobe "$T/o1")）" '[ "$(wprobe "$T/o1")" = "hit=1 spec=1" ]'
 # ③
-ck "③ 反证：A×P 的归档 + B 的顶点不中（$(probe "$T/o1/$FAP" B main0_d $P)）" '[ "$(probe "$T/o1/$FAP" B main0_d $P)" = "hit=0 spec=-" ]'
+ck "③ 反证：A×P 的归档 + B 的顶点不中（$(probe "$T/o1/$FAP" B "s${B}_main0_d" $P)）" '[ "$(probe "$T/o1/$FAP" B "s${B}_main0_d" $P)" = "hit=0 spec=-" ]'
 ck "③ 反证：A×P 的归档 + Q 的片元不中（$(probe "$T/o1/$FAP" A main0_d $Q)）" '[ "$(probe "$T/o1/$FAP" A main0_d $Q)" = "hit=0 spec=-" ]'
 ck "③ 反证：A×P 的归档 + A 的 main0_z 不中（$(probe "$T/o1/$FAP" A main0_z $P)）" '[ "$(probe "$T/o1/$FAP" A main0_z $P)" = "hit=0 spec=-" ]'
 ck "③ 反证：附件 1–7 写 Invalid 的描述不中（$(probe "$T/o1/$FAP" A main0_d $P i)）" '[ "$(probe "$T/o1/$FAP" A main0_d $P i)" = "hit=0 spec=-" ]'

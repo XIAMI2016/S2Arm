@@ -8,6 +8,7 @@
 #   （graphics/dsx，#783），经 --dsx 交给测试，三个键都走 CompileWithSpv。
 set -u
 R=$(cd "$(dirname "$0")/../../../.." && pwd); H=$R/graphics/tools/direct/tests
+. "$R/tests/lib/verdict.sh"   # 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（0 用例 / Main 前退出原先判绿）
 T=$(mktemp -d "${TMPDIR:-/tmp}/t_dsh_vk.XXXXXX"); trap 'rm -rf "$T"' EXIT
 red() { echo "🔴 出包 Vulkan 产物：$1"; exit 1; }
 DN=${DOTNET:-$HOME/.dotnet/dotnet}; [ -x "$DN" ] || DN=$(command -v dotnet) || red "没有 dotnet（.NET 10）"
@@ -32,4 +33,8 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
   || red "测试工程编不过：$(grep -m1 ' error ' "$T/build.log" | cut -c1-200)"
 # S2A_DSH_VK_EMIT_DIR：另出存储缓冲窗口读回夹具料（见 dsh_vk/Program.cs ⑭）；目录必须在仓库检出里（容器里的夹具按仓库路径读）
 EMIT=(); [ -z "${S2A_DSH_VK_EMIT_DIR:-}" ] || EMIT=(--emit "$S2A_DSH_VK_EMIT_DIR")
-"$DN" "$T/art/bin/S2A.DshVkTest/release/S2A.DshVkTest.dll" "$XC" "$VAL" "$T/work" --dsx "$LIB" ${EMIT[@]+"${EMIT[@]}"}
+need_verdict '^dsh_vk: 全过$' "$DN" "$T/art/bin/S2A.DshVkTest/release/S2A.DshVkTest.dll" "$XC" "$VAL" "$T/work" --dsx "$LIB" ${EMIT[@]+"${EMIT[@]}"} || exit $?
+# Linux Vulkan gate: same generated helper bodies, dispatched on lavapipe.
+if [ "$(uname -s)" = Linux ]; then
+    "${S2A_PY:-python3}" "$H/hmma_equivalence.py" "$XC" "$VAL" "$T/work"
+fi

@@ -10,7 +10,7 @@
 // up 模式（S2A_RES_SCALE=2，#1548：区域按游戏剪裁框去比放大后的存储，2 倍时只开到四分之一）：目标存储按游戏坐标 × 2，
 //   目标取 4096x2048（方形多通道目标放大时不放大），区域与读回都按存储像素：④ 剪裁 (16,16,32,32) → 区域 96x96；框内 (32,32)(95,95) = 128，框外 (31,31)(96,96)(4095,2047) = 64
 //   ⑤ 再剪裁 (0,900,64,64)：出了区域 → 重开 128x1928；(0,1800)(127,1927) = 128，(128,1800)(0,1799) = 64。反证：区域用游戏剪裁框（修前）→ ④ 区域 48x48、(60,60) 读回 64
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -38,6 +38,7 @@ static void put(uint32_t op, const void *pay, uint32_t n) {
     uint32_t sz=(uint32_t)((8+n+7)&~7u); REQUIRE(g_on+sz<=sizeof g_ops);
     op_hdr h={op,sz}; memcpy(g_ops+g_on,&h,8); memset(g_ops+g_on+8,0,sz-8); if (n) memcpy(g_ops+g_on+8,pay,n); g_on+=sz;
 }
+static uint64_t first_draw_lookups;
 static prog_t pg; static NSUInteger g_aw_seen[4], g_ah_seen[4]; static int g_nseen;
 // 回放：目标 t（边长 n）整张填 64，命令流 g_ops；每笔绘制之后记下当时开着的遍的区域（钩在 OP_DRAW 之间不好插，改成逐笔回放）
 static void run(tex_t *t, int n, const p_scissor *sc, int nsc) {
@@ -47,7 +48,10 @@ static void run(tex_t *t, int n, const p_scissor *sc, int nsc) {
     g_nseen=0;
     for (int i=0;i<nsc;i++) {
         g_on=0; put(OP_SCISSOR,&sc[i],sizeof sc[i]); put(OP_DRAW,&d,sizeof d); put(OP_END,NULL,0);
-        nvn_be_exec(g_ops); g_aw_seen[g_nseen]=g_enc?g_rp_aw:9999; g_ah_seen[g_nseen++]=g_enc?g_rp_ah:9999;
+        uint64_t before=g_tex_mtl_n;
+        nvn_be_exec(g_ops);
+        if (!i) first_draw_lookups = g_tex_mtl_n - before;
+        g_aw_seen[g_nseen]=g_enc?g_rp_aw:9999; g_ah_seen[g_nseen++]=g_enc?g_rp_ah:9999;
     }
     rp_flush();
     uint64_t fe=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fe,10000000000ull)); REQUIRE(!mtl_last_commit_error());
@@ -136,5 +140,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     run(&S64,64,&s1,1);
     CHECK(g_aw_seen[0]==0,"③ 64x64 小目标不用区域：g_rp_aw=%lu（期望 0）",(unsigned long)g_aw_seen[0]);
     CHECK(px(64,16,16)==128 && px(64,47,47)==128 && px(64,15,15)==64 && px(64,48,48)==64,"③ 画法照旧：(16,16)=%d (47,47)=%d (15,15)=%d (48,48)=%d",px(64,16,16),px(64,47,47),px(64,15,15),px(64,48,48));
+    uint64_t shifted=first_draw_lookups;
+    const p_scissor full={0,0,64,64}, off={64,0,1,64}, negative={-4,-2,7,3};
+    run(&S64,64,&full,1);
+    CHECK(first_draw_lookups<shifted && px(64,0,0)==128 && px(64,63,63)==128,
+          "origin inside: %llu lookups, shifted: %llu (expected fewer with origin inside)",first_draw_lookups,shifted);
+    run(&S64,64,&off,1);
+    CHECK(g_aw_seen[0]==9999 && px(64,0,0)==64 && px(64,63,63)==64,"empty scissor at upper edge opens no pass");
+    run(&S64,64,&negative,1);
+    CHECK(px(64,0,0)==128 && px(64,2,0)==128 && px(64,3,0)==64 && px(64,0,1)==64,
+          "negative origin clips to three by one");
     unlink(map); unlink(user);
 } printf("%s t_nvn_rp_area：%u 项，失败 %u\n",failures?"✗":"✓",checks,failures); return failures?1:0; }

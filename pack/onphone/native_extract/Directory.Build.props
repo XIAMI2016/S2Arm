@@ -1,0 +1,14 @@
+<Project>
+  <!-- native_extract 下两件事：
+       1) 带上仓库根的 Directory.Build.props（往上一层就看不到它）。
+       2) 中间目录按工程分开：本目录 4 个工程同在一层，缺省都用 obj/，NuGet 还原的 obj/project.assets.json 只有一份，
+          后还原的工程覆盖先还原的。单测经 ProjectReference 一次带进两个（ShaderSplit + NxCommon）时，
+          ShaderSplit 编译读到 NxCommon 的还原结果（没有 ZstdSharp.Port），报 CS0246 找不到 ZstdSharp；红绿看还原先后，
+          同一提交连跑 3 次 1 绿 2 红（12-14 门禁机）。门禁各步共用一棵树时，别的单测还原 NxCommon 也会把它改掉。
+          出包（pack/onphone/build_native.sh）走 artifacts-path，已按工程分开、不经这一条，产物不受影响。 -->
+  <PropertyGroup>
+    <_S2AParentProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))</_S2AParentProps>
+    <BaseIntermediateOutputPath Condition="'$(ArtifactsPath)' == '' and '$(BaseIntermediateOutputPath)' == ''">$(MSBuildThisFileDirectory)obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+  </PropertyGroup>
+  <Import Project="$(_S2AParentProps)" Condition="'$(_S2AParentProps)' != '' and Exists('$(_S2AParentProps)')" />
+</Project>

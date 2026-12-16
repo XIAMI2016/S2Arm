@@ -902,3 +902,25 @@ class HiddenPackTests(JobCase):
             got = layout.ios_pack(self.c, gid)
         self.assertEqual(got.name, ".pack")
         self.assertEqual((got / "game.img").read_bytes(), b"img")
+
+
+class StdLinkBrokenTests(unittest.TestCase):
+    """12-15：产物根 romfs.std 软链到共用解包（存放位置不能克隆）。复用产物根前核：断了 / 解包重做过 → 说原因；其余 → None。期望手写"""
+    def test_cases(self):
+        import tempfile, types
+        c = types.SimpleNamespace(engine=str(Path(layout.__file__).resolve().parents[2]))
+        share = layout.share_std(c)
+        with tempfile.TemporaryDirectory() as d:
+            ext = Path(d) / "extract"; ext.mkdir(); (ext / "romfs.std").write_bytes(b"r" * 100)
+            plain = Path(d) / "plain"; plain.mkdir(); (plain / "romfs.std").write_bytes(b"r")
+            self.assertIsNone(layout.std_link_broken(c, plain), "真文件（克隆来的）不核")
+            v = Path(d) / "v"; v.mkdir()
+            with patch.object(share, "_clone", lambda s, t: False):
+                self.assertEqual(share.share(str(ext / "romfs.std"), str(v / "romfs.std")), "软链")
+            self.assertIsNone(layout.std_link_broken(c, v), "好的软链")
+            (ext / "romfs.std").unlink(); (ext / "romfs.std").write_bytes(b"x" * 50)   # 解包重做：新文件
+            self.assertIn("内容换了", layout.std_link_broken(c, v))
+            (ext / "romfs.std").unlink()
+            self.assertIn("不在了", layout.std_link_broken(c, v))
+            nore = Path(d) / "consume"; nore.mkdir(); os.symlink(str(Path(d) / "gone"), nore / "romfs.std")
+            self.assertIn("断了的软链", layout.std_link_broken(c, nore), "没有身份记录（--consume）的断链也要认出来")

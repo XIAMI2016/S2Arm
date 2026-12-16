@@ -46,7 +46,10 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { if (index == RP_PERF_BINST_ONE) first_instance_copies += (int)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
-uint64_t rp_seg_serial(void) { return 1; }
+// 段号：产品里每个后端段递增（rp_exec.c），回放的驱动表 / 绑定 / 管线复用都按「命令缓冲 + 段号」认。每个用例开一个新命令缓冲 = 新段；
+//   恒为 1 时命令缓冲指针一旦被复用，后一个用例会拿到前一个用例那一段的暂存（bank 2 画过之后，参照用例读到 DRV2 的全 0）。
+static uint64_t g_test_seg = 1;
+uint64_t rp_seg_serial(void) { return g_test_seg; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 int rp_pool_find(uint64_t a, uint64_t n, const uint8_t **m, uint64_t *s) { (void)a; (void)n; (void)m; (void)s; return 0; }
@@ -109,6 +112,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {
 }
 int rp_pass_is_open(void) { return pass_began; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_began) nvn_gpu_pass_end(c); pass_began = 0; }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
@@ -182,6 +186,7 @@ static int run_case(const char *tag, const char *fs_json_fmt, const uint8_t *vs_
     uint64_t d0 = 0, k0 = 0; rp_draw_stats(&d0, &k0);
     nvn_gpu_buf rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(rb), 0xEE, 64);   // 没画时读回仍是哨兵，不会被误当像素
+    g_test_seg++;   // 新命令缓冲 = 新段
     nvn_gpu_cmd cmd = begin_cmd(); p_draw draw = {0}; draw.prim = 4; draw.count = 3; draw.instances = 1;
     pass_began = 0;
     if (indirect_buffer) draw.ind = (uintptr_t)&indirect_args;
@@ -243,13 +248,18 @@ int main(int argc, char **argv) {
         int ok = 1; for (int c = 0; c < 4; c++) ok &= abs((int)v[c] - (int)want[c]) <= 1;
         CHECK(ok, "bank 0 c0 pixel (%d,%d) got %02x %02x %02x %02x want %02x %02x %02x %02x", x, y, v[0], v[1], v[2], v[3], want[0], want[1], want[2], want[3]);
     }
-    // 负：bank 2（句柄表）/ 错绑定号（arg_id 4 → 28，SPIR-V 没有）都必须出库拒、不画、不被现编兜底成成功
-    struct { const char *tag, *fmt; } neg[2] = {{"bank2", FS_BANK2}, {"arg4", FS_ARG4}};
-    for (int i = 0; i < 2; i++) {
-        compile_calls = 0;
-        drew = run_case(neg[i].tag, neg[i].fmt, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
-        CHECK(!drew && hit == 0 && rej == 1, "%s: library rejects (hits+%llu rejects+%llu), draw not made", neg[i].tag, (unsigned long long)hit, (unsigned long long)rej);
-    }
+    // 正：bank 2（驱动句柄表 c2 当常量缓冲读，f78924766 起出 slot 2 → NVN_RB_DRV2）→ 库命中、画出来。
+    //   DRV2 表 0x600 / 0x604 = 分离采样器槽 19（C2_SAMP 0x568 + 8 × 19）的低 / 高 4 字节；本夹具没绑任何采样器 → 全 0。
+    //   所以 16 个像素全 0：读的若是 DRV0 会是槽 15 地址字（上面 bank 0 的像素），没画则是读回哨兵 0xEE。
+    compile_calls = 0;
+    drew = run_case("bank2", FS_BANK2, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
+    CHECK(hit == 1 && rej == 0 && compile_calls == 0, "bank 2 c2: library hit (hits+%llu rejects+%llu, live compiles %d)", (unsigned long long)hit, (unsigned long long)rej, compile_calls);
+    CHECK(drew, "bank 2 c2: one replay draw, none skipped");
+    for (int i = 0; i < 64; i++) CHECK(px[i] == 0, "bank 2 c2: byte %d got %02x want 00 (DRV2 sampler slot 19 unbound)", i, px[i]);
+    // 负：错绑定号（arg_id 4 → 28，SPIR-V 没有）必须出库拒、不画、不被现编兜底成成功
+    compile_calls = 0;
+    drew = run_case("arg4", FS_ARG4, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
+    CHECK(!drew && hit == 0 && rej == 1, "arg4: library rejects (hits+%llu rejects+%llu), draw not made", (unsigned long long)hit, (unsigned long long)rej);
     uint8_t expected[64];
     drew = run_case("direct-reference", FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, expected, &rej, &hit);
     CHECK(drew && hit == 1, "direct reference rendered");
@@ -262,7 +272,9 @@ int main(int argc, char **argv) {
         CHECK(nvk_shader_open() == 0, "start shader session for c0 read switch");
         const char *tag = static_reads ? "indirect-on" : "indirect-off";
         drew = run_case(tag, FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
-        CHECK(drew && hit == 1 && !rej && !memcmp(px, expected, sizeof px), "%s: same 16 RGBA pixels", tag);
+        { int d = -1; for (int i = 0; i < 64 && d < 0; i++) if (px[i] != expected[i]) d = i;
+          CHECK(drew && hit == 1 && !rej && d < 0, "%s: same 16 RGBA pixels (drew %d hits+%llu rejects+%llu, first diff byte %d got %02x want %02x)",
+                tag, drew, (unsigned long long)hit, (unsigned long long)rej, d, d < 0 ? 0 : px[d], d < 0 ? 0 : expected[d]); }
         CHECK(first_instance_copies == !static_reads, "%s: copies=%d expected=%d", tag, first_instance_copies, !static_reads);
         drew = run_case(static_reads ? "read-on" : "read-off", FS_BANK0, vs_spv, vs_n, read_spv, read_n, addr, px, &rej, &hit);
         CHECK(drew && hit == 1 && !rej && first_instance_copies == 1, "%s: actual 0x644 read must copy", tag);

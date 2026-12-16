@@ -7,7 +7,7 @@
 #     都见 s2a_vpx_linked() = 0 开系统路线、逐级回退托管），VP8 无任何系统 / 托管替代——如实报红不出假画面。
 #   探测不过的机器（AV1：M1 / M2、A16 及更早；VP9：会话建不出的）与原默认完全一致。S2A_DAV1D / S2A_VPX=1 / 0 显式覆盖
 #   （发版机出包要落到这些机器 / 内容上时）。
-# 桩探测脚本 + 预置缓存，不碰真机探测、不真编译；门禁覆盖：tools/av1hw.sh、tools/vp9hw.sh、Makefile（S2A_DAV1D_EFF /
+# 桩探测脚本 + 预置缓存，不碰真机探测、不真编译；门禁覆盖：tools/av1hw.sh、tools/vp9hw.sh、tools/pathfix.mk、Makefile（S2A_DAV1D_EFF /
 #   S2A_VPX_EFF / HOST_CFG）、services/build.mk、launchers/macos/prepare_build.py、launchers/macos/bundle_engine.py、
 #   runtime/tests/mk/nvn2_codec.mk
 set -euo pipefail
@@ -41,7 +41,7 @@ D="$T/mk"
 mkdir -p "$D/services/vpx" "$D/services/opus" "$D/services/dav1d" "$D/tools"
 cp "$H/Makefile" "$D/Makefile"
 cp "$H/services/build.mk" "$D/services/build.mk"
-cp "$H/tools/toolchain.env" "$D/tools/toolchain.env"
+cp "$H/tools/toolchain.env" "$D/tools/toolchain.env"; cp "$H/tools/pathfix.mk" "$D/tools/pathfix.mk"   # 顶层 Makefile include 它（Mac 产物 UUID 只按内容算）
 stub() { printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$2" > "$1"; chmod +x "$1"; }
 stub "$D/services/nxaot.sh" "$T/libs2a_cs.a"
 stub "$D/services/vpx/build.sh" "$T/libs2a_vpx.a"

@@ -11,40 +11,52 @@ static class PkgRead
 {
     static readonly byte[] Sep = Encoding.ASCII.GetBytes("BTCDBTCD");
 
-    /// <summary>包文件切成记录：以分隔符起头、到下一个分隔符为止</summary>
-    internal static List<byte[]> Records(byte[] d)
+    /// <summary>一个包的记录索引：只记每条记录的起止位置，记录按序号现读（不把整包读进内存）。
+    ///   原先整份读进来再切：手机档 GC 上限下大作的 ps 包近 500 MB 一份数组就占满大对象堆，键摘要多路并行同时载几个包即内存不足（12-09 沙盒档段 7）</summary>
+    internal sealed class Pack
     {
-        var o = new List<byte[]>(); int p = d.AsSpan().IndexOf(Sep);
-        while (p >= 0) { int q = d.AsSpan(p + 1).IndexOf(Sep); q = q < 0 ? d.Length : q + p + 1; o.Add(d[p..q]); p = q < d.Length ? q : -1; }
-        return o;
+        readonly string path; readonly long[] at;   // at[i] = 第 i 条记录起点；末一项 = 文件长度
+        internal Pack(string path, long[] at) { this.path = path; this.at = at; }
+        internal static readonly Pack Empty = new(null, new long[] { 0 });
+        internal int Count => at.Length - 1;
+        internal long Len(int i) => (uint)i < (uint)Count ? at[i + 1] - at[i] : 0;   // 第 i 条记录的字节数（不读内容；翻译准入按它估内存，Build.Translate）
+        internal byte[] this[int i]
+        {
+            get
+            {
+                if ((uint)i >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(i));
+                var b = new byte[checked((int)(at[i + 1] - at[i]))];
+                using var h = File.OpenHandle(path);
+                for (int got = 0; got < b.Length;)
+                {
+                    int n = RandomAccess.Read(h, b.AsSpan(got), at[i] + got);
+                    if (n <= 0) throw new IOException($"{path}：记录 {i} 读到 {got}/{b.Length} 字节就到文件尾（包在出库期间被改了？）");
+                    got += n;
+                }
+                return b;
+            }
+        }
     }
 
-    // 同 Records 的切法，按块读（包超过一个数组放得下的长度时用：Pokopia ps_motorassetre.bin 3.9 GB，File.ReadAllBytes 抛「文件超 2 GB」）：每条记录从一个 BTCDBTCD 起到下一个之前（第一个之前的字节丢弃）。块尾留 7 字节等下一块，分隔符跨块也认得出；
-    //   与整读版逐字节同（草稿区对拍：真实包 + 人造重叠 / 跨块分隔符，块 64 字节到 64 MB）
-    internal static List<byte[]> RecordsStream(string path, int block)
+    /// <summary>包文件切成记录：每个分隔符起头一条，到下一个分隔符（从上一个的下一字节接着找：重叠的分隔符也切开）或文件尾为止；第一个分隔符之前的字节不要。
+    ///   按块扫，块间留分隔符长 − 1 字节的尾巴，跨块的分隔符也找得到</summary>
+    internal static Pack Open(string path, int block = 1 << 20)
     {
-        ReadOnlySpan<byte> sep = "BTCDBTCD"u8; var o = new List<byte[]>(); var cur = new MemoryStream(); bool started = false;
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
-        byte[] buf = new byte[block]; int keep = 0;
-        while (true)
+        var at = new List<long>(); long len;
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan))
         {
-            int n = fs.Read(buf, keep, buf.Length - keep), total = keep + n; bool eof = n == 0;
-            if (total == 0) break;
-            // w = 本块里还没写进 cur 的起点，s = 下一次找分隔符的起点（找到后从它的下一个字节接着找，同整读版：重叠的分隔符也切开）
-            var span = buf.AsSpan(0, total); int w = 0, s = 0, q;
-            while ((q = span[s..].IndexOf(sep)) >= 0)
+            len = fs.Length; var buf = new byte[block + Sep.Length - 1]; int keep = 0; long base0 = 0;   // base0 = buf[0] 在文件里的位置
+            while (true)
             {
-                q += s;
-                if (started) { cur.Write(span[w..q]); o.Add(cur.ToArray()); cur.SetLength(0); }
-                started = true; w = q; s = q + 1;
+                int n = fs.Read(buf, keep, buf.Length - keep), total = keep + n;
+                var span = buf.AsSpan(0, total);
+                for (int s = 0, q; (q = span[s..].IndexOf(Sep)) >= 0; s = q + 1) { q += s; at.Add(base0 + q); }
+                if (n == 0) break;
+                keep = Math.Min(total, Sep.Length - 1);   // 找到过的分隔符都起于 total − 8 之前，留下的尾巴里不会重复找到
+                Buffer.BlockCopy(buf, total - keep, buf, 0, keep); base0 += total - keep;
             }
-            int safe = eof ? total : Math.Max(w, total - (sep.Length - 1));
-            if (started) cur.Write(span[w..safe]);
-            keep = total - safe; Buffer.BlockCopy(buf, safe, buf, 0, keep);
-            if (eof) break;
         }
-        if (started) o.Add(cur.ToArray());
-        return o;
+        at.Add(len); return new Pack(path, at.ToArray());
     }
 
     /// <summary>记录头里写的长度装得下：至少 0x38 字节，代码 + 控制段不越过记录末尾（不满足时 Split 会越界抛异常）</summary>

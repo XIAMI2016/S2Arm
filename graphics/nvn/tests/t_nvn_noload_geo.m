@@ -17,7 +17,7 @@
 //     precise 1、fs 是 F1 的键、gs 是 G 的几何阶段键、geo_program 1、geo_run 1；本遍几何笔数 2
 // 反证：去掉 pass_color_unwritten 开头「段开着就返回 0」→ A 红（省读入 +1、红行 +1）；去掉扫描里「几何绘制带 mdi_cnt 就停」→ C 红（同上）；两处都改成恒返回 0 → B 红（+0）；
 //   开关不读 DM_NVN_NOLOAD → D 红（+1）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

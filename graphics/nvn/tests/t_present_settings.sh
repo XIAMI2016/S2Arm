@@ -3,6 +3,8 @@
 # M3/M4 x four AA modes x three filters (MetalFX: 10-30, spatial upscale on the present). No game files or host/render substitutes.
 # PRESENT_WIDEN_LIB may select a prepared production Widen library.
 set -euo pipefail
+# 上屏类测试不抢前台（12-12）：生产前端不激活本 App，焦点事件在测试进程内投递（graphics/nvn/tests/test_window_top.h）；手调时可设 0 退回旧行为
+export S2A_FRONT_NO_ACTIVATE=${S2A_FRONT_NO_ACTIVATE:-1}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 source "$root/tools/toolchain.sh"
@@ -64,7 +66,7 @@ link=(xcrun --sdk macosx clang -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" 
     -Wl,-dead_strip -Wl,-export_dynamic -Wl,-u,_s2a_mac_front_layer -Wl,-u,_nxgal_gpu_hold ${weak_flags[@]+"${weak_flags[@]}"} \
     -Wl,-rpath,"$(dirname "$widen")" -framework AppKit -framework GameController -framework CoreHaptics -framework CoreBluetooth -framework IOKit -framework Metal -framework Foundation \
     -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ \
-    -framework Security -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression)
+    -framework Security -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework WebKit -lcompression)
 printf '%s\0' "${link[@]}" > "$out/link.args0"   # 生成器拿同一条链接行做闭包实验（不带映射：生成器自己加）
 [[ "$gen" == 1 ]] || link+=(-Wl,-map,"$out/link.map")
 "${link[@]}"

@@ -1,0 +1,309 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+index 95309d9037a7450eb0aeeb09e0075ae61de00882..e6d630c6cb1a59ca0f3f6b55ad28e8eb1efad217 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+@@ -209,6 +209,85 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             return result;
+         }
+ 
++        private static void EmitVectorHmma(CodeGenContext context, int scratchId)
++        {
++            SpvInstruction u32 = context.TypeU32();
++            SpvInstruction s32 = context.TypeS32();
++            SpvInstruction f32 = context.TypeFP32();
++            SpvInstruction packed4 = context.TypeVector(u32, 4);
++            SpvInstruction halves2 = context.TypeVector(f32, 2);
++            SpvInstruction wordPointer = context.TypePointer(StorageClass.Workgroup, u32);
++            SpvInstruction tilePointer = context.TypePointer(StorageClass.Workgroup, packed4);
++            SpvInstruction scratch = context.SharedMemories[scratchId];
++
++            SpvInstruction Imm(uint value) => context.Constant(u32, value);
++            SpvInstruction Arg(int index) => context.GetArgumentPointer(new AstOperand(OperandType.Argument, index));
++            SpvInstruction ReadArg(int index) => context.Bitcast(u32, context.Load(s32, Arg(index)));
++            SpvInstruction ReadHalf(SpvInstruction vector, int index) =>
++                context.CompositeExtract(f32, vector, (SpvLiteralInteger)index);
++            SpvInstruction GetPackedPair(SpvInstruction vector, int index) =>
++                context.GlslUnpackHalf2x16(halves2, context.CompositeExtract(u32, vector, (SpvLiteralInteger)index));
++            SpvInstruction Add(SpvInstruction x, uint y) => context.IAdd(u32, x, Imm(y));
++            SpvInstruction lane = ReadArg(0);
++            SpvInstruction baseVector = context.ShiftRightLogical(u32, ReadArg(1), Imm(2));
++            SpvInstruction row = context.ShiftRightLogical(u32, lane, Imm(2));
++            SpvInstruction laneInRow = context.BitwiseAnd(u32, lane, Imm(3));
++            SpvInstruction rowOffset = context.IAdd(u32, baseVector, context.ShiftLeftLogical(u32, row, Imm(1)));
++            SpvInstruction colOffset = context.IAdd(u32, baseVector, context.ShiftLeftLogical(u32, laneInRow, Imm(2)));
++
++            // Each lane writes a single component of both packed K blocks.
++            // All reads keep the same A/B indexing and 16 ordered FP32 FMAs per result.
++            void WriteWord(uint offset, int arg) => context.Store(
++                context.AccessChain(wordPointer, scratch, Add(rowOffset, offset), laneInRow), ReadArg(arg));
++            void ScratchBarrier() => context.ControlBarrier(
++                Imm((uint)Scope.Subgroup), Imm((uint)Scope.Subgroup),
++                Imm((uint)(MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease)));
++            SpvInstruction ReadVector(SpvInstruction index, uint offset) =>
++                context.Load(packed4, context.AccessChain(tilePointer, scratch, Add(index, offset)));
++
++            WriteWord(0, 2);
++            WriteWord(16, 3);
++            WriteWord(1, 4);
++            WriteWord(17, 5);
++            WriteWord(32, 6);
++            WriteWord(33, 7);
++            ScratchBarrier();
++
++            SpvInstruction c0 = context.GlslUnpackHalf2x16(halves2, ReadArg(8));
++            SpvInstruction c1 = context.GlslUnpackHalf2x16(halves2, ReadArg(9));
++            SpvInstruction[] total = [ReadHalf(c0, 0), ReadHalf(c0, 1), ReadHalf(c1, 0), ReadHalf(c1, 1)];
++            for (uint block = 0; block < 2; block++)
++            {
++                SpvInstruction a0 = ReadVector(rowOffset, block);
++                SpvInstruction a1 = ReadVector(rowOffset, 16 + block);
++                SpvInstruction b0 = ReadVector(colOffset, 32 + block);
++                SpvInstruction b1 = ReadVector(colOffset, 34 + block);
++                for (int k = 0; k < 4; k++)
++                {
++                    SpvInstruction[] a = [GetPackedPair(a0, k), GetPackedPair(a1, k)];
++                    SpvInstruction[] b = [GetPackedPair(b0, k), GetPackedPair(b1, k)];
++                    for (int dest = 0; dest < 4; dest++)
++                    {
++                        for (int half = 0; half < 2; half++)
++                        {
++                            total[dest] = context.GlslFma(f32, ReadHalf(a[dest / 2], half),
++                                ReadHalf(b[dest % 2], half), total[dest]);
++                            if (!context.HostCapabilities.ReducedPrecision)
++                            {
++                                context.Decorate(total[dest], Decoration.NoContraction);
++                            }
++                        }
++                    }
++                }
++            }
++            ScratchBarrier();
++
++            SpvInstruction Result(int pair) => context.Bitcast(s32, context.GlslPackHalf2x16(u32,
++                context.CompositeConstruct(halves2, total[pair * 2], total[pair * 2 + 1])));
++            context.Store(Arg(10), Result(1));
++            context.ReturnValue(Result(0));
++        }
++
+         private static void Generate(CodeGenContext context, StructuredProgramInfo info, int funcIndex)
+         {
+             (StructuredFunction function, SpvInstruction spvFunc) = context.GetFunction(funcIndex);
+@@ -221,6 +300,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+ 
+             context.EnterBlock(function.MainBlock);
+ 
++            if (function.HmmaVectorScratch is int scratchId)
++            {
++                EmitVectorHmma(context, scratchId);
++                context.FunctionEnd();
++                return;
++            }
++
+             Declarations.DeclareLocals(context, function);
+ 
+             Generate(context, function.MainBlock);
+@@ -396,10 +482,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+ 
+                     // Keep the HMMA K loop compact so the driver can reuse its four
+                     // packed inputs across the output accumulators each iteration.
+-                    LoopControlMask control = context.CurrentFunction.Name == HelperFunctionManager.OrderedHmmaName
+-                        ? LoopControlMask.DontUnroll
+-                        : LoopControlMask.MaskNone;
+-                    context.LoopMerge(context.GetNextLabel(mergeBlock), continueTarget, control);
++                    context.LoopMerge(context.GetNextLabel(mergeBlock), continueTarget, LoopControlMask.MaskNone);
+                     context.Branch(context.GetFirstLabel(e.Block));
+                 }
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+index d9164c76d245c9383a21eb76a6088db90756f854..fb8060525b8c5f18b1fa5fb4007c54fe30c20ee5 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+@@ -143,7 +143,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             if (size == 1 && !f32 && defs.Stage == ShaderStage.Compute)
+             {
+                 int threads = defs.ComputeLocalSizeX * defs.ComputeLocalSizeY * defs.ComputeLocalSizeZ;
+-                int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32));
++                bool vectorRows = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.OrderedHmma);
++                int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32), vectorRows);
+ 
+                 Operand tidX = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0));
+                 Operand tidY = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(1));
+diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
+index a5f3e0a8c4a8e7e246ee05364f583030656de653..f94757090b5cb79571468cad2246e07fc4fed043 100644
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
+@@ -11,6 +11,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+         public int InArgumentsCount { get; }
+         public int OutArgumentsCount { get; }
+ 
++        public int? HmmaVectorScratch { get; init; }
++
+         public Function(BasicBlock[] blocks, string name, bool returnsValue, int inArgumentsCount, int outArgumentsCount)
+         {
+             Blocks = blocks;
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
+index 79fba17cd9d1c1f19e2b07012cc8c0bf45188282..ae6ba3459d08c46203e33391f3d01dddca326739 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
+@@ -16,6 +16,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+ 
+         public HashSet<AstOperand> Locals { get; }
+ 
++        public int? HmmaVectorScratch { get; init; }
++
+         public StructuredFunction(
+             AstBlock mainBlock,
+             string name,
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
+index 9739a4b032e9c17a841b2472638f869997c73d64..7fe28f8c7277a03982e272c9fa04ea5e98a8835b 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
+@@ -43,7 +43,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+                     outArguments[i] = FuncParameterType;
+                 }
+ 
+-                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments);
++                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments, function.HmmaVectorScratch);
+ 
+                 PhiFunctions.Remove(blocks);
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
+index 60bdacc02a6f30f6e75e5b44d691e53021dd3ad8..ec591cfa19c95279081f0a812e2cdc2c68361442 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
+@@ -67,7 +67,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             string name,
+             AggregateType returnType,
+             AggregateType[] inArguments,
+-            AggregateType[] outArguments)
++            AggregateType[] outArguments,
++            int? hmmaVectorScratch = null)
+         {
+             _loopTails = [];
+ 
+@@ -84,7 +85,10 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             _currEndIndex = blocksCount;
+             _loopEndIndex = blocksCount;
+ 
+-            CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments);
++            CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments)
++            {
++                HmmaVectorScratch = hmmaVectorScratch,
++            };
+         }
+ 
+         public void LeaveFunction()
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/HelperFunctionManager.cs b/src/Ryujinx.Graphics.Shader/Translation/HelperFunctionManager.cs
+index 2e9ee33fd5cc56d15ccfe7b25a8e168dc8a0d633..6c04f6f9b5b26c9872ba89c7521b105079a98ded 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/HelperFunctionManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/HelperFunctionManager.cs
+@@ -190,7 +190,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 HelperFunctionName.SharedAtomicMinS32 => GenerateSharedAtomicSigned(id, isMin: true),
+                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
+                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
+-                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateOrderedHmma(id) : GenerateHmma16816F16(id),
++                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateVectorHmma(id) : GenerateHmma16816F16(id),
+                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
+             };
+         }
+@@ -287,72 +287,10 @@ namespace Ryujinx.Graphics.Shader.Translation
+             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, 10, 1);
+         }
+ 
+-        private static Function GenerateOrderedHmma(int id)
++        private static Function GenerateVectorHmma(int id)
+         {
+-            EmitterContext context = new();
+-
+-            Operand lane = Argument(0);
+-            Operand bse = Argument(1);
+-            Operand g = context.ShiftRightU32(lane, Const(2));
+-            Operand t = context.BitwiseAnd(lane, Const(3));
+-
+-            Operand g8 = context.IAdd(g, Const(8));
+-            StoreHmmaFragments(context, id, bse, g, g8, t);
+-
+-            context.SubgroupBarrier();
+-
+-            Operand rowBase = context.IAdd(bse, context.ShiftLeft(g, Const(3)));
+-            Operand columnBase = context.IAdd(bse, context.IAdd(Const(128), context.ShiftLeft(t, Const(4))));
+-
+-            Operand c0 = Argument(8);
+-            Operand c1 = Argument(9);
+-            Operand[] acc =
+-            [
+-                context.UnpackHalf2x16Low(c0), context.UnpackHalf2x16High(c0),
+-                context.UnpackHalf2x16Low(c1), context.UnpackHalf2x16High(c1),
+-            ];
+-
+-            // Iterate over packed K in ascending order. Each accumulator still
+-            // consumes the low half before the high half and is rounded only at the end.
+-            // Sharing the two A rows and two B columns within an iteration keeps the
+-            // working set small and preserves the surrounding scratch barriers.
+-            Operand k = context.Copy(Const(0));
+-            Operand loop = Label();
+-            context.MarkLabel(loop);
+-
+-            Operand a0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, k));
+-            Operand a1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(rowBase, context.IAdd(k, Const(64))));
+-            Operand b0 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, k));
+-            Operand b1 = context.Load(StorageKind.SharedMemory, id, context.IAdd(columnBase, context.IAdd(k, Const(8))));
+-            Operand[] aLow = [context.UnpackHalf2x16Low(a0), context.UnpackHalf2x16Low(a1)];
+-            Operand[] aHigh = [context.UnpackHalf2x16High(a0), context.UnpackHalf2x16High(a1)];
+-            Operand[] bLow = [context.UnpackHalf2x16Low(b0), context.UnpackHalf2x16Low(b1)];
+-            Operand[] bHigh = [context.UnpackHalf2x16High(b0), context.UnpackHalf2x16High(b1)];
+-
+-            for (int row = 0; row < 2; row++)
+-            {
+-                for (int col = 0; col < 2; col++)
+-                {
+-                    Operand accumulator = acc[row * 2 + col];
+-                    Operand low = context.FPFusedMultiplyAdd(aLow[row], bLow[col], accumulator);
+-                    context.Copy(accumulator, context.FPFusedMultiplyAdd(aHigh[row], bHigh[col], low));
+-                }
+-            }
+-
+-            context.Copy(k, context.IAdd(k, Const(1)));
+-            context.BranchIfTrue(loop, context.ICompareLessUnsigned(k, Const(8)));
+-
+-            Operand d0 = context.PackHalf2x16(acc[0], acc[1]);
+-            Operand d1 = context.PackHalf2x16(acc[2], acc[3]);
+-
+-            // The next HMMA of this subgroup overwrites the block: every lane has read it by then
+-            context.SubgroupBarrier();
+-
+-            context.Copy(Argument(10), d1);
+-
+-            context.Return(d0);
+-
+-            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, OrderedHmmaName, true, 10, 1);
++            // Vulkan emits this helper directly so each aligned row can be loaded as one uvec4.
++            return new Function([], OrderedHmmaName, true, 10, 1) { HmmaVectorScratch = id };
+         }
+ 
+         private static Function GenerateSharedStore8(int id)
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+index f7bce36e26b5fac2ef7764752e5b4af177accab9..3173d03b0bc4478be9a666c8989533d211d6a4cf 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -131,11 +131,18 @@ namespace Ryujinx.Graphics.Shader.Translation
+         // workgroup, made the first time an HMMA needs it
+         public int HmmaScratchMemoryId { get; private set; } = -1;
+ 
+-        public int GetHmmaScratchMemoryId(int subgroups)
++        public int GetHmmaScratchMemoryId(int subgroups, bool vectorRows)
+         {
+             if (HmmaScratchMemoryId < 0)
+             {
+-                HmmaScratchMemoryId = Properties.AddSharedMemory(new MemoryDefinition("hmma_scratch", AggregateType.Array | AggregateType.U32, 256 * subgroups));
++                AggregateType type = AggregateType.Array | AggregateType.U32;
++                if (vectorRows)
++                {
++                    type |= AggregateType.Vector4;
++                }
++
++                HmmaScratchMemoryId = Properties.AddSharedMemory(
++                    new MemoryDefinition("hmma_scratch", type, (vectorRows ? 64 : 256) * subgroups));
+             }
+ 
+             return HmmaScratchMemoryId;

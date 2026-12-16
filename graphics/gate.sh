@@ -69,9 +69,9 @@ need_dsh_vk() { touched graphics/tools/direct/dsh/ graphics/tools/direct/tests/d
 need_dsh_vklib() { need_dsh_vk || touched graphics/tools/direct/vklib/ graphics/tools/direct/tests/dsh_vklib/ graphics/tools/direct/tests/t_dsh_vklib.sh graphics/tools/direct/tests/t_vklib_exit.py translator/dmsh_chain.py pack/stage_inputs/direct.tsv; }   # 出包 Vulkan 独立入口单测（#783）：同 dsh_vk 的条件，外加改到 vklib 工程与它的单测；它还核苹果侧指纹不含 vklib/，改 xlate_fp 清单 / 直连阶段键时也跑
 need_gl() { touched graphics/nvn/gfx/gl/ graphics/nvn/tests/gl/ translator/gl_shaders.py translator/mbundle.py graphics/third_party/glslang/ graphics/third_party/spirv_cross/; }
 need_vk() { touched graphics/nvn/gfx/vk/ translator/vk_shaders.py graphics/metal/gal_vkx.m tests/vk_indirect_count/ tests/vk_core/ tests/vk_xlate/ graphics/nvn/tests/host_stubs.h graphics/nvn/Makefile graphics/gate.sh; }
-need_present_residency() { touched graphics/nvn/gfx/nvn/ graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/host/ graphics/nvn/Makefile graphics/nvn/tests/t_present_residency. graphics/nvn/tests/t_fps_limit. graphics/nvn/tests/t_present_settings. graphics/metal/ macos/ platform/apple/plat_apple.c platform/plat.h platform/plat_asm.h runtime/src/ runtime/include/ graphics/track/ graphics/widen/ runtime/build.mk tools/toolchain.sh tools/toolchain.env Directory.Build. Makefile graphics/gate.sh; }
+need_present_residency() { touched graphics/nvn/gfx/nvn/ graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/host/ graphics/nvn/Makefile graphics/nvn/tests/t_present_residency. graphics/nvn/tests/t_fps_limit. graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/ macos/ platform/apple/plat_apple.c platform/plat.h platform/plat_asm.h runtime/src/ runtime/include/ graphics/track/ graphics/widen/ runtime/build.mk tools/toolchain.sh tools/toolchain.env Directory.Build. Makefile graphics/gate.sh; }
 need_fps_limit() { touched graphics/nvn/gfx/nvn/nvn_fps. graphics/nvn/gfx/nvn/hle_nvn.c graphics/nvn/gfx/nvn/nvn_mtl. graphics/nvn/gfx/nvn/nvn_obj.h graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/tests/t_fps_limit. runtime/src/hud.c graphics/gate.sh; }
-need_present_settings() { touched graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_present_aa.inc graphics/nvn/Makefile graphics/nvn/tests/t_present_settings. graphics/metal/shaders/aa_ graphics/metal/tools/embed_ graphics/gate.sh; }
+need_present_settings() { touched graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_present_aa.inc graphics/nvn/Makefile graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/shaders/aa_ graphics/metal/tools/embed_ graphics/gate.sh; }
 # 主流程按依赖分组（10-29 列车提速：本钩子 432 次中位 284 秒、p90 598 秒，只改 runtime/src/crash.c 也整份跑）：每组的触发前缀按该组子测试真实编进 / 链进 / 运行时调用的文件推出，
 #   .NET 组按 .csproj 的 ProjectReference / Compile Include 闭包现算（csproj_pfx，不手抄 Ryujinx 依赖表）；改到本文件或超时垫片 → 全跑；GATE_CHANGED 空 → 全跑（touched）。
 #   没列进分组的子项（棘轮、宏表、Python 工具单测、图形接口判法）依赖面拿不准或只要几秒，照旧总是跑。GFX_GATE_PLAN=1：只打印各组跑 / 不跑后退出（不看 GATE_SKIP、不跑任何测试）
@@ -251,7 +251,7 @@ gpu_share() { local r; gpu_share_on "$@" || return; shift; "$@"; r=$?; gpu_share
 run_present_residency() {
   local out="build/tests/present-residency" widen_build="build/tests/present-residency/deps"
   local widen_target="$widen_build/tests/nvn/widen/S2Arm.Gfx.Widen.dylib"
-  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 settings_status=0
+  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 focus_status=0 settings_status=0
   timeout 240 make -s -j1 S2A_CS=0 BUILD="$widen_build" "$widen_target" > "$LOG/present_residency_widen.log" 2>&1
   build_status=$?; redlog $build_status "$LOG/present_residency_widen.log"
   if [ "$build_status" = 0 ]; then
@@ -273,13 +273,18 @@ run_present_residency() {
       bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_limit.log" 2>&1
     fps_status=$?; redlog $fps_status "$LOG/fps_limit.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 帧率上限核心矩阵：$(tail -2 "$LOG/fps_limit.log" | tr '\n' ' ')（退出 ${fps_status}；120 Hz 专项须在支持设备另跑）"
+    # 焦点专项（12-12）：失 / 得 key 在测试进程内投递（不碰系统真实焦点、不打断正在用桌面的人），含负对照（生产失 / 得 key 处理换成空实现必须红）；两项 + 负对照约 30 秒
+    gpu_excl 150 timeout 120 env FPS_HIGH_REFRESH=0 FPS_FOCUS_ONLY=1 FPS_WIDEN_LIB="$widen_lib" \
+      bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_focus.log" 2>&1
+    focus_status=$?; redlog $focus_status "$LOG/fps_focus.log"
+    PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 焦点专项：$(/usr/bin/grep -aE '^(fps limit focus probes|PASS 负对照|FAIL 负对照)' "$LOG/fps_focus.log" | tr '\n' ' ')（退出 ${focus_status}）"
   fi
   if [ "$build_status" = 0 ] && need_present_settings; then
     gpu_excl 330 timeout 300 env PRESENT_WIDEN_LIB="$widen_lib" bash graphics/nvn/tests/t_present_settings.sh > "$LOG/present_settings.log" 2>&1
     settings_status=$?; redlog $settings_status "$LOG/present_settings.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 直连画面设置：$(tail -2 "$LOG/present_settings.log" | tr '\n' ' ')（退出 ${settings_status}）"
   fi
-  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$settings_status" = 0 ]
+  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$focus_status" = 0 ] && [ "$settings_status" = 0 ]
 }
 PYV=$HOME/.s2arm/venv/bin/python; [ -x "$PYV" ] || PYV=python3   # 出包同一个 venv（RE 引擎程序表等要 lz4；run_shdist 在 GATE_ONLY 分支也要用，故放在分支前）
 # shbake 分发组（子项键 shdist）：主流程与 GATE_ONLY=shdist 共用这一份；设 dt（及 dtc 汇总片段）；全过返回 0
@@ -361,6 +366,9 @@ lane_metal() {
   has "$RUNG" m3pack && job cs_pipelines timeout 300 bash graphics/tools/direct/tests/t_cs_pipelines.sh   # 直连计算管线随包归档：出包 → 设备同一描述命中 / 反证不命中 / 阶段键
   has "$RUNG" m3pack && job base_pipelines timeout 300 bash graphics/tools/direct/tests/t_base_pipelines.sh   # 直连拉取基础管线随包归档：出包 → 设备同一描述命中 / 反证不命中 / 阶段
   has "$RUNG" m3pack && job pipelines_clone timeout 120 python3 graphics/tools/direct/tests/t_pipelines_clone.py   # 管线缓存 clone 多线程同写一个目标不报错（临时件名带线程号）
+  has "$RUNG" m3pack && job single_fn_lib timeout 60 python3 graphics/tools/direct/tests/t_single_fn_lib.py   # 随包 / 计算管线的单函数库逐字节切出：HASH、模块、元数据片原样（不经 metallib 重包，12-09 Xcode 27.1 改写 producer 串）
+  has "$RUNG" m3pack && job pipelines_winpath timeout 120 python3 graphics/tools/direct/tests/t_pipelines_winpath.py   # Windows 出包：产物目录名带空格 / 中文 / 全角，随包管线照样编得出（假外壳工具）
+  has "$RUNG" m3pack && job pipelines_direct timeout 120 python3 graphics/tools/direct/tests/t_pipelines_direct.py   # Windows 出包：随包管线绕开 metal-tt 的查询锁，头一份内容相同才直调（假工具包）
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
@@ -445,6 +453,7 @@ py_items() {
   HOOK_REST=1 job list_arg timeout 120 "$PYV" graphics/tools/direct/tests/t_list_arg.py
   HOOK_REST=1 job direct_unity timeout 300 python3 graphics/tools/direct/tests/t_unity.py   # 原先日志也叫 unity.log，把 shbake t_unity 的证据盖掉了
   HOOK_REST=1 job fout_want timeout 300 python3 graphics/tools/direct/tests/t_fout_want.py
+  HOOK_REST=1 job dshb_sweep timeout 300 python3 graphics/tools/direct/tests/t_dshb_sweep.py   # 被结束的出库留下的 dshb_* 工作目录回收
   need_dmsh_giant && job dmsh_giant timeout 300 python3 graphics/tools/direct/tests/t_dmsh_giant.py
   if has "$RUNG" direct_link; then
     job alpha_ms timeout 300 python3 graphics/tools/direct/tests/t_alpha_ms.py
@@ -527,6 +536,7 @@ py_items() {
   HOOK_REST=1 job lib_pack_sys timeout 120 python3 graphics/tools/direct/tests/t_lib_pack.py
   HOOK_REST=1 job lib_swap timeout 120 python3 graphics/tools/direct/tests/t_lib_swap.py
   HOOK_REST=1 job metal_nospace timeout 120 python3 graphics/tools/direct/tests/t_metal_nospace.py
+  HOOK_REST=1 job metal_key_lanes timeout 300 python3 graphics/tools/direct/tests/t_metal_key_lanes.py
   HOOK_REST=1 job pch_breaker timeout 120 python3 graphics/tools/direct/tests/t_pch_breaker.py
   HOOK_REST=1 job fbrvars timeout 30 python3 graphics/tools/shbake/tests/t_fbrvars.py
   HOOK_REST=1 job specpipe timeout 30 python3 graphics/tools/shbake/tests/t_specpipe.py
@@ -650,7 +660,10 @@ rcof seg_chunks; sgc=$?; sgcr=$(tail -1 "$LOG/seg_chunks.log")
 # 多线程渲染器等程序不自旋（Ryujinx 补丁 progq-wait-block，10-24 出图停 60 秒以上）：所等程序后台永不编完也返回、待编队列里的当场建且出队不重建、失败也返回；编 S2A.ProgQueueTest 约 20–60 秒
 rcof prog_queue; r=$?; reg $r "等程序不自旋：$(tail -1 "$LOG/prog_queue.log")（退出 ${r}）" "$LOG/prog_queue.log"
 # 目标设备能力串（TargetCaps.Parse → NxCaps.Build）：缺省保留 BC、实测无 BC 走非压缩、非法串必须抛异常（11-01 审计 P1-64：原先白名单写「没人调」，扫描洗成全绿）
-rcof targetcaps; r=$?; reg $r "目标设备能力串：$(tail -1 "$LOG/targetcaps.log")（退出 ${r}）" "$LOG/targetcaps.log"
+rcof targetcaps; r=$?
+# 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（Main 前退出 0 原先判绿）
+[ $r = 0 ] && ! grep -q '^Target capability regression checks passed\.$' "$LOG/targetcaps.log" && { echo "【红】targetcaps 退出 0 但没有收尾行「Target capability regression checks passed.」" >> "$LOG/targetcaps.log"; r=1; }
+reg $r "目标设备能力串：$(tail -1 "$LOG/targetcaps.log")（退出 ${r}）" "$LOG/targetcaps.log"
 else sv=0; svr="特化核对：本批没改到 shbake / 其 Ryujinx 依赖，不跑"; sgc=0; sgcr="录段分块：同上不跑"; reg 0 "shbake .NET 组（特化核对 / 录段分块 / 等程序不自旋 / 转计算 / 片元输出 / 实化 / 翻译告警 / seen）：本批没改到 shbake 及其 Ryujinx / NxGalCaps / Widen 依赖，不跑"; fi
 if has "$RUNG" frame_pacing; then rcof frame_pacing; r=$?; reg $r "帧节奏策略与交换间隔：$(tail -1 "$LOG/frame_pacing.log")（退出 ${r}）" "$LOG/frame_pacing.log"
 else reg 0 "帧节奏策略：本批没改到 S2A.Gfx 及其 Ryujinx.HLE 依赖，不跑"; fi
@@ -790,6 +803,8 @@ rcof unity_layouts; r=$?; reg $r "Unity 无树布局：$(tail -1 "$LOG/unity_lay
 rcof lib_swap; r=$?; reg $r "直连库发布核验：$(tail -1 "$LOG/lib_swap.log")（退出 ${r}）" "$LOG/lib_swap.log"
 # 编译时盘写满整次停、不当成单支编不过（#265，Build.cs Metal.DiskFull；假 xcrun 注入编译器输出）
 rcof metal_nospace; r=$?; reg $r "编译盘写满：$(tail -1 "$LOG/metal_nospace.log")（退出 ${r}）" "$LOG/metal_nospace.log"
+# 单键超封顶按源码大小记 metal 内存：大键同时在编至多 min(路数, 预算 ÷ 估值)（Build.cs Metal.WeightMb；假 xcrun 记同时在编数）
+rcof metal_key_lanes; r=$?; reg $r "大键 metal 内存：$(tail -1 "$LOG/metal_key_lanes.log")（退出 ${r}）" "$LOG/metal_key_lanes.log"
 # 预编头熔断：带预编头连续编不过、一支没成就整次关掉，不每支编两遍（Build.cs Metal.PchTrip；假 xcrun 注入）
 rcof pch_breaker; r=$?; reg $r "预编头熔断：$(tail -1 "$LOG/pch_breaker.log")（退出 ${r}）" "$LOG/pch_breaker.log"
 # 直连库成批合编（dmsh_build.py unity_flush，10-26）：一批只合编一次、每键 fn_prefix / fn_lib、批编不过逐键退回且日志写明、带额外入口的去掉重编；打包时一批只存一段（lib_pack.py）

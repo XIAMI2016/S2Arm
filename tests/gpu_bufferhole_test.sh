@@ -6,5 +6,6 @@
 #   全部用真 GpuContext / PhysicalMemory / MemoryManager / BufferCache / CPU 跟踪内存，渲染器是桩。约 60 秒：bash tests/gpu_bufferhole_test.sh
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); LOG=$T/run.log
 MSBUILDDISABLENODEREUSE=1 timeout 600 dotnet run -c Release --project "$H/tests/gpu_bufferhole/GpuBufferHoleTest.csproj" --artifacts-path "$T/art" > "$LOG" 2>&1; rc=$?
-if [ $rc = 0 ]; then grep -E '^[✓✗] |^gpu_bufferhole：' "$LOG"; else echo "🔴 gpu_bufferhole 退出 ${rc}："; tail -30 "$LOG"; fi
+if [ $rc = 0 ] && ! grep -Eq '^gpu_bufferhole：[1-9][0-9]* 过 0 挂$' "$LOG"; then echo "【红】gpu_bufferhole 退出 0 但没有收尾行「gpu_bufferhole：N 过 0 挂」——用例没跑到或提前退出（12-15 门禁洞）"; tail -30 "$LOG"; rc=1
+elif [ $rc = 0 ]; then grep -E '^[✓✗] |^gpu_bufferhole：' "$LOG"; else echo "🔴 gpu_bufferhole 退出 ${rc}："; tail -30 "$LOG"; fi
 rm -rf "$T"; exit $rc

@@ -9,6 +9,8 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 CORE = ['graphics/nvn/replay/' + x for x in (
     'rp_exec.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c',
     'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'rp_split.c', 'nvn_unimpl.c')]
@@ -35,7 +37,7 @@ MUTANTS = [
 def build(out, target=None, mut_src=None):
     srcs = [str(mut_src) if p == target else p for p in CORE]
     cmd = ['cc', *FLAGS, '-w', '-o', str(out), *TEST, *srcs, *WEAK, '-lm']
-    return subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    return cc_cache.run(cmd, cwd=REPO, capture_output=True, text=True)
 
 
 def main() -> int:

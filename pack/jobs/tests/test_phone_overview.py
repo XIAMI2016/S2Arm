@@ -90,6 +90,31 @@ class PhoneOverview(unittest.TestCase):
         self.assertEqual({g["gameId"]: g["dataOnComputer"] for g in p2["games"]}, {self.A: True, self.B: True, self.C: True, self.D: True, self.E: False})
         self.assertNotIn("online", p1, "没带 probe：不查连接、不出 online")
 
+    def test_app_rows_follow_what_is_on_the_phone(self):
+        """#2715：独立 App 在手机上被删了，设备记录 apps 还在。期望（手写）：现查连着、列得出包名时，手机上没有的那款不列（不再写「已装好」带续签）；
+        还装着的照列；没现查（首页卡片只读记录）照记录列。手机上实际包名由 install.installed_s2arm_on 现查时记下（_bids_on）"""
+        rec = layout.load_device(self.c, "PHONE-1")
+        layout.save_device(self.c, "PHONE-1", dict(rec, apps={self.A: dict(bundleId="app.example.gone", signed=dict(at=T, free=False)),
+                                                           self.B: dict(bundleId="app.example.here", signed=dict(at=T, free=False))}))
+        self.c.__dict__["_bids_on"] = {"PHONE-1": {"app.example.here", "io.example.one"}}
+        live = {p["device"]: p for p in self.overview(probe=True, online={"PHONE-1": "usb"}, owners={"PHONE-1": ("launcher", "io.example.one")})["phones"]}
+        self.assertEqual([a["bundleId"] for a in live["PHONE-1"]["apps"]], ["app.example.here"])
+        self.c.r.pop("probe", None)
+        cached = {p["device"]: p for p in self.overview()["phones"]}
+        self.assertEqual(sorted(a["bundleId"] for a in cached["PHONE-1"]["apps"]), ["app.example.gone", "app.example.here"])
+        self.c.__dict__.pop("_bids_on", None)
+
+    def test_installed_s2arm_on_remembers_every_bundle_on_the_phone(self):
+        """现查列已装 App 时把全部包名（含独立 App、非 S2Arm 的）记进本作业（_bids_on），总控台按它核独立 App 记录"""
+        import install
+        rows = [("io.s2arm.games", "S2Arm", "T", "1", "container", "S1", "S2Arm"), ("App.Example.Here", "S2Arm", "T", "1", "standalone", "S1", "甲"),
+                ("com.other.thing", "Thing", "X")]
+        client = type("C", (), {"apps": lambda self: rows})()
+        with patch.object(install, "devpush_client", lambda c, udid, bid, w: client), patch.object(install, "main_executable", lambda c: "S2Arm"):
+            install.installed_s2arm_on(self.c, "PHONE-9", {})
+        self.assertEqual(self.c.__dict__["_bids_on"]["PHONE-9"], {"io.s2arm.games", "app.example.here", "com.other.thing"})
+        self.c.__dict__.pop("_bids_on", None)
+
     def test_real_expiry_beats_estimate(self):
         # #1772：装机时从签好的包里读到的真实到期（signed.expires）优先；没有才按 7 天 / 365 天估。期望手写
         layout.save_device(self.c, "P-REAL", dict(shellId="S", signed=dict(at=T, free=False, expires=T + 360 * 86400), games={}))

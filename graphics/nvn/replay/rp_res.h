@@ -6,6 +6,23 @@
 #include "nvn_backend.h"
 #include <stdio.h>   // FILE（帧回放帧末对照 rp_frec_end_compare）
 #include <string.h>
+#include <stdatomic.h>
+#include "nvn_dirty.h"
+#include "nvn_plat.h"
+
+// 脏页日志序号快路的环境核对（rp_buf.c resolve_log 镜像读回、rp_res.c tex_content_dirty CPU 贴图共用这一份）：
+//   缓存时的映射代号 + 现在跟踪可靠，才认「序号没变 = 日志里没有新东西」；否则返回 1（调用方不走快路、照读日志），
+//   计数进调用方给的计数器，前 8 次与每 4096 次打一行黄。读码判这种状态在生产里到不了（换底 / 不可靠都先推序号）；
+//   真机局里这行出现 0 次才算证实，出现说明可达（这一笔已按保守路径处理）。what：日志里的类别名。
+static inline int rp_lser_env_moved(uint64_t map_at_read, _Atomic uint64_t *n_moved, const char *what) {
+    if (map_at_read == nvn_dirty_mapping_generation() && !nvn_dirty_tracking_unreliable()) return 0;
+    const uint64_t n = atomic_fetch_add_explicit(n_moved, 1, memory_order_relaxed) + 1;
+    if (n <= 8 || !(n & 4095)) {
+        char b[200]; snprintf(b, sizeof b, "【黄】脏页日志序号快路：序号没变、但映射代号变了或跟踪不可靠（%s第 %llu 次），改读日志", what, (unsigned long long)n);
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "buf", b);
+    }
+    return 1;
+}
 
 // 贴图对象 → 后端贴图。首次使用时建；内容来自游戏内存的，在 c 这一段里上传 / 脏了重传。NULL = 取不到（已经 nvn_unimpl 记账）。线程：[提交]。
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c);
@@ -144,7 +161,7 @@ void rp_view_track_note(int cpu);
 void rp_view_pin_end(void);
 // 标量采样的可选预绑定。开始时同时钉住视图并取代际，结束时只认证仍在登记表里的原视图。
 struct rp_sample_stamp {
-    uint64_t registry, storage, content, dirty, mapping, segment, failed_upload, blocked;
+    uint64_t registry, storage, content, dirty, lser, mapping, segment, failed_upload, blocked;
 };
 struct rp_sample_slot {
     nvn_gpu_view view;
@@ -199,6 +216,22 @@ int rp_tex_is_read(const tex_t *t, const struct rp_pass_read *reads, int n);
 int rp_tex_storage_aliases(const tex_t *a, const tex_t *b);
 // 会话收尾：放掉全部后端对象、清表。
 void rp_res_reset(void);
+// 跨局首用贴图预上传（rp_tex_pre.inc）
+struct rp_tex_pre_stats {
+    int mode, on, stopped;
+    uint32_t loaded, candidates, cold_candidates, ready;
+    uint64_t cap_bytes, done_bytes;
+    uint64_t polls, miss;
+    uint64_t pre_n, pre_bytes, pre_ns;
+    uint64_t hit_n, hit_bytes;
+    uint64_t mem_held_frames;
+    uint64_t rec_frames, save_count, saved_entries;
+};
+void rp_tex_pre_reg(const tex_t *t);
+void rp_tex_pre_tick(void);
+void rp_tex_pre_frame_end(void);
+void rp_tex_pre_stop_flush(void);
+void rp_tex_pre_get_stats(struct rp_tex_pre_stats *out);
 // 读数（单测 / 内存账）
 int rp_res_tex_built(void);      // 已建的后端贴图个数
 int rp_res_tex_serials(void);    // 已解析的贴图对象个数（多个对象可共用一份存储）

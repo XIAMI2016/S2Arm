@@ -162,6 +162,24 @@ class PatchPackTests(unittest.TestCase):
         self.assertNotIn(base64.b64encode(two).decode(), [i["data"] for i in g])
         self.assertEqual([i["name"] for i in g if i["kind"] == "pchtxt"].count("1.0.pchtxt"), 2)   # 原来那份 21:9 + 改过的这份
 
+    def test_unchanged_bundles_are_kept_when_only_upstream_commit_moved(self):
+        """上游只是提交号往前走、这一包内容没变 → 不读内容、不重压，字节照旧；内容变的那一包照常重出；成品坏了 / 被删也重出"""
+        from unittest.mock import patch
+        idx = self.pp.build(str(self.m), str(self.o)); read = lambda: {k: (self.o / (k + ".json.gz")).read_bytes() for k in idx["bundles"]}
+        first = read(); g, b = "g/01006F8002326000", "b/AAAABBBBCCCCDDDD"
+        src = self.m / "SOURCES.tsv"; src.write_text(src.read_text().replace("c" * 40, "d" * 40))
+        with patch.object(self.pp, "content", side_effect=AssertionError("内容没变不该再读")):
+            idx2 = self.pp.build(str(self.m), str(self.o))
+        self.assertEqual(read(), first); self.assertEqual(idx2["bundles"], idx["bundles"])
+        self.assertEqual(set(idx2["upstreams"].values()), {"d" * 40})                       # 清单里的上游提交照实更新
+        (self.m / "orig__mods/loose/cheats/AAAABBBBCCCCDDDD.txt").write_bytes(b"[x]\n04000000 00000010 00000002\n")
+        idx3 = self.pp.build(str(self.m), str(self.o)); now = read()
+        self.assertEqual(now[g], first[g]); self.assertNotEqual(now[b], first[b])
+        self.assertEqual(idx3["bundles"][b]["sha256"], hashlib.sha256(now[b]).hexdigest())
+        (self.o / (g + ".json.gz")).write_bytes(b"bad"); (self.o / (b + ".json.gz")).unlink()
+        idx4 = self.pp.build(str(self.m), str(self.o)); self.assertEqual({k: v["sha256"] for k, v in idx4["bundles"].items()}, {k: hashlib.sha256(v).hexdigest() for k, v in read().items()})
+        self.assertEqual(read()[b], now[b])
+
     def test_bundles(self):
         import base64, gzip, json as js
         idx = self.pp.build(str(self.m), str(self.o))

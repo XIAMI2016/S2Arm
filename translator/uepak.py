@@ -465,17 +465,19 @@ def finish(work, out):
         tmp = os.path.join(out, x['name'] + '.partial'); open(tmp, 'wb').write(decoded_archive(src, raws)); os.replace(tmp, os.path.join(out, x['name']))
     return [x['name'] for x in meta['archives']]
 
-def lslg(s):
+def lslg(s, at=0, end=None):
     """A decoded Switch shader (LSLG): 'LSLG', a stage tag (SV vertex, SP pixel, SC compute, ...), a header with the shader's source name, then u32 code length, the code area,
-    u32 control length and the control section (0x880 bytes), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
-    if s[:4] != b'LSLG': return None
-    k = s.find(b'\x34\x12\x76\x98')
-    if k < 8 or k + 0x708 > len(s): return None   # the code length sits at control + 0x704: a shorter candidate is not this layout (Borderlands 3: 428-byte stream)
+    u32 control length and the control section (0x880 bytes), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs.
+    The record is s[at:end], read in place: a scan of a big file asks about every LSLG it meets, so the candidate must not be copied out first"""
+    end = len(s) if end is None else end
+    if s[at:at + 4] != b'LSLG': return None
+    k = s.find(b'\x34\x12\x76\x98', at, end)
+    if k < at + 8 or k + 0x708 > end: return None   # the code length sits at control + 0x704: a shorter candidate is not this layout (Borderlands 3: 428-byte stream)
     nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
     c = k - 4 - ncode
     # 代码区为空不是着色器（11-01 无主之地3 Geranium.pak：Oodle 流的字面量里有 LSLG 与一段控制段，代码长字段 0，裸 LSLG 路径把它认成一支空代码的像素着色器、校验报红）
-    if ncode == 0 or c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
-    return s[4:6].decode('latin1'), s[k:k + nctl], s[c:c + ncode]
+    if ncode == 0 or c < at + 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > end: return None
+    return s[at + 4:at + 6].decode('latin1'), s[k:k + nctl], s[c:c + ncode]
 
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''

@@ -16,6 +16,7 @@ import android.widget.CheckBox;
 public final class FpsOverlayInstrumentation extends Instrumentation {
     private LibraryActivity activity;
     private FrameRateOverlay overlay;
+    private String firstLine() { return overlay.getText().toString().split("\n")[0]; }
     private int checks;
 
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); start(); }
@@ -94,17 +95,17 @@ public final class FpsOverlayInstrumentation extends Instrumentation {
                 ((ViewGroup) activity.findViewById(android.R.id.content)).addView(overlay);
                 overlay.setEnabledForGame(true);
                 overlay.setResumed(true);
-                check(nothing.contentEquals(overlay.getText()), "first sample unavailable");
+                check(nothing.equals(firstLine()), "first sample unavailable");
             });
             waitForIdleSync();
-            runOnMainSync(() -> check(overlay.getText().toString().startsWith(fpsNone), "diagnostic count remains unavailable"));
+            runOnMainSync(() -> check(firstLine().startsWith(fpsNone), "diagnostic count remains unavailable"));
             // Diagnostic launch has no guest backing. Wait for a completed sample before checking the dash.
             java.lang.reflect.Field memoryField = FrameRateOverlay.class.getDeclaredField("memory");
             memoryField.setAccessible(true);
             PssSampler memory = (PssSampler) memoryField.get(overlay);
             for (int i = 0; i < 30 && memory.reads() == 0; i++) Thread.sleep(100);
             check(memory.reads() > 0 && memory.latestKb() == -1, "no guest backing in diagnostic session");
-            runOnMainSync(() -> check(nothing.contentEquals(overlay.getText()), "unavailable memory displays a dash"));
+            runOnMainSync(() -> check(nothing.equals(firstLine()), "unavailable memory displays a dash"));
             java.lang.reflect.Field handlerField = FrameRateOverlay.class.getDeclaredField("handler");
             java.lang.reflect.Field tickField = FrameRateOverlay.class.getDeclaredField("tick");
             handlerField.setAccessible(true); tickField.setAccessible(true);
@@ -114,12 +115,22 @@ public final class FpsOverlayInstrumentation extends Instrumentation {
                 check(handler.hasCallbacks(tick), "enabled overlay schedules refresh");
                 overlay.setResumed(false);
                 check(!handler.hasCallbacks(tick), "pause removes refresh");
-                check(nothing.contentEquals(overlay.getText()), "pause clears old value");
+                check(nothing.equals(firstLine()), "pause clears old value");
                 overlay.setResumed(true);
-                check(nothing.contentEquals(overlay.getText()), "resume resets sample");
+                check(nothing.equals(firstLine()), "resume resets sample");
                 overlay.setEnabledForGame(false);
                 check(overlay.getVisibility() == View.GONE, "disabled overlay hidden");
                 check(!handler.hasCallbacks(tick), "disabled overlay removes refresh");
+            });
+            // 第二行（#2993）：电池温度与发热档；真机上电池广播总在，温度段是读数不是「—」
+            final String thermalPrefix = activity.getString(R.string.fps_overlay_thermal).split("%1\\$s")[0];
+            runOnMainSync(() -> {
+                overlay.setEnabledForGame(true);
+                overlay.setResumed(true);
+                String[] lines = overlay.getText().toString().split("\n");
+                check(lines.length == 2 && lines[1].startsWith(thermalPrefix), "second line is battery temperature and heat level");
+                check(lines.length == 2 && lines[1].matches(".*-?[0-9]+\\.[0-9]℃.*"), "battery temperature is read on a device");
+                overlay.setResumed(false);
             });
             result.putBoolean("passed", true);
             result.putString("stream", "FPS HUD: " + checks + " checks passed; diagnostic UI only; NVN game untested\n");

@@ -1,7 +1,7 @@
 // #329 第 2 类：真实 GPU 的 counts → c0 → 间接计算派发回归。
 // 直接包含生产实现以访问 dispatch / encode_args；不替换生产函数或宿主符号。
 // MSL 与反射是人工定义的输入夹具，本测试不覆盖 Maxwell → MSL 翻译。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { SIDE = 8, WORDS = 8, PAYLOAD = SIDE * SIDE * SIDE * WORDS * 4,
@@ -132,12 +132,25 @@ static int child(int metal3, int own) {
     // One production submission, with no CPU read/wait between any producer and consumer.
     nvn_be_sub_begin();
     consumer(&read_program, out_address + GUARD, 0, dimensions[0], &snapshots[0]);
+    // Empty direct grids have no invocations. They must not reach a Metal encoder or replace
+    // the prior dispatch dimensions. A later indirect dispatch gets its dimensions from the GPU.
+    uint64_t encoded = g_gmem_disp_all;
+    for (unsigned mask = 1; mask < 8; mask++) {
+        p_dispatch empty = {.x = (mask & 1) ? 0 : 2, .y = (mask & 2) ? 0 : 1, .z = (mask & 4) ? 0 : 3};
+        uint64_t wr = g_wr_epoch, mdx = g_mdx_epoch, binst = g_binst_epoch;
+        dispatch(&empty);
+        VERIFY(!memcmp(g_dispatch_dim, dimensions[0], sizeof dimensions[0]) && g_gmem_disp_all == encoded &&
+               g_wr_epoch == wr + 1 && g_mdx_epoch == mdx + 1 && g_binst_epoch == binst + 1,
+               "empty direct grid %dx%dx%d: compute preparations +%llu, previous dimensions %u/%u/%u",
+               empty.x, empty.y, empty.z, (unsigned long long)(g_gmem_disp_all - encoded),
+               g_dispatch_dim[0], g_dispatch_dim[1], g_dispatch_dim[2]);
+    }
     for (unsigned i = 1; i < 4; i++) {
         writer(&write_program, address + COUNTS_OFFSET, address + CONFIG_OFFSET + 16 * i);
         // The CPU values are deliberately unrelated: only the GPU-written counts can pass.
-        const uint32_t stale[3] = {7, 6, 5};
+        const uint32_t stale[3] = {7, 6, 5}, indirect_only[3] = {0, 0, 0};
         consumer(i == 3 ? &plain_program : &read_program, out_address + i * STRIDE + GUARD,
-            address + COUNTS_OFFSET, stale, i == 3 ? NULL : &snapshots[i]);
+            address + COUNTS_OFFSET, i == 2 ? indirect_only : stale, i == 3 ? NULL : &snapshots[i]);
     }
     consumer(&read_program, out_address + 4 * STRIDE + GUARD, 0, dimensions[4], &snapshots[3]);
     uint64_t fence = nvn_be_sub_commit();

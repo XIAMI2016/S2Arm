@@ -14,6 +14,9 @@ struct nvn_vk_bcdec;
 struct nvn_vk_bcdec_pool;
 
 // 建四条族的全部管线变体；任何一族失败返回非零，why 写明族名（整局不进直连的上层凭此报红）。
+enum { NVN_VK_BCDEC_VARIANTS = 11 };
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                              struct nvn_vk_bcdec **out, char *why, size_t why_size);
 int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size);
 // 调用前须释放所有段内解码套件（包括已退休后仍在复用池的套件）。
 void nvn_vk_bcdec_destroy(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc);

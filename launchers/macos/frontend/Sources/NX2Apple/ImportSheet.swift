@@ -209,9 +209,8 @@ struct ImportSheet: View {
         }
     }
 
-    static func copyDiagnostic(_ source: ImportSource, to pasteboard: NSPasteboard = .general) -> Bool {
-        pasteboard.clearContents()
-        return pasteboard.setString(source.diagnostic, forType: .string)
+    static func copyDiagnostic(_ source: ImportSource, to clipboard: ClipboardWriting = SystemClipboard()) -> Bool {
+        clipboard.write(source.diagnostic)
     }
 
     private var picker: some View {
@@ -500,5 +499,18 @@ struct UploadDiagnosticsSheet: View {
         let stamp = DateFormatter(); stamp.locale = Locale(identifier: "en_US_POSIX"); stamp.dateFormat = "MMdd-HHmm"
         panel.nameFieldStringValue = "S2Arm-\(BackendText.launcherText("diag.fileWord", language: loc.lang.sharedCode))-\(stamp.string(from: Date())).zip"
         if LauncherWindowPresenter.current.runPanel(panel) == .OK, let url = panel.url { close(); model.diagnostics(exportTo: url) }
+    }
+}
+
+/// 剪贴板写入口（12-11）：界面用系统剪贴板；单测注入内存实现——门禁机经 ssh 跑、没有图形会话时连 NSPasteboard.withUniqueName() 都拿不到剪贴板服务，
+///   有图形会话的机器上写系统剪贴板又会盖掉使用者自己的剪贴板。被测的「复制的内容完整」只看写进去的文字，不需要真剪贴板
+protocol ClipboardWriting {
+    @discardableResult func write(_ text: String) -> Bool
+}
+
+struct SystemClipboard: ClipboardWriting {
+    @discardableResult func write(_ text: String) -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
     }
 }

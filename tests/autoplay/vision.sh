@@ -22,6 +22,14 @@ python3() { "$_VPY" "$@"; }
 PNG=${1:?截图}; OUT=${2:?回答}; MODEL=${S2A_VISION_MODEL:-claude-sonnet-5-5}
 t0=$(date +%s)
 : > "$OUT.log"
+# 十字键按过没反应 → 同方向左摇杆（规则能定的不问模型）：这一页试过的键里有十字键方向、同方向的左摇杆还没试过 → 直接答那个方向的左摇杆。
+#   有的菜单只认摇杆（12-10 一款体育游戏主菜单图例「摇杆 选择」：驾驶员 22 问十字键 / 按键 / 点触都答过、从没答 LS_*，规则文本写了也不照做，到不了 MARK）。
+#   左摇杆也没反应会被自动玩家记进「试过」，下一问照常问模型
+for _d in UP DOWN LEFT RIGHT; do
+  case ",${S2A_VISION_TRIED:-}," in (*,$_d,*) case ",${S2A_VISION_TRIED:-}," in (*,LS_$_d,*) ;; (*)
+    python3 -c 'import json, sys; print(json.dumps({"keys": ["LS_" + sys.argv[1]], "playable": False, "why": "这一页十字键 " + sys.argv[1] + " 按过没反应，同方向改按左摇杆（有的菜单只认摇杆）", "rule": "dpad_to_stick"}, ensure_ascii=False))' "$_d" > "$OUT"
+    echo "规则：十字键 ${_d} 按过没反应、左摇杆 LS_${_d} 没试过 → 直接答 LS_${_d}，不问模型" >> "$OUT.log"; exit 0;; esac;; esac
+done
 # 缺省后端 Jev（OpenRouter Decisions API，维护者 定；约 2 秒、0.0001 美元一次）：只问一次，把握 ≥ 0.6 直接用、≥ ${S2A_JEV_FLOOR:-0.3} 也用
 #   （10-20 马车8 选 Mii 页：Jev 把握 0.33–0.48，每次都退 claude CLI，三次 84 秒，280 秒内没进比赛）；更低 / 失败才退到下面的升级后端。
 #   11-01 去掉「不够就再问一次」：普查 + 体验线 439 次第二问里答案只变了 39 次，合计多花 922 秒

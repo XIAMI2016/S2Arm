@@ -12,6 +12,7 @@
     （宿主 graphics/nvn/lib_pack.inc lp_pick 同键同种类先取覆盖层），加进资源包清单；「更新 iPhone」按机上清单只推变了的文件（010074F013262000 约 160 MB），主容器不动不推。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 
 import layout
-from core import Failure, make_dirs
+from core import Failure, make_dirs, packed_by
 
 BF_GEN = 1   # 1：#1152（d34f14298）片元自算 NDC→uv、_bf 输出上限 8、容样本掩码成员、认单行块 return
 WIN = os.name == "nt"   # Windows 重出走 Windows 出包的直连库那一步（_rebuild_win），Mac 走 bash 阶段脚本链（STAGES）
@@ -47,16 +48,28 @@ def _scratch(c, gid):
 
 
 def _clone(c, src, dst):
-    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst)], capture_output=True, text=True)
+    """产物根形态目录克隆进临时产物根。RomFS 镜像 romfs.std 不交给 clonedir（它跟随软链、克隆不了就整份拷，exFAT 上每次 16 GB）：
+    跳过它，再按 pack/share_std.py share 放进去——能克隆就克隆，不能就软链到真实文件并写身份记录（后面各阶段 root_begin 照这条软链走，同 roots.sh）"""
+    std = Path(src) / "romfs.std"
+    has = std.is_file()
+    if std.is_symlink() and not has:
+        raise Failure(f"产物根的 romfs.std 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
+    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst), *(["romfs.std"] if has else [])],
+                       capture_output=True, text=True)
     if r.returncode:
         raise Failure("克隆产物根失败：" + (r.stderr.strip().splitlines() or ["无输出"])[-1][:200])  # 非玩家句
+    if has:
+        layout.share_std(c).share(str(std), str(Path(dst) / "romfs.std"))
 
 
 def rebuild(c, gid, src_root, plat, work):
     """src_root（产物根形态的目录）克隆进临时产物根，按出包同一套阶段重出直连库 → 新的 shaders/direct 目录（在 work 里）。
     plat：macos / ios（S2A_PACK_PLAT：Mac 版只出 Mac 库、iPhone 只出 iOS 库）。Windows：_rebuild_win（这台电脑没装 Metal 开发工具 → None）"""
     if WIN:
-        return _rebuild_win(c, gid, src_root, work)
+        new = _rebuild_win(c, gid, src_root, work)
+        if new is not None and plat == "ios":
+            pipelines(c, gid, new, Path(work) / "pipe")
+        return new
     work = Path(work); roots = work / "roots"; make_dirs(roots, exist_ok=False)
     tag = f"{gid}@sgbf"
     _clone(c, src_root, roots / tag)
@@ -98,12 +111,36 @@ def rebuild(c, gid, src_root, plat, work):
     return new
 
 
+STALL_S = 900   # 「更新这款」重编这条路的无进展上限（秒）：比里面各步自己的 600 秒长，里面的先判、说得更细
+
+
+def _watched(c, limit, watch, cmd):
+    """命令外面套无进展看门狗（tools/nostall.py）：CPU、磁盘读写、输出都不动满 limit 秒就停掉整棵进程树、退 124，日志里写明停的时候还有哪些进程"""
+    return [sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/nostall.py"), *(x for w in watch for x in ("--watch", str(w))), str(limit), "--", *map(str, cmd)]
+
+
+def _stalled(paths):
+    """这几份日志里看门狗写的那句（【红】无进展看门狗：…）；没有 → None"""
+    for p in paths:
+        try:
+            got = [ln.strip() for ln in Path(p).read_text(encoding="utf-8", errors="replace").splitlines() if "【红】无进展看门狗：" in ln]   # 非玩家句：在日志里找看门狗那行用的标记
+        except OSError:
+            continue
+        if got:
+            return got[-1]
+    return None
+
+
 def _win_profile(c, root):
     """Windows 重出前的配置档，同 pack/stage_direct_profile.sh（Mac 每次重出也重跑这一段）：Vulkan / OpenGL 款不用 NVN 配置档；
     零配置推导的款写进产物根 direct-profile/<键>/ 与 direct_profile.json（direct() 按它取 DM_GAMES_DIR），手写档的款不写；最后 --selected 核一遍"""
     eng, root = Path(c.engine), Path(root)
     def py(*args):
-        r = subprocess.run([sys.executable, "-X", "utf8", *map(str, args)], cwd=eng, env=c.env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        for left in (1, 0):   # 卡住（退 124）：停掉、再试一次，第二次还卡就报是哪一步
+            r = subprocess.run(_watched(c, STALL_S, (), [sys.executable, "-X", "utf8", *map(str, args)]), cwd=eng, env=c.env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if r.returncode != 124 or not left:
+                break
+            c.emit("message", f"读着色器配置档（{Path(str(args[0])).name}）卡住了，已停掉，自动再试一次")  # 非玩家句
         if r.returncode:
             raise Failure(f"着色器配置档没准备好（{Path(str(args[0])).name} 退出 {r.returncode}）：" + ((r.stderr or r.stdout).strip().splitlines() or ["无输出"])[-1][:200])  # 非玩家句
         return r.stdout
@@ -117,6 +154,33 @@ def _win_profile(c, root):
         d["DM_GAMES_DIR"] = Path(d["profile"]).parent.as_posix()
         (root / "direct_profile.json").write_text(json.dumps(d, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     py(eng / "pack/direct_profile_stage.py", root, "--selected")
+
+
+# 随包管线（计算 + 基础）：同一键出包那一步（oneclick_win.cpso），写进直连库目录的 pipelines.ios<大版本>/
+PIPELINES = """import sys
+from pathlib import Path
+from pack.orch import oneclick_win as ow
+work = Path(sys.argv[1])
+ow.work_temp(work)
+ow.cpso(ow.Run(work), Path(sys.argv[2]), ow.cores(), sys.argv[3])
+"""
+
+
+def pipelines(c, gid, direct, work):
+    """给直连库目录 direct 出 iPhone 的随包管线，目标设备同出包（ipa.pso_targets）→ 出了哪几份（pipelines.ios<大版本> 目录名）。出不了不抛错（首次遇到的画面现编，同出包）。
+    12-13：Windows 上「更新这款」重编着色器库那条路原先没有这一步，换上的新库不带随包管线，原来那份也一起没了"""
+    import ipa, library
+    direct, work = Path(direct), Path(work); make_dirs(work)
+    env = c.env()
+    env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
+    for k, v in ipa.pso_env(ipa.pso_targets(c, None)[0]).items():
+        env.setdefault(k, v)
+    logs = Path(c.logs) / c.task; make_dirs(logs)
+    try:
+        c.run([sys.executable, "-X", "utf8", "-c", PIPELINES, str(work), str(direct), gid.upper()], logs / "sgbf_pipelines.log", env, cwd=c.engine)
+    except Failure as e:
+        c.emit("message", f"{gid}：随包管线这次没出：{e}")  # 非玩家句
+    return sorted(p.name for p in direct.glob("pipelines*") if any(p.glob("p*.mtl4archive*")))
 
 
 # WIN_DIRECT 先调 ow.work_temp(work)：编库临时文件（dsh_batch 的 spill / side，大款几十 GB）跟工作目录走、不落系统盘 %TEMP%（#2590：只有一键出包的 main 设过，「更新这款」这条入口漏了）
@@ -141,16 +205,31 @@ def _rebuild_win(c, gid, src_root, work):
     没变的着色器多数命中）。→ 新的 shaders/direct 目录；这台电脑没装 Metal 开发工具 → None（同 Windows 出包：不带着色器库）"""
     import library
     root, work = Path(src_root), Path(work) / "win"
-    for stale_out in ("shaders/direct", "extract"):   # 旧库 / 旧抽取不带进来：按本引擎重抽重翻
-        p = root / stale_out
-        layout.remove_tree(p) if p.is_dir() else p.unlink(missing_ok=True)
+    def clean():
+        for p in (root / "shaders/direct", root / "extract", work):   # 旧库 / 旧抽取不带进来：按本引擎重抽重翻；work：上一次卡住留下的半截
+            layout.remove_tree(p) if p.is_dir() else p.unlink(missing_ok=True)
+        make_dirs(work)
+    clean()
     _win_profile(c, root)
-    make_dirs(work)
     env = c.env()
     env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
     logs = Path(c.logs) / c.task; make_dirs(logs)
+    cmd = _watched(c, STALL_S, (work, work / "direct_lib.log", root), [sys.executable, "-X", "utf8", "-c", WIN_DIRECT, root, work, gid.upper()])
+    def go(log):
+        c.run(cmd, logs / log, env, cwd=c.engine, on_line=__import__("milestones").ShaderNotes(c))
     try:
-        c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine)
+        try:
+            go("sgbf_win_direct.log")
+        except Failure:
+            # 12-14 #3170：一位玩家「更新这款」卡了近 2 小时，自己重启几次才好。卡住的停掉后自动再来一次（编好的在直连缓存里，不从头编）；别的失败照旧上抛
+            why = _stalled((work / "direct_lib.log", logs / "sgbf_win_direct.log"))
+            if not why:
+                raise
+            for p in sorted(work.glob("*.log")):   # 第一次停在哪的日志另留一份，不被第二次盖掉
+                shutil.copyfile(p, logs / f"sgbf_stalled_{p.name}")
+            c.emit("message", f"{gid}：重编着色器卡住了，已停掉，自动再试一次。{why}")  # 非玩家句
+            clean()
+            go("sgbf_win_direct_retry.log")
     finally:
         # D-Z2VA：直连库那一步的日志（direct_lib.log 等，oneclick_win.Run.sh 写在工作目录下）随临时目录删掉、诊断包里没有，定不了崩因：拷进本任务日志目录。
         #   #502 D-5TDG：成功路径也拷——重编出空库、沿用旧库时，空库原因（抽取日志末行「直连库失败：…」）只在这些日志里，原先诊断包看不到
@@ -291,9 +370,9 @@ def ios_inputs(c, gid, work):
         src, _ = img.romfs_source(str(gimg))
         with img.open_img(str(gimg)) as f:
             # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件；
-            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷
+            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷；克隆不了（exFAT）就软链并写身份记录（pack/share_std.py），同样不拷
             if h["romfs"][1] and src != str(gimg):
-                _clone_file(src, root / "romfs.std")
+                _clone_file(src, root / "romfs.std") if WIN else layout.share_std(c).share(src, str(root / "romfs.std"))   # Windows 建软链要权限：照旧
             elif h["romfs"][1]:
                 _copy_range(f, h["romfs"][0], h["romfs"][1], root / "romfs.std")
             else:
@@ -347,16 +426,35 @@ def _link_dir(src, dst):
         _winapi.CreateJunction(str(src), str(dst))
 
 
+def _mount_of(path):
+    p = os.path.realpath(path)
+    while not os.path.ismount(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return p
+
+
 def _copy_range(f, off, size, dst):
+    """game.img 里的一段拷成独立文件。不预检空间（不许堵门：物理上做得下就做）；写满了当场报缺多少、哪块盘、哪个文件，并删掉写了一半的文件。
+    12-15：一款 16 GB RomFS 的游戏在 exFAT 上「更新 iPhone 程序」这里写满，原先只有英文原句、半截文件留在盘上"""
     make_dirs(dst.parent)
     f.seek(off)
-    with open(dst, "wb") as g:
-        left = size
-        while left:
-            b = f.read(min(left, 1 << 22))
-            if not b:
-                raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
-            g.write(b); left -= len(b)
+    left = size
+    try:
+        with open(dst, "wb") as g:
+            while left:
+                b = f.read(min(left, 1 << 22))
+                if not b:
+                    raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
+                g.write(b); left -= len(b)
+    except BaseException as e:
+        Path(dst).unlink(missing_ok=True)   # 写了一半的文件一律删掉：盘满、截短、被取消都不留半截
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            disk = _mount_of(dst.parent)
+            free = shutil.disk_usage(dst.parent).free
+            raise Failure(f"磁盘空间不足：把游戏资源拷成 {dst.name}（共 {size / 1e9:.1f} GB）时写满了，还差约 {left / 1e9:.1f} GB。"
+                          f"所在的盘是 {disk}，现在剩 {free / 1e9:.1f} GB（写了一半的文件已删掉）。腾出空间后重试即可。",
+                          code="disk_full", internal=f"_copy_range ENOSPC {dst} size={size} left={left} free={free}") from e
+        raise
 
 
 def _img(c):
@@ -373,7 +471,11 @@ def _std_or_dir(root):
 
 
 def _has_romfs(root):
-    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）"""
+    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）。
+    romfs.std 是断了的软链（共用解包被删）→ 报红点名，不当「没有 RomFS」悄悄跳过"""
+    std = Path(root) / "romfs.std"
+    if std.is_symlink() and not std.is_file():
+        raise Failure(f"{std} 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
     return _std_or_dir(root) or (Path(root) / "game.img").is_file()
 
 
@@ -444,7 +546,7 @@ def upgrade_ios(c, gid):
 # 只有这几条原因时，资源包里现有的库照样能开局：手机按库目录 b-<链> 找库（graphics/nvn/gfx/nvn/nvn_mtl.m g_msl_dir），包内库的翻译器指纹和本版不同照常加载
 #   （指纹只挡设备上的兜底目录 fb_json_current；旧翻译器出的计算核另由 cps_retrans 后台重译）。链号变了（shader）库目录对不上、
 #   库代数旧了（libGen）缺设备要用的内容：这两条推旧库开不了局或画面错，照旧推前重编
-BG_REASONS = frozenset(("xlateFix", "shaderMiss", "shaderGap"))
+BG_REASONS = frozenset(("xlateFix", "shaderMiss", "shaderGap", "basePipelines"))
 CACHE = "direct-lib-cache"   # 私有目录下：<游戏号>/key + <游戏号>/direct/（重编出的 shaders/direct），每款只留最近一份
 
 
@@ -470,22 +572,38 @@ def engine_lib_id(c, gid):
 
 def cache_key(c, gid, direct, want):
     """重编结果的键：同链同代数、引擎出库的印章三项相同（engine_lib_id）、同一份原库（印章 inputs.tsv + 键表 keys.tsv，认游戏内容）重编出的库相同。
+    印章三项只管「怎么翻」，管不到「抽全了没有」：抽没抽全由 extract_complete 在存、取两头各核一遍，不进键（完整的库换一版启动器照用，不重编）。
     不认提交号：换一棵引擎树、翻译器与配置没动，缓存照用（测试链每局一棵树）。引擎三项算不出 → None"""
     import host_update
     eid = engine_lib_id(c, gid)
     if eid is None:
         return None
-    h = hashlib.sha256(json.dumps([gid.upper(), eid, (want or {}).get("dmshChain"), host_update.LIB_GEN, BF_GEN]).encode())
+    h = hashlib.sha256(json.dumps([gid.upper(), eid, (want or {}).get("dmshChain"), host_update.LIB_GEN, BF_GEN, *(["pipelines"] if WIN else [])]).encode())   # Windows：12-13 之前重编的不带随包管线，不再用
     lib = lib_dir(direct)
     for p in ((lib / "inputs.tsv") if lib else None, Path(direct) / "keys.tsv"):
         h.update(b"\0" + (p.read_bytes() if p is not None and p.is_file() else b""))
     return h.hexdigest()[:32]
 
 
+def extract_complete(direct):
+    """这份重编结果是不是抽全了着色器的（随库 direct_lib.json）。没抽全的不进缓存、缓存里已有的不认，照常重编：
+    12-14 实测，0.8.2 在 Windows 上丢一路抽取、重编出的残缺库进了缓存，0.8.3 算出同一个键直接换上，应有 115 支仍是 3 支，记成本版后再也不提示。
+    离线 0 支（运行时现编空库）、读不到计数 = 没抽全。0.8.4 起出库时写明漏了几处（extract_lost）；更早的没有这一项，按 S2Arm 抽取 0 支认那一路整步作废
+      （真的本来就 0 支的款会多重编一次，重编出的带 extract_lost，之后照用）"""
+    direct = Path(direct)
+    if (direct / "runtime_only.txt").is_file():
+        return False
+    try:
+        j = json.loads((direct / "direct_lib.json").read_text(encoding="utf-8"))
+        return j["built"] > 0 and (j["extract_lost"] == 0 if "extract_lost" in j else j["merge"]["s2arm"] > 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _cache_get(c, gid, key):
     d = _cache_dir(c, gid)
     try:
-        return d / "direct" if (d / "key").read_text(encoding="utf-8").strip() == key and lib_dir(d / "direct") else None
+        return d / "direct" if (d / "key").read_text(encoding="utf-8").strip() == key and lib_dir(d / "direct") and extract_complete(d / "direct") else None
     except OSError:
         return None
 
@@ -505,6 +623,51 @@ def _cache_put(c, gid, key, new):
     return d / "direct"
 
 
+def _metal_here(c):
+    """这台电脑能不能离线编随包管线：Windows 看 Metal 开发工具在不在、Linux 看 Darling 与 Metal 工具链备没备好（都按作业环境，同出包子进程）；Mac 由出包阶段自己报"""
+    from ipa import LINUX
+    if not (WIN or LINUX):
+        return True
+    code = "from pack.orch import oneclick_win as ow; import sys; sys.exit(0 if (ow.metal_exe().is_file() if ow.WIN else ow._linux_metal_ready()) else 3)"
+    return subprocess.run([sys.executable, "-X", "utf8", "-c", code], cwd=c.engine, env=c.env(), capture_output=True).returncode == 0
+
+
+def fill_pipelines(c, gid, mode="now"):
+    """只缺随包基础管线的包（host_update.pipelines_lost）：库不动、App 不动，只补 shaders/direct/pipelines.ios*/ 并改资源包清单，推送时只多推这几份。
+    → 'updated' | 'kept'（这台电脑的工具出不了，没有可补的）| 'no_tools'（没装 Metal 开发工具，装好再试）| 'skip'（补的时候资源包换过了）。
+    补过一次就记 pipesTried，不再提示：出不了的原因（工具不认要装的系统版本）再点一次也一样"""
+    import host_update
+    import tempfile
+    if not _metal_here(c):
+        return "no_tools"
+    pack = Path(layout.ios_pack(c, gid)); direct = pack / "shaders/direct"
+    was = (layout.game_info(c, gid).get("ios") or {}).get("pack")
+    c.emit("message", f"{gid}：包里没有随包基础管线，正在补（着色器库和 App 不重做）")  # 非玩家句
+    with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
+        view = Path(tmp) / "direct"; view.mkdir()   # 库目录只读联接过来、表拷过来：出管线要往库旁边写
+        _link_dir(lib_dir(direct), view / lib_dir(direct).name)
+        for p in direct.iterdir():
+            if p.is_file():
+                shutil.copyfile(p, view / p.name)
+        got = pipelines(c, gid, view, Path(tmp) / "w")
+        with _install_lock(c, gid, mode):
+            side = layout.game_info(c, gid).get("ios") or {}
+            if side.get("pack") != was:
+                return "skip"
+            rec = {**side, "pipesTried": host_update.built_by(c)}
+            if got:
+                for name in got:
+                    shutil.rmtree(direct / name, ignore_errors=True)
+                    shutil.copytree(view / name, direct / name)
+                rels = [p.relative_to(pack).as_posix() for n in got for p in sorted((direct / n).rglob("*")) if p.is_file()]
+                rec["pack"] = add_to_pack(pack, "shaders/direct/pipelines", rels)
+            layout.update_info(c, gid, ios=rec)
+    return "updated" if got else "kept"
+
+
+LIB_UPDATED_BY = "updated_by.json"   # shaders/direct/ 下：换上这份库的启动器版本（core.packed_by 两项）
+
+
 def _install_lib(c, gid, side, want, new):
     """库目录 new 整份换掉资源包里的 shaders/direct（克隆，new 留着），改资源包清单，记新链号 / 代数 / builtBy / 翻译器指纹"""
     import host_update
@@ -514,6 +677,9 @@ def _install_lib(c, gid, side, want, new):
     for d in (staged, old):
         shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(new, staged, copy_function=_clone_file)   # 同卷克隆、跨卷拷；缓存那份留着，下次重导同一份原包还要用
+    # 这份库是哪一版启动器换上的：程序没变就不重推程序包（一份 1 GB 级），手机日志的「出包版本」仍是出程序的旧版本，看不出库已更新；
+    #   记在库目录里跟着变了的着色器一起推，手机起局日志多打一行（launchctx.c s2a_lib_version_line）
+    (staged / LIB_UPDATED_BY).write_text(json.dumps(dict(title_id=gid.upper(), **packed_by(c.engine)), ensure_ascii=False), encoding="utf-8")
     os.replace(direct, old)
     os.replace(staged, direct)
     shutil.rmtree(old, ignore_errors=True)
@@ -563,6 +729,8 @@ def rechain_ios(c, gid, mode="now"):
         rebuild_background(c, gid)
         c.emit("message", f"{gid}：先推包里现有的着色器库开局（{'、'.join(why)}），新库在后台重编，编好再推一次变了的文件")  # 非玩家句
         return "background"
+    if why == ["basePipelines"]:
+        return fill_pipelines(c, gid, mode)
     if hit is None:
         with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
             src, where = ios_inputs(c, gid, Path(tmp))
@@ -576,11 +744,11 @@ def rechain_ios(c, gid, mode="now"):
                 return "no_tools"
             if lib_dir(new) is None:
                 raise Failure("重编的直连着色器库不完整")  # 非玩家句
-            from core import pkg_srcs
+            from core import pkg_srcs, runtime_only_why
             if pkg_srcs().keep_previous(new, direct):
                 # D-P744（12-02）：重编出的是空库（离线 0 支），资源包里的旧库对当前链仍有效 → 不换（换了手机解包会把旧库当旧文件清掉、之后全部现编）。
                 #   记本版 builtBy：同一原因不再每次推送都重编一遍（下一版引擎 builtBy 变旧，会再试）；链号 / 代数照旧（库没换）
-                why = ((new / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0][:300]
+                why = runtime_only_why(new)
                 c.diagnostic("这次没能更新着色器库，沿用手机上已有的" + (f"（{why}）" if why else ""), code="direct_kept_previous", severity="warning")  # 非玩家句
                 # #502 D-5TDG：只记 builtBy 时，判定里的 libGen / xlateFix / shader 这次做不掉、点完还在（违反 host_update.ios_lib_reasons「判定列出的，更新一定会做」）。
                 #   另记 libKept = 本版：本版已重编过、得空库而沿用（旧库对当前链有效，链号照实记当前链），判定这一版不再为库内容列原因，下一版引擎再试
@@ -589,8 +757,10 @@ def rechain_ios(c, gid, mode="now"):
                     layout.update_info(c, gid, ios={**(layout.game_info(c, gid).get("ios") or {}), "dmshChain": want["dmshChain"], "builtBy": bb, "libKept": bb})
                 return "kept"
             key = key or cache_key(c, gid, direct, want)
-            if key is None:   # 引擎三项算不出：不进缓存，直接换上这次重编的
+            if key is None or not extract_complete(new):   # 引擎三项算不出、这次没抽全：不进缓存，直接换上这次重编的
                 with _install_lock(c, gid, mode):
+                    if mode == "bg" and key is not None and cache_key(c, gid, direct, want) != key:   # 同下：重编期间资源包换了，不换
+                        return "skip"
                     _install_lib(c, gid, layout.game_info(c, gid).get("ios") or {}, want, new)
                 return "updated"
             hit = _cache_put(c, gid, key, new)
@@ -612,7 +782,9 @@ def _install_lock(c, gid, mode):
 
 
 BG_SCRIPT = "lib_rebuild_bg.py"
-BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device")
+# resources：随包资源目录（启动器目录）。作业环境（core.Context.env）按它找随包 Runtime（Windows s2arm_env.cmd → 随包预编件 S2A_PREBUILT_TOOLS）；
+#   原先没带，后台重建在 Windows 上找不到随包 dsx.dll、退去用 clang 现编，没装 clang 就 FileNotFoundError，记成「沿用旧库、离线 0 支」（#3091，同 #3081 ⑤ 缺 resources 一类）
+BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device", "resources")
 
 
 def rebuild_background(c, gid):

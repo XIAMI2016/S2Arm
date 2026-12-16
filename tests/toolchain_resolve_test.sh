@@ -9,6 +9,8 @@
 #   ⑤ 能力不够报清楚、不报版本号：没有 Metal 编译器 → 「没有 Metal 编译器」；SDK 17.0 低于下限 18 → 「低于产物下限」；都退出非 0
 #   ⑥ #403 正例：合法 Apple 版本行 / 退出 0 → 成功；⑦ 退出 0 但 stdout 只有 error 文本 → 拒绝
 #   ⑧ 合法版本 stdout + error 文本 stderr + 退出 1 → 拒绝；⑨ 空 stdout + error 文本 stderr + 退出 1 → 拒绝
+#   ⑬ 自动挑最新且 Metal 与翻译链锁不同 → 成功、打一行【黄】；显式指定时不比（12-11 维护者：打黄不拦）
+#   ⑪ 只设 DEVELOPER_DIR 指旧的、装着更新的 Xcode → 用指定的；⑫ DEVELOPER_DIR 与 S2A_DEVELOPER_DIR 都设 → DEVELOPER_DIR 优先（12-11）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/bin $T/A $T/B $T/C $T/D $T/E $T/F $T/G $T/H; echo 27.0 > $T/A/sdk; echo "Apple metal version 32023.921" > $T/A/metal; echo 26.5 > $T/B/sdk; echo "Apple metal version 32023.883" > $T/B/metal
@@ -26,6 +28,8 @@ printf '#!/bin/bash\ncat %s/sel\n' $T > $T/bin/xcode-select; chmod +x $T/bin/*
 mkxc() { mkdir -p $T/apps/$1.app/Contents/Developer/usr/bin; cp $T/$2/* $T/apps/$1.app/Contents/Developer/; : > $T/apps/$1.app/Contents/Developer/usr/bin/xcodebuild
   printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.apple.dt.Xcode</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>' $3 > $T/apps/$1.app/Contents/Info.plist; }
 mkxc XcodeA A 91.0; mkxc XcodeB B 90.0; XA=$T/apps/XcodeA.app/Contents/Developer; XB=$T/apps/XcodeB.app/Contents/Developer
+printf 'metal_iphoneos\tApple metal version 32023.921\n' > $T/lock_a   # 锁与 XcodeA 同一套：①–⑫ 不出黄字（输出逐字比对）
+export S2A_TC_LOCK=$T/lock_a
 export PATH=$T/bin:$PATH S2A_MACHINE_NO_LOCAL=1 S2A_TC_QUIET=1 S2A_XCODE_SEARCH=$T/apps; unset DEVELOPER_DIR S2A_DEVELOPER_DIR S2A_TC_RESOLVED S2A_TC_METAL S2A_TC_SDK S2A_PSO_OS
 Q() { bash -c "source $H/tools/toolchain.sh || exit 7; echo \"\$DEVELOPER_DIR|\$S2A_TC_METAL|\$S2A_TC_SDK|\$S2A_PSO_OS\"" 2>&1; }
 R() { S2A_DEVELOPER_DIR=$1 bash -c "source $H/tools/toolchain.sh || exit 7; echo \"\$S2A_TC_RESOLVED|\$S2A_TC_METAL\"" 2>&1; }
@@ -48,4 +52,15 @@ ck "⑨ 空 stdout + error 文本 stderr + 退出 1 → 拒绝（rc=${r10}）" '
 # ⑩ 没指定、xcode-select 也指不到（10-25 维护者：全仓不写死 Xcode 路径 / 版本）→ 不退到仓库里写的版本：退出非 0、说「目录不在」、不提 27.1
 : > $T/sel; o11=$(S2A_XCODE_SEARCH=$T/none Q); r11=$?
 ck "⑩ 没指定、找不到装着的 Xcode、xcode-select 空 → rc=${r11}、不退到仓库写的版本（${o11:0:60}…）" '[ $r11 != 0 ] && [[ "$o11" == *目录不在* ]] && [[ "$o11" != *27.1* ]]'
+# ⑪ 12-11：只设标准的 DEVELOPER_DIR=XB（较旧 90.0），同机装着更新的 XcodeA 91.0 → 用 XB，不挑最新（门禁台 env 只钉 DEVELOPER_DIR、经本文件的步却挑到更新那套之鉴）
+# ⑫ DEVELOPER_DIR=XB 与 S2A_DEVELOPER_DIR=XA 都设 → 用 XB（标准变量优先，Makefile 同一顺序）
+echo $T/B > $T/sel; o12=$(DEVELOPER_DIR=$XB Q); o13=$(DEVELOPER_DIR=$XB S2A_DEVELOPER_DIR=$XA Q)
+ck "⑪ 只设 DEVELOPER_DIR=XB、装着更新的 XcodeA → 用 XB（${o12##*/}）" '[ "$o12" = "$XB|Apple metal version 32023.883|26.5|26" ]'
+ck "⑫ DEVELOPER_DIR=XB 与 S2A_DEVELOPER_DIR=XA 都设 → 用 XB（${o13##*/}）" '[ "$o13" = "$XB|Apple metal version 32023.883|26.5|26" ]'
+# ⑬ 12-11：自动挑最新（XcodeA，metal 32023.921）而锁是 32023.883 → 照常成功、stderr 一行【黄】点出两边版本；显式 DEVELOPER_DIR=XA 时不比、不出黄字
+printf 'metal_iphoneos\tApple metal version 32023.883\n' > $T/lock_b
+o14=$(S2A_TC_LOCK=$T/lock_b bash -c "source $H/tools/toolchain.sh || exit 7; echo \"OK|\$DEVELOPER_DIR\"" 2>&1); r14=$?
+o15=$(S2A_TC_LOCK=$T/lock_b DEVELOPER_DIR=$XA bash -c "source $H/tools/toolchain.sh || exit 7; echo \"OK|\$DEVELOPER_DIR\"" 2>&1)
+ck "⑬ 自动挑最新、与锁不同 → 成功且打黄、点出两边版本（rc=${r14}）" '[ $r14 = 0 ] && [[ "$o14" == *【黄】*32023.921*32023.883* ]] && [[ "$o14" == *"OK|$XA"* ]]'
+ck "⑬ 显式 DEVELOPER_DIR 指定时不比、不出黄字" '[[ "$o15" != *【黄】* ]] && [[ "$o15" == *"OK|$XA"* ]]'
 [ $bad = 0 ] && echo "toolchain_resolve 单测全过" || { echo "toolchain_resolve 单测有不通"; exit 1; }

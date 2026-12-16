@@ -30,6 +30,7 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_vkCreateBuffer), 
 
 static VKAPI_ATTR void VKAPI_CALL observe_bind(VkCommandBuffer cmd, uint32_t first, uint32_t count,
                                               const VkBuffer *buffers, const VkDeviceSize *offset) {
+    if (!atomic_load(&observed_active)) { real_bind(cmd, first, count, buffers, offset); return; }
     REQUIRE(observed_draws < 5 && count && first < 16 && count <= 16 - first);
     binds[observed_draws]++;
     for (uint32_t i = 0; i < count; i++) { bound[first + i] = buffers[i]; offsets[first + i] = offset[i]; }
@@ -67,12 +68,13 @@ int main(int argc, char **argv) {
     REQUIRE(!s2a_vk_device_create(&device, why, sizeof why));
     real_bind = (PFN_vkCmdBindVertexBuffers)__real_vkGetDeviceProcAddr(device.device, "vkCmdBindVertexBuffers");
     REQUIRE(real_bind);
-    observer_reset();
+    observer_stop();
     observed_command = observe_command;
     observed_sample_sets = no_sample_sets;
     observed_on_draw = check_draw;
     nvn_gpu_open_desc open = {.host_device = &device, .app_label = "vertex-binding-batch"};
     GPU(nvn_gpu_open(&open, &err));
+    observer_reset();
     nvn_gpu_shader vs = shader(argv[1], "fullscreen.vert", NVN_GPU_SH_VS, NULL);
     nvn_gpu_shader fs = shader(argv[1], "solid_green.frag", NVN_GPU_SH_FS, NULL);
     nvn_gpu_pipe_desc pd = {0};

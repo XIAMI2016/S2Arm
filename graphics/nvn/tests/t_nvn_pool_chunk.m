@@ -5,7 +5,7 @@
 //   ② 1 MB 网格上每个起点、长度 1 / 32 / 40 / 64 / 65 MB 的区间：「有某块 [32k, 32k + 64) 整个装下它」⇔ nvn_be_addr 查得到；
 //      查得到时 buffer 内容 + 偏移 = 原地址（读到预先写下的标记字节）
 //   ③ 注销后池表空；④ 16 MB 的池（< 上限）只登记 1 条；⑤ 直接建零拷贝失败 → 重映射视图上建、同一份内存；⑥ 视图也失败 → 不登记、不中止（诊断#36fc20）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int ok_ = !!(c); failures += !ok_; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

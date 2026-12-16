@@ -45,7 +45,7 @@ internal static unsafe class Program
         (nint)Native.EventCreate, (nint)Native.EventSignal, (nint)Native.EventClear,
         (nint)Native.EventRelease, (nint)Native.EventDupRead, (nint)Native.EventRetain,
         (nint)Native.ShmemWrap, (nint)Native.TmemGet, (nint)Native.MemQuery,
-        (nint)Native.MemMapped, (nint)Native.ProcessId, (nint)Native.ProgramId,
+        (nint)Native.MemMapped, (nint)Native.IpcAddr39, (nint)Native.ProcessId, (nint)Native.ProgramId,
         (nint)Native.RegisterCs, (nint)Native.ScreenW, (nint)Native.ScreenH, (nint)Native.WidenGame,
         (nint)Native.WidenLayout, (nint)Native.WidenFull, (nint)Native.GfxMode, (nint)Native.BootMark,
         (nint)Native.GuestTick, (nint)Native.GuestTickHz, (nint)Native.DetMode, (nint)Native.DetHostWrite,

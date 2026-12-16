@@ -17,6 +17,9 @@ import xml.etree.ElementTree as ET
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--android-window', type=Path, default=Path(__file__).resolve().parents[1] / 'AndroidWindow.cs')
@@ -143,7 +146,7 @@ ET.SubElement(ET.SubElement(project, 'ItemGroup'), 'Reference', Include=str(args
 ET.ElementTree(project).write(out / 'PresentCoordinates.csproj', encoding='unicode')
 for command, log in [([str(args.dotnet), 'build', str(out / 'PresentCoordinates.csproj'), '--configfile', str(config), '-v:q'], 'build.log'),
                      ([str(args.dotnet), str(out / 'bin/Debug/net10.0/PresentCoordinates.dll')], 'test.log')]:
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **dotnet_timeout.kw(command, 60))
     (out / log).write_text(result.stdout)
     print(result.stdout, end='')
     if result.returncode:

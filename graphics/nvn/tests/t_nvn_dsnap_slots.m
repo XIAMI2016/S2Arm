@@ -11,7 +11,7 @@
 //   ⑤ 4 倍多重采样（D-ATHR：Mac 上一款台球游戏同遍采样自己的 4 倍多重采样深度，原先原样边读边写）：存储是 2D 多重采样、4 个采样、1 级，与同尺寸单采样的不是同一张
 //   ⑥ 能不能整张拷（dsnap_copyable）：2D 单采样、2D 多重采样（采样数 > 1）能；2D 却多采样、多重采样却 1 采样、别的纹理的视图、2D 数组不能
 //   ⑦ 真拷一次：4 倍多重采样深度清成 0.375 → 拷进 ⑤ 的快照 → 快照按第 0 个采样读回：每个像素都是 0.375
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

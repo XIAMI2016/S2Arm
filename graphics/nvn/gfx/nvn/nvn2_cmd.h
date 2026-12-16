@@ -157,6 +157,14 @@ typedef struct { ms_st s; uint8_t cov_trunc; } ms2;                             
 //   间接版 count = first = 0、ind = GPU 写的 {u32 工作组数, u32 起始号} 的地址（回放 nvn_geometry.inc mesh_tasks_draw）。用 OP_DRAW 而不另起操作码：
 //   前瞻（存取索引 sdx_walk、推迟 / 合并判定）把它当一笔画到当前目标的绘制看待，这正是它在渲染遍里的效果。参照上游参考实现（MIT） 1d4b8e82b / #1312（MIT，只取做法）
 enum { DM_PRIM_MESH_TASKS = 0x40 };
+
+// 只给前瞻分类，不改变命令记录格式。负 itype 表示数组绘制，与 p_multi_draw 相同。
+// 间接三角扇、四边形、8 位索引和间接网格任务要转换参数，其余由遮罩 / 限幅路径处理。
+enum { NVN_INDIRECT_MASK = 1, NVN_INDIRECT_CONVERT = 2 };
+static inline unsigned nvn_indirect_kind(int prim, int itype) {
+    return prim == 6 || prim == 7 || itype == 0 || (itype < 0 && prim == DM_PRIM_MESH_TASKS)
+        ? NVN_INDIRECT_CONVERT : NVN_INDIRECT_MASK;
+}
 // NVN2 的任务 / 网格阶段（NVNshaderStage 6 / 7）放在宿主曲面细分两阶段的位置 3 / 4：nvn2.h nvn2_stage_host（控制段定阶段 nvn_ctl.h 也用它）
 // BindProgram 的阶段位：任务 0x40 → 0x08、网格 0x80 → 0x10（同上）
 static inline int nvn2_stage_bits(int bits) { return (bits & 0x3f) | (bits & 0x40 ? 0x08 : 0) | (bits & 0x80 ? 0x10 : 0); }

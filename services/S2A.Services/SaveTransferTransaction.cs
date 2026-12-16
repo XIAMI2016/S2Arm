@@ -48,7 +48,7 @@ public static partial class SaveTransfer
     }
     private static JsonObject Status(Context c, bool recovered)
     {
-        var scan = Scan(c.Root);
+        var scan = Scan(c.Root, ScanMode.Saves);
         bool hasSave = scan.Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal));
         JsonObject manifest = hasSave ? MakeManifest(c, c.Root, out _) : null;
         return new() { ["hasSave"] = hasSave, ["fileCount"] = hasSave ? scan.Files.Count : 0,
@@ -75,9 +75,9 @@ public static partial class SaveTransfer
     //   现在 skipSaves 跳过存档三处（反正要从备份包填回）；其余文件用 File.Copy——苹果 APFS 上它是写时复制克隆（本机实测 1 GB：克隆 0 ms、流式 1979 ms），
     //   不占额外空间、之后两边各写各的。不用硬链接：旧数据根会整棵挪进备份区保留，硬链接下新根原地写会连带改坏备份。
     //   仍先经平台接口打开源文件（拒链接 / 非普通文件），拷完核长度
-    internal static void CopyTree(string source, string destination, bool skipSaves = false)
+    internal static void CopyTree(string source, string destination, bool skipSaves = false, bool local = false)
     {
-        var scan = Scan(source);
+        var scan = Scan(source, local ? ScanMode.Local : ScanMode.Tree);   // local：本机数据根（不按备份上限拦）
         Directory.CreateDirectory(destination);
         foreach (string name in scan.Directories) if (!(skipSaves && Allowed(name, directory: true))) Directory.CreateDirectory(Path.Combine(destination, name));
         foreach (var file in scan.Files)
@@ -94,7 +94,7 @@ public static partial class SaveTransfer
     }
     private static void SyncTree(string root)
     {
-        var scan = Scan(root);
+        var scan = Scan(root, ScanMode.Local);
         foreach (string dir in scan.Directories.OrderByDescending(d => d.Count(c => c == '/'))) SyncDirectory(Path.Combine(root, dir));
         SyncDirectory(root);
     }
@@ -192,7 +192,7 @@ public static partial class SaveTransfer
         bool changed = c.Request["archiveSha256"]?.GetValue<string>() != archive.Sha || c.Request["targetFingerprint"]?.GetValue<string>() != fingerprint;
         Require(!(requireUnchanged && changed), T("备份或目标已变化，请重新检查后确认。", "The backup or target has changed. Check again, then confirm."), "save_changed");
         if (changed) Console.Error.WriteLine("S2A 存档恢复：检查之后备份或当前存档又变了，按现在的内容恢复（恢复前副本在这次执行时现拍）");
-        long total = Scan(c.Root).Files.Sum(p => p.Value) + archive.Manifest["files"].AsArray().Sum(f => f["size"].GetValue<long>());
+        long total = Scan(c.Root, ScanMode.Local).Files.Sum(p => p.Value) + archive.Manifest["files"].AsArray().Sum(f => f["size"].GetValue<long>());
         Space(c.Work, checked(2 * total + (64 << 20)));
         string token = Guid.NewGuid().ToString("N");
         string transaction = Path.Combine(c.Transactions, token);
@@ -208,12 +208,12 @@ public static partial class SaveTransfer
             Atomic(Path.Combine(transaction, "owner.json"), new JsonObject { ["schema"] = 1, ["gameId"] = Copy(c.Game["id"]), ["dataRoot"] = c.Root, ["transaction"] = token });
             SyncParents(transaction, c.Work); SyncParents(previous, c.Work);
             Checkpoint("dirsCreated");
-            if (Scan(c.Root).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
+            if (Scan(c.Root, ScanMode.Saves).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
             {
                 priorArchive = Path.Combine(previous, "before-restore.s2asave");
                 WriteArchive(c, c.Root, priorArchive);
             }
-            CopyTree(c.Root, next, skipSaves: true);
+            CopyTree(c.Root, next, skipSaves: true, local: true);
             foreach (string name in Trees.Append(Profile))
             {
                 string path = Path.Combine(next, name);
@@ -252,7 +252,7 @@ public static partial class SaveTransfer
             if (Fingerprint(c.Root) != fingerprint)
             {
                 Require(!requireUnchanged, T("确认后备份或目标发生变化。", "The backup or target changed after confirmation."), "save_changed");
-                if (Scan(c.Root).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
+                if (Scan(c.Root, ScanMode.Saves).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
                     WriteArchive(c, c.Root, Path.Combine(previous, "before-restore-2.s2asave"));
                 Console.Error.WriteLine("S2A 存档恢复：恢复途中当前存档又变了，已另拍一份恢复前副本");
             }

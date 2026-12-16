@@ -154,7 +154,7 @@ public sealed partial class EnvironmentWindow
         {
             dialog?.Close();
             await SetSignChoiceAsync("appleId");
-            TryOpenBundledImpactor();
+            OpenAppleLoginOrImpactor();
         };
         row.Children.Add(apple);
         return row;
@@ -214,7 +214,8 @@ public sealed partial class EnvironmentWindow
     private Window NewDialog(string title, double width) => new()
     {
         Title = title, Width = width, SizeToContent = SizeToContent.Height, CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-        Background = Canvas, Foreground = Ink, FontFamily = new FontFamily("avares://S2Arm/Assets/Fonts#Manrope")
+        Background = Canvas, Foreground = Ink, FontFamily = new FontFamily("avares://S2Arm/Assets/Fonts#Manrope"),
+        Icon = Icon,   // 子窗口沿用主窗口图标（Avalonia 不自动继承，Linux 的任务栏会给弹窗配通用图标）
     };
 
     private Button DialogButton(string text, bool primary, Action handler)

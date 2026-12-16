@@ -9,7 +9,7 @@
 //   ③ 预热工人按顺序领走第一行（A）：A 变 2（在编），B 仍 1
 //   ④ 同一对着色器、只差颜色格式的管线不算在清单里（键要整把对上）：0
 //   ⑤ 预热跑完（warm_urgent_end）之后：分类照旧（A 2、B 1、C 0）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define CHECK(c, ...) do { checks++; int good_ = !!(c); failures += !good_; printf("%s ", good_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

@@ -11,6 +11,11 @@ public final class TouchPadTest {
         if (!ok) { System.err.println("FAILED: " + what); failures++; }
     }
 
+    /** Control at {x, y, radius} within a thousandth of a pixel. */
+    private static boolean near(TouchPad.Control c, float[] want) {
+        return Math.abs(c.x - want[0]) < 1e-3 && Math.abs(c.y - want[1]) < 1e-3 && Math.abs(c.radius - want[2]) < 1e-3;
+    }
+
     private static TouchPad.Control find(TouchPad pad, int kind, String label, int bit) {
         for (TouchPad.Control c : pad.controls())
             if (c.kind == kind && (kind == TouchPad.BUTTON ? c.label.equals(label) : c.bit == bit)) return c;
@@ -375,6 +380,50 @@ public final class TouchPadTest {
         withPreset.reset();
         check(withPreset.load() != null && withPreset.load().identifier.equals("preset-01001b300b9be000"),
                 "reset returns to the preset");
+
+        // Preset for 0100726014352000 (PR #2374 combat layout, D2Touch.layout at 844 x 390 dp, density 1, no insets):
+        // A at (W - 78, H - 74) r40; the five skill keys on a 112 arc at 190/160/130/100/70 degrees r27;
+        // the second-set key (ZL) on a 172 arc at 128 degrees r20; map / menu / labels (MINUS / PLUS / L) at
+        // y 34 r22 from the right edge; run (LS) at (46, H - 214), swap (RS) at A + (-176, +30).
+        // Belt columns 1-4 are LEFT / UP / DOWN / RIGHT: Android draws the four as one D-pad disc, so they sit as
+        // a compact cross (offset 30, r22) centred over the game's belt cells (16:9 frame x 699..831 / 1280), 60 up.
+        TouchLayout d2 = new TouchLayoutStore(dir.toFile(), "0100726014352000", fromAssets).loadPreset();
+        check(d2 != null && d2.identifier.equals("preset-0100726014352000"), "0100726014352000 gets its preset");
+        if (d2 != null) {
+            TouchPad d2Pad = new TouchPad();
+            d2Pad.setLayout(d2);
+            d2Pad.layout(0, 0, 844, 390);
+            float[][] d2Keys = {{766, 316, 40}, {766 - 112 * (float) Math.cos(Math.toRadians(10)), 316 + 112 * (float) Math.sin(Math.toRadians(10)), 27}};
+            TouchPad.Control d2A = find(d2Pad, TouchPad.BUTTON, "A", 0), d2B = find(d2Pad, TouchPad.BUTTON, "B", 0);
+            check(near(d2A, d2Keys[0]) && near(d2B, d2Keys[1]), "d2 preset A and first skill key");
+            double d2T = Math.toRadians(128);
+            check(near(find(d2Pad, TouchPad.BUTTON, "ZL", 0), new float[] {766 + 172 * (float) Math.cos(d2T), 316 - 172 * (float) Math.sin(d2T), 20}),
+                    "d2 preset second-set key is ZL");
+            check(near(find(d2Pad, TouchPad.BUTTON, "+", 0), new float[] {754, 34, 22})
+                    && near(find(d2Pad, TouchPad.BUTTON, "\u2212", 0), new float[] {810, 34, 22})
+                    && near(find(d2Pad, TouchPad.BUTTON, "LS", 0), new float[] {46, 176, 22})
+                    && near(find(d2Pad, TouchPad.BUTTON, "RS", 0), new float[] {590, 346, 22}), "d2 preset menu / map / run / swap");
+            float beltX = 75 + 1f / 3 + (699 + 831) / 2f / 1280 * (693 + 1f / 3);
+            TouchPad.Control d2Belt = find(d2Pad, TouchPad.DPAD, null, 0);
+            check(near(d2Belt, new float[] {beltX, 330, 52}), "d2 preset belt cross centre and reach");
+            int[][] d2Cells = {{-30, 0, 1 << 12}, {0, -30, 1 << 13}, {0, 30, 1 << 15}, {30, 0, 1 << 14}};   // columns 1..4
+            for (int i = 0; i < d2Cells.length; i++) {
+                d2Pad.down(1, beltX + d2Cells[i][0], 330 + d2Cells[i][1]);
+                check(d2Pad.buttons() == d2Cells[i][2], "d2 belt column " + (i + 1) + " is one direction");
+                d2Pad.up(1);
+            }
+            check(near(find(d2Pad, TouchPad.STICK, null, 0), new float[] {120, 280, 64}), "d2 preset move stick rest point");
+            check(near(find(d2Pad, TouchPad.STICK, null, 1), new float[] {590, 280, 25}), "d2 preset right stick");
+        }
+        // Every built-in preset: named by the upper-case title id, valid F01, identity preset-<title>.
+        java.io.File[] presetFiles = new java.io.File(assets, TouchLayoutStore.PRESET_DIR).listFiles();
+        check(presetFiles != null && presetFiles.length >= 2, "presets present");
+        if (presetFiles != null) for (java.io.File presetFile : presetFiles) {
+            String presetName = presetFile.getName().replaceFirst("\\.json$", "");
+            check(presetName.matches("[0-9A-F]{16}"), "preset file name is an upper-case title id: " + presetFile.getName());
+            TouchLayout d2Each = new TouchLayoutStore(dir.toFile(), presetName, fromAssets).loadPreset();
+            check(d2Each != null && d2Each.identifier.equals("preset-" + presetName.toLowerCase(java.util.Locale.ROOT)), "preset identity: " + presetFile.getName());
+        }
         if (failures > 0) System.exit(1);
         System.out.println("TouchPad: ok");
     }

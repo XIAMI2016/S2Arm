@@ -11,7 +11,7 @@
 //      下一遍开遍前瞻按它判附件 1 没人写、不读入，后面写附件 1 的分块灯光只留下画到的块，其余块全黑）：先回放一遍「P0 按映射 {0, 不写…} 取管线」
 //      （同 ⑤ / 延后回放给 g_pso_lmap 的做法），再回放 ② 的命令流 → 期望同 ②：B 照常读入（+0），左半 0.75、右半保留 0.25
 //   反证：去掉 draw() 开头清 g_udc_lmap / g_udc_fsfn 那一行 → ④ 计数 +1、B 右半不是 0.25（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -35,7 +35,7 @@ static void xfer(tex_t *t, id<MTLBuffer> b, int up) {
     else [e copyFromTexture:tex_mtl(t) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,1,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status==MTLCommandBufferStatusCompleted);
 }
-static uint8_t g_ops[1024]; static size_t g_on;
+static uint8_t g_ops[8192]; static size_t g_on;
 static void put(uint32_t op, const void *pay, uint32_t n) {
     uint32_t sz=(uint32_t)((8+n+7)&~7u); REQUIRE(g_on+sz<=sizeof g_ops);
     op_hdr h={op,sz}; memcpy(g_ops+g_on,&h,8); memset(g_ops+g_on+8,0,sz-8); if (n) memcpy(g_ops+g_on+8,pay,n); g_on+=sz;
@@ -101,6 +101,59 @@ int main(void) { @autoreleasepool {
     CHECK(n==0,"④ 上一笔的映射之后再回放 [P0][绑 P1][P1][结束]：后面那笔写 B → 照常读入（省读入 +%llu，期望 +0）",(unsigned long long)n);
     CHECK(all(b,0,4,0.75f) && all(b,4,8,0.25f),"④ 读回 B 左半 0.75（%.2f %.2f）、右半保留 0.25（%.2f %.2f）：不读入的话右半是未定义内容",b[0],b[3],b[4],b[7]);
 
+    // The color proof is not a replay. Push constants are irrelevant to the write
+    // mask, so they must not advance the real upload sequence. A late channel
+    // mask still suppresses the second output. Restore all bindings on both exits.
+    {
+        struct { p_push_const c; uint32_t value; } push = {{0, 1, 0, 4}, 123};
+        const p_bind_tex1 tex = {.stage=1, .slot=255, .h=37};
+        const p_bind_handles img = {.stage=1, .first=31, .n=1, .h={47}};
+        p_bind_state channels = {.kind=2}; uint32_t only0 = 15;
+        memcpy(channels.bytes, &only0, sizeof only0);
+        for (int masked=0;masked<2;masked++) {
+            state_reset(); S.prog=bind_stages(&p0,0x1f); S.tex[1][255]=10; S.img[1][31]=11;
+            memset(&R.rt,0,sizeof R.rt); R.rt.n=2; R.rt.color[0]=&A; R.rt.color[1]=&B; R.has_rt=1;
+            g_udc_lmap=NULL; g_udc_fsfn=0;
+            g_on=0; put(OP_PUSH_CONST,&push,sizeof push); put(OP_BIND_TEX1,&tex,sizeof tex);
+            put(OP_BIND_IMG,&img,sizeof img); put(OP_BIND_PROGRAM,&b1,sizeof b1);
+            if (masked) put(OP_BIND_STATE,&channels,sizeof channels);
+            put(OP_DRAW,&d,sizeof d); put(OP_END,NULL,0);
+            uint64_t seq=g_push_seq;
+            const uint8_t *next=g_exec_next; g_exec_next=g_ops;
+            uint32_t skip=pass_color_unwritten(g0); g_exec_next=next;
+            CHECK(skip==(masked ? 2u : 0u) && S.prog==&p0 && S.chmask.mask==UINT32_MAX &&
+                  S.tex[1][255]==10 && S.img[1][31]==11, "color proof and state restore mask=%d skip=%u",masked,skip);
+            CHECK(g_push_seq==seq, "color proof does not process an unrelated push (advanced by %llu)",g_push_seq-seq);
+        }
+    }
+    // 同一开遍程序在长前瞻中反复遇到后写：缩短前瞻也只能退回 Load。
+    // 切到没有后写的长遍，偶尔完整复查一次就应再次允许省读，别的程序仍按自己的历史。
+    {
+        state_reset(); S.prog=bind_stages(&p0,0x1f);
+        memset(&R.rt,0,sizeof R.rt); R.rt.n=2; R.rt.color[0]=&A; R.rt.color[1]=&B; R.has_rt=1;
+        g_udc_lmap=NULL; g_udc_fsfn=0;
+        const uint8_t *next=g_exec_next;
+        g_on=0;
+        const uint64_t barrier=0;
+        for (int j=0;j<300;j++) put(OP_BARRIER,&barrier,sizeof barrier);
+        size_t end=g_on;
+        put(OP_BIND_PROGRAM,&b1,sizeof b1); put(OP_DRAW,&d,sizeof d); put(OP_END,NULL,0);
+        g_exec_next=g_ops;
+        for (int j=0;j<3;j++) CHECK(pass_color_unwritten(g0)==0, "长遍第 %d 次，后面写 B 不得省读", j+1);
+        g_on=end; put(OP_END,NULL,0);
+        CHECK(pass_color_unwritten(g0)==0, "连续长前瞻无收益，先保守读入");
+        NvProg *other=[NvProg new]; other->sh[0]=vs; other->sh[1]=f0;
+        CHECK(pass_color_unwritten(other)==2, "不同开遍程序仍完整前瞻");
+        g_exec_next=g_ops+end;
+        CHECK(pass_color_unwritten(g0)==2, "短遍照常省读 B");
+        g_exec_next=g_ops;
+        int found=0;
+        for (int j=0;j<32&&!found;j++) found=pass_color_unwritten(g0)==2;
+        CHECK(found && pass_color_unwritten(g0)==2, "长遍复查成功后恢复完整前瞻");
+        g_on=end; put(OP_BIND_PROGRAM,&b1,sizeof b1); put(OP_DRAW,&d,sizeof d); put(OP_END,NULL,0);
+        CHECK(pass_color_unwritten(g0)==0 && S.prog==&p0, "复查不缓存结果，末尾重新写 B 就读入并恢复程序");
+        g_exec_next=next;
+    }
     // ⑤ 满屏起 16:9 页（g_wd_side_on）：draw() 在本笔精确记账之前用 clr_tri 清颜色 0 的两侧条带。前瞻看不到这次清除（不在命令流里），
     //   照常判 B 到遍结束不写、不读入。清除只写颜色 0：B 不能因此被记「写过」——记了就遍末写回没读入的片上内容，B 成垃圾（11-07 鬼灭快速移动地面黑洞）
     uint64_t w0=g_noload_wrong;

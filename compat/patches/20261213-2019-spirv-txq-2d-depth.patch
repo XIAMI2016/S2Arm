@@ -1,0 +1,18 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+index 5bc9971188b84b72709c71ba0d57b7082ecd7d0d..04a6d11c959f763c6bbac5ce536b46df03a048d8 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -1 +1,2 @@
++// S2Arm modification: handle TXQ depth of a non-array 2D or cube image.
+ using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+@@ -1595,2 +1596,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 SamplerType type = context.SamplersTypes[texOp.GetTextureSetAndBinding()];
++                // Non-array 2D and cube size queries return only width and height.
++                // TXQ depth is 1 in both cases. Arrays need the actual layer count.
++                if (texOp.Index == 2 &&
++                    (type & (SamplerType.Mask | SamplerType.Array)) is SamplerType.Texture2D or SamplerType.TextureCube)
++                {
++                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), 1));
++                }
++
+                 bool hasLod = !type.HasFlag(SamplerType.Multisample) && type != SamplerType.TextureBuffer;

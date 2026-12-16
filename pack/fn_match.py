@@ -16,6 +16,9 @@
 规则文件（runtime/fix/match/<程序号>.tsv、runtime/fps/match/<程序号>.tsv）：
   group <组名>                         组内的函数要么全部恰好命中一个、全部核过原字，要么整组不打
   checked <bid16> [<bid16> …]          这一组在哪些构建号上人核过（缺陷修补类只在这些构建号上打；帧率 / 步长类命中即打）
+                                       例外：组里每一行都是「可重入锁包一次原调用」（_is_lock_row：原字 bl:@ 跟被调函数走、体字逐字等于 LOCK_BODY）→
+                                       命中即打、不看 checked。这类行不改游戏任何指令语义，只让调用依次进；同线程重入直接进（不会自锁），
+                                       所以正确性不靠「这一版里够不着重入」的人核。derive 生成这类组时不写 checked
   source <来源> [<提交>]               这一组来自社区实测（目前只有 nxnative，tools/nxn_rules.py 生成）：缺陷修补也在「指纹唯一命中 + 原字逐字全对 + 一组全有全无」
                                        时就打，日志标「社区实测」（维护者 11-29 定）；没有 source 的是我方规则，仍按 checked
   match <规则名> <模块> <函数大小> <指纹> 定位一个函数；后面的 c 行属于它
@@ -65,17 +68,12 @@ def _relative(w):
 
 def load_nso(path):
     """exefs/main（NSO）→ (内存映像, 代码段末尾, 构建号十六进制)"""
-    from lz4blk import lz4_block
-    d = Path(path).read_bytes()
-    if d[:4] != b'NSO0': raise MatchError(f'{path} 不是 NSO')
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4_block(raw, sz) if flags >> i & 1 else raw
-    return bytes(img), segs[0][1] + segs[0][2], d[0x40:0x50].hex()
+    import nso_image   # 按段现读的共用加载器（graphics/nvn/tools）；映像是 bytearray
+    try:
+        img, h = nso_image.load(path)
+    except nso_image.NotNso:
+        raise MatchError(f'{path} 不是 NSO') from None
+    return img, h.segs[0][1] + h.segs[0][2], h.build_id[:16].hex()
 
 
 class Image:
@@ -170,6 +168,17 @@ class Image:
             self._imports = {}
         return self._imports
 
+    def import_stub(self, name):
+        """导入函数 name（C++ 改编名）在本模块里的 PLT 跳板偏移；没导入 → None"""
+        names = set(self._import_slots().values())
+        if name not in names: return None
+        for at in range(0, self.text_end - 15, 4):
+            if self.img[at + 12:at + 16] != b'\x20\x02\x1f\xd6': continue   # br x17
+            try: got = self._callee(at)
+            except MatchError: continue
+            if got == ('imp', name): return at
+        return None
+
     def _callee(self, target):
         if target in self.functions:
             return ('f', self.functions[target], self.body(target)[0])
@@ -204,8 +213,24 @@ class Image:
         return sorted(out)
 
 
-def _bl_tokens(fields):
-    return [i for i, f in enumerate(fields) if f.startswith('bl:')]
+def _bl_tokens(fields):   # 体字里的 bl:<偏移> 记号（第 5 列原字另算，见 _bl_word）
+    return [i for i, f in enumerate(fields) if f.startswith('bl:') and i != 4]
+
+
+def _bl_word(pc, target):
+    return 0x94000000 | (((target - pc) >> 2) & 0x3ffffff)
+
+
+# 修补表可重入锁跳板体字（runtime/fix/README.md「可重入锁」；锁在键页前 16 字节：+0 持有者线程指针、+8 重入层数）。{bl} = 被包的那次调用，与原字同一个被调函数。
+# 取锁前先比持有者：是本线程 → 层数 +1 直接调；否则 ldaxr / stxr 把 0 换成本线程（等的时候 wfe）。调完：层数 > 0 → 减一，= 0 → stlr 放锁
+LOCK_BODY = ('adrp:x16 d1004210 tid:x17 f9400209 eb11013f 540000a1 b9400a09 11000529 b9000a09 b40000ff d50320bf d503205f '
+             'c85ffe09 b5ffffc9 c80a7e11 35ffffaa {bl} adrp:x16 d1004210 b9400a09 34000089 51000529 b9000a09 b400005f c89ffe1f').split()
+
+
+def _is_lock_row(body):
+    """规则 c 行是不是「可重入锁包原调用」：veneer、原字写 bl:@（按被调函数核）、体字逐字等于 LOCK_BODY 且包的是同一个被调函数"""
+    return (len(body) > 5 and body[3] == 'veneer' and body[4].startswith('bl:@')
+            and body[5:] == [body[4] if t == '{bl}' else t for t in LOCK_BODY])
 
 
 def derive(table_text, img, bid16, module='main'):
@@ -241,9 +266,21 @@ def derive(table_text, img, bid16, module='main'):
             t = int(fields[i][3:], 16)
             ts = anchor(t)
             fields[i] = f'bl:@{funcs[ts][0]}+{t - ts:#x}'
+        # 原字是 bl：被调函数一挪，这个字跨版本就变（01008DD013200000 1.1.0 → 1.2.x 同一处 bl 94001762 → 94001872），写死字在别的版本上必然「原字不符」。
+        #   被调函数在本版指纹唯一时把原字写成 bl:@<规则>+<偏移>，展开时按那一版里定位到的地址算出应有的字再逐字核；不唯一就照旧写死字
+        w = int(body[4], 16)
+        if w & 0xfc000000 == 0x94000000:
+            t = off + (_signed(w & 0x3ffffff, 26) << 2)
+            try:
+                ts = anchor(t)
+                fields[4] = f'bl:@{funcs[ts][0]}+{t - ts:#x}'
+            except MatchError:
+                pass
         reason = line.split('#', 1)[1].strip() if '#' in line else ''
         out_rows.append((s, '\t'.join(fields) + (f'\t# {reason}' if reason else '')))
-    text = [f'# 由 {bid16}.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位', f'group {bid16}', f'checked {bid16}']
+    lock = all(_is_lock_row(r.split('#', 1)[0].split()) for _, r in out_rows)
+    text = [f'# 由 {bid16}.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位', f'group {bid16}',
+            '# 全组都是可重入锁包原调用：命中即打，不写 checked（见本文件 LOCK_BODY）' if lock else f'checked {bid16}']
     for s in sorted(funcs):
         name, size, fp = funcs[s]
         text.append(f'match\t{name}\t{module}\t{size:#x}\t{fp}')
@@ -352,20 +389,28 @@ def expand(text, img, bid16, kind, fix_applied=()):
                     if not m or m.group(1) not in where: ok = False; log.append(f'【红】fn_match {g["name"]}：{fields[i]} 指向组外或写法不对'); break
                     fields[i] = f'bl:{where[m.group(1)] + int(m.group(2), 16):x}'
                 if not ok: break
-                if not 0 <= off <= img.text_end - 4 or img.word(off) != int(body[4], 16):
+                want = body[4]
+                if want.startswith('bl:@'):
+                    m = re.fullmatch(r'bl:@([^+]+)\+(0x[0-9a-f]+)', want)
+                    if not m or m.group(1) not in where: ok = False; log.append(f'【红】fn_match {g["name"]}：原字 {want} 指向组外或写法不对'); break
+                    want = f'{_bl_word(off, where[m.group(1)] + int(m.group(2), 16)):08x}'
+                    fields[4] = want
+                if not 0 <= off <= img.text_end - 4 or img.word(off) != int(want, 16):
                     ok = False
                     have = f'{img.word(off):08x}' if 0 <= off <= img.text_end - 4 else '越界'
-                    log.append(f'【红】fn_match {g["name"]}/{r["name"]}：{off:#x} 原字 {have}，规则写的是 {body[4]}（指纹相同字却不同），整组不打')
+                    log.append(f'【红】fn_match {g["name"]}/{r["name"]}：{off:#x} 原字 {have}，规则要的是 {want}（{body[4]}；指纹相同字却不同），整组不打')
                     break
                 out.append('\t'.join(fields) + (f'\t# {reason}' if reason else ''))
             if not ok: break
         if not ok: continue
-        if kind == 'fix' and not g.get('source') and bid16 not in g['checked']:
+        lock = all(_is_lock_row(b) for r in g['rules'] for b, _ in r['rows'])
+        if kind == 'fix' and not g.get('source') and not lock and bid16 not in g['checked']:
             log.append(f'【黄】fn_match {g["name"]}：指纹在本版（{bid16}）命中，但这一版没核过；缺陷修补只报不打（人核后把 {bid16} 加进 checked）')
             continue
         lines += out; applied.append(g['name'])
         log.append(f'fn_match {g["name"]}：命中 {", ".join(f"{n}@{s:#x}" for n, s in where.items())}，打 {len(out)} 处'
-                   + (f'（社区实测：{g["source"]}；指纹唯一命中、原字逐字全对）' if g.get('source') else ''))
+                   + (f'（社区实测：{g["source"]}；指纹唯一命中、原字逐字全对）' if g.get('source') else '')
+                   + ('（可重入锁类：命中即打，不看 checked）' if lock and bid16 not in g['checked'] else ''))
     carry = spec['carry']
     if spec['when'] is not None:
         if spec['when'] not in fix_applied:
@@ -374,6 +419,14 @@ def expand(text, img, bid16, kind, fix_applied=()):
     if not lines and not carry: return None, applied, log
     head = [f'# 由 match 规则按函数指纹展开（pack/fn_match.py）：{", ".join(applied) or "只有随包行"}']
     return '\n'.join(head + ([f'build {bid16}'] if kind == 'fps' else []) + carry + lines) + '\n', applied, log
+
+
+def step_only(path):
+    """帧率表只有 build / speed 行（至少一行 speed）：游戏按实测帧时推进的款（键页槽由 runtime/src/fps.c 每次出图写），不放开帧率、不改指令，
+    缺省口径也进包（pack/stage_rewrite.sh FT 同一规则）；带 c / w / slot 等行的我方帧率表只在内部对照口径 S2A_CAPS_OWN=1 进包"""
+    rows = [line.split('#', 1)[0].split() for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines()]
+    rows = [r for r in rows if r]
+    return any(r[0] == 'speed' for r in rows) and all(r[0] in ('build', 'speed') for r in rows)
 
 
 def tables(pid, main, work, repo=REPO):

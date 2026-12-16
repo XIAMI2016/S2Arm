@@ -25,6 +25,8 @@ for fn in vkCreateDescriptorPool vkDestroyDescriptorPool vkAllocateDescriptorSet
     wrap+=(-Wl,--wrap="$fn")
 done
 bc_src="$repo/android/native/nvn/nvn_vk_bcdec.c"
+layout_mode=${1:-}
+if [ "$layout_mode" = --upload-layout ]; then wrap+=(-fno-builtin-memcpy -Wl,--wrap=memcpy); fi
 build() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
@@ -34,6 +36,7 @@ build() {
 build "$bc_src" "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 export S2A_VK_BC_DECODE=force
@@ -41,6 +44,72 @@ cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
+
+if [ "$layout_mode" = --upload-layout ]; then
+    # BC 批（nvk_bc_batch，缺省开）开 / 关各验一遍：批开时上传走段内批解码，批关时走逐片路径
+    for bcb in 1 0; do
+    for dq in 0 1; do
+        unset S2A_TEST_NVK_DQ
+        export S2A_TEST_BC_BATCH=$bcb
+        if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
+        log="$out/upload-layout-dq$dq-bcb$bcb.log"
+        rc=0
+        timeout 180 "$out/test" upload-layout > "$log" 2>&1 || rc=$?
+        cat "$log"
+        if [ "$rc" != 0 ] || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-|descriptor pool destroyed with' "$log"; then exit 1; fi
+    done
+    done
+    echo "PASS BC upload layouts DQ0/1 × BC 批开/关, VVL+SyncVal=0"
+    python3 - "${src[2]}" "$out" <<'PYMUT'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+for name, anchor, replacement in (
+    ("shadow-rows", "if (!(whole_mip && packed_row == sh_rp))", "if (1 || !(whole_mip && packed_row == sh_rp))"),
+    ("pack-rows", "if (!verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);",
+     "if (0 && !verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);"),
+    ("strided-packed", "if (!verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);",
+     "if (!verify_opaque) memcpy(ss.cpu, plane, (size_t)bytes);"),
+    ("partial-coalesced", "if (!(whole_mip && packed_row == sh_rp))",
+     "if (!((whole_mip || off.y != 0) && packed_row == sh_rp))"),
+):
+    if source.count(anchor) != 1:
+        raise SystemExit(f"{name}: BC upload mutation anchor changed")
+    (out / f"{name}.c").write_text(source.replace(anchor, replacement))
+PYMUT
+    unset S2A_TEST_NVK_DQ
+    # 下面 4 个变异都改在逐片上传路径上：BC 批开着时这条路径不执行、变异打不中，所以变异段固定在批关下跑
+    #   （批解码路径自己的变异覆盖另补）
+    export S2A_TEST_BC_BATCH=0
+    for mut in shadow-rows pack-rows partial-coalesced strided-packed; do
+        case "$mut" in
+            shadow-rows) expected='BC shadow region count for tight' ;;
+            pack-rows) expected='BC pack copy count for tight' ;;
+            partial-coalesced) expected='BC shadow region count for partial-full-width' ;;
+            strided-packed) expected='BC upload byte-exact readback for strided' ;;
+        esac
+        src[2]="$out/$mut.c"
+        build "$bc_src" "$out/$mut"
+        log="$out/$mut.log"
+        rc=0
+        timeout 180 "$out/$mut" upload-layout > "$log" 2>&1 || rc=$?
+        if [ "$rc" != 1 ] || ! grep -Fq "$expected" "$log" ||
+            grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log"; then
+            cat "$log"
+            exit 1
+        fi
+        if [ "$mut" != strided-packed ] && grep -qF 'byte-exact readback' "$log"; then
+            cat "$log"
+            exit 1
+        fi
+        echo '【负对照开始】'
+        grep -F "$expected" "$log"
+        echo '【负对照结束】'
+        printf 'BC upload mutation %s caught\n' "$mut"
+    done
+    exit 0
+fi
 
 failed=0
 for mode in fragmented out-of-pool fresh-failure destroy-borrowed; do
@@ -66,10 +135,13 @@ done
 [ "$failed" = 0 ] || exit 1
 
 failed=0
+# BC 批（nvk_bc_batch）缺省开；关着再跑一遍：中止臂两种状态的期望不同（批开整批丢弃、批关当场录 1 条），都要验
+for bcb in 1 0; do
 for dq in 0 1; do
     unset S2A_TEST_NVK_DQ S2A_TEST_BC_DETAIL
+    export S2A_TEST_BC_BATCH=$bcb
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1 S2A_TEST_BC_DETAIL=1; fi
-    log="$out/dq$dq.log"
+    log="$out/dq$dq-bcb$bcb.log"
     rc=0
     timeout 180 "$out/test" > "$log" 2>&1 || rc=$?
     cat "$log"
@@ -79,11 +151,13 @@ for dq in 0 1; do
     elif grep -q 'bc_build_detail' "$log"; then rc=1
     fi
     errors=$(grep -cE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log" || true)
-    printf 'bc-desc-pool dq=%s rc=%s VVL+SyncVal=%s\n' "$dq" "$rc" "$errors"
+    printf 'bc-desc-pool dq=%s bcb=%s rc=%s VVL+SyncVal=%s\n' "$dq" "$bcb" "$rc" "$errors"
     if [ "$rc" != 0 ] || [ "$errors" != 0 ] || ! grep -q '^device: llvmpipe' "$log"; then
         failed=1
     fi
 done
+done
+unset S2A_TEST_BC_BATCH
 [ "$failed" = 0 ] || exit 1
 
 # Mutate only copies of the decoder, with the same real driver and validation settings.

@@ -25,7 +25,11 @@ class UpdateSerialTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="upd."))
         (root / "library").mkdir(parents=True)
         active, peak, ran, lock = [0], [0], [], threading.Lock()
+        # 6 次重复点都已当场失败才放第一单做完（12-12 定因门禁机偶发红：机器忙时某次重复点晚到 > 0.15 秒，同款第一单已做完、
+        #   这款的锁已放，按产品语义它该当新一单再做一次——ran 里那款出现两次。期望写的是「同时点」，就让 15 次都先到锁前再放行）
+        dup_done, nfail = threading.Event(), [0]
         def heavy(c, gid, game_page=False):   # 重编着色器库的替身：记同时在干活的单数
+            if not dup_done.wait(30): dup_done.set()   # 等不到就放行、照常判（不叠 9 × 30 秒）
             with lock:
                 active[0] += 1; peak[0] = max(peak[0], active[0])
             time.sleep(0.15)
@@ -39,6 +43,9 @@ class UpdateSerialTests(unittest.TestCase):
                 results[i] = ("ok", install.update_game(c))
             except install.Failure as e:
                 results[i] = ("fail", e)
+                with lock:
+                    nfail[0] += 1
+                    if nfail[0] == len(CLICKS) - len(GIDS): dup_done.set()
         with mock.patch.object(install, "ios_pack", lambda c, g: Path("/p")), mock.patch.object(install, "refresh_local", heavy), \
                 mock.patch.object(install, "update_mac_lib", lambda c, g: None), mock.patch.object(host_update, "game_reasons", lambda c, g: []):
             ts = [threading.Thread(target=click, args=(i, g)) for i, g in enumerate(CLICKS)]

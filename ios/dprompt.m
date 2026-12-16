@@ -69,6 +69,8 @@ static void poll(void) {
         g_onAnswer = ^(BOOL report) { if (report) s2a_diag_report(); };
         show(S2APICK(S2A_DPROMPT_NOPIC_TITLE), S2APICK(S2A_DPROMPT_NOPIC_BODY), S2AL(@"diag.report.title"), S2APICK(S2A_DPROMPT_OK), 60);
     }
+    // 包里没带直连着色器库（#3030：Windows 出包时没装 Metal 工具就不带库照出包，玩家只觉得一路卡）：起局后提示一次、不挡游戏，30 秒后自己收
+    if (s2a_no_direct_lib_poll()) s2a_dprompt_notice(S2APICK(S2A_DPROMPT_NOLIB_TITLE), S2APICK(S2A_DPROMPT_NOLIB_BODY), 0, 30);
 }
 
 static UIButton *button(SEL action, BOOL primary) {

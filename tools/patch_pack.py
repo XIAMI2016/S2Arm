@@ -38,6 +38,8 @@ def content(mirror, row):
     """条目的字节：散文件读镜像（路径按本地：镜像在不分大小写的盘上，上游大小写只用于来源记录），包内的再解一次"""
     if '_data' in row:
         return row['_data']
+    if '_file' in row:   # 管线种子：扫描时只记路径，打包到它那一包时才读（12-11 逐包流式）
+        return open(row['_file'], 'rb').read()
     local = os.path.join(mirror, row['repo'].replace('/', '__', 1), row['_local'])
     if not row.get('member'):
         return open(local, 'rb').read()
@@ -100,33 +102,80 @@ def seed_rows(seeds):
             continue
         for f in sorted(os.listdir(d)):
             if f.endswith('.tsv') and os.path.isfile(os.path.join(d, f)):
-                data = open(os.path.join(d, f), 'rb').read()
+                fp = os.path.join(d, f); data = open(fp, 'rb').read()
                 src = seed_source(data)   # 外部公开清单（tools/ext_pso_collect.py 写的 ext_*.tsv）首行带来源：致谢与追溯用；我方真跑 / 众包种子没有这行
-                rows.append(dict(_data=data, sha256=hashlib.sha256(data).hexdigest(), kind='pso', cat='pso', path=src.get('path') or f'{g.upper()}/{f}', bids=[], gids=[g.upper()],
+                rows.append(dict(_file=fp, sha256=hashlib.sha256(data).hexdigest(), kind='pso', cat='pso', path=src.get('path') or f'{g.upper()}/{f}', bids=[], gids=[g.upper()],
                                  target_fps='', aspect='', repo=src.get('repo', 'S2Arm/pso-seeds'), commit=src.get('commit', ''), license=src.get('license', ''),
                                  author=src.get('author', 'S2Arm')))
     return rows
 
 
+INPUTS = 'inputs.json'   # 上一轮每包的输入指纹与成品（只在整理机的输出目录里，不进快照、不发布）
+
+
+def group_key(rows):
+    """一包的输入指纹：各条目的元数据 + 内容 sha256 + 本脚本自身。不含上游提交号——上游动了别的文件，这一包内容没变就沿用旧包，
+    包里记的提交仍是当时取到这份内容的那个（原先上游每提交一次，内容没变的一千多款也整包重压、重传，玩家跟着重下）"""
+    metas = sorted(json.dumps({k: v for k, v in r.items() if not k.startswith('_') and k != 'commit'}, ensure_ascii=False, sort_keys=True) for r in rows)
+    with open(os.path.abspath(__file__), 'rb') as f:
+        h = hashlib.sha256(f.read())
+    for m in metas:
+        h.update(b'\0' + m.encode())
+    return h.hexdigest()
+
+
+def kept(out, old, key):
+    """上一轮同一份输入出的包还在、字节没坏 → 它在清单里的几条；否则 None（照常重出）"""
+    if not old or old.get('in') != key:
+        return None
+    try:
+        for k, v in old['out'].items():
+            with open(os.path.join(out, bundle_file(k, v)), 'rb') as f:
+                if hashlib.sha256(f.read()).hexdigest() != v['sha256']:
+                    return None
+    except (OSError, KeyError):
+        return None
+    return old['out']
+
+
 def build(mirror, out, seeds=None):
     rows, _alt = patch_index.nxn_alternates(patch_index.dedupe(patch_index.scan(mirror, keep_local=True, cheat_libs=True)))   # nxnative 备选不发布
     rows += seed_rows(seeds)
-    groups, upstreams, bad = {}, {}, 0
-    for r in rows:
+    # 逐包流式（12-11）：先只按元数据分组（行号），每包写出前才读它那几条内容、写完即放。原先整库内容（含每天在长的我方真跑种子）
+    #   先全读进内存、每个键各挂一份 base64，峰值随库线性涨：12-09 起 3.2–3.7 GB、12-11 4.6 GB，次次被重活锁内存看守杀掉。
+    #   现在峰值只到最大的一包；输出逐字节不变。没有键的条目不再读（原先读了只为计入「取不出 / 内容不符」）
+    groups, upstreams, bad_rows = {}, {}, set()
+    for i, r in enumerate(rows):
         if r['kind'] != 'pso' or r['repo'] != 'S2Arm/pso-seeds':   # 我方种子不算上游；外部公开清单（ext_*.tsv）算，清单里列它的库与提交
             upstreams[r['repo']] = r['commit']
-        try:
-            data = content(mirror, r)
-        except (OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
-            bad += 1; continue
-        if hashlib.sha256(data).hexdigest() != r['sha256']:
-            bad += 1; continue
         keys = [f'g/{g}' for g in r['gids']] or sorted({f'b/{b[:16].upper()}' for b in r['bids'] if len(b) >= 16})
         for k in keys:
-            groups.setdefault(k, []).append(item(r, data))
+            groups.setdefault(k, []).append(i)
     os.makedirs(os.path.join(out, 'g'), exist_ok=True); os.makedirs(os.path.join(out, 'b'), exist_ok=True)
-    bundles = {}
-    for k, items in sorted(groups.items()):
+    try:
+        with open(os.path.join(out, INPUTS), encoding='utf-8') as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        last = {}
+    bundles, inputs, reused = {}, {}, 0
+    for k, idx in sorted(groups.items()):
+        key = group_key([rows[i] for i in idx]); same = kept(out, last.get(k), key)
+        if same is not None:
+            bundles.update(same); inputs[k] = last[k]; reused += 1
+            continue
+        items = []
+        for i in idx:
+            if i in bad_rows:
+                continue
+            try:
+                data = content(mirror, rows[i])
+            except (OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
+                bad_rows.add(i); continue
+            if hashlib.sha256(data).hexdigest() != rows[i]['sha256']:
+                bad_rows.add(i); continue
+            items.append(item(rows[i], data)); del data
+        if not items:   # 这一包的条目全取不出：原先根本不成包
+            continue
         items.sort(key=lambda i: (i['cat'], i['source']['repo'], i['source']['path'], i['source']['member'], i['id']))
         blob = gz(dict(schema=2, key=k, items=items))
         p = os.path.join(out, k + '.json.gz')
@@ -146,6 +195,10 @@ def build(mirror, out, seeds=None):
                     f.write(pblob)
                 os.replace(pp + '.tmp', pp)
             bundles[pk] = dict(pv, sha256=hashlib.sha256(pblob).hexdigest(), size=len(pblob))
+        if not bad_rows.intersection(idx):   # 有条目这轮没取到的不记：下一轮照常重出
+            inputs[k] = {'in': key, 'out': {n: bundles[n] for n in (k, k + '.pso') if n in bundles}}
+        del items, blob, txt
+    bad = len(bad_rows)
     for sub in ('g', 'b'):   # 上游删掉的款：本地也删（发布脚本按 index.json 只认在册的）
         for f in os.listdir(os.path.join(out, sub)):
             if (f.endswith('.json.gz') and f'{sub}/{f[:-8]}' not in bundles) or (f.endswith('.pso.tsv.gz') and f'{sub}/{f[:-7]}' not in bundles):
@@ -160,8 +213,11 @@ def build(mirror, out, seeds=None):
     with open(os.path.join(out, 'index.json.tmp'), 'w', encoding='utf-8') as f:
         json.dump(index, f, ensure_ascii=False, sort_keys=True, indent=0)
     os.replace(os.path.join(out, 'index.json.tmp'), os.path.join(out, 'index.json'))
+    with open(os.path.join(out, INPUTS + '.tmp'), 'w', encoding='utf-8') as f:
+        json.dump(inputs, f, ensure_ascii=False, sort_keys=True)
+    os.replace(os.path.join(out, INPUTS + '.tmp'), os.path.join(out, INPUTS))
     print(f'补丁统一包：{len(bundles)} 个包（按游戏 {sum(k.startswith("g/") for k in bundles)}、按构建号 {sum(k.startswith("b/") for k in bundles)}）、'
-          f'{sum(b["items"] for b in bundles.values())} 条、{sum(b["size"] for b in bundles.values()) / 1e6:.1f} MB、{len(upstreams)} 个上游；取不出 / 内容不符 {bad} 条 → {out}', file=sys.stderr)
+          f'{sum(b["items"] for b in bundles.values())} 条、{sum(b["size"] for b in bundles.values()) / 1e6:.1f} MB、{len(upstreams)} 个上游；内容没变沿用 {reused} / {len(groups)} 组；取不出 / 内容不符 {bad} 条 → {out}', file=sys.stderr)
     return index
 
 

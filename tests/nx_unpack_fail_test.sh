@@ -203,6 +203,10 @@ upd_meta = make_nca(1, 0x0100123400000800, umfs, umbody); upd_meta_id = hashlib.
 # gen 1 Meta：用 0x66 加密，但 ks/prod.keys 里 key_area_key_application_01 是 0x55 → 触发 2002-4644
 bad_meta = make_nca(1, 0x0100123400000800, umfs, umbody, kak=b"\x66" * 16, kg1=2); bad_meta_id = hashlib.sha256(bad_meta).hexdigest()[:32]
 pfs0(os.path.join(T, "sparse_base.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta)])
+# 一份头是垃圾、另一份头能解开（#3191：头能解开的那份证明 header_key 是对的，坏的是文件）
+pfs0(os.path.join(T, "one_bad_header.nsp"), [(HEX + ".cnmt.nca", b"\x5a" * 0x1000), (base_meta_id + ".cnmt.nca", base_meta)])
+os.makedirs(os.path.join(T, "kwrong"), exist_ok=True)
+open(os.path.join(T, "kwrong", "prod.keys"), "w").write(open(os.path.join(T, "ks", "prod.keys")).read().replace("header_key = " + "11" * 32, "header_key = " + "22" * 32))
 pfs0(os.path.join(T, "sparse_with_update.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta), (upd_prog_id + ".nca", upd_prog), (upd_meta_id + ".cnmt.nca", upd_meta)])
 pfs0(os.path.join(T, "sparse_wrong_gen1.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta), (bad_meta_id + ".cnmt.nca", bad_meta)])
 print("fixtures ok")
@@ -301,6 +305,16 @@ ck "写自己的工作目录被拒：分类 access_denied、点名是 S2Arm 的�
 S2A_NXUNPACK_TEST_THROW=denied-src run "$T/d2" "$K" "$T/od2" "$T/junk.bin"
 ck "源文件读被拒：分类 access_denied、点名是源文件" '[ "$(cat "$T/d2.rc")" = 1 ] && grep -q "【原因 access_denied】" "$T/d2" && grep -q "被拒的是源文件" "$T/d2"'
 
+# ---- 用例：别的程序占着原件（诊断#f5eae9：原先落进 io「文件被截断、换一份完整的」）----
+S2A_NXUNPACK_TEST_THROW=in-use run "$T/u1" "$K" "$T/ou" "$T/junk.bin"
+ck "原件被独占：分类 source_in_use、说另一个程序占着、不说截断、rc=1" '[ "$(cat "$T/u1.rc")" = 1 ] && grep -q "【原因 source_in_use】" "$T/u1" && grep -q "另一个程序正占着它" "$T/u1" && ! grep -q "截断" "$T/u1"'
+# 「别人带写权限开着也照读」只有 Windows 有强制共享规则，Mac / Linux 上 .NET 一律抢共享锁、证不了：这里核读原件的四处都走同一个打开法
+ck "读原件只有一种打开法（许别人同时写 / 删）" '[ "$(cat "$ROOT"/pack/nx_unpack/{Hfs0,Ncz,Program,RomfsImageList}.cs | grep -cE "File\.OpenRead\(|FileAccess\.Read, FileShare\.Read[,)]")" = 1 ] && grep -q "FileShare Share = FileShare.ReadWrite | FileShare.Delete" "$ROOT/pack/nx_unpack/Hfs0.cs"'   # 1 = Program.cs 里上一条用例的注入
+
+# ---- 用例：输出盘放不下（D-WN5M：.NET 预占空间失败不带错误码，原先落进 io「文件被截断、换一份完整的」）。1 PB = 1048576.0 GB 手算 ----
+S2A_NXUNPACK_TEST_THROW=no-room run "$T/f1" "$K" "$T/of" "$T/junk.bin"
+ck "输出盘放不下：分类 disk_full、说要多少 / 剩多少 / 还差多少、不说截断、rc=1" '[ "$(cat "$T/f1.rc")" = 1 ] && grep -q "【原因 disk_full】" "$T/f1" && grep -qE "空间不够：解出这款的资源要 1048576\.0 GB，现在只剩 [0-9.]+ GB，还差 [0-9.]+ GB" "$T/f1" && grep -qE "【写满】.*（盘「.+」）所在盘剩 [0-9.]+ GB，.+ 要 1048576\.0 GB" "$T/f1" && ! grep -q "截断" "$T/f1" && [ ! -e "$T/of/no-room.img" ]'
+
 # ---- 用例：原件路径不在（诊断#24fb13：原先落进 io「文件被截断、换一份完整的」，原件其实是挪走了 / 外置盘没连上）----
 run "$T/m1" "$K" "$T/om" "$T/no-such-drive/game.nsp"
 ck "原件路径不在：分类 source_missing、说原件挪走或盘没连上、不说截断、rc=1" '[ "$(cat "$T/m1.rc")" = 1 ] && grep -q "【原因 source_missing】" "$T/m1" && grep -q "所在的磁盘没连上" "$T/m1" && ! grep -q "截断" "$T/m1"'
@@ -322,6 +336,12 @@ ck "稀疏本体 + 更新 --exefs-only 解包：rc=0、解出 main 与 main.npdm
 
 run "$T/sp4" "$KS" "$T/osp4" "$T/sparse_base.nsp"
 ck "稀疏本体无更新单独解包：rc=1、明确提示稀疏本体需配合更新包、不误报 content_damaged/keys_wrong/校验跳过" '[ "$(cat "$T/sp4.rc")" = 1 ] && grep -q "稀疏本体" "$T/sp4" && grep -q "更新" "$T/sp4" && ! grep -q "校验跳过\|content_damaged\|keys_wrong" "$T/sp4"'
+
+# ---- 用例：NCA 头解不开（#3191：原先一律「容器格式不对，换一份原始包」，玩家不知道是 prod.keys 的事）。同一份好文件换错的 header_key → 说密钥；密钥对、只有一份头坏 → 说文件坏
+run "$T/hk1" "$T/kwrong/prod.keys" --inspect "$T/sparse_base.nsp"
+ck "header_key 不对：rc=3、分类 header_unreadable、直说多半是 prod.keys 不对或不完整、也可能是文件坏了、不说容器格式不对" '[ "$(cat "$T/hk1.rc")" = 3 ] && grep -q "【原因 header_unreadable】文件头解不开：多半是 prod.keys 不对或不完整，也可能是文件坏了" "$T/hk1" && ! grep -q "容器格式不对\|content_damaged" "$T/hk1"'
+run "$T/hk2" "$KS" --inspect "$T/one_bad_header.nsp"
+ck "密钥对、一份头坏：rc=3、分类 content_damaged、说密钥是对的、叫换文件、不怪 prod.keys" '[ "$(cat "$T/hk2.rc")" = 3 ] && grep -q "【原因 content_damaged】.*密钥是对的，是文件本身损坏或不完整" "$T/hk2" && ! grep -q "prod.keys 不对\|header_unreadable" "$T/hk2"'
 
 run "$T/sp5" "$KS" --inspect "$T/sparse_wrong_gen1.nsp"
 ck "同容器含稀疏本体 + 另一代密钥错误：SiblingDecrypts 不把稀疏段当损坏，仍归 keys_wrong（非 content_damaged）" '[ "$(cat "$T/sp5.rc")" = 3 ] && grep -q "【原因 keys_wrong】" "$T/sp5" && ! grep -q "【原因 content_damaged】" "$T/sp5"'

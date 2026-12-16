@@ -45,18 +45,21 @@ r, last = run(D + '/asan', dict(os.environ, ASAN_OPTIONS='detect_leaks=0:detect_
 if r.returncode or '，0 项红' not in last or 'runtime error' in r.stderr: die('ASan / UBSan：' + last + r.stderr[-600:])
 print('ASan / UBSan：' + last, flush=True)
 RES, EXEC = 'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/rp_exec.c'
-MUT = [('不登记', RES, 'gland_note(t, x, !x->gpu_written);', '(void)0;'),
-       ('不比块哈希：CPU 之后改过也覆盖', RES, '        if (gland_hash(s->t.mem + o, n) != s->pg[i]) { kept++; continue; }', ''),
+MUT = [('不登记', RES, 'if (!gland_note(t, x, fresh) && fresh) x->gw_ok = (uint8_t)guest_hash(t, &x->gw_hash);', 'if (fresh) x->gw_ok = (uint8_t)guest_hash(t, &x->gw_hash);'),
+       ('不比块哈希：CPU 之后改过也覆盖', RES, 'if (cur_h != s->pg[i]) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块', 'if (0) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块'),
+       ('免交织不看「上次完整落回仍有效」（作废 / 客体改动后仍跳过）', RES, 'return s->land_src_ok && !s->ninv && h0 == s->land_src_h0', 'return !s->ninv && h0 == s->land_src_h0'),
+       ('锁外落回读前不作废读回缓存', RES, '                if (src && nvn_gpu_buf_invalidate_cpu && !nvn_gpu_buf_invalidate_cpu(s->buf, 0, s->bytes)) src = NULL;   // 读回缓冲可能是带 CPU 缓存的内存：读前作废缓存\n                img =', '                img ='),
+       ('合并写回漏刷最后一段', RES, '        if (run_len) {\n            if (dm_guest_write_prepare) dm_guest_write_prepare(s->t.mem + run_lo, (size_t)run_len);\n            memcpy(s->t.mem + run_lo, img + run_lo, (size_t)run_len);\n        }', ''),
        ('不要求按 CPU 内容传过', RES, 'if (!x->ever_uploaded || !gland_on()', 'if (!gland_on()'),
        ('各级偏移紧排不对齐', RES, 's->bytes = (s->bytes + s->pitch[lv] * hh + 15) & ~(uint64_t)15;', 's->bytes += s->pitch[lv] * hh;'),
        ('不按块线性排布', RES, 'nvn_swizzle(&s->t.d, lv, 0, src + s->off[lv], (size_t)s->pitch[lv], img);', 'memcpy(img + s->off[lv], src + s->off[lv], (size_t)s->pitch[lv]);'),
-       ('GPU 再写不回到未落回', RES, '        s->want = 0; gland_set(s, GL_CAND); return;', '        return;'),
+       ('GPU 再写不回到未落回', RES, '        s->want = 0; gland_set(s, GL_CAND); return gw_done;', '        return gw_done;'),
        ('平时每帧都暂存', RES, '        if ((!s->want && !eager) || s->st != GL_CAND) { i++; continue; }', '        if (s->st != GL_CAND) { i++; continue; }'),
        ('读时不暂存不推迟', RES, '        if (s->st == GL_CAND) { if (!s->want && !s->want_frame && w_) s->want_frame = rp_frame() + 1; s->want = 1; wait |= w_; if (!w_) s->asap = 1; }', '        if (s->st == GL_CAND) continue;'),
-       ('重新暂存不复用缓冲', RES, '        s->want = 0; gland_set(s, GL_CAND); return;', '        if (s->buf) nvn_gpu_buf_release(s->buf, NULL, NULL); s->buf = NULL; s->want = 0; gland_set(s, GL_CAND); return;'),
-       ('暂存后又被写就作废（读的一直等）', RES, '        if (s->st == GL_STAGING || s->st == GL_READY) { s->again = 1; return; }', '        if (s->st == GL_STAGING) { s->buf = NULL; s->seq = ++g_gst_seq; }'),
+       ('重新暂存不复用缓冲', RES, '        s->want = 0; gland_set(s, GL_CAND); return gw_done;', '        if (s->buf) nvn_gpu_buf_release(s->buf, NULL, NULL); s->buf = NULL; s->want = 0; gland_set(s, GL_CAND); return gw_done;'),
+       ('暂存后又被写就作废（读的一直等）', RES, '        if (s->st == GL_STAGING || s->st == GL_READY || s->st == GL_LANDING) { s->again = 1; return gw_done; }', '        if (s->st == GL_STAGING) { s->buf = NULL; s->seq = ++g_gst_seq; }'),
        ('只有首传才等（传过的先传 0）', RES, 'gland_pull(t, x, x->gl_defer < GLAND_DEFER_MAX)', 'gland_pull(t, x, !x->ever_uploaded && x->gl_defer < GLAND_DEFER_MAX)'),
-       ('满上限不当场落', RES, 'if (g_gst[i].asap) { g_gst[i].asap = 0; gland_land(&g_gst[i]); }', ''),
+       ('满上限不当场落', RES, 'if (s->asap && gland_unlock_on())', 'if ((s->asap = 0) && gland_unlock_on())'),
        ('显式写不作废待落回项', RES, '    if (!inferred) gland_explicit(t);', ''),
        ('读的是写入者自己的存储也不等', RES, '        const int w_ = may_wait || s->x == x;', '        const int w_ = may_wait;'),
        ('不主动落回（只在有人要读时暂存）', RES, '        const int eager = eager_on && !s->want && s->st == GL_CAND && frame >= s->eager_next;', '        const int eager = 0;'),
@@ -66,7 +69,7 @@ MUT = [('不登记', RES, 'gland_note(t, x, !x->gpu_written);', '(void)0;'),
        ('GPU 再写不清作废位图', RES, '        memset(s->inv, 0, (size_t)(s->npg + 63) / 64 * sizeof *s->inv); s->ninv = 0;', ''),   # 同步自 S2Harmony
        ('有作废块的项 GPU 再写仍直接返回（镜像不看作废块）', RES, 's->x->gl = st == GL_CAND && !s->ninv ? GL_CAND : GL_STAGING;', 's->x->gl = st == GL_CAND ? GL_CAND : GL_STAGING;'),   # 同步自 S2Harmony
        ('推迟时存储传过也整笔不画（改前：返回空，调用方按 texture_slot_unresolved 跳笔）', RES, 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; if (!x->uploaded && !x->ever_uploaded) return deferred_first_use(t, c, plain); }', 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; return deferred_first_use(t, c, plain); }'),   # 同步自 S2Harmony
-       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
+       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_rtls.gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
        ('本次提交里刚写的也同步落回（拷贝排在写之前，落回旧内容）', RES, '        if (s->wsub > cur) { g_gland_sync_fail++; return 0; }   // 本次提交里写的', ''),   # 同步自 S2Harmony
        ('同步落回放锁期间登记被改仍用放锁前的快照（旧贴图的视图记进新登记）', RES, 'if (!r || !r->ok || r->t.serial != t.serial || r->has_v != has_v || (has_v && memcmp(&r->v, &v, sizeof v))) {', 'if (0) {'),   # 同步自 S2Harmony
        ('登记被改时静默跳过（不计未接、不打原因）', RES, 'if (nvn_unimpl("gpu", "treg_changed_during_resolve", NULL) <= 8) {', 'if (0) {'),   # 同步自 S2Harmony

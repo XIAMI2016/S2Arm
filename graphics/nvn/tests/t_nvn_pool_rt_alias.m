@@ -3,7 +3,7 @@
 // 期望（按 NVN 语义手写，不由被测实现推出）：
 //   ① A 已画（共享表里有这段存储的宿主贴图）→ 按池取 B：拿到 A 那张宿主贴图（不是占位）
 //   ② 对照：同样标 COMPRESSIBLE、存储上从没建过贴图的 C → 按池取：占位（不为读而建，t_nvn_pool_tex ④ 的语义不变）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

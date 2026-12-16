@@ -42,14 +42,9 @@ MiB = 1 << 20
 
 def nso(path):
     """An NSO module: its three segments decompressed (the image without bss), build ID, segment sizes and bss size"""
-    from lz4blk import lz4_block
-    d = Path(path).read_bytes(); flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]; csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4_block(raw, sz) if flags >> i & 1 else raw
-    return bytes(img), d[0x40:0x50].hex(), [sz for _, _, sz in segs], struct.unpack_from('<I', d, 0x3c)[0]
+    import nso_image   # 按段现读的共用加载器（graphics/nvn/tools，上面已入 sys.path）；映像是 bytearray
+    img, h = nso_image.load(path)
+    return img, h.build_id[:16].hex(), [sz for _, _, sz, _ in h.segs], h.bss
 
 
 def kind(m):   # a short name for what a module is: its NintendoSDK component, GLSLC, or the nn:: namespace most of its exports are in

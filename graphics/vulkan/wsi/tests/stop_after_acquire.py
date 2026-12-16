@@ -12,6 +12,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import os
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--android-window', required=True, type=Path)
@@ -86,7 +90,7 @@ if fit.exists():
 modes = ['normal','stop-before','timeout-stop','stop-after','focus','revision','revoke','revoke-early','revoke-early-prior','old-present','no-fence','same-image','pool-pending','submit-failure','device-lost','acquire-out-of-date','acquire-surface-lost','acquire-device-lost','present-out-of-date','present-surface-lost','present-device-lost','present-mixed-unknown','present-unknown-mixed','present-out-of-date-nofence','present-nofence-stamp-two','present-nofence-revoke','present-nofence-surface-lost','present-fence-never-imported','present-nofence-queue-error','present-nofence-device-lost','present-nofence-graveyard','present-fence-foreground-grace','present-fence-graveyard','present-fence-background-revoke','acquire-bg-freeze','acquire-epoch-reset'] if args.mode == 'all' else [args.mode]
 results = []
 for command, log in [([str(args.dotnet), 'build', str(out / 'Proof.csproj'), '--configfile', str(out / 'NuGet.Config'), '-v:q'], 'build.log')] + [([str(args.dotnet), str(out / 'bin/Debug/net10.0/Proof.dll'), mode], mode+'.log') for mode in modes]:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    result = subprocess.run(command, capture_output=True, text=True, **dotnet_timeout.kw(command, 60))
     (out / log).write_text(result.stdout + result.stderr)
     results.append({'command': command, 'exit': result.returncode, 'log': log})
     (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')

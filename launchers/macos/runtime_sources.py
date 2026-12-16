@@ -6,7 +6,10 @@ Homebrew 瓶子跟着出包机的系统走，在 macOS 26 上取到的程序最�
 bash（11-28）：原先拷出包机 Homebrew 的 bash，热缓存里一直留着早年 macOS 15 上编的 5.2.37，冷缓存出包时拷到的是
 macOS 26 瓶子（bash 5.3 + Homebrew readline / ncurses，最低系统 26），最低系统检查红。现按 GNU 源码 5.2 + 官方补丁 001–037
 编（即已发版本随包的 5.2.37），用 bash 自带的 readline、链系统 libncurses，不再依赖 Homebrew。
-下载校验 sha256，产物按版本和部署目标缓存在 build/macos/runtime-sources。全部要下的文件见 downloads()（出包机预取按它取）。
+下载校验 sha256；下载件放共享缓存 <runtime_cache.cache_root()>/sources（S2A_RT_CACHE，缺省运行区，同轮子缓存），
+产物按版本和部署目标缓存在 build/macos/runtime-sources。全部要下的文件见 downloads()（出包机预取按它取）。
+12-09：下载件原先也放每棵树的 build 下，门禁树冷、出网慢（24 KB/s）的机器每次重下，又因最低速度只设 1 B/s 判不了卡住，
+空等到被停；现共享缓存 + 最低速度 MIN_SPEED 持续 SPEED_TIME 秒不到就断开重试 / 报红。
 """
 import json
 import os
@@ -15,11 +18,18 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from hashlib import sha256
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CACHE = ROOT / "build/macos/runtime-sources"
+sys.path.insert(0, str(ROOT / "launchers/shared"))
+import runtime_cache  # noqa: E402
+MIN_SPEED, SPEED_TIME = 50 * 1024, 60   # 低于 50 KB/s 持续 60 秒算卡住（curl --speed-limit / --speed-time）
 SPIRV_TOOLS_VERSION, SPIRV_CROSS_VERSION, GLSLANG_VERSION, ZSTD_VERSION = "1.4.357.0", "1.4.363.0", "16.6.0", "1.5.7"
+# shaderc 出 glslc（安卓下游做包工具要 glslc 编着色器）：v2026.4 的 DEPS 里 glslang 恰好是 16.6.0 的 tag 提交（e1b562a8…），
+#   SPIRV-Tools 用本仓钉的 1.4.357.0（比它 DEPS 里的 ef96ed76… 新一点，opt/spvtools 接口没变）
+SHADERC_VERSION = "2026.4"
 BASH_VERSION, BASH_PATCHLEVEL = "5.2", 37
 PYTHONS = {
     "arm64": dict(url="https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",
@@ -54,6 +64,8 @@ SOURCES = {
                         sha256="d31e7109b6ef3559067e53e520870eafed7c9534d00db9728814b6df03fa4a5e"),
     "glslang": dict(url=f"https://github.com/KhronosGroup/glslang/archive/refs/tags/{GLSLANG_VERSION}.tar.gz",
                     sha256="9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2"),
+    "shaderc": dict(url=f"https://github.com/google/shaderc/archive/refs/tags/v{SHADERC_VERSION}.tar.gz",
+                    sha256="f06ce5bcca94e5df7f34e115743597d0ad2e13c5fe9213c67dc8c76031241947"),   # 出 glslc；用上面钉的 glslang / SPIRV-Tools / SPIRV-Headers
     "spirv-cross": dict(url=f"https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-{SPIRV_CROSS_VERSION}.tar.gz",
                         sha256="f708982e88b763ef5b0394ed468fc2c3628f68cdab89f2e7a946cd628c04e721"),
     "bash": dict(url=f"https://ftp.gnu.org/gnu/bash/bash-{BASH_VERSION}.tar.gz",
@@ -118,20 +130,32 @@ def downloads():
             [(s["url"], s["sha256"], _target(n, "")) for n, s in BASH_PATCHES.items()])
 
 
+def downloads_dir():
+    """下载件目录：共享缓存下的 sources/（各树、各次出包共用；每次取用都核 sha256）"""
+    return runtime_cache.cache_root() / "sources"
+
+
 def _target(name, ext=".tar.gz"):
-    return CACHE / "downloads" / (name + ext)
+    return downloads_dir() / (name + ext)
 
 
 def _download(name, spec, ext=".tar.gz"):
     target = _target(name, ext)
     target.parent.mkdir(parents=True, exist_ok=True)
-    def good():
-        return target.is_file() and sha256(target.read_bytes()).hexdigest() == spec["sha256"]
-    if not good():
-        target.unlink(missing_ok=True)
-        subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", str(target), spec["url"]], check=True)
-    if not good():
-        raise RuntimeError(f"{name}: sha256 does not match the pinned value")
+    def good(f):
+        return f.is_file() and sha256(f.read_bytes()).hexdigest() == spec["sha256"]
+    if good(target):
+        return target
+    # 先下到本进程独占的临时名，核过哈希再原子换名：共享缓存可能有多棵树同时取同一个文件
+    part = target.with_name(f"{target.name}.part-{os.getpid()}")
+    try:
+        subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", str(MIN_SPEED), "--speed-time", str(SPEED_TIME),
+                        "--retry", "3", "--retry-all-errors", "-o", str(part), spec["url"]], check=True)
+        if not good(part):
+            raise RuntimeError(f"{name}: sha256 does not match the pinned value")
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
     return target
 
 
@@ -199,7 +223,7 @@ def tools():
                           patches={k: v["sha256"] for k, v in BASH_PATCHES.items()}), sort_keys=True)
     stamp, source_root, prefix, build = CACHE / "tools.stamp", CACHE / "src", CACHE / "tools", CACHE / "build"
     folders = {name: next((p for p in (source_root / name).iterdir() if p.is_dir()), None) for name in SOURCES} if stamp.is_file() and stamp.read_text() == key else None
-    if folders and all(folders.values()) and all((prefix / "bin" / n).is_file() for n in ("spirv-as", "spirv-val", "glslangValidator", "spirv-cross", "zstd", "bash")):
+    if folders and all(folders.values()) and all((prefix / "bin" / n).is_file() for n in ("spirv-as", "spirv-val", "spirv-opt", "glslangValidator", "spirv-cross", "zstd", "bash", "glslc")):
         return prefix, folders
     for path in (stamp, ):
         path.unlink(missing_ok=True)
@@ -213,6 +237,12 @@ def tools():
     _cmake(folders["glslang"], build / "glslang", prefix, target, "-DENABLE_OPT=ON", "-DALLOW_EXTERNAL_SPIRV_TOOLS=ON", "-DGLSLANG_TESTS=OFF",
            f'-DCMAKE_CXX_FLAGS=-iquote"{prefix}/include"')
     _cmake(folders["spirv-cross"], build / "cross", prefix, target, "-DSPIRV_CROSS_SHARED=OFF", "-DSPIRV_CROSS_CLI=ON", "-DSPIRV_CROSS_ENABLE_TESTS=OFF")
+    # glslc（shaderc）：下游安卓做包工具要它编着色器（glslangValidator 不等价）。用本仓钉的 glslang / SPIRV-Tools / SPIRV-Headers 源码，
+    #   不再拉 shaderc 自己的 git 依赖；静态链进 glslc，Homebrew 的 shaderc 不碰
+    _cmake(folders["shaderc"], build / "shaderc", prefix, target,
+           f"-DSHADERC_GLSLANG_DIR={folders['glslang']}", f"-DSHADERC_SPIRV_TOOLS_DIR={folders['spirv-tools']}",
+           f"-DSHADERC_SPIRV_HEADERS_DIR={folders['spirv-headers']}",
+           "-DSHADERC_SKIP_TESTS=ON", "-DSHADERC_SKIP_EXAMPLES=ON", "-DSHADERC_SKIP_COPYRIGHT_CHECK=ON")
     # libzstd.1.dylib 要随包（graphics/tools/shbake/zstd_lib.py 用 ctypes 加载），其余压缩库不链，Homebrew 版会带上 macOS 26 的 liblzma
     _cmake(folders["zstd"] / "build/cmake", build / "zstd", prefix, target, "-DZSTD_BUILD_SHARED=ON", "-DZSTD_BUILD_STATIC=OFF", "-DZSTD_PROGRAMS_LINK_SHARED=ON",
            "-DZSTD_BUILD_TESTS=OFF", "-DZSTD_LZMA_SUPPORT=OFF", "-DZSTD_LZ4_SUPPORT=OFF", "-DZSTD_ZLIB_SUPPORT=OFF")

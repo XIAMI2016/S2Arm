@@ -36,14 +36,15 @@ MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=400 "$DOTNET" build -c Releas
 V=$T/art/bin/NgWordVerify/release/NgWordVerify.dll
 ck "验证器编译" '[ -f $V ]'
 if [ -f $V ]; then
-  "$DOTNET" $V $T/a empty | sed 's/^/    /'; rc=${PIPESTATUS[0]}
-  ck "验证器读合成数据全过（${rc}）" '[ $rc = 0 ]'
+  "$DOTNET" $V $T/a empty > $T/ng_a.log 2>&1; rc=$?; sed 's/^/    /' $T/ng_a.log
+  # 12-15 门禁洞：退出 0 还要见到验证器自己的「全过：N 项」（N > 0），0 项 / Main 前退出判红
+  ck "验证器读合成数据全过（${rc}）" '[ $rc = 0 ] && grep -Eq "^✓ 屏蔽词数据验证（empty，[0-9]+ 个文件）全过：[1-9][0-9]* 项$" $T/ng_a.log'
   RR=${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/roots   # 现行是指针文件 <款>@现行，内容 = 版本目录名
   R=${S2A_NGWORD_REAL:-$RR/$(cat "$RR/mhrise@现行" 2> /dev/null)/systemdata/0100000000000823}
   if [ -d "$R" ]; then
     ck "真机数据文件清单与固定名字一致（${R}）" 'ls "$R" | LC_ALL=C sort | diff -q - $T/want.txt > /dev/null'
-    "$DOTNET" $V "$R" real | sed 's/^/    /'; rc=${PIPESTATUS[0]}
-    ck "验证器读真机数据全过（对照，${rc}）" '[ $rc = 0 ]'
+    "$DOTNET" $V "$R" real > $T/ng_r.log 2>&1; rc=$?; sed 's/^/    /' $T/ng_r.log
+    ck "验证器读真机数据全过（对照，${rc}）" '[ $rc = 0 ] && grep -Eq "^✓ 屏蔽词数据验证（real，[0-9]+ 个文件）全过：[1-9][0-9]* 项$" $T/ng_r.log'
   else
     echo "【黄】没有真机数据目录 ${R}：跳过对照（S2A_NGWORD_REAL 指定）"
   fi

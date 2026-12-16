@@ -23,6 +23,9 @@ else:
     raise AssertionError('unbalanced production Ticker')
 # Ticker 写活动行用的具名 record + 源码生成上下文在 DshActivity.cs（dsh_batch 是 NativeAOT 单文件，不能反射序列化）：一并编进来，
 #   去掉它自己的 using（下面 PROGRAM 头上统一给），类型声明原样
+# 本进程 CPU 读数（Build.CpuS）：iOS 上 Process.TotalProcessorTime 抛 PlatformNotSupportedException（12-09 真机段 7 因此失败）。
+#   原样取生产那一行，配一个照 iOS 行为抛异常的 Process 替身编进来：期望拿到 NaN 而不是异常
+cpu_line = next(l for l in source.splitlines() if l.strip().startswith('static double CpuS()'))
 activity = ''.join(l for l in (ROOT / 'graphics/tools/direct/dsh/batch/DshActivity.cs').read_text(encoding='utf-8').splitlines(True)
                    if not l.startswith('using '))
 
@@ -33,9 +36,14 @@ using System.Linq;
 using System.Threading;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-static class Build { internal static int Jobs = 5; }
+static class Build { internal static int Jobs = 5; internal static void Say(string s) {} }   // Say：Ticker.Heap 每 5% 打托管堆读数行（本测只核活动行，读数行丢弃）
 __TICKER__
 __ACTIVITY__
+sealed class Process { public static Process GetCurrentProcess() => new Process(); public TimeSpan TotalProcessorTime => throw new PlatformNotSupportedException(); }
+static class CpuProbe {
+__CPU__
+    public static double Get() => CpuS();
+}
 static class Program {
     static int failures;
     static string path;
@@ -80,7 +88,9 @@ static class Program {
         Check(Last() is { } c && c.GetProperty("state").GetString() == "active" && File.ReadAllLines(path).All(x => x.StartsWith("#")),
             "cache-only phase has activity without invented MB denominator");
         Dispose(cached);
-        Check(__OWNED_SCOPES__, "all four production phases (translate, unity, _se, _vp) use disposable Ticker scopes");
+        Check(__OWNED_SCOPES__, "all four production phases (translate, _bp pull, unity, _vp) use disposable Ticker scopes; _se no longer has its own phase (sample emulation folded into main0)");
+        Check(double.IsNaN(CpuProbe.Get()), "CPU reading where TotalProcessorTime is unsupported (iOS) yields NaN instead of throwing");
+        Check(__CPU_GUARDED__, "every TotalProcessorTime read in Build.cs is inside try (phase line goes through CpuS)");
         Environment.SetEnvironmentVariable("S2A_PROGRESS", args[0]);
         var unwritable = new Ticker("直连库·编批库（MB）", 0); Dispose(unwritable);
         Check(true, "optional metadata failure does not turn a cache-only compile into failure");
@@ -94,7 +104,7 @@ if not dotnet:
     sys.exit('需要预先安装 .NET 10 SDK（DOTNET）；本测试不下载工具。')
 with tempfile.TemporaryDirectory(prefix='dsh-activity-test-') as directory:
     root = Path(directory)
-    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 4).lower())
+    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity).replace('__CPU__', cpu_line).replace('__CPU_GUARDED__', str('double cpu = CpuS();' in source and all('try' in l for l in source.splitlines() if 'TotalProcessorTime' in l and not l.lstrip().startswith('//'))).lower()).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 4).lower())
     (root / 'Program.cs').write_text(program, encoding='utf-8')
     (root / 'test.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
         '<TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable></PropertyGroup></Project>')

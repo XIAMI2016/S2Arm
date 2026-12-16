@@ -1,0 +1,18 @@
+#version 450
+// C55b（t_backend_vk.c）：barrier 前提前 return 的计算着色器在真驱动上执行。后 16 个线程第一个 barrier 前退出，再 8 个在第三个 barrier 前退出；
+// 改写（nvn_vk_cs_exit_barrier.h）后退出的线程只走 barrier、不执行之后的任何写。期望值在用例里按 GLSL 语义手算。
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer B { uint d[]; } buf;
+shared uint sh[64];
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    sh[i] = i * 3u + 1u;
+    if (i >= 48u) return;
+    barrier();
+    uint a = sh[(i + 1u) % 48u];
+    barrier();
+    sh[i] = a + 1000u;
+    if (i >= 40u) return;
+    barrier();
+    buf.d[i] = sh[(i + 2u) % 40u];
+}

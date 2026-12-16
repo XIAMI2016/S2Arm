@@ -7,7 +7,7 @@
 //   ② 其余按旧局地址 / 序号 / 栅栏号记的表：跨队列挂起记录、共享存储最后写入、幽灵淘汰环、贴图 GPU 写入归属、GPU 写过的池（代数要变大）、宽屏贴图表与 3D 标记、
 //      兜底池键、条件渲染已提交记录、写过报告的地址、见过的事件地址各放一条 → 会话销毁后全空
 //   反证：去掉 nvn_session.inc 清访问位那一行 → ① 访问位一项红（1 个、位图首字 0x1）；去掉清其余表的几行 → ② 五项红（各表仍是 1 条）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -43,7 +43,9 @@ int main(void) { @autoreleasepool {
     rc_occ_add(ra); g_eva[0].val = (volatile uint32_t *)(uintptr_t)ra; g_neva = 1;
     memset(&g_xq[0], 0, sizeof g_xq[0]); g_xq[0].q = (void *)(uintptr_t)pk; g_xq[0].cont = malloc(16); g_nxq = 1;
     setenv("S2A_RES_SCALE","2",1); g_rs = -1; double rs0 = rs_setting(); atomic_store(&g_rs_over, 1); setenv("S2A_RES_SCALE","1",1);   // ③ 上一局 ×2，进程内重启时设置改成 1
+    g_indirect_seen = NVN_INDIRECT_MASK | NVN_INDIRECT_CONVERT; g_mdx_pre_n = g_mdx_pre_rem = 2;
     REQUIRE(!nvn_be_shutdown_session()); nvn_be_begin_session();
+    CHECK(!g_indirect_seen && !g_mdx_pre_n && !g_mdx_pre_rem, "② 新会话不沿用上一局的间接绘制前瞻");
     { double rs1 = rs_setting(); CHECK(rs0==2.0 && rs1==1.0,"③ 内部分辨率比例：上一局 %.2f，进程内重启改成 1 后 %.2f（期望 2、1；留着 2 就按旧比例画、内存翻倍）",rs0,rs1);
       CHECK(!atomic_load(&g_rs_over),"③ 「有超上限缩建」标志 %d（期望 0）",atomic_load(&g_rs_over)); }
     { pthread_mutex_lock(&g_smu); int aw = nvn_hm_get(&g_alias_wrote, &ak) != NULL; pthread_mutex_unlock(&g_smu);

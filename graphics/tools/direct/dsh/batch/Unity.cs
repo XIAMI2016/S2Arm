@@ -204,9 +204,11 @@ static class Unity
 
     // ================= unity_src =================
     // 全局行：头文件 / pragma / using，以及函数常量声明（同编号各键只能声明一次）：S2A_AT 那一行（FsAlphaMs / FsFout）、可编程混合开关 s2a_pb<n>_c 那一行（gal_colorround.c，#674），
-    //   以及可编程混合的混合状态 s2a_pbr<n>_c / s2a_pba<n>_c 那两行（编号 40..55，#1369）。S2A_ND 那一行（编号 104，片元写深度 / 模板时 FsFout 加，12-05）。#2253：漏了这两行，它们留在各键命名空间里——同批两键同编号编不过、退回逐键单批，
+    //   以及可编程混合的混合状态 s2a_pbr<n>_c / s2a_pba<n>_c 那两行（编号 40..55，#1369）。S2A_ND 那一行（编号 104，片元写深度 / 模板时 FsFout 加，12-05）。
+    //   S2A_LBN 那一行（编号 106，采样器原生偏置，NativeLod）；
+    //   S2A_SE 那一行（编号 105，采样模拟开关，FsSe 加，12-10）；它的辅助声明块（DshCompiler.SeHelp，多行、各键逐字相同）由 Src 整块提到全局行之后、只出一次。#2253：漏了这两行，它们留在各键命名空间里——同批两键同编号编不过、退回逐键单批，
     //   单键批里常量名成了 n<键>::s2a_pbr<n>_c，宿主按名字找不到、不特化，片元按方程 0 / 系数 0 混合，0.7.0 出的包凡走可编程混合的绘制都画成全零（黑块）
-    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant uint S2A_ND \[\[function_constant\(104\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*|constant uint s2a_pb[ra]\d_c \[\[function_constant\((?:4\d|5[0-5])\)\]\];.*)\s*$", RegexOptions.Multiline);
+    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant uint S2A_ND \[\[function_constant\(104\)\]\];.*|constant bool S2A_LBN \[\[function_constant\(106\)\]\];.*|constant bool S2A_SE \[\[function_constant\(105\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*|constant uint s2a_pb[ra]\d_c \[\[function_constant\((?:4\d|5[0-5])\)\]\];.*)\s*$", RegexOptions.Multiline);
     // 入口：fragment / vertex / kernel，以及任务 / 网格着色器的 [[object]] void / [[mesh]] void（MeshStage.cs 出的形式；11-05 时之笛第十二版批量合编不认，抛 no entry point）
     static readonly Regex UE = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*(?:fragment|vertex|kernel|\[\[(?:object|mesh)\]\])\s+.*?\b)(main0\w*)(\s*\()", RegexOptions.Multiline);
     static readonly Regex Define = PyRe(@"^\s*#\s*define\s+(\w+)", RegexOptions.Multiline);
@@ -219,10 +221,12 @@ static class Unity
     public static string Src(IEnumerable<(string Key, string Msl)> items, out int shared)
     {
         shared = 0;
-        var head = new HashSet<string>(StringComparer.Ordinal); var body = new StringBuilder();
+        var head = new HashSet<string>(StringComparer.Ordinal); var body = new StringBuilder(); bool seHelp = false;
         foreach (var (key, t0) in items)
         {
             string t = Share(t0, out bool sh);
+            int hb = t.IndexOf(S2A.Dsh.DshCompiler.SeHelp, StringComparison.Ordinal);   // 采样模拟辅助声明块（FsSe）：整块提出，批里只编一次（原先 _se 合编每键一份，单支约 160 ms·路）
+            if (hb >= 0) { t = t.Remove(hb, S2A.Dsh.DshCompiler.SeHelp.Length); seHelp = true; }
             if (sh) shared++;
             foreach (Match m in UG.Matches(t)) head.Add(PyStrip(m.Groups[1].Value));
             int n = 0;
@@ -238,7 +242,7 @@ static class Unity
             foreach (var d in defs) body.Append("#undef ").Append(d).Append('\n');
         }
         var hs = head.OrderBy(HeadRank).ThenBy(l => l, PyCmp.I);
-        return string.Join("\n", hs) + "\n" + body.ToString();
+        return string.Join("\n", hs) + "\n" + (seHelp ? S2A.Dsh.DshCompiler.SeHelp : "") + body.ToString();
     }
 
     /// <summary>变体（_se 采样模拟 / _vp 顶点补齐）合编一批的源码（Build.VarBatches）：函数前缀 = s<着色器键>_（宿主 nvn_mtl.m se_packed / vp_pack 按键算得出、不用另记）。
@@ -397,7 +401,7 @@ static class Unity
                 if (h.Keys.Count * 2 < h.N) continue;   // 过半成员已不在用：重编更省（库里少带废函数）
                 var rk = kind == "u" ? h.Name : gk;
                 if (res.ContainsKey(rk)) continue;
-                if (targets.All(t => h.Mtl[t].StartsWith("mtl/" + t + "/", StringComparison.Ordinal) && Store.Exists(h.Mtl[t]))) res[rk] = h;   // 库在用时才读（Build Reused），不在这里整批读进内存
+                if (targets.All(t => h.Mtl[t].StartsWith("mtl/" + t + "/", StringComparison.Ordinal) && Metal.LibExists(h.Mtl[t]))) res[rk] = h;   // 库在用时才读（Build Reused），不在这里整批读进内存
             }
             return res;
         }
@@ -410,11 +414,14 @@ static class Unity
         var p = new Plan { DgOf = new(StringComparer.Ordinal), Same = new(StringComparer.Ordinal) };
         // 每键源码只取一次：摘要（前 16 位）、整段 sha256（同源去重的键）、码点数（编译顺序）当场算好，不留源码文本（src 可以是按需解码的视图，11-02 出包内存）
         var full = new Dictionary<string, string>(StringComparer.Ordinal); var len = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var kv in src) { var h = Sha256Hex(kv.Value); full[kv.Key] = h; p.DgOf[kv.Key] = h.Substring(0, 16); len[kv.Key] = PyLen(kv.Value); }
+        // 12-09：并行一遍、每键只读一次，摘要 / 码点数 / 签名同时算（原先单线程逐键读回解码算摘要，签名再各读一遍；src 的取值可并发：Side / Spill 读是线程安全的）
+        var ks0 = src.Keys.ToList(); var hs = new string[ks0.Count]; var ls = new long[ks0.Count]; var ss = new string[ks0.Count][];
+        System.Threading.Tasks.Parallel.For(0, ks0.Count, i => { var t = src[ks0[i]]; hs[i] = Sha256Hex(t); ls[i] = PyLen(t); ss[i] = Sig(t); });
+        var sigs = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        for (int i = 0; i < ks0.Count; i++) { full[ks0[i]] = hs[i]; p.DgOf[ks0[i]] = hs[i].Substring(0, 16); len[ks0[i]] = ls[i]; sigs[ks0[i]] = ss[i]; }
         p.Len = len;
         string dg(string k) => p.DgOf[k];
-        var sigs = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        string[] sig(string k) { if (!sigs.TryGetValue(k, out var s)) sigs[k] = s = Sig(src[k]); return s; }
+        string[] sig(string k) => sigs[k];
         var first = new Dictionary<string, string>(StringComparer.Ordinal);   // 整段 sha256 → 该源码的第一个键（= 原先按源码文本去重：整段摘要相同即文本相同）
         foreach (var k in src.Keys.OrderBy(k => !hot.Contains(k)).ThenBy(dg, PyCmp.I).ThenBy(k => k, PyCmp.I))
         {

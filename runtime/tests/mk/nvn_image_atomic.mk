@@ -18,10 +18,10 @@ $(NVN_IA_DSH): $(wildcard graphics/tools/direct/dsh/*.cs) graphics/tools/direct/
 $(NVN_IA_ASSETS)/generated.stamp: $(wildcard $(NVN_IA_SRC)/*.comp) $(NVN_IA_SRC)/generate.py $(NVN_IA_DSH)
 	$(NVN_IA_PY) $(NVN_IA_SRC)/generate.py --out $(NVN_IA_ASSETS) --dsh $(NVN_IA_DSH)
 $(BUILD)/tests/t_nvn_image_atomic: graphics/nvn/tests/t_nvn_image_atomic.m $(NVN_MTL_DEPS) \
-    graphics/nvn/gfx/nvn/nvn_refl.m graphics/nvn/gfx/nvn/nvn_refl.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_IA_ASSETS)/generated.stamp
+    graphics/nvn/gfx/nvn/nvn_refl.m graphics/nvn/gfx/nvn/nvn_refl.h $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_IA_ASSETS)/generated.stamp
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include \
-	  -o $@ graphics/nvn/tests/t_nvn_image_atomic.m $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
+	  -o $@ graphics/nvn/tests/t_nvn_image_atomic.m $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
 	  -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics \
 	  -framework ImageIO -framework UniformTypeIdentifiers -lc++

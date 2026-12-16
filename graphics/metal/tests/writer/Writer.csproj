@@ -1,3 +1,4 @@
+<!-- 门禁手动：要私有游戏数据与参数：当前翻译器版本的真实缓存私有副本、宿主文件前缀、输出目录（用法见同目录 README.md） -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>

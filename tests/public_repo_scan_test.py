@@ -47,7 +47,10 @@ class ScanTests(unittest.TestCase):
         return subprocess.run(['git', '-C', str(self.root), *args], check=True, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True).stdout.strip()
 
-    def commit(self, files):
+    def commit(self, files, rules=True):
+        # 12-10：扫描器从被扫提交里读规则表（不读脚本旁边那份），合成仓每次提交都带上现行规则表，同真实仓库；rules=False 留给「那一版没有规则表」用例
+        if rules and 'tools/public_repo_scan_rules.json' not in files:
+            files = {'tools/public_repo_scan_rules.json': RULES.read_bytes(), **files}
         for name, content in files.items():
             p = self.root / name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -55,6 +58,11 @@ class ScanTests(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'synthetic fixture')
         return self.git('rev-parse', 'HEAD')
+
+    def scan_local_rules(self, *args, **kw):
+        # 进程内用例（打桩 Blobs.read 判读取边界、合成仓不带规则表）：规则取本地现行表，与规则从哪读无关
+        with patch.object(self.mod, 'load_rules', return_value=self.mod.load_rules()):
+            return self.mod.scan(*args, **kw)
 
     def scan(self, *args):
         p = subprocess.run([sys.executable, str(TOOL), '--repo', str(self.root),
@@ -64,6 +72,44 @@ class ScanTests(unittest.TestCase):
     def private_rules(self, regex='示例内部名'):
         self.private.write_text(json.dumps({'version': 1, 'content_rules': [
             {'id': 'fixture_internal', 'category': 'internal_name', 'regex': regex}]}), encoding='utf-8')
+
+    def old_rules_checkout(self):
+        """旧检出：现行扫描器 + 旁边一份去掉 PYTHONUTF8 放行的旧规则表（12-10 实况：旧检出缺这条，扫 main 报 3 处团队号）"""
+        old = json.loads(RULES.read_text(encoding='utf-8'))
+        old['allowlist'] = [r for r in old['allowlist'] if r.get('regex') != 'PYTHONUTF8']
+        d = Path(self.tmp.name) / 'old_checkout' / 'tools'
+        d.mkdir(parents=True)
+        (d / 'public_repo_scan.py').write_bytes(TOOL.read_bytes())
+        (d / 'public_repo_scan_rules.json').write_text(json.dumps(old), encoding='utf-8')
+        return d / 'public_repo_scan.py', json.dumps(old)
+
+    def test_rules_come_from_ref_not_beside_scanner(self):
+        """旧规则检出 + 新 ref：规则从 ref 里读，候选必须为 0；同一检出扫旧规则那一版仍按旧规则报（证明旧规则确实会拦）"""
+        tool, old = self.old_rules_checkout()
+        src = {'ios/env.m': 'setenv("PYTHONUTF8", "1", 1);\n'}
+        old_ref = self.commit({**src, 'tools/public_repo_scan_rules.json': old})
+        new_ref = self.commit({**src, 'tools/public_repo_scan_rules.json': RULES.read_bytes()})
+        run = lambda ref: subprocess.run([sys.executable, str(tool), '--repo', str(self.root), '--ref', ref,
+                                          '--path', '.', '--format', 'gate'], capture_output=True, text=True)
+        p = run(new_ref)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('候选 0', p.stdout)
+        p = run(old_ref)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn('"ios/env.m":1: team_id', p.stdout)
+
+    def test_ref_without_rules_is_red_not_local_fallback(self):
+        """ref 里没有规则表 → 退 2、报 rules_not_in_ref 并说明原因；不悄悄退回脚本旁边那份"""
+        self.commit({'docs/a.md': 'plain\n'}, rules=False)
+        p, report = self.scan()
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(report, {'error': 'rules_not_in_ref'})
+        self.assertIn('【红】', p.stderr)
+        self.assertIn('不退回本地', p.stderr)
+        m = subprocess.run([sys.executable, str(TOOL), '--repo', str(self.root), '--path', '.', '--messages', 'HEAD'],
+                           capture_output=True, text=True)
+        self.assertEqual(m.returncode, 2, m.stdout + m.stderr)
+        self.assertIn('rules_not_in_ref', m.stdout)
 
     def test_private_rules_only_added_lines(self):
         """私有规则：新增行写了词表里的词 → 增量命中、退 1；没动的旧行有同一个词 → 不计（存量也不计）"""
@@ -75,6 +121,32 @@ class ScanTests(unittest.TestCase):
         hits = [f for f in report['findings'] if f.get('category') == 'internal_name']
         self.assertEqual([(f['status'], f['line']) for f in hits], [('changed', 2)])
         self.assertNotIn('示例内部名', p.stdout + p.stderr)   # 命中的词本身不外泄
+
+    def test_private_rules_full_scan_same_as_incremental(self):
+        """12-09：同一段文字，全量模式和增量模式（--base origin/main）结论必须相同——原先全量模式没有基线、一行都不算新增，内部称呼整个不判
+        （同一棵树增量查出 8 处、全量报 0）。全量模式按与 origin/main 的分叉点算新增：新增行命中、存量行不计，同增量"""
+        self.private_rules()
+        base = self.commit({'docs/a.md': '旧行 示例内部名\n', 'x.txt': 'x\n'})
+        self.git('update-ref', 'refs/remotes/origin/main', base)
+        self.commit({'docs/a.md': '旧行 示例内部名\n新行 示例内部名\n', 'docs/new.md': '中性\n示例内部名 新文件\n'})
+        hits = lambda r: sorted((f['path'], f['status'], f['line']) for f in r['findings'] if f.get('category') == 'internal_name')
+        pf, full = self.scan()
+        pi, inc = self.scan('--base', 'origin/main')
+        self.assertEqual((pf.returncode, pi.returncode), (1, 1), pf.stderr + pi.stderr)
+        self.assertEqual(hits(full), hits(inc))
+        self.assertEqual(hits(full), [('docs/a.md', 'changed', 2), ('docs/new.md', 'changed', 2)])
+
+    def test_private_rules_full_scan_on_main_and_without_baseline(self):
+        """全量模式扫 origin/main 本身：没有新增行，存量不计、退 0（同增量）；仓库里没有 origin/main → 取不到基线，
+        只判新增行的规则照旧不判（存量不追溯，浅检出的 CI 不能被存量打红），但标准错误响亮说一行，不静默"""
+        self.private_rules()
+        base = self.commit({'docs/a.md': '旧行 示例内部名\n'})
+        self.git('update-ref', 'refs/remotes/origin/main', base)
+        self.assertEqual(self.scan()[0].returncode, 0)
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        p, report = self.scan()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('取不到 origin/main', p.stderr)
 
     def test_private_rules_neutral_word_and_missing_file(self):
         """新增行写中性称呼不命中；私有词表不在 → 跳过、退 0；词表坏了 → 报错，不静默漏扫"""
@@ -101,7 +173,7 @@ class ScanTests(unittest.TestCase):
         self.commit({'unknown.xyz': b'original unknown-type fixture'})
         proc, report = self.scan()
         self.assertEqual(report['findings'], [])
-        self.assertEqual(report['coverage'], {'unreviewed_type': 1})
+        self.assertEqual(report['coverage'], {'text': 1, 'unreviewed_type': 1})  # 12-10：合成仓带规则表 tools/public_repo_scan_rules.json，多 1 个正文文件
         self.assertEqual(proc.returncode, 1, 'unread full scan must not be clean')
         self.assertEqual(report['uncovered_blocking'], report['uncovered'])
         gate = subprocess.run([sys.executable, str(TOOL), '--repo', str(self.root),
@@ -127,7 +199,7 @@ class ScanTests(unittest.TestCase):
 
     def test_reviewed_archive_hash_only_keeps_unscanned_boundary_visible(self):
         rules, data = self.archive_rules()
-        self.commit({'Vendor/dependency.zip': data})
+        self.commit({'Vendor/dependency.zip': data}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules):
             report = self.mod.scan(self.root, 'HEAD', ['.'])
         self.assertEqual(report['coverage'], {'excluded_payload': 1})
@@ -144,8 +216,8 @@ class ScanTests(unittest.TestCase):
 
     def test_reviewed_archive_tamper_blocks_full_and_changed_scan(self):
         rules, data = self.archive_rules()
-        base = self.commit({'Vendor/dependency.zip': data})
-        self.commit({'Vendor/dependency.zip': data + b'original tamper fixture'})
+        base = self.commit({'Vendor/dependency.zip': data}, rules=False)
+        self.commit({'Vendor/dependency.zip': data + b'original tamper fixture'}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules):
             for baseline in (None, base):
                 report = self.mod.scan(self.root, 'HEAD', ['.'], base=baseline)
@@ -154,7 +226,7 @@ class ScanTests(unittest.TestCase):
 
     def test_reviewed_archive_does_not_allow_another_zip_or_read_it(self):
         rules, data = self.archive_rules()
-        self.commit({'Vendor/another.zip': data})
+        self.commit({'Vendor/another.zip': data}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules), patch.object(
                 self.mod.Blobs, 'read', side_effect=AssertionError('unreviewed ZIP read')):
             report = self.mod.scan(self.root, 'HEAD', ['.'])
@@ -165,7 +237,7 @@ class ScanTests(unittest.TestCase):
         paths = ['prod.keys', 'secrets/dependency.zip', 'games/dependency.zip',
                  'assets/dependency.zip', 'firmware/dependency.zip', 'romfs/dependency.zip']
         rules, data = self.archive_rules()
-        self.commit({p: data for p in paths})
+        self.commit({p: data for p in paths}, rules=False)
         oid = self.git('hash-object', '-w', '--stdin')
         self.git('update-index', '--add', '--cacheinfo', '120000,' + oid + ',Vendor/link.zip')
         self.git('commit', '-qm', 'synthetic archive link')
@@ -180,13 +252,13 @@ class ScanTests(unittest.TestCase):
 
     def test_reviewed_archive_list_only_and_oversized_never_read(self):
         rules, data = self.archive_rules()
-        self.commit({'Vendor/dependency.zip': data})
+        self.commit({'Vendor/dependency.zip': data}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules), patch.object(
                 self.mod.Blobs, 'read', side_effect=AssertionError('list-only read')):
             report = self.mod.scan(self.root, 'HEAD', ['.'], list_only=True)
         self.assertEqual(report['manifest'][0]['decision'], 'excluded_payload')
         self.assertEqual(report['uncovered_allowed'], [])
-        self.commit({'Vendor/dependency.zip': b'Z' * (self.mod.MAX_BYTES + 1)})
+        self.commit({'Vendor/dependency.zip': b'Z' * (self.mod.MAX_BYTES + 1)}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules), patch.object(
                 self.mod.Blobs, 'read', side_effect=AssertionError('oversized read')):
             report = self.mod.scan(self.root, 'HEAD', ['.'])
@@ -212,17 +284,17 @@ class ScanTests(unittest.TestCase):
             data = b'Original synthetic scanner fixture'
             member = tarfile.TarInfo('fixture.txt'); member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
-        self.commit({path: stream.getvalue()})
+        self.commit({path: stream.getvalue()}, rules=False)
         with patch.object(self.mod.Blobs, 'read', side_effect=AssertionError('archive body read')):
-            report = self.mod.scan(self.root, 'HEAD', ['.'])
+            report = self.scan_local_rules(self.root, 'HEAD', ['.'])
         self.assertEqual(report['coverage'], {'unreviewed_type': 1})
         self.assertEqual(report['uncovered_blocking'], [])
         self.assertEqual([f['path'] for f in report['uncovered_allowed']], [path])
         self.assertEqual(report['uncovered_allowed'][0]['reason'], 'unreviewed_type')
         other = 'services/S2A.Services/another.tar'
-        self.commit({other: stream.getvalue()})
+        self.commit({other: stream.getvalue()}, rules=False)
         with patch.object(self.mod.Blobs, 'read', side_effect=AssertionError('archive body read')):
-            report = self.mod.scan(self.root, 'HEAD', ['.'])
+            report = self.scan_local_rules(self.root, 'HEAD', ['.'])
         self.assertEqual([f['path'] for f in report['uncovered_blocking']], [other])
         self.assertEqual([f['path'] for f in report['uncovered_allowed']], [path])
 
@@ -232,7 +304,7 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(self.mod.categories(line, path), [], f'{path}:{line_number}')
 
     def test_full_scan_reasoned_existing_allowlist_keeps_boundary_visible(self):
-        self.commit({'unknown.xyz': b'original unknown-type fixture'})
+        self.commit({'unknown.xyz': b'original unknown-type fixture'}, rules=False)
         rules = self.mod.load_rules()
         rules['allowlist'].append({'id': 'original_unread_fixture',
                                   'categories': ['uncovered_unreviewed_type'],
@@ -245,14 +317,14 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(report['uncovered_blocking'], [])
         self.assertEqual(report['uncovered_allowed'], report['uncovered'])
         # The same rule must not cover a different unknown path.
-        self.commit({'other.xyz': b'other original unknown fixture'})
+        self.commit({'other.xyz': b'other original unknown fixture'}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules):
             report = self.mod.scan(self.root, 'HEAD', ['.'])
         self.assertEqual([f['path'] for f in report['uncovered_blocking']], ['other.xyz'])
 
     def test_full_scan_credential_payload_and_git_link_cannot_be_allowed(self):
         # Stage a link blob directly: no OS link permissions or target reads.
-        self.commit({'prod.keys': b'original sentinel', 'assets/data.bin': b'original sentinel'})
+        self.commit({'prod.keys': b'original sentinel', 'assets/data.bin': b'original sentinel'}, rules=False)
         oid = self.git('hash-object', '-w', '--stdin')  # empty, synthetic link target blob
         self.git('update-index', '--add', '--cacheinfo', '120000,' + oid + ',link')
         self.git('commit', '-qm', 'synthetic git link metadata')
@@ -279,7 +351,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(entries[0]['categories'], ['uncovered_unreviewed_type'])
         self.assertTrue(entries[0]['reason'])
         archive = (ROOT / path).read_bytes()
-        self.commit({path: archive, other: archive})
+        self.commit({path: archive, other: archive}, rules=False)
         with patch.object(self.mod, 'load_rules', return_value=rules), patch.object(
                 self.mod.Blobs, 'read', side_effect=AssertionError('archive body must remain unread')):
             report = self.mod.scan(self.root, 'HEAD', ['.'])
@@ -306,7 +378,7 @@ class ScanTests(unittest.TestCase):
                      names[2]: ''})
         proc, report = self.scan()
         self.assertEqual(proc.returncode, 1)
-        self.assertEqual(report['coverage'], {'text': 3})
+        self.assertEqual(report['coverage'], {'text': 4})  # 12-10：合成仓带规则表 tools/public_repo_scan_rules.json，多 1 个正文文件
         self.assertEqual([(f['path'], f['line'], f['category']) for f in report['findings']],
                          [(names[0], 1, 'email'), (names[1], 2, 'email')])
         self.assertNotIn(mail, proc.stdout + proc.stderr)
@@ -317,7 +389,7 @@ class ScanTests(unittest.TestCase):
         proc, report = self.scan()
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(report['findings'], [])
-        self.assertEqual(report['coverage'], {'unreviewed_type': 2})
+        self.assertEqual(report['coverage'], {'text': 1, 'unreviewed_type': 2})  # 12-10：合成仓带规则表 tools/public_repo_scan_rules.json，多 1 个正文文件
         self.assertEqual(len(report['uncovered_blocking']), 2)
 
     def test_extensionless_utf8_probe_boundary_and_late_binary(self):
@@ -328,7 +400,7 @@ class ScanTests(unittest.TestCase):
         proc, report = self.scan()
         self.assertEqual(proc.returncode, 1)
         self.assertEqual([(f['path'], f['line']) for f in report['findings']], [('utf8', 2)])
-        self.assertEqual(report['coverage'], {'text': 1, 'unreviewed_binary_or_encoding': 1})
+        self.assertEqual(report['coverage'], {'text': 2, 'unreviewed_binary_or_encoding': 1})  # 12-10：合成仓带规则表 tools/public_repo_scan_rules.json，多 1 个正文文件
 
     def test_extensionless_list_only_never_reads(self):
         self.commit({'NOTICE_CUSTOM': 'synthetic' + '@private.test\n'})
@@ -566,7 +638,7 @@ class ScanTests(unittest.TestCase):
         self.commit({n: '/home/fixtureperson/project\n' for n in names})
         _, r = self.scan()
         self.assertEqual({f['path'] for f in r['findings']}, set(names))
-        self.assertEqual(r['coverage']['text'], len(names))
+        self.assertEqual(r['coverage']['text'], len(names) + 1)  # 12-10：合成仓带规则表 tools/public_repo_scan_rules.json，多 1 个正文文件
 
     def test_sensitive_payload_metadata_never_reaches_read(self):
         excluded = ['prod.keys', '.env.local', '.aws/config', 'secrets/hidden.json',
@@ -574,14 +646,14 @@ class ScanTests(unittest.TestCase):
                     'original.orig', 'graphics/widen/tables/synthetic/patch.dat', 'assets/raw.json']
         meta = ['corpus/one.mme', 'graphics/tools/macrogen/corpus/new/data.dat',
                 'compat/tree/src/S2AMacroTable.g.cs', 'docs/中文/图.png']
-        self.commit({n: 'synthetic sentinel: must not read\n' for n in excluded + meta})
+        self.commit({n: 'synthetic sentinel: must not read\n' for n in excluded + meta}, rules=False)
         with patch.object(self.mod.Blobs, 'read', side_effect=AssertionError('forbidden read')):
-            r = self.mod.scan(self.root, 'HEAD', ['.'])
+            r = self.scan_local_rules(self.root, 'HEAD', ['.'])
         self.assertEqual(len(r['uncovered']), len(excluded))
         self.assertEqual(len(r['findings']), len(meta))
 
     def test_metadata_allowlist_never_turns_into_content_read(self):
-        self.commit({'docs/original.png': 'synthetic, not a picture'})
+        self.commit({'docs/original.png': 'synthetic, not a picture'}, rules=False)
         rules = self.mod.load_rules()
         rules['allowlist'].append({'id': 'authored_image', 'categories': ['game_screenshot'],
                                   'paths': ['docs/original.png'], 'reason': 'synthetic unit fixture'})
@@ -594,9 +666,9 @@ class ScanTests(unittest.TestCase):
 
     def test_macro_table_at_root_and_game_code_never_read(self):
         self.commit({'S2AMacroTable.g.cs': 'synthetic sentinel',
-                     'games/private/code.cs': 'synthetic sentinel'})
+                     'games/private/code.cs': 'synthetic sentinel'}, rules=False)
         with patch.object(self.mod.Blobs, 'read', side_effect=AssertionError('payload read')):
-            report = self.mod.scan(self.root, 'HEAD', ['.'])
+            report = self.scan_local_rules(self.root, 'HEAD', ['.'])
         self.assertEqual(report['findings'][0]['category'], 'game_macro')
         self.assertEqual(report['uncovered'][0]['reason'], 'excluded_payload')
 
@@ -826,9 +898,9 @@ class ScanTests(unittest.TestCase):
     def test_fixture_credentials_and_protected_payload_stay_unread(self):
         names = ['tests/fixtures/auth.json', 'tests/fixtures/games/a.txt',
                  'tests/fixtures/raw.bin', 'tests/fixtures/secrets/a.txt']
-        self.commit({name: b'synthetic sentinel' for name in names})
+        self.commit({name: b'synthetic sentinel' for name in names}, rules=False)
         with patch.object(self.mod.Blobs, 'read', side_effect=AssertionError('protected read')):
-            r = self.mod.scan(self.root, 'HEAD', ['.'])
+            r = self.scan_local_rules(self.root, 'HEAD', ['.'])
         self.assertEqual(len(r['uncovered']), len(names))
 
     def test_zero_step_gate_avoids_bsd_seq(self):

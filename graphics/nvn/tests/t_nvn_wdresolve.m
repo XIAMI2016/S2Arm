@@ -28,7 +28,7 @@
 //   ⑦ 开满屏（屏宽 2346）：源放宽到 2346、x < 1173 红；目标随源放宽到 1564，取源左上 1564x720：(900, 360) = 红（整张缩放时 = 绿）、(1300, 360) = 绿、(1563, 719) = 绿
 // 同尺寸同矩形的普通拷贝（11-02 马里奥和索尼克东京2020：放宽的 1920x1080 画布每帧拷进没放宽的交换链）：源 1920x1080 渲染目标放宽到 2346、x < 1173 红其余绿（第 720 行起蓝），
 //   拷左上 1280x720 到同尺寸普通贴图：⑪ 目的随源放宽到 2346；(900, 360) = 红、(1300, 360) = 绿（源放宽一角 [0, 1564) 原样拷；按各自存储换算成压缩拷贝时 1300 列取源 1588 列外 = 不是绿）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -104,14 +104,18 @@ static id<MTLTexture> tall_copy(void) {   // → the destination's storage after
 static const uint32_t GREEN = 255u << 8 | 255u << 24;
 
 static void fill_split(id<MTLTexture> t, float split, float rows) {   // the test's own pass: rows from y = rows down blue; above them left of x = split red, the rest green
+    // 这里既给 4 样本的解析源填色，也给单样本的拷贝源填色，二者不能共用一条渲染管线。
     static id<MTLRenderPipelineState> ps;
-    if (!ps) {
+    static MTLPixelFormat fmt;
+    static NSUInteger samples;
+    if (!ps || fmt != t.pixelFormat || samples != t.sampleCount) {
         NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
             "fragment float4 fs(V in [[stage_in]], constant float2 &sp [[buffer(0)]]) { return in.p.y >= sp.y ? float4(0, 0, 1, 1) : in.p.x < sp.x ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1); }\n" options:nil error:&e];
         REQUIRE(lib);
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
-        pd.colorAttachments[0].pixelFormat = t.pixelFormat; pd.rasterSampleCount = t.sampleCount; ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e]; REQUIRE(ps);
+        fmt = t.pixelFormat; samples = t.sampleCount;
+        pd.colorAttachments[0].pixelFormat = fmt; pd.rasterSampleCount = samples; ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e]; REQUIRE(ps);
     }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -136,6 +140,88 @@ static id<MTLTexture> resolve_scaled(int widen) {   // → the destination's sto
     return tex_mtl(&dst[k]);
 }
 
+// 延后领取暂存区：同值跳过、无改写不前进，当前块放不下时换块仍交出正确值。
+static void widen_slots(void) {
+    NvShader *s = [NvShader new];
+    s->rf.nb = 68;
+    s->rf.b = calloc(68, sizeof *s->rf.b); REQUIRE(s->rf.b);
+    for (unsigned i = 0; i < 68; i++) s->rf.b[i].kind = NVN_RB_SAMP;
+    s->rf.b[0] = (nvn_rbind){.kind=NVN_RB_CBUF, .reg=0};
+    s->rf.b[1].kind = NVN_RB_TEX;
+    s->rf.b[63].kind = NVN_RB_TEXU;
+    s->rf.b[64].kind = NVN_RB_TEX;
+    s->rf.b[66] = (nvn_rbind){.kind=NVN_RB_CBUF, .reg=15};
+    wd_index_bindings(s);
+    VERIFY(s->wd_indexed && s->wd_tex_slots == ((1ull << 1) | (1ull << 63)) && s->wd_cbuf == 0x8001,
+           "画幅采样保留 64 项前缀内的声明，常量槽覆盖前缀之后");
+    int skipped = 0;
+    g_wd_gpu[4][15] = 123; g_wd_had[4] = 1; g_args_dirty[4] = 0;
+    VERIFY(!wd_emit_stage(4, 0, 1, &skipped) && !g_wd_gpu[4][15] && g_args_dirty[4], "阶段停用时撤销上次地址");
+    g_args_dirty[4] = 0;
+    VERIFY(!wd_emit_stage(4, 0, 1, &skipped) && !g_args_dirty[4] && !skipped, "连续停用不重复重编");
+}
+static void constant_output(void) {
+    g_wd = s2a_widen_init(2346, 1080, S2A_WIDEN_GAME);
+    REQUIRE(g_wd == S2A_WIDEN_UI);
+    s2a_widen_texture(2, 1568, 720, 1, S2A_WIDEN_USE_RT);
+    s2a_widen_targets(2, 0);
+    static _Alignas(256) float u[192];
+    const float proj[] = {1.3579951f,0,0,0, 0,2.4142136f,0,0, 0,0,-1.0002f,-0.20002f, 0,0,-1,0};
+    memcpy(u, proj, sizeof proj);
+    s2a_widen_tex tex = {7,1024,1024,1,0};
+    s2a_widen_draw_in in = {.vp_w = 1568, .vp_h = 720, .target_scale = 1, .flags = S2A_WIDEN_DRAW_COLOR, .tex = &tex, .ntex = 1};
+    in.shader[0] = s2a_widen_shader(0, "0:0,1,2,3", 0);
+    s2a_widen_draw_out out;
+    nvn_be_sub_begin();
+    g_wd_bound[0] = 1; g_wd_viewm[0] = 0;
+    g_wd_b[0][0].ptr = (uintptr_t)u; g_wd_b[0][0].len = sizeof u;
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_emit_info info;
+    memset(&info, 0xff, sizeof info);
+    REQUIRE(s2a_widen_draw_info(&in, &out, &info) == S2A_WIDEN_HOR);
+    VERIFY(!(info.no_hit[0] & 1) && info.gen == s2a_widen_state_gen() && info.frag_scale_y == s2a_widen_frag_scale_y(),
+           "⑲ 有投影的槽仍需出数，画法、片元倍率和状态版本来自同一笔");
+    __unsafe_unretained id<MTLBuffer> buf;
+    size_t pad = arena_alloc_u(256, &buf); memset(g_cur_arena->cpu + pad, 0x5a, 256);
+    size_t head = g_cur_arena->used; uint64_t first = g_cur_arena->gpu + head;
+    int skipped = 0;
+    memset(g_wd_scr, 0xa5, sizeof u);
+    REQUIRE(wd_emit_stage(0, 1, 0, &skipped));
+    float *p = (float *)(g_cur_arena->cpu + head);
+    VERIFY(g_wd_gpu[0][0] == first && fabsf(p[0] - proj[0] * 1920 / 2346) < 1e-5f && !memcmp(p + 1, u + 1, sizeof u - 4) &&
+           u[0] == proj[0] && g_cur_arena->used == head + sizeof u && g_cur_arena->cpu[pad + 255] == 0x5a,
+           "⑲ 改写的投影直接绑定至预期地址，原常量和前一笔保持不变");
+    VERIFY(g_wd_scr[0] == 0xa5 && g_wd_scr[sizeof u - 1] == 0xa5, "⑲ 块尾有空间时不经过二次拷贝");
+    head = g_cur_arena->used; uint64_t seg = g_arena_seg;
+    REQUIRE(wd_emit_stage(0, 2, 0, &skipped));   // 强制再算，但字节相同
+    VERIFY(g_wd_gpu[0][0] == first && g_cur_arena->used == head && g_arena_seg == seg,
+           "⑲ 同值复用原地址，不消耗暂存区或切段预算");
+    u[100] = 42;
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_draw(&in, &out);
+    NvArena *prev = g_cur_arena;
+    REQUIRE(prev->len >= head + 256);
+    prev->used = prev->len - 256;
+    memset(prev->cpu + prev->used, 0x67, 256);
+    REQUIRE(wd_emit_stage(0, 3, 0, &skipped));
+    float *next = (float *)g_wd_last[0][0].data;
+    VERIFY(prev != g_cur_arena && g_wd_gpu[0][0] == g_cur_arena->gpu && p[100] == 0 && next[100] == 42 &&
+           next[0] == p[0] && prev->cpu[prev->used] == 0x67 && !skipped, "⑲ 旧块放不下时换块，原块尾不写，前一笔可继续读");
+    memset(u, 0, sizeof u);
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_draw_info(&in, &out, &info);
+    VERIFY((info.no_hit[0] & 1) && !(info.no_hit[1] & 1) && info.gen == s2a_widen_state_gen(), "⑲ 只排除这一阶段已证明无命中的槽");
+    head = g_cur_arena->used; seg = g_arena_seg;
+    int64_t old_gen = g_wd_last[0][0].gen;
+    g_args_dirty[0] = 0;
+    VERIFY(!wd_emit_slots(0, info.gen, ~info.no_hit[0], &skipped) && g_args_dirty[0] && !g_wd_gpu[0][0] &&
+           !g_wd_had[0] && g_wd_last[0][0].gen == old_gen, "⑲ 只清掉上笔地址，不进出数入口，不覆盖上次实际出数的版本");
+    g_args_dirty[0] = 0;
+    VERIFY(!wd_emit_slots(0, info.gen, ~info.no_hit[0], &skipped) && !g_args_dirty[0], "⑲ 连续空地址不重编参数表");
+    VERIFY(!wd_emit_stage(0, 4, 0, &skipped) && !g_wd_gpu[0][0] && g_cur_arena->used == head && g_arena_seg == seg,
+           "⑲ 这笔不需改写时不消耗暂存区");
+    uint64_t fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull));
+}
 int main(void) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
@@ -286,6 +372,68 @@ int main(void) {
             uint32_t a = px_at(tex_mtl(&d2), 0, 0), b = px_at(tex_mtl(&d2), 1279, 719);
             VERIFY(a == 0xffff0000u && b == 0xffff0000u, "⑯b 源图经后端清红、同一次提交里同尺寸 RGBA8 → BGRA8 Downsample（编码线程%s）：(0, 0) = %08x、(1279, 719) = %08x（期望都是 ffff0000）", rec_on() ? "开" : "关", a, b);
         }
+        {   // ⑰ 窄屏加高下（k = 1、ky > 1，如 16:10）：片元采样与加高渲染目标共享存储（g_alias）的另一个未登记序号时，
+            //   按存储加高补登记成渲染目标（widen_glue.inc wd_draw_），不得当成 CPU 供图起 16:9 原比例页并上下清黑（0100A3501946E000 实局黑条成因）
+            static tex_t rt_src, alias_src, dst;
+            make_tex(&rt_src, 1280, 720, 1); make_tex(&dst, 1280, 720, 1);
+            nvn_be_sub_begin(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 2; R.rt.color[0] = &rt_src; R.rt.color[1] = &dst; R.has_rt = 1; wd_widen_rts(); rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(tex_mtl(&rt_src).width == 1280 && tex_mtl(&rt_src).height == 878);
+            REQUIRE(tex_mtl(&dst).width == 1280 && tex_mtl(&dst).height == 878);
+            alias_src = rt_src; alias_src.serial = nvn_new_serial();
+            nvn_be_tex_init(&alias_src); REQUIRE(tex_mtl(&alias_src) == tex_mtl(&rt_src));
+            nvn_be_reg_tex(1, &alias_src, NULL);
+            memset(&S, 0, sizeof S); S.tex[1][0] = 1; S.has_vp = 1; S.vp[0][2] = 1280; S.vp[0][3] = 720; S.chmask.mask = 0xf;
+            memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = &dst; R.has_rt = 1;
+            NvShader *fs = [NvShader new]; fs->rf.nb = 1; fs->rf.b = calloc(1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+            fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0}; snprintf(fs->key, sizeof fs->key, "t_alias_tall");
+            NvProg *pr = [NvProg new]; pr->sh[1] = fs;
+            uint64_t rereg0 = g_wd_new_by_src[3];
+            wd_draw(pr);
+            VERIFY(g_wd_mode != S2A_WIDEN_PAGE && !g_wd_row_on && g_wd_new_by_src[3] > rereg0,
+                   "⑰ 加高屏采样共享存储的未登记贴图：画法 %d（非原比例页 %d）、上下清黑条 %d（期望 0）、采样补登记 %llu → %llu（改前只比宽、误起原比例页清黑）",
+                   g_wd_mode, S2A_WIDEN_PAGE, g_wd_row_on, (unsigned long long)rereg0, (unsigned long long)g_wd_new_by_src[3]);
+            S.tex[1][0] = 0; nvn_be_reg_tex(1, NULL, NULL); memset(&R.rt, 0, sizeof R.rt); R.has_rt = 0; memset(&S, 0, sizeof S);
+        }
+        {   // ⑱ 窄屏加高下（k = 1、ky > 1）：计算派发按加高后 Y 组数写满存储图像时，须同横向补组一样调 s2a_widen_gpu_wrote（widen_glue.inc wd_dispatch）
+            static tex_t cs_img;
+            make_tex(&cs_img, 800, 450, 1);
+            nvn_be_reg_tex(2, &cs_img, NULL);
+            memset(&S, 0, sizeof S); S.img[5][0] = 2;
+            NvShader *cs = [NvShader new]; cs->rf.nb = 1; cs->rf.b = calloc(1, sizeof *cs->rf.b); REQUIRE(cs->rf.b);
+            cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0}; snprintf(cs->key, sizeof cs->key, "t_cs_tall");
+            uint32_t gx = 100, gy = 57;
+            nvn_be_sub_begin();
+            wd_dispatch(cs, &gx, &gy, 0);
+            rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(gy > 57 && tex_mtl(&cs_img).width == 800 && tex_mtl(&cs_img).height > 450);
+            s2a_widen_targets((uint32_t)cs_img.serial, 0); REQUIRE(s2a_widen_viewport(0, 560, 315, 1.0f));
+            s2a_widen_draw_in in; memset(&in, 0, sizeof in); in.vp_w = 560; in.vp_h = 315; in.target_scale = 1; in.flags = S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES;
+            s2a_widen_draw_out out; memset(&out, 0, sizeof out); s2a_widen_draw(&in, &out);
+            VERIFY((out.flags & S2A_WIDEN_OUT_PAGE_SIDES) == 0,
+                   "⑱ 加高屏计算派发扩 Y 组写满存储图像后：首笔子视口交条带标志 %d（期望 0：已调 gpu_wrote 记两侧确定；改前只看横向 nx / width）",
+                   (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) != 0);
+            S.img[5][0] = 0; nvn_be_reg_tex(2, NULL, NULL); memset(&S, 0, sizeof S);
+        }
+        {   // 原比例目标走早退，不能继续沿用上一张叠加层的外扩采样或清边请求。
+            NvProg *pr = [NvProg new];
+            memset(&S, 0, sizeof S); R.has_rt = 0; S.has_vp = 1; S.vp[0][2] = 320; S.vp[0][3] = 240;
+            g_wd_c0 = g_wd_d0 = ~0ull;
+            g_wd_uvx = 1; g_wd_uvext = 1.25f; g_wd_rs_gpu = 0;
+            g_wd_side_on = g_wd_row_on = 1;
+            memset(g_wd_had, 0, sizeof g_wd_had);
+            g_args_dirty[1] = 0;
+            uint64_t core = g_wd_core;
+            wd_draw(pr);
+            REQUIRE(g_wd_core == core && g_wd_mode == S2A_WIDEN_KEEP);
+            VERIFY(g_wd_uvext == 0 && g_args_dirty[1], "⑳ 原比例目标取消前一笔外扩，片元参数必须重建");
+            VERIFY(!g_wd_side_on && !g_wd_row_on, "⑳ 原比例目标不清前一笔的条带");
+            g_args_dirty[1] = 0;
+            wd_draw(pr);
+            VERIFY(!g_args_dirty[1], "⑳ 连续两笔原比例绘制不重复重建参数");
+        }
+        widen_slots(); constant_output();
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
         return failures != 0;

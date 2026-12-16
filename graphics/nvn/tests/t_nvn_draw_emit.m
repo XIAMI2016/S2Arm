@@ -14,7 +14,7 @@
 //      G 8 位线带 开重启 0xFF {0,1,FF,2,3} → 16 位 {0,1,FFFF,2,3}
 //      H 32 位线带 开重启 0x1234 {0,1,1234,2} → {0,1,FFFFFFFF,2}
 //   反证：改前扇形 / 四边形把重启值当顶点展开、条带原样交给 Metal
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

@@ -76,6 +76,11 @@ static int nvk_hmma_is(const uint32_t *p, SpvOp op, unsigned words)
 // compiles the helper through the real compiler, so a translator change turns the test red instead of silently
 // disabling or, worse, mis-rewriting the lowering.
 #define NVK_HMMA_PIN UINT64_C(0x4c0e482fda672f23)
+// 新形态（#2861 / #2912 之后的翻译器）：暂存区直接声明成 uvec4 数组，写是「元素 + 分量」两级下标指向单个 uint（6 次），
+//   读是一级下标整读 uvec4（8 次）——就是本改写器自己做的读取合并，翻译器已经做了。函数的参数契约、64 个 FMA、两次打包、
+//   两组相同的子组屏障与旧形态一致，所以调用点照同一套改写重写（内联 + 三格行缓存的跨调用复用），暂存区照样按 uvec4 重新声明
+//   （长度 = 元素数 × 4 个字，与原声明逐位相同）。旧形态的翻译器出的库还在玩家机上，两种都认。
+#define NVK_HMMA_PIN_VEC4 UINT64_C(0xbab33f807740e47f)
 
 struct nvk_hmma_fp {
     uint64_t hash;
@@ -202,6 +207,7 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
     if (!nvk_hmma_is(it, SpvOpTypeInt, 4) || it[2] != 32 || it[3] != 1) return 0;
 
     uint32_t params = 0, labels = 0, stores = 0, loads = 0, chains = 0, fmas = 0, packs = 0;
+    uint32_t chains_vec = 0, chains_comp = 0, vec4 = 0;   // 新形态：一级下标指向 uvec4 / 两级下标指向分量 uint
     uint32_t barrier_group = 0, barrier_words[2] = {0};
     int in_barrier = 0;
     for (uint32_t j = h->begin + 5; j < n;) {
@@ -225,10 +231,20 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
             const uint32_t *t = k >= 5 ? nvk_hmma_def(w, defs, p[1]) : NULL;
             if (!nvk_hmma_is(t, SpvOpTypePointer, 4)) return 0;
             if (t[2] == SpvStorageClassWorkgroup) {
-                if (k != 5 || (h->scratch && h->scratch != p[3])) return 0;
+                if ((k != 5 && k != 6) || (h->scratch && h->scratch != p[3])) return 0;
                 h->scratch = p[3];
-                h->u32 = t[3];
-                chains++;
+                const uint32_t *e = nvk_hmma_def(w, defs, t[3]);
+                if (k == 5 && nvk_hmma_is(e, SpvOpTypeVector, 4)) {   // 新形态整读：uvec4
+                    if (e[3] != 4) return 0;
+                    vec4 = t[3];
+                    chains_vec++;
+                } else if (k == 6) {                                  // 新形态分量写：uint
+                    h->u32 = t[3];
+                    chains_comp++;
+                } else {
+                    h->u32 = t[3];
+                    chains++;
+                }
             } else if (t[2] != SpvStorageClassFunction) {
                 return 0;
             }
@@ -236,7 +252,8 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
         if ((op == SpvOpLoad && k == 4) || (op == SpvOpStore && k == 3)) {
             uint32_t ptr = p[op == SpvOpLoad ? 3 : 1];
             const uint32_t *d = nvk_hmma_def(w, defs, ptr);
-            if (nvk_hmma_is(d, SpvOpAccessChain, 5) || nvk_hmma_is(d, SpvOpInBoundsAccessChain, 5)) {
+            if (d && ((d[0] & 65535) == SpvOpAccessChain || (d[0] & 65535) == SpvOpInBoundsAccessChain) &&
+                (d[0] >> 16 == 5 || d[0] >> 16 == 6)) {
                 if (d[3] == h->scratch) {
                     if (op == SpvOpLoad) loads++;
                     else stores++;
@@ -263,7 +280,9 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
         j += k;
     }
     h->barrier_words = barrier_words[0];
-    if (!h->end || params != 11 || labels != 1 || chains != 72 || stores != 8 || loads != 64 ||
+    const int old_shape = chains == 72 && !chains_vec && !chains_comp && stores == 8 && loads == 64;
+    const int vec_shape = !chains && chains_vec == 8 && chains_comp == 6 && stores == 6 && loads == 8;
+    if (!h->end || params != 11 || labels != 1 || (!old_shape && !vec_shape) ||
         fmas != 64 || packs != 2 || barrier_group != 2 || barrier_words[0] != barrier_words[1] ||
         memcmp(h->barrier[0], h->barrier[1], h->barrier_words * sizeof(uint32_t))) return 0;
 
@@ -296,13 +315,22 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
     const uint32_t *pt = nvk_hmma_def(w, defs, v[1]);
     if (!nvk_hmma_is(pt, SpvOpTypePointer, 4) || pt[2] != SpvStorageClassWorkgroup) return 0;
     const uint32_t *at = nvk_hmma_def(w, defs, pt[3]);
-    if (!nvk_hmma_is(at, SpvOpTypeArray, 4) || at[2] != h->u32) return 0;
+    if (!nvk_hmma_is(at, SpvOpTypeArray, 4) || at[2] != (vec_shape ? vec4 : h->u32)) return 0;
+    if (vec_shape) {   // uvec4 的分量类型须就是分量写用的 uint
+        const uint32_t *vt = nvk_hmma_def(w, defs, vec4);
+        if (!nvk_hmma_is(vt, SpvOpTypeVector, 4) || vt[2] != h->u32) return 0;
+    }
     const uint32_t *size = nvk_hmma_def(w, defs, at[3]);
-    if (!nvk_hmma_is(size, SpvOpConstant, 4) || !size[3] || size[3] % 256) return 0;
+    const uint32_t words = size && nvk_hmma_is(size, SpvOpConstant, 4) ? size[3] * (vec_shape ? 4u : 1u) : 0;
+    if (!words || words % 256) return 0;
     h->scratch_decl = (uint32_t)(v - w);
-    h->scratch_words = size[3];
+    h->scratch_words = words;
     uint64_t pin = 0;
-    return nvk_hmma_fingerprint(w, defs, h, &pin) && pin == NVK_HMMA_PIN;
+    if (!nvk_hmma_fingerprint(w, defs, h, &pin)) return 0;
+#ifdef NVK_HMMA_PRINT_PIN
+    fprintf(stderr, "nvk_hmma pin %s 0x%016llx\n", vec_shape ? "vec4" : "u32", (unsigned long long)pin);
+#endif
+    return pin == (vec_shape ? NVK_HMMA_PIN_VEC4 : NVK_HMMA_PIN);
 }
 
 static void nvk_hmma_append(struct nvk_hmma_builder *b, const uint32_t *p, uint32_t n)
@@ -554,7 +582,8 @@ static uint32_t *nvn_vk_hmma_gather(const uint32_t *w, uint32_t n, uint32_t *wor
         uint32_t k = p[0] >> 16, op = p[0] & 65535;
         if (!k || k > n - j) return NULL;
         if (op == SpvOpFunction && !h.first_function) h.first_function = j;
-        if (op == SpvOpName && k >= 3 && nvk_hmma_name(p, 2, k, "dmsh_hmma16816_f16")) {
+        if (op == SpvOpName && k >= 3 && (nvk_hmma_name(p, 2, k, "dmsh_hmma16816_f16") ||
+                                           nvk_hmma_name(p, 2, k, "dmsh_hmma16816_f16_ordered"))) {   // 新翻译器的名字带 _ordered；把关靠后面的形态与指纹
             if (fid) return NULL;
             fid = p[1];
         }

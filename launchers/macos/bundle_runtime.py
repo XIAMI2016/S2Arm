@@ -32,7 +32,7 @@ import runtime_cache
 sys.path.insert(0, str(ROOT))   # 按包导入：不把 pack/ 放进模块路径（pack/pack.py 会顶替 pack 包，build_app → bundle_engine 取壳编号 from pack.shell 即红）
 from pack import rewriter
 # Runtime/bin 自带的命令行工具（Homebrew 包名, 命令名）：作业 PATH 只有 Runtime + 系统目录；build_app.py 缺哪个就重打运行环境，tests/userenv_test.sh 按这张表核出包链要的命令
-TOOLS = [('spirv-tools','spirv-as'),('spirv-tools','spirv-val'),('s2a-timeout','timeout'),('zstd','zstd'),('bash','bash'),('spirv-cross','spirv-cross'),('glslang','glslangValidator')]
+TOOLS = [('spirv-tools','spirv-as'),('spirv-tools','spirv-val'),('spirv-tools','spirv-opt'),('s2a-timeout','timeout'),('zstd','zstd'),('bash','bash'),('spirv-cross','spirv-cross'),('glslang','glslangValidator'),('shaderc','glslc')]
 
 
 def toolchain_identity():
@@ -113,7 +113,7 @@ def build(out):
     python_bin = python/'bin/python3.12'
     tool_prefix, tool_sources = runtime_sources.tools()
     # 随包命令行工具全部来自钉版源码的同一个安装前缀（11-28 起 bash 也是：原先拷出包机 Homebrew 的 bash，冷缓存时拿到 macOS 26 瓶子）
-    prefixes = {name: tool_prefix for name in ('spirv-tools', 'spirv-cross', 'glslang', 'zstd', 'bash')}
+    prefixes = {name: tool_prefix for name in ('spirv-tools', 'spirv-cross', 'glslang', 'shaderc', 'zstd', 'bash')}
     bash_bin = tool_prefix/'bin/bash'
     venv = ROOT/'build/macos/python'
     if (venv/'pyvenv.cfg').is_file() and str(python) not in (venv/'pyvenv.cfg').read_text():
@@ -225,6 +225,7 @@ def build(out):
         (ROOT / "launchers/macos/runtime_source_offer.txt", "S2Arm-runtime-source-offer.txt"),
         (tool_sources["spirv-cross"] / "LICENSE", "SPIRV-Cross-LICENSE.txt"),
         (tool_sources["glslang"] / "LICENSE.txt", "glslang-LICENSE.txt"),
+        (tool_sources["shaderc"] / "LICENSE", "shaderc-LICENSE.txt"),
         (ROOT / "runtime/rewriter/LICENSES/capstone.txt", "capstone-LICENSE.txt"),
         (ROOT / "runtime/rewriter/LICENSES/lz4.txt", "lz4-LICENSE.txt"),
     ]
@@ -253,17 +254,20 @@ def build(out):
         bash=output([bash_bin, "-c", 'echo "bash ${BASH_VERSION}"']),
         spirvCross="spirv-cross " + runtime_sources.SPIRV_CROSS_VERSION,
         glslang="glslang " + runtime_sources.GLSLANG_VERSION,
+        shaderc="shaderc " + runtime_sources.SHADERC_VERSION,
         rewriter=rewriter.source_digest(),
     )
     (out / "versions.json").write_text(json.dumps(versions, indent=2))
     for tool, arguments in [
         ("spirv-as", ["--version"]),
         ("spirv-val", ["--version"]),
+        ("spirv-opt", ["--help"]),   # 下游安卓做包工具会核 --help 里有 --trim-capabilities
         ("zstd", ["--version"]),
         ("timeout", ["5", "true"]),
         ("bash", ["-c", '[ "${BASH_VERSINFO[0]}" -ge 5 ]']),
         ("spirv-cross", ["--help"]),
         ("glslangValidator", ["--version"]),
+        ("glslc", ["--version"]),
         ("s2a-rewrite", ["--version"]),
     ]:
         run([out / "bin" / tool, *arguments], stdout=subprocess.DEVNULL, env=env)

@@ -36,7 +36,8 @@ SRCS = ['ios/d2r_route.m', 'ios/d2r/embedded_d2r.m', 'ios/d2r/d2r_save_manager.m
         'ios/lan_permission.m', 'ios/ldn_lan.m', 'ios/loadpage.m', 'ios/notice.m', 'ios/phone_motion.m', 'ios/save_transfer.m', 'ios/settings.m',
         'ios/textinput.m', 'ios/touch_config.m', 'ios/game_options.m', 'ios/sgrade_style.m', 'ios/sgrade_line.m', 'ios/warm_line.m', 'ios/cert_import.m', 'ios/cert_callback.m', 'ios/sign_state.m',
         'ios/keyboard.m', 'ios/keyboard_settings.m',   # iPad 外接键盘（#1869）
-        'ios/player_assign.m']   # 游戏内「分配玩家」（#1606 ④）
+        'ios/player_assign.m',   # 游戏内「分配玩家」（#1606 ④）
+        'ios/onphone_pack.m', 'ios/onphone_pack_ui.m']   # 手机出包（0.8.0）
 # 语言按目录自己找（11-13 加繁中 zh-Hant，维护者「任何一种语言缺键就报红」）：ios/l10n/<语言>.lproj 每一种都要有两张表；en 是基准（开发区域），别的语言逐项与 en 比
 LANGS = sorted(d.name[:-len('.lproj')] for d in (H / 'ios/l10n').glob('*.lproj'))
 TABLES = {l: f'ios/l10n/{l}.lproj/S2ArmHost.strings' for l in LANGS}
@@ -56,6 +57,7 @@ IDENT = {   # 文件 → {字面量（源码里的原样，含转义）: 不改�
     'ios/vpad.m': {'提示条': 'setTouchOnly:why: 的原因串，只进日志「触屏布局：切到…」', '齿轮菜单': 'setTouchOnly:why: 的原因串，只进日志「触屏布局：切到…」', '未注明': 's2a_vpad_set_touch_only 的原因缺省值，只进日志'},
     'ios/cheats_parse.m': {s: CHEATS_CS for s in ('未命名', '主代码')},
     'ios/vpad_cheats.m': {s: CHEATS_CS for s in ('未命名', '生效中', '生效中（编进游戏）', '地址未就绪', '执行出错', '改代码，不支持', '改代码，没编进包', '格式不对', '版本不符', '关', '游戏未装载', '指令有误')},
+    'ios/onphone_pack.m': {'资源包': '资源包根的真实文件夹名（装进游戏库时拼 lib/<号>/资源包 路径，同 s2a_pack_root），不上屏'},
     'ios/diag.m': {'资源包': '单款包资源目录的真实文件夹名 Documents/资源包（pack_root 拼路径，launchctx / pack_apply 同一个名字）',
                    '<设备名>': REDACT},
     'ios/diagcollect.m': {'\\n…截掉 %lu 字节…\\n': '诊断包里大日志截断处的标记行，只进诊断包'},
@@ -74,6 +76,8 @@ C_SINKS = {
     'ios/ldn_lan.m': {'s2a_lan_permission_failed': '联机失败的步骤名 what，lan_permission.m 只写进日志，弹窗文字走 S2AL'},
     'ios/save_transfer.m': {'s2a_host_shutdown': '收局原因，只进 host.log'},
     'ios/touch_config.m': {'s2a_vpad_set_touch_only': '切方案原因串，只进日志「触屏布局：切到…」'},
+    'ios/onphone_pack.m': {'plog': '手机出包本单日志（<工作目录>/pack.log + 宿主日志），不上屏；上屏原因走 S2AL onphonePack.*',
+                           'cverdict': 'C 段（签名 / 装库）的段结论，经 s2a_opp_verdict 只出成 pack.log / host.log 的结论行，不上屏'},
 }
 IDENT_C = {
     'ios/hud.m': {s: '开发浮层（S2A_HUD，设置页「开发」组）的发热档名，拼进 runtime/src/hud.c 整份中文诊断文字，开发者看的诊断' for s in ('正常', '偏热', '热', '过热', '无')},

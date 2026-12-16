@@ -58,7 +58,11 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     pthread_mutex_unlock(&g_log_mu);
 }
 static int g_alias_flag = -1;   // -1 = 不设（取生产代码里的缺省）；0 / 1 = 调试属性显式给定
-int nvn_plat_flag(const char *name, int dflt) { return (name && !strcmp(name, "nvk_alias") && g_alias_flag >= 0) ? g_alias_flag : dflt; }
+static int g_prep_v2_off;
+int nvn_plat_flag(const char *name, int dflt) {
+    if (name && !strcmp(name, "nvk_lp_prep_v2") && g_prep_v2_off) return 0;
+    return (name && !strcmp(name, "nvk_alias") && g_alias_flag >= 0) ? g_alias_flag : dflt;
+}
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 void nvn_plat_safepoint(void) {}
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) { (void)cls; (void)name; (void)site; return 0; }
@@ -85,6 +89,9 @@ static void log_reset(void) { pthread_mutex_lock(&g_log_mu); g_log_n = 0; pthrea
 static unsigned g_fake_nst = 2;
 static int g_parse_fail;
 static int g_load_calls, g_release_calls;
+static pthread_mutex_t g_load_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_load_cv = PTHREAD_COND_INITIALIZER;
+static int g_hold_load, g_loader_waiting;
 
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c);
@@ -130,6 +137,13 @@ void nvn_vk_program_free_compute(struct nvn_vk_compute_program *program) { (void
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out, nvn_gpu_err *err) {
     (void)s; (void)err;
     static unsigned seq;
+    pthread_mutex_lock(&g_load_mu);
+    if (g_hold_load) {
+        g_loader_waiting = 1;
+        pthread_cond_broadcast(&g_load_cv);
+        while (g_hold_load) pthread_cond_wait(&g_load_cv, &g_load_mu);
+    }
+    pthread_mutex_unlock(&g_load_mu);
     g_load_calls++;
     *out = (nvn_gpu_shader)(uintptr_t)(0x1000u + ++seq);
     return (nvn_gpu_rc){NVN_GPU_OK};
@@ -146,7 +160,15 @@ void nvk_prog_warm_stat_build(int rc) { (void)rc; }
 void nvk_prog_warm_stat_draw_hit(void) {}
 void nvk_prog_warm_stat_draw_miss(void) {}
 void nvk_prog_warm_note(const struct nvk_prog_rec *rec) { (void)rec; }
+struct nvk_prog_canon_input *nvk_prog_warm_take_input(const uint8_t identity[32], struct nvk_prog_rec *rec) { (void)identity; (void)rec; return NULL; }
+int nvk_prog_warm_prove(struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
+int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len) { (void)identity; (void)out; (void)cap; (void)out_len; return 0; }   // 预热登记取规范输入（12-12）：本夹具没有清单
 
 // ---- 夹具：真缓存文件 ----
 static char g_dir[128];
@@ -430,8 +452,75 @@ static void case_key_c1(void) {
 // ⑨ 读头的两种失败分开数：这个身份没有缓存文件 → 「没有缓存文件」+1；有文件但头坏（magic 不对）→ 「缓存文件坏」+1，并打一行带原因的黄。
 //    换翻译器闭包后的第一局，读头失败几乎全是前一种（offline-shader-miss 调查），原先两种混在「读头失败」里。
 extern void nvk_shader_test_alias_probe(uint64_t out[3]);
+
+static void case_empty_result_table(void) {
+    rp_shader_reset();
+    uint64_t before[3], after[3];
+    nvk_shader_test_alias_probe(before);
+    (void)publish(41, 2);
+    nvk_shader_test_alias_probe(after);
+    const unsigned expected = g_prep_v2_off ? 1 : 0;
+    CHECK(after[0] - before[0] == expected,
+          "empty result table probes: expected %u, got %llu", expected,
+          (unsigned long long)(after[0] - before[0]));
+    rp_shader_reset();
+}
+
+static void *first_publish(void *arg) {
+    int *rc = arg;
+    *rc = publish(45, 2);
+    return NULL;
+}
+
+static void case_first_publish(void) {
+    rp_shader_reset();
+    put_result(45, 53, 200);
+    put_result(46, 53, 200);
+    pthread_mutex_lock(&g_load_mu);
+    g_hold_load = 1;
+    g_loader_waiting = 0;
+    pthread_mutex_unlock(&g_load_mu);
+    const int loads = g_load_calls;
+    pthread_t thread;
+    int rc = -1;
+    int started = pthread_create(&thread, NULL, first_publish, &rc) == 0;
+    CHECK(started, "background first publisher created");
+    if (!started) {
+        pthread_mutex_lock(&g_load_mu);
+        g_hold_load = 0;
+        pthread_mutex_unlock(&g_load_mu);
+        return;
+    }
+    pthread_mutex_lock(&g_load_mu);
+    while (!g_loader_waiting) pthread_cond_wait(&g_load_cv, &g_load_mu);
+    pthread_mutex_unlock(&g_load_mu);
+
+    // Keep the first result in flight while an unrelated request tries a missing cache key.
+    uint64_t before[3], after[3];
+    nvk_shader_test_alias_probe(before);
+    struct nvk_prog_rec miss = {.stage_mask = 3};
+    ident_fill(miss.identity, 47);
+    (void)nvk_prog_warm_build(&miss);
+    nvk_shader_test_alias_probe(after);
+    CHECK(after[0] - before[0] == (unsigned)g_prep_v2_off, "in-flight but unpublished result table skips probe");
+
+    pthread_mutex_lock(&g_load_mu);
+    g_hold_load = 0;
+    pthread_cond_broadcast(&g_load_cv);
+    pthread_mutex_unlock(&g_load_mu);
+    pthread_join(thread, NULL);
+    CHECK(rc == 0 && publish(46, 2) == 0 && g_load_calls == loads + 2,
+          "first publication makes the matching cache head usable by the next identity");
+    const struct rp_prog *first = borrow(45), *second = borrow(46);
+    CHECK(first && first == second, "identities share the completed representative");
+    give_back_all();
+    rp_shader_reset();
+}
+
 static void case_probe_split(void) {
     rp_shader_reset();
+    put_result(43, 52, 200);
+    CHECK(publish(43, 2) == 0, "publish resident representative before testing cache heads");
     uint64_t a[3], b[3];
     nvk_shader_test_alias_probe(a);
     (void)publish(41, 2);   // 没有缓存文件
@@ -482,6 +571,7 @@ int main(int argc, char **argv) {
     const int off = argc > 1 && !strcmp(argv[1], "off");
     const int dflt = argc > 1 && !strcmp(argv[1], "default");
     g_alias_flag = dflt ? -1 : (off ? 0 : 1);
+    g_prep_v2_off = argc > 1 && !strcmp(argv[1], "v2-off");
     printf("nvk_shader 结果合并宿主单测（开关 %s；链生产 nvk_shader.c + 真 program_cache.c）\n", off ? "显式关闭" : (dflt ? "取生产缺省" : "显式打开"));
     snprintf(g_dir, sizeof g_dir, "/tmp/s2a-alias-XXXXXX");
     if (!mkdtemp(g_dir)) { fprintf(stderr, "FAIL: mkdtemp\n"); return 1; }
@@ -498,6 +588,8 @@ int main(int argc, char **argv) {
         case_failed_not_aliased();
         case_key_nst();
         case_key_c1();
+        case_empty_result_table();
+        case_first_publish();
         case_probe_split();
         case_borrowed_alias_retention();   // 留到最后：它按设计泄漏一份记录到进程结束
     }

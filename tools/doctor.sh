@@ -2,7 +2,7 @@
 # 开发环境只读体检（贡献者自检 tools/contrib_check.sh 的第一步，也可单跑）：bash tools/doctor.sh
 # 只读：不装、不改、不下载。要求一律从仓库现有文件读，不另立版本表——
 #   Xcode / 部署目标：tools/toolchain.env；.NET SDK：compat/tree/global.json（sdk.version + rollForward）；
-#   Python 第三方包：tools/rewriter-requirements.txt（解释器 S2A_PY：环境 → tools/machine.local → PATH 上的 python3，同出包各阶段；一键准备 python3 launchers/macos/prepare_build.py 建 venv 并装齐）。
+#   Python 第三方包：tools/rewriter-requirements.txt；单测用的另列 tools/test-requirements.txt（解释器 S2A_PY：环境 → tools/machine.local → PATH 上的 python3，同出包各阶段；一键准备 python3 launchers/macos/prepare_build.py 建 venv 并装齐）。
 #   Python ≥ 3.12、bash ≥ 5 没有版本文件：Python 是 tools 里 Python 段用了 3.12 起才允许的 f-string 写法（3.9 跑 ab.sh 报 SyntaxError，10-23 实测）；
 #   bash 是门禁 / 列车按 Homebrew bash 5 写和测的（macOS 自带 /bin/bash 3.2 有「$变量紧跟中文」等已知差异，见 tests/shell_lint_test.sh）。
 # 输出：每项一行「✅ / ❌ 名称：本机读数（要求，来源）」，缺的给能照做的安装命令；末尾每个缺项打一行「缺：<名称>」（contrib_check 按它跳过依赖该工具的步骤）。
@@ -32,6 +32,28 @@ if [ -f "$RQ" ]; then
     if [ -z "$bad_pk" ]; then ok "Python 包" "$RQ 全部对上（${PY}）"
     else bad "Python 包" "版本不符：${bad_pk}（${RQ}）" "$PY -m pip install -r $RQ"; fi
   else bad "Python 包" "没有 ${PY}（改写器 / 宽屏扫描用的固定解释器）" "python3 launchers/macos/prepare_build.py（建 venv、装齐钉版依赖），再按它最后打印的那行 export S2A_PY=…"; fi
+fi
+# 单测用的 Python 包（tools/test-requirements.txt）：按发行包名核版本（导入名可能不同，如 pycryptodome → Crypto），同一个解释器
+TRQ=tools/test-requirements.txt
+if [ -f "$TRQ" ] && [ -n "$PY" ] && [ -x "$PY" ]; then
+  bad_t=$("$PY" - "$TRQ" <<'PY'
+import sys
+from importlib.metadata import version, PackageNotFoundError
+for l in open(sys.argv[1], encoding='utf-8'):
+    l = l.split('#', 1)[0].strip()
+    if not l:
+        continue
+    n, want = l.split('==', 1)
+    try:
+        have = version(n)
+    except PackageNotFoundError:
+        have = ''
+    if have != want:
+        print(f' {n}（要 {want}，本机 {have or "没装"}）', end='')
+PY
+)
+  if [ -z "$bad_t" ]; then ok "单测 Python 包" "$TRQ 全部对上（${PY}）"
+  else bad "单测 Python 包" "版本不符：${bad_t}（${TRQ}）" "$PY -m pip install -r $TRQ"; fi
 fi
 
 # Xcode：同出包的工具链解析（tools/toolchain.sh：启动器 / 本机指定 → xcode-select → toolchain.env 缺省），只查能力不查版本号（10-25 维护者「不应该限定」）

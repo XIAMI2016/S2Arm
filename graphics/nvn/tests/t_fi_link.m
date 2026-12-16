@@ -9,8 +9,9 @@
 //      只把两帧混合（零运动矢量）时两处各半亮、没有 > 0.8 的像素（红）。同样再跑一遍每帧右移 96 像素（超出单层搜索的 ±64，两层金字塔才追得上；单层时红）。
 //      这两遍判成切镜头 0 次。第三遍：前 8 帧同上（右移 32），第 8 帧起换成一张固定的噪点图（与竖条场景毫不相干）：判成切镜头正好 1 次（第 7→8 帧那一对），补成仍是 11
 //      第四遍（11-18）：同第一遍，倒数第二帧的交帧间隔给 1 秒、按规则不补（不补 1、补成 10，那一帧照样编码插值、不上屏，GPU 读数 11 次）；最后一对照样补出中间位置。
-//   ⑥ 画面尺寸小幅变动（每边 0.8～1.25 倍、比例变动 < 10%）不重建、沿用同一个插值器；转横竖屏这类大变才重建（D-P87G，详见用例处）
+//   ⑥ 画面尺寸小幅变动（每边 0.8～1.25 倍）不重建、沿用同一个插值器；转横竖屏这类大变才重建（D-P87G，详见用例处）
 //   ⑦ 旧插值器还有在途命令槽时重建：等它做完再出驻留集、放掉；2 秒还不完就留着不放（详见用例处）
+//   ⑧ 编过码的插值器来回重建：GPU 占用不许越涨越多（详见用例处）
 //      原先不补的帧不编码，下一对重置 MetalFX 历史，出的是这一帧原图（中心 464）；只去掉重置、不编码，又偏向前一帧（中心 435、前一帧原位全亮）。
 //      各帧交帧间隔都由单测给定（一个周期），不看墙钟：满载门禁机上墙钟间隔超 1.25 倍周期会判不补，原先时有时无地红。
 //      间隔经生产的时钟缝 FI_NOW_NS（nvn_present_fi.inc）注入：fi_frame 读的就是单测推进的假时钟；原先单测先写 last_in_ns = 墙钟 − 周期，
@@ -128,10 +129,10 @@ int main(void) { @autoreleasepool {
         }
         free(px); g_fi_state = 0; unsetenv("DM_PRESENT_FI");
         // ⑥ 画面尺寸小幅变动不重建（D-P87G 杀戮尖塔：窗口缩放动画每帧在 1212～1312 × 700～753 之间变，一局重建约 2500 次后崩在 MetalFX 内部；D-YVDD #2111 同款屏幕震动）。
-        //   判据（手算）：每边 0.8～1.25 倍内、宽高比变动 < 10% 算小幅。1280x720 起，20 次在 1212～1312 × 700～752 里变 → 同一个插值器、第一套输入贴图还在、驻留集对象数不变；
+        //   判据（手算）：每边 0.8～1.25 倍内算小幅。1280x720 起，20 次在 1212～1312 × 700～752 里变 → 同一个插值器、第一套输入贴图还在、驻留集对象数不变；
         //   转成 720x1280（宽 0.5625 倍）→ 重建：换了新插值器、驻留集对象数不涨、第一套输入贴图已释放。修前小幅变动每次都重建（插值器对象每次换）
-        CHECK(fi_size_close(1280, 720, 1312, 752) && fi_size_close(1280, 720, 1024, 576) && !fi_size_close(1280, 720, 720, 1280) && !fi_size_close(1280, 720, 1600, 720) && !fi_size_close(1280, 720, 1000, 720),
-              "⑥ 小幅判据：1312x752 / 1024x576 算小幅，720x1280 / 1600x720（比例 1.25）/ 1000x720（宽 0.78）不算");
+        CHECK(fi_size_close(1280, 720, 1312, 752) && fi_size_close(1280, 720, 1024, 576) && !fi_size_close(1280, 720, 720, 1280) && fi_size_close(2346, 1080, 2866, 1080) && fi_size_close(2866, 1080, 2346, 1080) && !fi_size_close(1280, 720, 1000, 720) && !fi_size_close(1280, 720, 1610, 720),
+              "⑥ 小幅判据：1312x752 / 1024x576 算小幅，2346x1080 ↔ 2866x1080（宽 1.22 / 0.82）算；720x1280 / 1000x720（宽 0.78）/ 1610x720（宽 1.26）不算");
         { CAMetalLayer *l = [CAMetalLayer layer]; l.device = g_dev; l.pixelFormat = MTLPixelFormatBGRA8Unorm; l.drawableSize = CGSizeMake(1280, 720); l.framebufferOnly = NO;
           g_fi = nil; __weak id<MTLTexture> w0 = nil; __weak NvPresentFI *wf0 = nil; NSUInteger n0 = 0, n1 = 0, n2 = 0;
           @autoreleasepool { NvPresentFI *f0 = fi_get(l, 1280, 720); if (f0) { w0 = f0->in_tex[0]; wf0 = f0; } }
@@ -174,6 +175,37 @@ int main(void) { @autoreleasepool {
                     ms, still ? "仍在" : "已出", w1 ? "留着" : "已放");
               dispatch_semaphore_signal(s2); fi_release(g_fi); g_fi = nil;
           } }
+        // ⑧ 编过码的插值器重建后也要整套放掉（⑥ 只测没编过码的）。实机一局重建 496 次、每次 GPU 占用多约 52 MB 不还，共涨 25 GB。
+        //   期望（手算）：横竖屏来回换 12 次（每次必重建）、每次真编几帧，我方旧对象 / 旧输入贴图一个都不留、MetalFX 插值器只有两种尺寸各一个，
+        //   GPU 占用从第 3 次到第 12 次涨幅 < 一套输入图的大小（三张 2346x1080 BGRA8 约 29 MB）；再在 2346 ↔ 2866 宽之间换 12 次：插值器对象始终同一个
+        if (run == 0) { setenv("DM_PRESENT_FI", "1", 1); g_fi_state = -1; g_fi = nil; (void)fi_wanted();
+          CAMetalLayer *l = [CAMetalLayer layer]; l.device = g_dev; l.pixelFormat = MTLPixelFormatBGRA8Unorm; l.drawableSize = CGSizeMake(1280, 720); l.framebufferOnly = NO;
+          NSHashTable *oldf = [NSHashTable weakObjectsHashTable], *oldx = [NSHashTable weakObjectsHashTable], *oldt = [NSHashTable weakObjectsHashTable];
+          NSUInteger a3 = 0, a12 = 0; uint64_t tk = 5000, fake = now_ns(), made = 0; int skip = 0, stuck = 0;
+          for (int r = 0; r < 12 && !skip && !stuck; r++) {
+              @autoreleasepool {
+                  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:r & 1 ? 1080 : 2346 height:r & 1 ? 2346 : 1080 mipmapped:NO];
+                  td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared;
+                  id<MTLTexture> src = [g_dev newTextureWithDescriptor:td]; res_add(src); res_commit();
+                  for (int i = 0; i < 4; i++) @autoreleasepool { fake += 1000000000ull / 30; atomic_store(&g_fake_ns, fake); if (fi_frame(src, NULL, l, 1.0 / 30, ++tk) < 0) skip = 1; atomic_store(&g_fake_ns, 0); }
+                  double t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+                  for (;;) { pthread_mutex_lock(&g_pq_mu); int d = g_pq_done >= tk && !g_fi_inflight; pthread_mutex_unlock(&g_pq_mu); if (d || skip) break;
+                             if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9 - t0 > 30) { stuck = 1; break; } usleep(5000); }
+                  NvPresentFI *f = g_fi; if (f) { fi_drain(f); made += f->made; [oldf addObject:f]; [oldx addObject:f->mfx]; [oldt addObject:f->in_tex[0]]; }
+                  res_remove(src); res_commit();
+              }
+              usleep(100000); if (r == 2) a3 = g_dev.currentAllocatedSize; if (r == 11) a12 = g_dev.currentAllocatedSize;
+          }
+          if (skip) printf("SKIP ⑧ 本机做不了 MetalFX 补帧，跳过\n");
+          else CHECK(!stuck && made >= 12 && oldf.allObjects.count <= 1 && oldx.allObjects.count <= 2 && oldt.allObjects.count <= 1 && (int64_t)(a12 - a3) < 29 << 20,
+                     "⑧ 来回换比例 12 次、补成 %llu 帧（期望 ≥ 12）：活着的插值器 %lu、MetalFX 对象 %lu（期望 ≤ 2）、输入贴图 %lu（其余期望 ≤ 1）；GPU 占用第 3 → 12 次 %lu → %lu MB（期望涨 < 29）",
+                     (unsigned long long)made, (unsigned long)oldf.allObjects.count, (unsigned long)oldx.allObjects.count, (unsigned long)oldt.allObjects.count, (unsigned long)(a3 >> 20), (unsigned long)(a12 >> 20));
+          if (!skip) { int same = 1; NvPresentFI *f0; @autoreleasepool { f0 = fi_get(l, 2346, 1080); for (int i = 0; i < 12; i++) same &= fi_get(l, i & 1 ? 2346 : 2867, 1080) == f0; }
+                       CHECK(f0 && same, "⑧ 出图在 2346x1080 ↔ 2867x1080 之间跳 12 次：插值器%s（期望始终同一个）", same ? "始终同一个" : "换过"); f0 = nil; }
+          // 横竖屏来回换、每次尺寸都和以前不一样：横 2346～2566 宽、竖 496～540 宽（高都缩到 1080），各自都和留着的某一个相差不到 1.25 倍 → 个数不变
+          if (!skip) { NSUInteger n0 = fi_mfx_kept().count; for (int i = 0; i < 12; i++) @autoreleasepool { (void)(i & 1 ? fi_get(l, (NSUInteger)(1080 + 8 * i), 2346) : fi_get(l, (NSUInteger)(2346 + 20 * i), 1080)); }
+                       NSUInteger n = fi_mfx_kept().count; CHECK(n == n0, "⑧ 横竖屏来回换 12 次、尺寸每次都不同：留着的插值器 %lu → %lu 个（期望不变）", (unsigned long)n0, (unsigned long)n); }
+          fi_release(g_fi); g_fi = nil; g_fi_state = 0; unsetenv("DM_PRESENT_FI"); }
     }
     printf("%s t_fi_link：%u 项，%u 项不符\n", failures ? "✗" : "✓", checks, failures);
     return failures != 0;

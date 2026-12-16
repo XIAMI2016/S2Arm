@@ -46,15 +46,20 @@ def overlap(a, b):
         return False
 if not os.path.isdir(src) or overlap(src, dst_real):
     print('克隆失败：源目录不存在或源与目标重叠', file=sys.stderr); sys.exit(1)
-platform = sys.platform
+# iOS / tvOS（App 内出包，嵌入的 CPython 报 ios / tvos）与 macOS 同一套：APFS clonefile、renamex_np 都在 libSystem 里；库按进程全局符号取（iOS 上没有 /usr/lib/libc.dylib 这个路径可依赖）
+APPLE_MOBILE = sys.platform in ('ios', 'tvos')
+platform = 'darwin' if APPLE_MOBILE else sys.platform
 if platform != 'darwin' and not platform.startswith('linux') and platform != 'win32':
     print('克隆失败：不支持的宿主', file=sys.stderr); sys.exit(1)
-libc = ctypes.CDLL('libc.dylib' if platform == 'darwin' else None, use_errno=True) if platform != 'win32' else None
+libc = ctypes.CDLL('libc.dylib' if platform == 'darwin' and not APPLE_MOBILE else None, use_errno=True) if platform != 'win32' else None
 
 
 def appledouble(name):
     """macOS 在 exFAT / 部分外接盘上为每个文件生成的 AppleDouble 附属名（._main 配 main）。不是游戏内容。"""
     return isinstance(name, str) and name.startswith('._')
+
+
+NOREPLACE_UNSUPPORTED = (errno.ENOTSUP, errno.EOPNOTSUPP) if platform == 'darwin' else (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
 
 
 def publish_noreplace(source, target):
@@ -67,8 +72,10 @@ def publish_noreplace(source, target):
         raise OSError(errno.ENOSYS, '宿主缺少原子不覆盖重命名') from exc
     if result != 0:
         e = ctypes.get_errno()
-        if platform == 'darwin' and e in (errno.ENOTSUP, errno.EOPNOTSUPP):
-            # exFAT 等外接盘不支持 RENAME_EXCL（实测回 errno 45）：先确认目标不存在再普通改名。
+        if e in NOREPLACE_UNSUPPORTED:
+            # 文件系统不支持不覆盖改名：macOS exFAT 等外接盘 RENAME_EXCL 回 ENOTSUP（实测 errno 45）；Linux v9fs / 9p（WSL 里挂的 Windows 盘 /mnt/<盘>）
+            #   renameat2 RENAME_NOREPLACE 回 EINVAL（12-10 实测：WSL 里 /mnt/<盘> 上出安卓包，直连库建临时输出目录失败、包不带直连库），老内核 ENOSYS。
+            #   先确认目标不存在再普通改名。
             #   同 UID 的并发恶意进程本就不在防护边界内（见文件头），这条退路不越出原边界
             if os.path.lexists(target):
                 raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), target)
@@ -307,7 +314,7 @@ def volume_name(path):
     parts = os.path.abspath(path).split(os.sep)
     if platform == 'darwin' and len(parts) > 2 and parts[1] == 'Volumes':
         return parts[2]
-    if platform == 'darwin':
+    if platform == 'darwin' and not APPLE_MOBILE:   # 手机上起不了 diskutil
         import plistlib, subprocess
         try:
             return plistlib.loads(subprocess.run(['diskutil', 'info', '-plist', '/'], capture_output=True, timeout=10).stdout).get('VolumeName') or 'Macintosh HD'

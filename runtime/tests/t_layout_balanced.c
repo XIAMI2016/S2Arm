@@ -1,8 +1,7 @@
 // Android's production layout adapter: legacy balanced mode and default budget.
 #include "../src/native.h"
 #include "../../android/native/runtime/platform/layout_android.inc"
-static uint64_t g_pool = 0xCD500000ull;
-uint64_t s2a_app_pool(void) { return g_pool; } void s2a_app_pool_set(uint64_t v) { g_pool = v; }   // layout.c 替身（本测不链 layout.c；缺省 Switch 池，堆模式用例里临时改成 Switch 2 的 9 GiB）
+// 36 位款走共用的 s2a_layout_compute / s2a_layout_need，本测链 layout.c（应用池 s2a_app_pool 也用它的，缺省 Switch 池）
 #include <assert.h>
 #include <unistd.h>
 #define GB (1ull << 30)

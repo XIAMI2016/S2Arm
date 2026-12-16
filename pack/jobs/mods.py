@@ -2,7 +2,7 @@
   · 布局：mods/<名字>/romfs/**（服务层 services/S2A.Services/RomFsMods.cs 起局时按文件夹名升序叠到本体 RomFS 上，后叠的覆盖先叠的）。
     Mac 起局经 S2A_MODS_DIR 指到这里（pack/jobs/build.py）；装到 iPhone 时推进机上本款文档根 mods/（pack/jobs/install.py push_mods）。
   · 导入：玩家给 zip 或文件夹，按常见发布结构找出每个 romfs/（Atmosphere atmosphere/contents/<程序号>/romfs、Ryujinx <程序号>/<名字>/romfs、
-    直接 <名字>/romfs、只有 romfs/），一个 romfs 一份 mod；合集子程序存成 mods/<名字>/romfs.<完整程序号>，其他游戏的不收。
+    直接 <名字>/romfs、只有 romfs/），一个 romfs 一份 mod；合集子程序与这款的 DLC（#3093）存成 mods/<名字>/romfs.<完整程序号>，其他游戏的不收。
   · 不收：exefs/（代码补丁：pchtxt / IPS，走社区补丁那条路，这里只报一句）、romfs 以外的东西、符号链接、逃出目录的路径。
   · 只是文件搬运：不解析、不执行 mod 里的任何东西。"""
 from __future__ import annotations
@@ -98,6 +98,12 @@ def _whole_program(root):
     return any(not _code_files(d) and any(f.is_file() and f.name.lower() in PROGRAM_FILES for f in d.iterdir()) for d in dirs)
 
 
+def is_aoc_of(target, gid):
+    """target 是不是 gid 这款的 DLC：DLC 号 = 应用号（低 12 位清零）+ 0x1000 + 序号（序号非 0）"""
+    t, g = int(target, 16), int(gid, 16)
+    return (t & ~0xFFF) == (g & ~0xFFF) + 0x1000 and (t & 0xFFF) != 0
+
+
 def _find(root, gid):
     """→ ([(mod 名, romfs 目录或 None, 代码补丁目录或 None, 子程序号或 None)], [说明]）。mod 根 = 下面有 romfs/ 或带代码补丁的 exefs/ 的文件夹（大小写都认；
     玩家直接选 romfs / exefs 本身也认），或 Atmosphere 的 exefs_patches/<名>/（IPS 文件名是构建号、不带程序号：对不上这款的出包时自然不打）。
@@ -118,11 +124,12 @@ def _find(root, gid):
             continue
         target = next((q.upper() for q in reversed((root.parent.name, root.name) + rel) if GID_RE.fullmatch(q)), gid)
         if target != gid:
-            if target[:-1] != gid[:-1]:   # 同一合集 = 应用号相同（程序号去掉末位的程序序号）；单独导出的程序 n（末位非 0，#1567）也认主程序那份
+            aoc = is_aoc_of(target, gid)   # 这款的 DLC（#3093）：资源替换叠到那个 DLC 的 RomFS（服务层 Aoc.cs → RomFsMods）
+            if target[:-1] != gid[:-1] and not aoc:   # 同一合集 = 应用号相同（程序号去掉末位的程序序号）；单独导出的程序 n（末位非 0，#1567）也认主程序那份
                 notes.append("「%s」是给另一款游戏（%s）的，没收" % ("/".join(rel) or d.name, target))
                 continue
             if code:
-                notes.append("子程序 %s 的代码补丁暂不支持，没收" % target)
+                notes.append(("DLC %s 不带程序，代码补丁没收" if aoc else "子程序 %s 的代码补丁暂不支持，没收") % target)
             if not rd:
                 continue
             code = None

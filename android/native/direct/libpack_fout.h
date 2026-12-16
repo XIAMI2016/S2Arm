@@ -71,7 +71,7 @@ static int fout_id_operand(const uint32_t *p, unsigned op, unsigned wc, unsigned
     switch (op) {
     case SpvOpNop: case SpvOpKill: case SpvOpReturn: case SpvOpFunctionEnd:
     case SpvOpUnreachable: case SpvOpCapability: case SpvOpMemoryModel:
-    case SpvOpSourceExtension: case SpvOpSourceContinued:
+    case SpvOpSourceExtension: case SpvOpSourceContinued: case SpvOpExtension:
         return 0;
     case SpvOpSource: return j == 3; // language, version, optional file ID and source string
     case SpvOpLine: case SpvOpString: case SpvOpName: case SpvOpMemberName:
@@ -127,6 +127,23 @@ static int fout_id_operand(const uint32_t *p, unsigned op, unsigned wc, unsigned
     case SpvOpULessThan: case SpvOpULessThanEqual: case SpvOpFOrdEqual: case SpvOpFOrdNotEqual:
     case SpvOpFOrdGreaterThan: case SpvOpFOrdGreaterThanEqual: case SpvOpFOrdLessThan: case SpvOpFOrdLessThanEqual:
     case SpvOpImage: case SpvOpSampledImage: case SpvOpImageQueryLevels:
+    // 纯取值运算整类放行：结果类型 + 结果 + 只取值的 ID 操作数，没有字面量、不碰指针。别的翻译器（鸿蒙翻译器补丁）
+    //   会发出 S2Arm 翻译器这里没用到的比较 / 位段 / 导数指令（MateBook 一款 3D 游戏 108 份片元库件因 OpSLessThanEqual、
+    //   OpBitFieldUExtract 整份放弃适配）；按类列全，不逐条追。输出指针若被当操作数，下面的角色核对照样拒。
+    case SpvOpUDiv: case SpvOpSRem: case SpvOpSMod: case SpvOpUMod: case SpvOpFRem:
+    case SpvOpMatrixTimesScalar: case SpvOpVectorTimesMatrix: case SpvOpMatrixTimesVector: case SpvOpMatrixTimesMatrix:
+    case SpvOpOuterProduct: case SpvOpDot: case SpvOpTranspose: case SpvOpVectorExtractDynamic: case SpvOpVectorInsertDynamic:
+    case SpvOpIAddCarry: case SpvOpISubBorrow: case SpvOpUMulExtended: case SpvOpSMulExtended:
+    case SpvOpUConvert: case SpvOpSConvert: case SpvOpFConvert: case SpvOpQuantizeToF16:
+    case SpvOpAny: case SpvOpAll: case SpvOpIsInf: case SpvOpIsFinite: case SpvOpIsNormal: case SpvOpSignBitSet:
+    case SpvOpLessOrGreater: case SpvOpOrdered: case SpvOpUnordered: case SpvOpLogicalEqual: case SpvOpLogicalNotEqual:
+    case SpvOpUGreaterThan: case SpvOpSGreaterThanEqual: case SpvOpSLessThan: case SpvOpSLessThanEqual:
+    case SpvOpFUnordEqual: case SpvOpFUnordNotEqual: case SpvOpFUnordLessThan: case SpvOpFUnordGreaterThan:
+    case SpvOpFUnordLessThanEqual: case SpvOpFUnordGreaterThanEqual:
+    case SpvOpNot: case SpvOpBitFieldInsert: case SpvOpBitFieldSExtract: case SpvOpBitFieldUExtract:
+    case SpvOpBitReverse: case SpvOpBitCount:
+    case SpvOpDPdx: case SpvOpDPdy: case SpvOpFwidth: case SpvOpDPdxFine: case SpvOpDPdyFine: case SpvOpFwidthFine:
+    case SpvOpDPdxCoarse: case SpvOpDPdyCoarse: case SpvOpFwidthCoarse:
         return 1;
     default: return -1;
     }
@@ -168,9 +185,18 @@ static void lp_adapt_fout(uint8_t **bytes, size_t *len, const struct s2a_frag_ou
                 ids[p[j]].in_main = 1;
             }
             break;
+        // 鸿蒙离线库在支持 VK_KHR_shader_float_controls 且报 f32 冲零的设备上带
+        // DenormFlushToZero 32 执行模式和 SPV_KHR_float_controls 扩展（DenormFlushToZero
+        // 能力本就放行：OpCapability 不按能力筛）。这里只改输出变量类型和存储前的按位
+        // 转换，与 f32 非规格化数冲零无关：冲零只作用于浮点运算，输出改成整数后存的值
+        // 不再经过浮点运算。别的位宽、别的 float controls 模式仍拒。
         case SpvOpExecutionMode:
-            if (wc != 3 || !entry || p[1] != entry ||
-                (p[2] != SpvExecutionModeOriginUpperLeft && p[2] != SpvExecutionModeEarlyFragmentTests)) goto done;
+            if (!entry || p[1] != entry) goto done;
+            if (wc == 3 && (p[2] == SpvExecutionModeOriginUpperLeft || p[2] == SpvExecutionModeEarlyFragmentTests)) break;
+            if (wc == 4 && p[2] == SpvExecutionModeDenormFlushToZero && p[3] == 32) break;
+            goto done;
+        case SpvOpExtension: // 只认字面串恰好是 "SPV_KHR_float_controls"，含结尾 0 与末字补零。
+            if (wc != 7 || memcmp(p + 1, "SPV_KHR_float_controls\0", 24)) goto done;
             break;
         case SpvOpName: {
             if (wc < 3 || !p[1] || p[1] >= bound) goto done;
@@ -180,7 +206,7 @@ static void lp_adapt_fout(uint8_t **bytes, size_t *len, const struct s2a_frag_ou
             for (const uint8_t *b = zero + 1; b < last + sizeof *p; b++) if (*b) goto done;
             break;
         }
-        case SpvOpExtension: case SpvOpExecutionModeId: case SpvOpDecorationGroup:
+        case SpvOpExecutionModeId: case SpvOpDecorationGroup:
         case SpvOpGroupDecorate: case SpvOpGroupMemberDecorate: case SpvOpDecorateId:
         case SpvOpDecorateString: case SpvOpMemberDecorateString:
             goto done;

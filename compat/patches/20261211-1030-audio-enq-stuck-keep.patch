@@ -1,0 +1,65 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index 601459493c1e17a4176e97366b5dea223c9f41de..53d15d40d7cf0be223b940c6b45666e9d6c42ffb 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -176,7 +176,7 @@ namespace Ryujinx.Audio.Backends.Apple
+         //   随后停流全无声，切窗口走解冻路径重启输出队列后立刻回到 10 ms 级——慢的是交设备这一步而不是混音计算（快路径是进程级静态开关，重启队列碰不到它）。
+         //   原兜底只看「设备多久没回调、在途有数据」，交设备本身卡住时生产方被拖住、在途见底，兜底不触发；iOS 有回调静默兜底，Mac 这条从来接不住
+         private const int EnqueueStuckMs = 250;
+-        private long _enqStuckTicks;   // 上次看门狗以来最长的一次交设备（Submit 写，看门狗取走清零）
++        private long _enqStuckTicks;   // 上次看门狗以来最长的一次交设备（Submit 写；看门狗按它动手或判定作废时才清零，见 S2ACheckStall）
+         // 测试钩子：S2A_AUDIO_TEST_ENQ_STALL_AT=<秒>:<毫秒> —— 开播后到点，一次交设备在计时窗口里睡这么久，模拟输出队列卡死（服务层单测 --apple-audio-enqueue-stuck）
+         private static readonly (int AtS, int Ms) _testEnqStall = ParseProdStall(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_ENQ_STALL_AT"));
+         private bool _testEnqStallDone;
+@@ -538,7 +538,10 @@ namespace Ryujinx.Audio.Backends.Apple
+         {
+             int zero = Interlocked.Exchange(ref _zeroReturns, 0);
+             long returned = Interlocked.Exchange(ref _returnedBytes, 0), elapsed = now - _timelineTicks;
+-            long enq = Interlocked.Exchange(ref _enqStuckTicks, 0);
++            // 交设备卡死的读数只在动手（重启）或判定作废（没开播 / 解冻宽限期）时清零：原先每拍先 Exchange 取走清零，
++            //   赶上「上次重启后 2 秒退避」或「队列正在重开」那一拍不能动手，这次卡死就丢了、以后也不会因它重启
++            //   （12-11 门禁满载：设备回调晚、「150 ms 没回调」兜底先重启一次，退避正好盖住 600 ms 的交设备卡死，单测红在「没重启」）
++            long enq = Interlocked.Read(ref _enqStuckTicks);
+ 
+             _timelineTicks = now;
+ 
+@@ -546,6 +549,10 @@ namespace Ryujinx.Audio.Backends.Apple
+             {
+                 _timeline.Reset();
+                 _verifyTicks = 0;   // 游戏停播 / 没开播：这次重启不下结论
++                if (!_started)
++                {
++                    Interlocked.Exchange(ref _enqStuckTicks, 0);   // 没开播：读数作废；队列正在重开（_queueRunning 假）时留着，开好后再判
++                }
+ 
+                 return;
+             }
+@@ -560,6 +567,11 @@ namespace Ryujinx.Audio.Backends.Apple
+                     Volatile.Write(ref _lastCallbackTicks, now);   // 冻结 / 挂起的时间不算「设备没有回调」
+                 }
+ 
++                if (grace)
++                {
++                    Interlocked.Exchange(ref _enqStuckTicks, 0);   // 解冻宽限期里的交设备卡死只记、不重启（见下），读数作废
++                }
++
+                 if (grace && enq * 1000 >= (long)EnqueueStuckMs * Stopwatch.Frequency)
+                 {
+                     Console.Error.WriteLine($"[声] 【黄】输出 #{_diag.Index}：解冻后 {(now - _thawTicks) * 1000 / Stopwatch.Frequency} ms 内一次交设备卡了 {enq * 1000 / Stopwatch.Frequency} ms（回前台时系统重新激活音频会话），按过渡处理、不重启输出队列");
+@@ -569,6 +581,7 @@ namespace Ryujinx.Audio.Backends.Apple
+             // #1598：交设备卡死（见 EnqueueStuckMs）→ 与解冻路径同一个动作：停队列、收回在途、重新开播。各平台都接，退避同下面的兜底
+             if (!grace && enq * 1000 >= (long)EnqueueStuckMs * Stopwatch.Frequency && _healOn && now - _lastHealTicks >= (long)HealBackoffMs * Stopwatch.Frequency / 1000)
+             {
++                Interlocked.Exchange(ref _enqStuckTicks, 0);
+                 _timeline.Reset();
+                 S2ARecover($"兜底：一次交设备（AudioQueueEnqueueBuffer）卡了 {enq * 1000 / Stopwatch.Frequency} ms，输出队列卡死", false, now, true);
+ 
+@@ -777,6 +790,8 @@ namespace Ryujinx.Audio.Backends.Apple
+                     return;
+                 }
+ 
++                Interlocked.Exchange(ref _enqStuckTicks, 0);   // 这次重启之前的交设备卡死读数随之作废（重启接住了它），只留重启之后新记的
++
+                 rebuild |= _queueDead;
+                 _lastHealTicks = now;
+                 long inFlightFrames = _pump.InFlightBytes / _bytesPerFrame;

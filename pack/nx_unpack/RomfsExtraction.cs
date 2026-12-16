@@ -246,7 +246,7 @@ static class RomfsExtraction {
                 }
             })).ToArray();
             try {
-                using var handle = File.OpenHandle(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.None, total);
+                using var handle = OutputSpace.Create(stage, total);
                 int shown = 0;
                 // 出包进度（S2A_PROGRESS，同 RomfsImageList 的「解包·资源镜像（MB）」）：每秒至多一行、写完补满。D-H35J（mac 0.6.8，15.8 GB 镜像约 12 MB/s 写了 20 多分钟）：
                 //   这条路原先只往控制台打每 10% 一行，作业层收不到，界面 22 分钟只有心跳，玩家以为卡死、在 90% 处取消

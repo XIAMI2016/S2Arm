@@ -15,21 +15,44 @@
 #   bash android/tests/vk/run.sh --pipe-call-lifetime  # 在途管线调用阻止 close 拆资源，并允许超时后重试
 #   bash android/tests/vk/run.sh --feedback-core    # 附件反馈快照、VVL 与同包负控（独立夹具，见 standalone/）
 #   bash android/tests/vk/run.sh --<名>            # android/tests/vk/standalone/<名>.sh 里的任一独立夹具
+#   bash android/tests/vk/run.sh --list            # 只列默认档要跑的部分（独立夹具名，主套件记 main），不跑
 # 环境：
 #   S2A_LAVAPIPE_ICD   指定 lavapipe ICD json（默认找 ~/.local / /usr/share/vulkan/icd.d）
 #   S2A_VK_LAYER_DIR   指定 validation 层目录（默认找 ~/.local / /usr/share/vulkan/explicit_layer.d）
+#   S2A_VK_PART        默认档只跑一部分（模拟机型档分片用，见 sim_tiers.sh）：main = 除独立夹具外的全部；
+#                      fixtures:<k>/<n> = 独立夹具里序号 % n == k 的那些。main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
 # 没装 lavapipe / validation 时不静默跳过（#784）：macOS 一律、Linux 宿主缺原生工具时进共享离线容器（tests/vulkan/），
 # 容器也没准备好才退出码 2（红）。
 # 默认档先在宿主跑真编译器链（android/tests/gs_compiler_chain_test.py → build/696-real-compiler）再跑后端用例。链要 dotnet
 # （.NET 10 SDK，在 PATH 上）、固定的 NDK 29.0.14206865（设 ANDROID_NDK_HOME，或放在 $ANDROID_HOME/ndk/、~/Android/Sdk/ndk/ 下）、
 # 首次联网还原 NuGet，所以只能在宿主上出（macOS 每次重出，Linux 缺 program.json 才出）；离线容器里跑不了。
 set -euo pipefail
+vk_fixture_na=0      # 本模拟档不适用而没跑的独立夹具数（夹具头写明原因）
 vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循环）
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
 # 独立夹具：android/tests/vk/standalone/<模式名>.sh（模式名不带前导 --），单独 `--<模式名>` 只跑它，默认档逐个跑。
 #   新夹具只加一个文件，不改本脚本：原先每支 PR 都往下面的模式名单和分派段里加一行，同一天十几支在这几行上互相冲突。
+vk_part=${S2A_VK_PART:-}
+if [ -n "$vk_part" ] && [ "$vk_part" != main ] && ! { [[ "$vk_part" =~ ^fixtures:([0-9]+)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ]; }; then
+    echo "S2A_VK_PART 要写成 main 或 fixtures:<k>/<n>（0 <= k < n）：${vk_part}" >&2; exit 64
+fi
+vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
+if [ "$vk_part" != main ]; then
+    i=0
+    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+        if [ -z "$vk_part" ] || [ $((i % ${vk_part#*/})) -eq "$(p=${vk_part#*:}; echo "${p%/*}")" ]; then vk_fixtures+=("$f"); fi
+        i=$((i + 1))
+    done
+fi
+part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
+part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
+if [ "$mode" = --list ]; then
+    if part_main; then echo main; fi
+    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do basename "$f" .sh; done
+    exit 0
+fi
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
@@ -59,7 +82,7 @@ fi
 #   且三样产物（两份 json + 编译器 CLI）都在才复用，缺一样照样重出。
 # 链本身的断言在 android/test.sh 的门禁里照跑，这里只要它的产物。
 tbuf_cli=$repo/graphics/tools/direct/compiler/cli/bin/Release/net10.0/S2A.DirectCompiler.Cli.dll
-if { [ "$mode" = "--tbuf-compiler-core" ] || [ -z "$mode" ]; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
+if { [ "$mode" = "--tbuf-compiler-core" ] || { [ -z "$mode" ] && part_main; }; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
    { [ "${S2A_TBUF_REUSE:-0}" != 1 ] || [ ! -f "$repo/build/tbuf-real-red/production.json" ] ||
      [ ! -f "$repo/build/tbuf-real-red/profile.json" ] || [ ! -f "$tbuf_cli" ]; }; then
     python3 "$repo/android/tests/tbuf_compiler_chain_test.py"
@@ -80,7 +103,7 @@ fi
 if [ "$mode" = "--indirect-core" ] || [ "$mode" = "--zero-attr-core" ]; then
     core_modes=(default)
     if [ "$mode" = "--indirect-core" ]; then
-        core_test=t_replay_indirect; core_shaders=(replay_null_storage.vert replay_front_face.vert solid_green.frag quad.vert quad.frag count_args.comp replay_drv0.vert replay_drv0.frag replay_drv0_args.comp replay_binst.vert replay_binst.frag replay_binst_args.comp)
+        core_test=t_replay_indirect; core_shaders=(replay_null_storage.vert replay_front_face.vert solid_green.frag quad.vert quad.frag count_args.comp replay_drv0.vert replay_drv0.frag replay_drv0_args.comp replay_binst.vert replay_binst.frag replay_binst_args.comp quad_args.comp t2t_msaa_seed.frag)
     else
         core_test=t_replay_zero_attr; core_shaders=(zattr.vert replay_ui2f.vert quad.frag)
         core_modes=(0 1)   # DQ 线程跨会话沿用，开关两档用独立进程初始化
@@ -119,29 +142,40 @@ fi
 if [ "$mode" = "--compute-read-core" ] && [ "$(uname -s)" = Linux ]; then
     exec bash "$repo/android/tests/vk/run_compute_read.sh"
 fi
+# 下面三份夹具料与 TBUF 料同一规则：只有模拟机型档（S2A_TBUF_REUSE=1，同一检出连跑 16 遍，料与档无关）复用本检出里完整出过的那份，其余每次重出
+prep_reuse() { [ "${S2A_TBUF_REUSE:-0}" = 1 ] && [ -f "$1.done" ]; }
 # 存储缓冲窗口读回夹具（standalone/libpack-ssbo-window.sh）的料：翻译器出库的合成顶点段，要 dotnet，只能在宿主出（容器里没有）。
 #   默认档与 --libpack-ssbo-window 都先出；已在容器里（S2A_VULKAN_IMAGE_ID）就用宿主出好的那份。
 prep_ssbo_window_stages() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--libpack-ssbo-window" ]; then return 0; fi
-    rm -rf "$repo/build/libpack-ssbo-window/stages"
+    if [ -z "$mode" ] && ! part_has libpack-ssbo-window; then return 0; fi
+    if prep_reuse "$repo/build/libpack-ssbo-window/stages"; then return 0; fi
+    rm -rf "$repo/build/libpack-ssbo-window/stages" "$repo/build/libpack-ssbo-window/stages.done"
     S2A_DSH_VK_EMIT_DIR="$repo/build/libpack-ssbo-window/stages" bash "$repo/graphics/tools/direct/tests/t_dsh_vk.sh"
+    : > "$repo/build/libpack-ssbo-window/stages.done"
 }
 # 高级混合夹具（standalone/adv-blend.sh）的料：真编译器出的片元 SPIR-V（DirectCompiler.Tests --emit-adv）+ 独立参照算的期望，要 dotnet，只能在宿主出
 prep_adv_blend() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--adv-blend" ]; then return 0; fi
-    rm -rf "$repo/build/adv-blend"
+    if [ -z "$mode" ] && ! part_has adv-blend; then return 0; fi
+    if prep_reuse "$repo/build/adv-blend"; then return 0; fi
+    rm -rf "$repo/build/adv-blend" "$repo/build/adv-blend.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-adv "$repo/build/adv-blend")
     python3 "$repo/android/tests/vk/adv_blend_want.py" "$repo/build/adv-blend"
+    : > "$repo/build/adv-blend.done"
 }
 # HMMA 读取合并夹具（standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V（DirectCompiler.Tests --emit-hmma），里面是翻译器自己生成的
 #   dmsh_hmma16816_f16；改写只认这个辅助函数的规范化指纹，不能拿手写 GLSL 仿造。要 dotnet，只能在宿主出
 prep_hmma() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--hmma-gather" ]; then return 0; fi
-    rm -rf "$repo/build/hmma"
+    if [ -z "$mode" ] && ! part_has hmma-gather; then return 0; fi
+    if prep_reuse "$repo/build/hmma"; then return 0; fi
+    rm -rf "$repo/build/hmma" "$repo/build/hmma.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-hmma "$repo/build/hmma")
+    : > "$repo/build/hmma.done"
 }
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
@@ -167,7 +201,7 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
 fi
-if [ -z "$mode" ] && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
+if [ -z "$mode" ] && part_main && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
         echo "【红】缺 build/696-real-compiler/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
         echo "     先在宿主上出链：python3 android/tests/gs_compiler_chain_test.py；或直接运行 bash android/tests/vk/run.sh（宿主出链、再进容器）。" >&2
@@ -238,7 +272,7 @@ if [ -z "$glslc" ] && [ "$need_glslc" = 1 ]; then
 fi
 
 
-if [ "$mode" = "--compute-workgroup" ] || [ -z "$mode" ]; then
+if [ "$mode" = "--compute-workgroup" ] || { [ -z "$mode" ] && part_main; }; then
     S2A_LAVAPIPE_ICD="$icd" S2A_VK_LAYER_DIR="$layer" GLSLC="$glslc" bash "$repo/android/tests/vk/workgroup.sh"
     [ -z "$mode" ] || exit 0
 fi
@@ -273,8 +307,18 @@ export S2A_LAVAPIPE_ICD="$icd" S2A_VK_LAYER_DIR="$layer"
 if [ "$mode" = --feedback-read-mask-repro ]; then   # 独立夹具 feedback-read 的诊断变体（带参数，不在默认档）
     exec bash "$repo/android/tests/vk/standalone/feedback-read.sh" --mask-repro
 fi
+# 负对照段（【负对照开始】…【负对照结束】）里打出来的是「故意打坏的变异被抓到」的预期输出，不是红：段内以 FAIL 开头或带【红】的行
+#   改写成「负对照·预期：…」（12-12 全仓统一前缀，见 tools/test_wired_lint.py 负对照段注释），免得读日志的人把它当成本树的红（12-12 两条线被 BC 夹具负对照段的 FAIL 行误导过）。只改标准输出的段内行，
+#   段外原样；夹具自己的返回码不受影响（调用方取 PIPESTATUS[0]）。
+neg_relabel() {
+    awk '/【负对照开始】/ { inneg = 1; print; fflush(); next }
+         /【负对照结束】/ { inneg = 0; print; fflush(); next }
+         inneg && (/^FAIL/ || /【红】/) { line = $0; sub(/^FAIL:? ?/, "", line); gsub(/【红】/, "", line); print "负对照·预期：" line; fflush(); next }
+         { print; fflush() }'
+}
 if standalone_mode; then
-    exec bash "$repo/android/tests/vk/standalone/${mode#--}.sh"
+    set +e; bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+    exit "$r"
 fi
 if [ "$mode" = --copy-t2b-core ]; then
     exec bash "$repo/android/tests/vk/run_replay_copy_t2b.sh"
@@ -284,9 +328,14 @@ fi
 if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do
-        bash "$f" || { r=$?; vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
-    done
+    # 同时跑几个 = 门禁给这一步的核（GATE2_PAR）；不在门禁里缺省 1，自己要快就设 S2A_VK_JOBS
+    . "$repo/android/tests/vk/fixture_pool.sh"
+    vk_fixture_pool "${S2A_VK_JOBS:-${GATE2_PAR:-1}}" ${vk_fixtures[@]+"${vk_fixtures[@]}"} || exit 1
+fi
+if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
+    echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
+    if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
+    exit 0
 fi
 if [[ "$mode" == --pool-table* ]]; then
     exec bash "$repo/android/tests/vk/pool_table.sh" "${mode#--pool-table}"
@@ -335,7 +384,7 @@ out=$(mktemp -d "$TMPDIR/s2a-nvn-vk.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/shaders"
 if [ "$mode" != "--pipe-call-lifetime" ]; then
-for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
+for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp cs_exit_barrier.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
 done
 "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/tbuf_replay.frag" -o "$out/shaders/tbuf_replay.frag.spv"
@@ -356,6 +405,10 @@ inc=(-I "$repo/android/tests/vkhost"
 #   --dispatch-barrier-neg  检测器负控：测试钩子关掉后端派发前那道屏障、也不发游戏屏障，同步校验必须报写后读冒险；
 #   --xfer-dispatch         不发游戏屏障的四臂（none / resync / xseg / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
 # 原始日志不回显、只报条数（容器会把日志里的校验报错当成失败），留在 build/978-tests/。
+# 负对照档（模式名带 -neg）的原始输出按设计带 FAIL / 【红】：包进标记（门禁取红因跳过段内，neg_relabel 改写成预期行）；
+#   判定没击中的那句【红】在 neg_end 之后打，留在段外
+neg_begin() { case "$mode" in *-neg*) echo '【负对照开始】' ;; esac; }
+neg_end() { case "$mode" in *-neg*) echo '【负对照结束】' ;; esac; }
 if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] || [ "$mode" = "--xfer-dispatch" ]; then
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv"
     src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c")
@@ -434,7 +487,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
+    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -482,15 +535,21 @@ if [[ "$mode" == --msaa-neg-* ]]; then
 import pathlib, sys
 mode, source, target = sys.argv[1:]
 s = pathlib.Path(source).read_text()
+UP = '    if (want > 1) for (uint32_t n = want << 1; n <= 16; n <<= 1) if (available & n) return n;\n'
 changes = {
     '--msaa-neg-pick': ('uint32_t actual = samples <= 16 ? msaa_pick(samples, ip.sampleCounts) : 0;', 'uint32_t actual = 0;'),
     '--msaa-neg-pipe': ('c->pass_natt && p->pass && p->actual_samples != c->pass_samples', 'c->pass_natt && p->pass && 0 && p->actual_samples != c->pass_samples'),
-    '--msaa-neg-sampled': ('if (bt && bt->samples == 1 && (bt->target', 'if (bt && 0 && bt->samples == 1 && (bt->target'),
+    # 守卫负控要先落到 1x：一并去掉向上取档（#3078），否则宿主缺 2x 时贴图升到 4x、守卫根本不触发
+    '--msaa-neg-sampled': [(UP, ''), ('if (bt && bt->samples == 1 && (bt->target', 'if (bt && 0 && bt->samples == 1 && (bt->target')],
+    # #3078 负控：退回「只向下」→ 2x 落到 1x，C1072 采样用例必须红在升档断言
+    '--msaa-neg-up': [(UP, '')],
     '--msaa-neg-attachment': ('if (attachment_samples && attachment_samples != n) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_attachment_mismatch: 颜色附件样本数不一致"); return; }', 'if (0 && attachment_samples && attachment_samples != n) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_attachment_mismatch: 颜色附件样本数不一致"); return; }'),
 }
-a, b = changes[mode]
-if s.count(a) != 1: raise SystemExit('MSAA negative control anchor changed: ' + mode)
-pathlib.Path(target).write_text(s.replace(a, b))
+edits = changes[mode]
+for a, b in (edits if isinstance(edits, list) else [edits]):
+    if s.count(a) != 1: raise SystemExit('MSAA negative control anchor changed: ' + mode)
+    s = s.replace(a, b)
+pathlib.Path(target).write_text(s)
 PYMSAA
     src[1]="$out/msaa_mutant.c"
 fi
@@ -663,8 +722,10 @@ fi
 if [[ "$mode" == --pipe-creation-feedback* ]]; then
     log="$out/${mode#--}.log"
     set +e
+    neg_begin
     S2A_TEST_LOGICOP_ONLY=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --pipe-creation-feedback 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
     if [ "$mode" = "--pipe-creation-feedback-neg-valid" ]; then
@@ -727,8 +788,10 @@ if [ "$mode" = "--cmdpool-only" ] || [ "$mode" = "--cmdpool-neg" ]; then
     for dq in 0 1; do
         if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
         set +e
+        neg_begin
         timeout 120 "$out/t_backend_vk" "$out/shaders" --cmdpool-only 2>&1 | tee "$out/cmdpool-$dq.log"
         rc=${PIPESTATUS[0]}
+        neg_end
         set -e
         if ! grep -q '^device: llvmpipe' "$out/cmdpool-$dq.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/cmdpool-$dq.log"; then
             echo "【红】C1581 DQ=$dq 非 lavapipe 或校验错误" >&2; bad=1
@@ -764,11 +827,7 @@ fi
 # 机型能力模拟（可选）：S2A_VK_PROFILE_LAYER_DIR 指 VK_LAYER_KHRONOS_profiles 所在目录时，把它排在 validation
 # 之下（离驱动更近），让 lavapipe 按 VK_KHRONOS_PROFILES_* 指定的机型能力档上报；validation 看到的是模拟后的能力。
 # 成套的模拟机型档（无 BC / 无 D24 / 无顶点存储 / 无裁剪距离 / 无双源混合 / 无校准时间戳 / 负对照）见 sim_tiers.sh（#429）。
-# 设了 VK_LAYER_PATH 时加载器不认 VK_ADD_LAYER_PATH / VK_LOADER_LAYERS_ENABLE，只能在这里拼。
-if [ -n "${S2A_VK_PROFILE_LAYER_DIR:-}" ]; then
-    export VK_LAYER_PATH=${VK_LAYER_PATH:+$VK_LAYER_PATH:}$S2A_VK_PROFILE_LAYER_DIR
-    export VK_INSTANCE_LAYERS=${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_KHRONOS_profiles
-fi
+. "$repo/android/tests/vk/profile_env.sh"
 
 # 真实探测：独立进程执行控制、GS 单独和两个 GS+遮挡臂；只有四臂全 ok
 # 才生成供生产 gs_path 读取的结果。此判定是生产 verdict 的严格子集。
@@ -797,8 +856,10 @@ if [[ "$mode" == --msaa-* ]]; then
         rc=$?
         cp "$repo/build/msaa-tests/negative-attachment.log" "$out/msaa-log"
     else
+        neg_begin
         timeout 60 "$out/t_backend_vk" "$out/shaders" --msaa-only 2>&1 | tee "$out/msaa-log"
         rc=${PIPESTATUS[0]}
+        neg_end
     fi
     set -e
     if [ "$mode" = "--msaa-only" ]; then
@@ -806,7 +867,8 @@ if [[ "$mode" == --msaa-* ]]; then
         exit "$rc"
     fi
     case "$mode" in
-        --msaa-neg-pick) expected='C1072 2x requested, expect 1x image' ;;
+        --msaa-neg-pick) expected='C1072 2x requested, expect ' ;;
+        --msaa-neg-up) expected='C1072 2x sampled actual=1 expect=' ;;
         --msaa-neg-pipe) expected='C1072 pipeline mismatch rejected before draw' ;;
         --msaa-neg-sampled) expected='C1072 single sample must reject MS shader before draw' ;;
         --msaa-neg-attachment) expected='C1072 inconsistent attachments rejected before renderpass' ;;
@@ -819,11 +881,11 @@ if [[ "$mode" == --msaa-* ]]; then
         if [ "$count" -ne 1 ] || ! grep -q 'VUID-VkSubpassDescription-pColorAttachments-09430' "$out/msaa-log"; then
             echo "【红】混合附件负控的校验报错不是预期一条（count=${count}）；原文在 build/msaa-tests/negative-attachment.log" >&2; exit 1
         fi
-        echo 'PASS: 混合附件触发预期校验错误 1 条，原文在 build/msaa-tests/negative-attachment.log'
+        echo '【负对照开始】'; echo '负对照·预期：混合附件触发预期校验错误 1 条，原文在 build/msaa-tests/negative-attachment.log'; echo '【负对照结束】'
     elif grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/msaa-log"; then
         echo "【红】$mode 有非预期 Vulkan 校验报错" >&2; exit 1
     fi
-    echo "PASS: $mode 命中预期断言（validation 输出见上）"
+    echo '【负对照开始】'; echo "负对照·预期：$mode 命中预期断言「${expected}」"; echo '【负对照结束】'
     exit 0
 fi
 
@@ -844,8 +906,10 @@ if [[ "$mode" == --clear-capacity* ]]; then
     for dq in 0 1; do
         if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
         set +e
+        neg_begin
         timeout 120 "$out/t_backend_vk" "$out/shaders" --clear-capacity 2>&1 | tee "$out/clear-capacity-dq${dq}.log"
         rc=${PIPESTATUS[0]}
+        neg_end
         set -e
         log="$out/clear-capacity-dq${dq}.log"
         expected_rc=0; expected_failures=0
@@ -1009,13 +1073,15 @@ fi
 
 if [ "$mode" = "--separate-neg-sampler" ]; then
     set +e
+    neg_begin
     timeout 60 "$out/t_backend_vk" "$out/shaders" 2>&1 | tee "$out/separate-neg-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if [ "$rc" -eq 0 ] || ! grep -q 'round 0 pixel 0: 0,255,0,255' "$out/separate-neg-log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-|commit round|wait round' "$out/separate-neg-log"; then
         echo '【红】分离采样器来源负控未击中像素断言，或 validation 有报错' >&2; exit 1
     fi
-    echo 'PASS: 改错采样器来源命中像素负控，validation 0 条'; exit 0
+    echo '【负对照开始】'; echo '负对照·预期：改错采样器来源命中像素断言，validation 0 条'; echo '【负对照结束】'; exit 0
 fi
 if [ "$mode" = "--separate-core" ]; then
     set +e
@@ -1043,8 +1109,10 @@ if [ "$mode" = "--tbuf-compiler-core" ]; then
 fi
 if [[ "$mode" == --tbuf-* ]]; then
     set +e
+    neg_begin
     timeout 60 "$out/t_backend_vk" "$out/shaders" 2>&1 | tee "$out/tbuf-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if ! grep -q llvmpipe "$out/tbuf-log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/tbuf-log"; then
         echo '【红】TBUF 回放设备非 lavapipe 或 validation 有报错' >&2; exit 1
@@ -1079,15 +1147,35 @@ if [ "$mode" = "--gs-core" ]; then
 fi
 if [ "$mode" = "--gs-no-cap" ] || [ "$mode" = "--gs-neg-cap" ]; then
     set +e
-    env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-no-cap 2>&1 | tee "$out/gs-log"
+    neg_begin
+    env -u S2A_CAPPROBE_RESULT S2A_VK_TEST_HIDE_GS=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-no-cap 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if [ "$mode" = "--gs-neg-cap" ]; then
         if [ "$rc" -eq 0 ] || ! grep -q 'no capability refuses GS shader before Vulkan' "$out/gs-log"; then echo '【红】无能力负控未击中' >&2; exit 1; fi
         echo 'PASS: 忽略无能力时目标断言红'; exit 0
     fi
     if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-log"; then echo '【红】无探测拒绝失败' >&2; exit 1; fi
-    echo 'PASS: 无探测时 GS 未启用且 shader 拒绝'; exit 0
+    echo 'PASS: 设备没有 geometryShader 时 GS 未启用且 shader 拒绝'; exit 0
+fi
+# #3033：几何 + 遮挡查询组合不安全（不给探针结果）→ 几何着色器照开、几何阶段绘制的查询读回按可见；组合安全（探针 supported）→ 照常计数。
+#   --gs-occ-neg：测试钩子关掉读回的「强制可见至少 1」，不安全臂必须红在「GS+occ 读回」
+if [ "$mode" = "--gs-occ" ] || [ "$mode" = "--gs-occ-neg" ]; then
+    set +e
+    if [ "$mode" = "--gs-occ-neg" ]; then
+        env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-neg > "$out/gs-occ-neg.log" 2>&1; rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! grep -q 'GS+occ 读回' "$out/gs-occ-neg.log"; then echo '【负对照开始】'; cat "$out/gs-occ-neg.log"; echo '【负对照结束】'; echo '【红】gs-occ 负对照没红在读回' >&2; exit 1; fi
+        echo 'PASS: 去掉强制可见时不安全臂红在「GS+occ 读回」'; exit 0
+    fi
+    env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-unsafe > "$out/gs-occ-unsafe.log" 2>&1; r1=$?
+    timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-safe > "$out/gs-occ-safe.log" 2>&1; r2=$?
+    set -e
+    grep -h 'GS+occ（' "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"
+    if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"; then
+        cat "$out/gs-occ-unsafe.log" "$out/gs-occ-safe.log"; echo "【红】GS+occ rc=$r1/$r2" >&2; exit 1; fi
+    echo 'PASS: 组合不安全时几何着色器照开、查询读回按可见；组合安全时照常计数；validation 0 条'; exit 0
 fi
 if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
     set +e
@@ -1100,7 +1188,7 @@ if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
     if ! grep -q "$expected" "$out/gs-log" || { [ "$rc" -eq 0 ] && ! grep -qE 'Validation Error|VUID-' "$out/gs-log"; }; then
         echo "【红】$mode 负控未击中预期" >&2; exit 1
     fi
-    echo "PASS: $mode 命中预期红"; exit 0
+    echo '【负对照开始】'; echo "负对照·预期：$mode 命中预期「${expected}」"; echo '【负对照结束】'; exit 0
 fi
 if [ "$mode" = "--gs-only" ] || [ "$mode" = "--gs-compiler" ]; then
     shader_dir="$out/shaders"

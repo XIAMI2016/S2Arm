@@ -7,6 +7,7 @@
 # 门禁覆盖：graphics/tools/direct/tests/parity_corpus/* tests/libpack_device_parity_test.sh graphics/tools/direct/tests/parity/* graphics/tools/direct/dsh/* graphics/tools/direct/compiler/* android/tests/vk/profiles/devices/*
 set -u
 R=$(cd "$(dirname "$0")/.." && pwd)
+. "$R/tests/lib/verdict.sh"   # 12-15 门禁洞：退出 0 还要见到比较器自己的收尾行（0 例 / Main 前退出判红）
 T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/parity.XXXXXX")" && pwd -P); trap 'rm -rf "$T"' EXIT
 red() { echo "🔴 双翻等价门禁：$1"; exit 1; }
 CORPUS=$R/graphics/tools/direct/tests/parity_corpus
@@ -27,5 +28,5 @@ make -s -C "$R/graphics/dsx" "$LIB" > "$T/make.log" 2>&1 || red "libdsx 编不�
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 "$DN" build "$R/graphics/tools/direct/tests/parity/S2A.Parity.Tests.csproj" -c Release -p:ArtifactsPath="$T/art" -p:NuGetAudit=false --verbosity quiet > "$T/build.log" 2>&1 \
   || red "比较器工程编不过：$(grep -m1 ' error ' "$T/build.log" | cut -c1-200)"
-"$DN" "$T/art/bin/S2A.Parity.Tests/release/S2A.Parity.Tests.dll" "$CORPUS" "$DEVICES" "$XC" "$T/work" --dsx "$LIB" || exit 1
+need_verdict '^结果：[1-9][0-9]* 绿 / 0 红$' "$DN" "$T/art/bin/S2A.Parity.Tests/release/S2A.Parity.Tests.dll" "$CORPUS" "$DEVICES" "$XC" "$T/work" --dsx "$LIB" || exit 1
 echo "✓ 双翻等价门禁过"

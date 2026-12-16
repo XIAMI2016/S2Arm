@@ -123,6 +123,8 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.Applicati
             ApplicationId applicationId = new(process.Identity.ApplicationId);
 
             ApplicationControlProperty nacp = process.ApplicationControlProperties;
+            // S2Arm（D-6BQ7）：同 ProcessLoaderHelper.EnsureSaveData，存档属主按本程序访问控制许可的来（本地副本，游戏读到的控制数据不变）
+            if (S2AHooks.SaveDataOwner != null) nacp.SaveDataOwnerId = S2AHooks.SaveDataOwner(nacp.SaveDataOwnerId);
 
             LibHac.HorizonClient hos = context.Device.System.LibHacHorizonManager.AmClient;
             LibHac.Result result = hos.Fs.EnsureApplicationSaveData(out long requiredSize, applicationId, in nacp, in userId);
@@ -341,6 +343,8 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.Applicati
             ApplicationId applicationId = new(process.Identity.ApplicationId);
 
             ApplicationControlProperty nacp = process.ApplicationControlProperties;
+            // S2Arm（D-6BQ7）：同 ProcessLoaderHelper.EnsureSaveData，存档属主按本程序访问控制许可的来（本地副本，游戏读到的控制数据不变）
+            if (S2AHooks.SaveDataOwner != null) nacp.SaveDataOwnerId = S2AHooks.SaveDataOwner(nacp.SaveDataOwnerId);
 
             LibHac.Result result = _horizon.Fs.CreateApplicationCacheStorage(out long requiredSize,
                 out CacheStorageTargetMedia storageTarget, applicationId, in nacp, index, saveSize, journalSize);

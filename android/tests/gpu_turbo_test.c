@@ -8,6 +8,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -21,14 +22,19 @@ static int checks, failed;
 static _Atomic uint64_t fake_now, fake_proc_cpu_ms, fake_thr_cpu_ms;
 static _Atomic int gate_on, prop_reads, legacy_prop_reads, unexpected_reads;
 static _Atomic uint32_t gpu_cur_khz, gpu_max_khz;
+static _Atomic int gpu_deny_errno, gpu_reads;   // 非 0：频率文件按这个 errno 打不开（模拟 SELinux 拒绝）；gpu_reads 记读了几次
 static _Atomic int turbo_state, turbo_calls, turbo_ret;
 static _Atomic(const char *) prop_gpu, prop_cpu;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char log_buf[65536];
 
+int s2a_idle_is_active(void) { return 0; }   // 替身：产物里由 idle_pace.c 提供（core-link/LinkSources.cmake 同链）
 int s2a_gpu_turbo_test_gate(void) { return atomic_load(&gate_on); }
 int s2a_gpu_turbo_test_read(const char *path, char *buf, size_t n) {
     uint32_t k = 0;
+    const int deny = atomic_load(&gpu_deny_errno);
+    if (!strncmp(path, "/sys/class/kgsl/", 16)) atomic_fetch_add(&gpu_reads, 1);
+    if (deny && !strncmp(path, "/sys/class/kgsl/", 16)) { errno = deny; return -1; }
     if (!strcmp(path, "/sys/class/kgsl/kgsl-3d0/gpuclk"))
         k = atomic_load(&gpu_cur_khz);
     else if (!strcmp(path, "/sys/class/kgsl/kgsl-3d0/max_gpuclk"))
@@ -196,7 +202,23 @@ static void test_frame_stats(void) {
     CHECK(log_has("帧间隔 5.0 s"));
     CHECK(log_has("进程 CPU 244 ms 监控线程 3 ms"));
     CHECK(log_has("GPU 锁频=关"));
+    CHECK(log_has("| 时刻 "));
     s2a_gpu_turbo_stop();
+}
+
+// 频率文件被 SELinux 拒：两个文件各只读一次、各记一行，之后整局不再读；帧间隔行照出（没有 GPU 频率尾巴）
+static void test_freq_denied(void) {
+    world_reset();
+    atomic_store(&gpu_deny_errno, EACCES); atomic_store(&gpu_reads, 0);
+    start_game();
+    CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    run_fps(20.0, 21);
+    CHECK(log_has("帧间隔 5.0 s"));
+    CHECK(log_has("GPU 频率文件读不了（权限拒绝）：/sys/class/kgsl/kgsl-3d0/gpuclk，本局不再读"));
+    CHECK(log_has("GPU 频率文件读不了（权限拒绝）：/sys/class/kgsl/kgsl-3d0/max_gpuclk，本局不再读"));
+    CHECK(atomic_load(&gpu_reads) == 2);
+    s2a_gpu_turbo_stop();
+    atomic_store(&gpu_deny_errno, 0);
 }
 
 int main(void) {
@@ -205,6 +227,7 @@ int main(void) {
     test_lifecycle();
     test_debug_gate();
     test_frame_stats();
+    test_freq_denied();
     CHECK(atomic_load(&unexpected_reads) == 0);
     if (failed) { fprintf(stderr, "gpu turbo runtime: %d checks failed\n", failed); return 1; }
     printf("gpu turbo runtime: passed (%d assertions)\n", checks);

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+// 间接绘制记录换算（rp_indirect_quads.inc）。第 i 个工作组换第 i 条记录。
+//   mode 0：DrawArraysIndirect 的四边形 {顶点数, 实例数, 首顶点, 首实例} → 带索引的 {索引数, 实例数, 0, 首顶点, 首实例}，索引用共享的 0,1,2,0,2,3
+//   mode 1：四边形带，不带索引（words 4）或带索引（words 5）：只把顶点数取偶、不足 4 归零，其余照抄，按三角带画
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint w[]; } src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint w[]; } dst;
+layout(push_constant) uniform Job { uint src_word, src_stride, words, mode, max_quads; } job;
+void main() {
+    uint i = gl_WorkGroupID.x, s = job.src_word + i * job.src_stride, d = i * (job.mode == 0 ? 5 : job.words);
+    uint n = src.w[s];
+    if (job.mode == 0) {
+        dst.w[d] = min(n / 4, job.max_quads) * 6;
+        dst.w[d + 1] = src.w[s + 1];
+        dst.w[d + 2] = 0;
+        dst.w[d + 3] = src.w[s + 2];
+        dst.w[d + 4] = src.w[s + 3];
+    } else {
+        dst.w[d] = n < 4 ? 0 : n & ~1u;
+        for (uint k = 1; k < job.words; k++) dst.w[d + k] = src.w[s + k];
+    }
+}

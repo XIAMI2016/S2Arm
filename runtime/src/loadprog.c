@@ -2,6 +2,7 @@
 #include "native.h"
 #include "s2a_loadprog.h"
 #include "s2a_docs.h"   // 文档根唯一取法
+#include "../../graphics/nvn/gfx/nvn/par_ident.h"   // par_ident_lite：归档身份（不开设备的部分）
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -20,7 +21,7 @@ static double g_rate;                             // 真现编 / 秒，按 1 秒
 static uint64_t g_rate_t; static long g_rate_done;   // 窗口起点与那一刻的真现编数
 static double g_frac;                             // 显示过的最大进度
 static double g_eta_shown = -1; static uint64_t g_eta_t, g_slow_since;   // 显示的剩余秒数、它的时刻、新估计持续偏高的起点
-static char g_pack[24];
+static char g_pack[24], g_ident[160];   // 本次的出包指纹、归档身份（s2a_load_first_run 取，预热完写进 warm_done）
 static _Atomic int g_begun;                       // s2a_load_begin 调过 = 有加载页前端（iOS）；Mac / 安卓宿主没有
 
 static double env_s(const char *k, double d) { const char *e = getenv(k); double v = e && *e ? atof(e) : d; return v > 0 ? v : d; }
@@ -80,13 +81,19 @@ int s2a_load_warm_tick(uint64_t now, long done, long total) {
 static void docs_path(char *out, size_t n, const char *name) {
     s2a_docs_path(out, n, "wire%s%s", name ? "/" : "", name ? name : "");
 }
+// warm_done 一行「出包指纹<TAB>归档身份」（par_ident_lite：格式号、翻译链、系统版本与构建号）：两项都对上才算本包完整预热过。
+//   12-10：原先只记出包指纹，升级 App / 系统后本机归档因身份不符被清空（pso_archive.h），这里却仍判「之后的启动」、首帧前不等，
+//   清空后的第一局全在局内首遇现编。只有指纹的旧格式按首次算（预热完照新格式重写）
 int s2a_load_first_run(const char *pack) {
     snprintf(g_pack, sizeof g_pack, "%s", pack && *pack ? pack : "-");
-    char p[1200], w[64] = ""; docs_path(p, sizeof p, "warm_done");
+    par_ident_lite(g_ident, sizeof g_ident);
+    char p[1200], w[sizeof g_pack + sizeof g_ident + 4] = ""; docs_path(p, sizeof p, "warm_done");
     FILE *f = fopen(p, "r"); if (!f) return 1;
     int ok = fgets(w, sizeof w, f) != NULL; fclose(f);
-    w[strcspn(w, " \t\r\n")] = 0;
-    return !(ok && !strcmp(w, g_pack) && strcmp(g_pack, "-"));
+    w[strcspn(w, "\r\n")] = 0;
+    char *id = strchr(w, '\t'); if (!id) return 1;
+    *id++ = 0;
+    return !(ok && !strcmp(w, g_pack) && strcmp(g_pack, "-") && !strcmp(id, g_ident));
 }
 // 首帧回调（ap_host.c s2a_frame_presented）在直连层首次提交之前就来了，预热等待发生在首次提交里：此时还在「优化画面」= 屏上其实没有画面，
 //   页面不收、只记首帧已到，等预热结束（全部编完或不再等）再收。10-30 真机怪猎崛起冷首启：首帧回调 0.96 秒就收了页，之后预热等了 15 秒黑屏
@@ -102,7 +109,7 @@ static void mark_warm_done(void) {
     if (mkdir(d, 0755) && errno != EEXIST) return;
     snprintf(p, sizeof p, "%s/warm_done", d); snprintf(t, sizeof t, "%s.tmp", p);
     FILE *f = fopen(t, "w"); if (!f) return;
-    fprintf(f, "%s\n", g_pack);
+    fprintf(f, "%s\t%s\n", g_pack, g_ident);
     if (fclose(f) || rename(t, p)) LOG("【红】加载页：写 %s 失败（errno %d）", p, errno);
     else LOG("加载页：本包预热已全部编完，之后的启动只显示简短启动画面");
 }

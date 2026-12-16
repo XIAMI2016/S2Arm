@@ -134,6 +134,17 @@ struct ShellSettingsView: View {
                                 .accessibilityIdentifier("shellSettings.close")
                                 .shellTarget("shs.close", radius: 22, action: onClose)
                         }.id("shs.top")
+                        // S2Arm: "Pack on this iPhone" (0.8.0; first group since #3115, it sat below Sound): pick an original game file, the host packs it into the library with its own progress page
+                        if let pack = actions.onPackOnPhone {
+                            SettingsGroup(title: ShellStrings.text("Pack on this iPhone")) {
+                                SourceRow(symbol: "shippingbox", title: ShellStrings.text("Pack on this iPhone"),
+                                          note: ShellStrings.text("Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game in your library, right on this iPhone. It takes a while; you can pause or cancel any time.")) {
+                                    Button(ShellStrings.text("Choose a file…")) { onClose(); pack() }
+                                        .buttonStyle(ShellButtonStyle(fills: true)).accessibilityIdentifier("shellSettings.packOnPhone")
+                                        .shellTarget("shs.packOnPhone") { onClose(); pack() }
+                                }
+                            }
+                        }
                         if let pickData = actions.onPickShellData {
                             SettingsGroup(title: ShellStrings.text("Game data")) {
                                 SourceRow(symbol: "folder", title: store.dataFolderName ?? ShellStrings.text("No folder chosen"),

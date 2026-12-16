@@ -9,6 +9,8 @@ native-test-ro_lazy: $(BUILD)/tests/t_ro_lazy
 	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy
 	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_old old   # 老 SDK 形态（单数 RestoreFunction、+0xb0）
 	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_old
+	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_em em   # 单数 RestoreFunction(unsigned long)、+0xb0：按名字前缀认（完整签名不同）
+	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_em
 	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_cb cb   # 更新的 SDK（RestoreFunctions 带回调参数、开头 retab 早退）
 	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_cb
 	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_early early   # RestoreFunctions 开头提前 ret（按符号长度扫全身）

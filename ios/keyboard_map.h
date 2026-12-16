@@ -139,6 +139,22 @@ static inline void s2a_kbd_hid(const s2a_kbd_keys *k, int caps_locked, uint64_t 
     if (m & 2) *mods |= 1u << 0;   // Control
     if (m & 4) *mods |= 1u << 2;   // Option → LeftAlt
 }
+// 键盘交给游戏的两种方式，二选一、任何时候不同时写（#3168，维护方定）：
+//   raw = 0（缺省）：按改键配置变成手柄按键 / 摇杆，HID 键盘区恒为空；
+//   raw = 1（改键页「把键盘原样交给游戏」，按款存、缺省关）：原始键态只进键盘区，键盘这一份手柄按键 / 摇杆恒为零。
+//   改前两处同时写：自带键盘操作的游戏同时收到手柄键和键盘键，解绑的键照样触发、绑了的键出两个动作（iPad 0.8.1 真机：没绑的 X 攻击、解绑的 A 施法）
+static inline void s2a_kbd_route(const s2a_input_config *c, const s2a_kbd_keys *k, int caps_locked, int raw,
+                                 uint32_t *buttons, int32_t sticks[4], uint64_t bits[4], uint32_t *mods) {
+    *buttons = 0; memset(sticks, 0, 4 * sizeof *sticks); memset(bits, 0, 4 * sizeof *bits); *mods = 0;
+    if (raw) s2a_kbd_hid(k, caps_locked, bits, mods);
+    else s2a_kbd_map(c, k, buttons, sticks);
+}
+// 放开按着的键、松开前不算（记成「吞掉」，同 ⌘ 组合的吞键），手柄和键盘区两边都空（#3168）。两处用：
+//   切换两种方式时（不然按着的键会从一边直接跳到另一边）；按键模式下手指碰屏幕、键盘交回屏幕按键时（两种方式都马上切断，
+//   原先原样方式下键盘区的键一直按着，直到进改键页才断——iPad 真机 #3168 测试）
+static inline void s2a_kbd_swallow_held(s2a_kbd_keys *held, s2a_kbd_keys *swallowed) {
+    for (int i = 0; i < 2; i++) { swallowed->bits[i] |= held->bits[i]; held->bits[i] = 0; }
+}
 
 // 键位写成 schema 1 JSON（s2a_input_config_parse 读得回同一份；iPad 改键页按款存的就是它，与 Mac 启动器 input.json 同格式）。
 //   返回写入字节数（不含结尾 0），放不下返回 -1

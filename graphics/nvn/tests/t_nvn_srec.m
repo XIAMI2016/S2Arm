@@ -2,7 +2,7 @@
 //   后台预取装上的着色器被提交线程接收（warm_claim）→ pso_user.tsv 0 行 S；
 //   第一次用到（shader_get 命中缓存）→ 1 行「S<TAB>键<TAB>阶段」；再用一次 → 仍 1 行。
 //   反证：改前代码在接收时就记 S 行，第一项读到 1 行（斯普拉遁3 开机建的 1.26 万个程序全进了 pso_user.tsv，下次开机预热全装，交付线 10-27）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

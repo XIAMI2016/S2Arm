@@ -45,7 +45,8 @@ final class BootSpecSource {
     static void user(BootSpec spec) {
         Locale locale = LocaleList.getDefault().get(0);
         spec.user.language = spec.language(locale.toLanguageTag());
-        spec.user.region = BootSpec.region(locale.getCountry());
+        // Resources.getSystem(): the phone's own locale, not the interface language chosen in the app (UiLanguageSettings)
+        spec.user.region = BootSpec.region(UiLanguage.country(locale, android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0)));
         String zone = TimeZone.getDefault().getID();
         String canonical = android.icu.util.TimeZone.getCanonicalID(zone);
         spec.user.timezone = spec.timezone(canonical != null ? canonical : zone);

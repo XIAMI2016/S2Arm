@@ -209,6 +209,85 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return result;
         }
 
+        private static void EmitVectorHmma(CodeGenContext context, int scratchId)
+        {
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction s32 = context.TypeS32();
+            SpvInstruction f32 = context.TypeFP32();
+            SpvInstruction packed4 = context.TypeVector(u32, 4);
+            SpvInstruction halves2 = context.TypeVector(f32, 2);
+            SpvInstruction wordPointer = context.TypePointer(StorageClass.Workgroup, u32);
+            SpvInstruction tilePointer = context.TypePointer(StorageClass.Workgroup, packed4);
+            SpvInstruction scratch = context.SharedMemories[scratchId];
+
+            SpvInstruction Imm(uint value) => context.Constant(u32, value);
+            SpvInstruction Arg(int index) => context.GetArgumentPointer(new AstOperand(OperandType.Argument, index));
+            SpvInstruction ReadArg(int index) => context.Bitcast(u32, context.Load(s32, Arg(index)));
+            SpvInstruction ReadHalf(SpvInstruction vector, int index) =>
+                context.CompositeExtract(f32, vector, (SpvLiteralInteger)index);
+            SpvInstruction GetPackedPair(SpvInstruction vector, int index) =>
+                context.GlslUnpackHalf2x16(halves2, context.CompositeExtract(u32, vector, (SpvLiteralInteger)index));
+            SpvInstruction Add(SpvInstruction x, uint y) => context.IAdd(u32, x, Imm(y));
+            SpvInstruction lane = ReadArg(0);
+            SpvInstruction baseVector = context.ShiftRightLogical(u32, ReadArg(1), Imm(2));
+            SpvInstruction row = context.ShiftRightLogical(u32, lane, Imm(2));
+            SpvInstruction laneInRow = context.BitwiseAnd(u32, lane, Imm(3));
+            SpvInstruction rowOffset = context.IAdd(u32, baseVector, context.ShiftLeftLogical(u32, row, Imm(1)));
+            SpvInstruction colOffset = context.IAdd(u32, baseVector, context.ShiftLeftLogical(u32, laneInRow, Imm(2)));
+
+            // Each lane writes a single component of both packed K blocks.
+            // All reads keep the same A/B indexing and 16 ordered FP32 FMAs per result.
+            void WriteWord(uint offset, int arg) => context.Store(
+                context.AccessChain(wordPointer, scratch, Add(rowOffset, offset), laneInRow), ReadArg(arg));
+            void ScratchBarrier() => context.ControlBarrier(
+                Imm((uint)Scope.Subgroup), Imm((uint)Scope.Subgroup),
+                Imm((uint)(MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease)));
+            SpvInstruction ReadVector(SpvInstruction index, uint offset) =>
+                context.Load(packed4, context.AccessChain(tilePointer, scratch, Add(index, offset)));
+
+            WriteWord(0, 2);
+            WriteWord(16, 3);
+            WriteWord(1, 4);
+            WriteWord(17, 5);
+            WriteWord(32, 6);
+            WriteWord(33, 7);
+            ScratchBarrier();
+
+            SpvInstruction c0 = context.GlslUnpackHalf2x16(halves2, ReadArg(8));
+            SpvInstruction c1 = context.GlslUnpackHalf2x16(halves2, ReadArg(9));
+            SpvInstruction[] total = [ReadHalf(c0, 0), ReadHalf(c0, 1), ReadHalf(c1, 0), ReadHalf(c1, 1)];
+            for (uint block = 0; block < 2; block++)
+            {
+                SpvInstruction a0 = ReadVector(rowOffset, block);
+                SpvInstruction a1 = ReadVector(rowOffset, 16 + block);
+                SpvInstruction b0 = ReadVector(colOffset, 32 + block);
+                SpvInstruction b1 = ReadVector(colOffset, 34 + block);
+                for (int k = 0; k < 4; k++)
+                {
+                    SpvInstruction[] a = [GetPackedPair(a0, k), GetPackedPair(a1, k)];
+                    SpvInstruction[] b = [GetPackedPair(b0, k), GetPackedPair(b1, k)];
+                    for (int dest = 0; dest < 4; dest++)
+                    {
+                        for (int half = 0; half < 2; half++)
+                        {
+                            total[dest] = context.GlslFma(f32, ReadHalf(a[dest / 2], half),
+                                ReadHalf(b[dest % 2], half), total[dest]);
+                            if (!context.HostCapabilities.ReducedPrecision)
+                            {
+                                context.Decorate(total[dest], Decoration.NoContraction);
+                            }
+                        }
+                    }
+                }
+            }
+            ScratchBarrier();
+
+            SpvInstruction Result(int pair) => context.Bitcast(s32, context.GlslPackHalf2x16(u32,
+                context.CompositeConstruct(halves2, total[pair * 2], total[pair * 2 + 1])));
+            context.Store(Arg(10), Result(1));
+            context.ReturnValue(Result(0));
+        }
+
         private static void Generate(CodeGenContext context, StructuredProgramInfo info, int funcIndex)
         {
             (StructuredFunction function, SpvInstruction spvFunc) = context.GetFunction(funcIndex);
@@ -220,6 +299,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Declarations.DeclareParameters(context, function);
 
             context.EnterBlock(function.MainBlock);
+
+            if (function.HmmaVectorScratch is int scratchId)
+            {
+                EmitVectorHmma(context, scratchId);
+                context.FunctionEnd();
+                return;
+            }
 
             Declarations.DeclareLocals(context, function);
 
@@ -394,6 +480,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     loopTargets.Add(e.Block, (context.NewBlock(), continueTarget));
 
+                    // Keep the HMMA K loop compact so the driver can reuse its four
+                    // packed inputs across the output accumulators each iteration.
                     context.LoopMerge(context.GetNextLabel(mergeBlock), continueTarget, LoopControlMask.MaskNone);
                     context.Branch(context.GetFirstLabel(e.Block));
                 }

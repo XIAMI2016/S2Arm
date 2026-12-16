@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../pack/nx_unpack/RomfsExtraction.cs" />
+    <Compile Include="../../pack/nx_unpack/OutputSpace.cs" />
     <PackageReference Include="Ryujinx.LibHac" Version="0.21.0-alpha.133" />
   </ItemGroup>
 </Project>

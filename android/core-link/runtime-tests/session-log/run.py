@@ -44,7 +44,7 @@ for source, extra in [
 exe = out / 'session-log'
 subprocess.run(flags + objects + ['-o', str(exe)], check=True)
 results = []
-for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid']:
+for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'version']:
     directory = out / case
     if case != 'missing-dir':
         directory.mkdir()
@@ -62,10 +62,15 @@ for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid']:
                    'SIGNAL_RAW_WRITE', 'NATIVE_AFTER_STDERR_REPLACED']
         # 属性没置上：首行 uuid=-（取证端据此判 unproven，不冒充本局）
         passed &= len(files) == 1 and all(x in text for x in markers) and '\npipe\n' not in text \
-            and 'uuid=-' in text
+            and 'uuid=-' in text and '版本：' not in text   # 没交版本两行：不写（不造空行 / 假值）
     elif case == 'uuid':
         # 属性替身置上：首行 uuid 字段带本局号（与真机 setprop 同路径）
         passed &= len(files) == 1 and 'uuid=TEST-UUID-9f' in text
+    elif case == 'version':
+        # 12-15：起局前交进来的出包 / 运行版本两行紧跟首行（第 2、3 行），运行行里的换行改成空格、不拆行
+        lines = text.split('\n')
+        passed &= len(files) == 1 and len(lines) > 3 and 'Android 会话日志' in lines[0] \
+            and lines[1] == '[s2a] 出包版本：v0.7.4（构建 abc123456）' and lines[2] == '[s2a] 运行版本：v0.8.0 （构建 def456789）'
     elif case == 'partial-bind':
         passed &= len(files) == 1 and 'FIRST_CORE_WINDOW' not in text
     else:

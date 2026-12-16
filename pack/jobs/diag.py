@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -69,6 +70,16 @@ def devicectl(c, *args, timeout=120, trailing_args=()):
     exe = COREDEVICE / "Resources/bin/devicectl"
     if not (exe.is_file() and os.access(exe, os.X_OK)):
         return 127, {}, NO_COREDEVICE
+    # 调用级打点（12-09：真机部署三次卡 17–26 分钟，事件只到阶段级，分不清卡在 Mac 这边还是哪个 devicectl 调用）：开始 / 结束各一行进 stderr，
+    #   带时刻、子命令（前三个参数）、用时、退出码；非玩家句，测试链 ushell_deploy 把 [devicectl] 行实时转进部署日志
+    what = " ".join(str(a) for a in args[:3]); t0 = time.time()
+    print(f"[devicectl] {time.strftime('%H:%M:%S')} 开始 {what}（超时 {timeout} 秒）", file=sys.stderr, flush=True)
+    rc, data, err = _devicectl_run(c, exe, args, timeout, trailing_args)
+    print(f"[devicectl] {time.strftime('%H:%M:%S')} 结束 {what}：{time.time() - t0:.1f} 秒，退出 {rc}", file=sys.stderr, flush=True)
+    return rc, data, err
+
+
+def _devicectl_run(c, exe, args, timeout, trailing_args):
     # 结果文件写在数据目录：Mac 磁盘满时建不出 / devicectl 写不进（玩家截图 [Errno 28]），原先 OSError 冲出去或被当成「问不出设备」。
     #   建不出、读不全，或 devicectl 自己报没空间 → 返回 DEVICECTL_NOSPACE，调用方按「Mac 空间不够」说
     try:

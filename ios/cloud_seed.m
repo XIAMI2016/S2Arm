@@ -106,6 +106,21 @@ static int inflight_take(NSString *g) {
     os_unfair_lock_unlock(&g_inflight_lk); return got;
 }
 static void inflight_drop(NSString *g) { os_unfair_lock_lock(&g_inflight_lk); [g_inflight removeObject:g]; os_unfair_lock_unlock(&g_inflight_lk); }
+// 「这一份收尾了」另记一份（s2a_cloud_seed_wait 认它）：g_inflight 在改名前就移出（上面说的「表一可见就不算在取」），等的人要的是改名之后——
+//   回调最外层 @finally 才移出，移出时表要么已换好、要么这次不换（304 / 404 同表 / 没取到 / 解不开）
+static NSCountedSet<NSString *> *g_pending;
+static void pending_add(NSString *g) { os_unfair_lock_lock(&g_inflight_lk); if (!g_pending) g_pending = [NSCountedSet set]; [g_pending addObject:g]; os_unfair_lock_unlock(&g_inflight_lk); }
+static void pending_drop(NSString *g) { os_unfair_lock_lock(&g_inflight_lk); [g_pending removeObject:g]; os_unfair_lock_unlock(&g_inflight_lk); }
+int s2a_cloud_seed_wait(const char *gid, double timeout_s) {
+    if (!gid || strlen(gid) != 16) return -1;
+    NSString *g = @(gid).uppercaseString; NSDate *end = [NSDate dateWithTimeIntervalSinceNow:timeout_s];
+    for (;;) {
+        os_unfair_lock_lock(&g_inflight_lk); BOOL busy = [g_pending countForObject:g] > 0; os_unfair_lock_unlock(&g_inflight_lk);
+        if (!busy) return 0;
+        if (end.timeIntervalSinceNow <= 0) return 1;
+        usleep(50000);
+    }
+}
 int s2a_cloud_seed_skipped(void) { os_unfair_lock_lock(&g_inflight_lk); int n = g_skipped; os_unfair_lock_unlock(&g_inflight_lk); return n; }   // 单测：跳过的次数
 
 void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
@@ -121,6 +136,7 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/g/%@.pso.tsv.gz", base, g]];
     if (!url) return;
     if (!inflight_take(g)) { LOG("云端管线种子：%s 已有一份在取，这次不重复取", g.UTF8String); return; }
+    pending_add(g);
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.timeoutIntervalForRequest = 10; cfg.timeoutIntervalForResource = 120;   // 包到几 MB：慢网下完要几十秒
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;   // 比对只认下载站：不用本机 HTTP 缓存
@@ -166,7 +182,7 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
             ok ? "" : "：", ok ? "" : strerror(er));
         // 本局已在跑时种子才到（首装：起局后十几秒）：交给直连层另起一批后台预热（graphics/nvn nvn_mtl.m s2a_warm_cloud_arrived；没链直连层 / 本局没起 = 不做，下次起局清单自然带上）
         if (ok) { void (*arrived)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_warm_cloud_arrived"); if (arrived) arrived(path.fileSystemRepresentation); }
-      } @finally { inflight_drop(gs); }
+      } @finally { inflight_drop(gs); pending_drop(gs); }
     }] resume];
     [s finishTasksAndInvalidate];
 }

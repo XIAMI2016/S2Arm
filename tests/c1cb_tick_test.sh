@@ -37,5 +37,6 @@ ck "进度文件被另一进程开着写：末行照写 8/8" "直连库·两张�
 B=$H/graphics/tools/direct/dsh/batch/Build.cs
 ck "Build.C1CbFill 查缓存仓按「直连库·两张表」逐支计（热仓全命中时这段也走）" 1 "$(grep -c 'new Ticker(C1CbTick, names.Count, 0, activity: false)' "$B")"
 ck "Build.C1CbFill 后台遍子进程从命中数接着计到全遍支数" 1 "$(grep -c 'C1CbChild(todo, "bg", null, C1CbTick, tickBase: r.Count, tickTotal: names.Count)' "$B")"
+ck "Build.C1CbFinal 重算的子进程从沿用数接着计到全遍支数" 1 "$(grep -c 'C1CbChild(redo, "final", null, C1CbEndTick, tickBase: names.Count - redo.Count, tickTotal: names.Count)' "$B")"
 ck "阶段名仍是「直连库·两张表」" 1 "$(grep -c 'const string C1CbTick = "直连库·两张表";' "$B")"
 [ $bad = 0 ] && echo "c1cb_tick：全过" || echo "c1cb_tick：有失败"; exit $bad

@@ -7,7 +7,7 @@
 //   ⑤ Depth32Float 4 倍多重采样 32×16：清成 0.25 后录，盖成 1.0 后放，深度解析（取样本 0）读回 = 0.25
 //   录：存 5 张、不存 0 张。旧录法（不认这三类）存 0 张、放回后内容是盖过的那份 → ①–⑤ 红
 //   ⑦ 录像目录逐级建：三级都不在的目录 → 开、建好；路上有同名文件 → 不开。旧代码只建最后一级 → 第一条红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

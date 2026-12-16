@@ -70,7 +70,8 @@ static void rs_set_info(id<MTLTexture> t, int state, NSUInteger cw, NSUInteger c
 //   存储图像槽上的这种图每次绘制 / 派发都会被扫到，不限次就是每次绘制建一份。3 次：建不出多半是一时的内存压力，留两次重试；缩放拷贝画不了是确定性的，多试无益
 enum { RS_FAIL_MAX = 3 };
 static int rs_stuck(id<MTLTexture> t) { NvRsInfo *i = rs_info(t); return i && i->state == RS_SCALED && i->fails >= RS_FAIL_MAX; }
-// 这份存储相对画布的比例（没缩 = 1）
+// 这份存储按哪个设定比例缩的（没缩 = 1）：只用来认「同一个比例」（rs_rts 钉住比例、宽屏换存储时带上记录）。
+//   换算坐标不用它，用 rs_xy：存储边长 = ⌈画布 × s⌉，非整倍时（1.5 倍下 27 → 41）真实比例按轴不同、也不等于 s（#2560）
 static double rs_of(id<MTLTexture> t) { NvRsInfo *i = rs_state(t) == RS_SCALED ? rs_info(t) : nil; return i ? i->s : 1.0; }
 // 画布超过设备贴图上限的已缩存储（超上限缩建的）：退不回原尺寸，同一遍的附件跟它的比例
 static int rs_pinned(id<MTLTexture> t) { NvRsInfo *i = rs_state(t) == RS_SCALED ? rs_info(t) : nil; return i && (i->cw > rs_dev_max() || i->ch > rs_dev_max()); }
@@ -85,15 +86,27 @@ static void rs_canvas(id<MTLTexture> t, NSUInteger level, NSUInteger *w, NSUInte
 // 这个对象（贴图或视图）自己第 0 级的画布宽 / 高（宽屏胶水比较「放没放宽」用画布，不用存储）
 static NSUInteger rs_cw(id<MTLTexture> t) { NSUInteger w, h; if (!t) return 0; rs_canvas(t, 0, &w, &h); return w; }
 static NSUInteger rs_ch(id<MTLTexture> t) { NSUInteger w, h; if (!t) return 0; rs_canvas(t, 0, &w, &h); return h; }
+// 画布 → 存储的真实比例，按轴分开：第 level 级（相对 t 自己的级）存储边长 ÷ 画布边长；没缩 = 1, 1。
+//   视口、剪刀、拷贝区域、片元坐标倍率都用它：画布的整条边正好落在存储的整条边上，最后一列 / 一行不会只盖半个像素、留着没写
+//   （#2560：按设定比例 1.5 乘，画布 27 → 视口 40.5、存储 41，最后一列没画到，采样拉伸成右侧竖条；取图倍率 wd_tex_scales 早就按存储 ÷ 客体算，两边对不上）
+typedef struct { double x, y; } rs_xy_t;
+static const rs_xy_t RS_XY_ONE = {1.0, 1.0};
+static inline int rs_xy_one(rs_xy_t s) { return s.x == 1.0 && s.y == 1.0; }
+static rs_xy_t rs_xy(id<MTLTexture> t, NSUInteger level) {
+    if (rs_state(t) != RS_SCALED) return RS_XY_ONE;
+    NSUInteger cw, ch; rs_canvas(t, level, &cw, &ch);
+    return (rs_xy_t){(double)rs_mip(t.width, level) / (double)MAX(cw, 1u), (double)rs_mip(t.height, level) / (double)MAX(ch, 1u)};
+}
 static NSUInteger rs_up(NSUInteger v, double s) { NSUInteger r = (NSUInteger)ceil((double)v * s - 1e-9); return r ? r : 1; }   // Ryujinx：⌈v·s⌉
 // 画布 cw × ch 放进设备贴图上限要的比例（放得下 = 1）：上限 ÷ 长边，⌈边 × s⌉ ≤ 上限
 static double rs_fit(NSUInteger cw, NSUInteger ch) { NSUInteger m = MAX(cw, ch), mx = rs_dev_max(); return m > mx ? (double)mx / (double)m : 1.0; }
 // 这份画布缩放时用的比例：设定比例，换算后超上限的取放得下的那个
 static double rs_want(NSUInteger cw, NSUInteger ch) { double s = g_rs < 0 ? rs_setting() : g_rs, f = rs_fit(cw, ch); return rs_up(cw, s) > rs_dev_max() || rs_up(ch, s) > rs_dev_max() ? MIN(s, f) : s; }
-// 画布矩形 → 存储矩形（起点向下取整、终点向上取整，盖住画布矩形碰到的每个存储像素；同 Ryujinx 裁剪缩放）
-static void rs_rect(double s, long *x, long *y, long *w, long *h) {
-    if (s == 1.0) return;
-    long x0 = (long)floor(*x * s), y0 = (long)floor(*y * s), x1 = (long)ceil((*x + *w) * s - 1e-9), y1 = (long)ceil((*y + *h) * s - 1e-9);
+// 画布矩形 → 存储矩形（起点向下取整、终点向上取整，盖住画布矩形碰到的每个存储像素；同 Ryujinx 裁剪缩放）。
+//   s 是 rs_xy 的真实比例：画布边上的点 × 比例正好是存储整数边，浮点误差两头各让 1e-9，不多出 / 少掉一个像素
+static void rs_rect(rs_xy_t s, long *x, long *y, long *w, long *h) {
+    if (rs_xy_one(s)) return;
+    long x0 = (long)floor(*x * s.x + 1e-9), y0 = (long)floor(*y * s.y + 1e-9), x1 = (long)ceil((*x + *w) * s.x - 1e-9), y1 = (long)ceil((*y + *h) * s.y - 1e-9);
     *x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0;
 }
 

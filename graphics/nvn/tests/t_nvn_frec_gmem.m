@@ -5,7 +5,7 @@
 //   ② B 为池表驻留（gm = 1、在驻留集里），A、C 不是
 //   ③ 旧格式文件（把末尾两节截掉 / 只截掉最后一节）不放：fr_restore_state 回 0（报红「11-12 之前的旧录像」），地址范围表仍是空的
 //   修前（录帧不存这两张表）①② 红：带原始全局内存的款回放时池表 0 段或全是冷项，着色器读回 0
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 #include <sys/stat.h>
 static unsigned checks, failures;

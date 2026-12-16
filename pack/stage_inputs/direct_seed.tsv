@@ -15,5 +15,5 @@
 外	pack/stage_keyfiles.sh	算键脚本本身
 外	tools/clonedir.py	roots.sh 用的 APFS 克隆工具，只搬文件
 外	tools/direct_shards.py	roots.sh 提交后记直连库分片清点日志，不改产物
-外	tools/nso_plain.py	tools/addr_need.py 引入（读 NSO），种子阶段只用它读 main.npdm 程序号
+外	tools/nso_plain.py	tools/addr_need.py 经 graphics/nvn/tools/nso_image.py 引入（读 NSO 遇 ZBIC 规整），种子阶段只用它读 main.npdm 程序号
 外	tools/plock.sh	roots.sh 的提交锁

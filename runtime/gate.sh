@@ -36,7 +36,8 @@ G=0; R=0; WHY=; DET=; TM=; BON=0; TC=
 #   （缺省核数一半），各组输出进临时目录，跑完按原顺序判。NVN 组共用的前置（宿主对象 / libnvn / 宽屏核心）先由 native-test-prereq 建一次，
 #   各组带 NVN_TEST_PREBUILT=1 不再各自 FORCE 重入（并行时会同时写同一个库）。对负载 / 计时敏感、偶发过的组（SER）放最后串行跑
 SER=" thread thread_plat svc_mem vawin vawin_ios26 "   # 11-19：nvn_bufreg_rate 改判登记表步数比、不再比墙钟，不怕抢核，移出串行组
-J=${NATIVE_GATE_J:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 4) / 2 ))}; [ "$J" -ge 1 ] 2> /dev/null || J=1
+# 12-14：门禁里取 S2A_CPU_GATE（门禁按台核数 ÷ 槽数给这一步的核）；原先一律核数一半，门禁机多槽时各步叠起来超订
+J=${NATIVE_GATE_J:-${S2A_CPU_GATE:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 4) / 2 ))}}; [ "$J" -ge 1 ] 2> /dev/null || J=1
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/s2a_native_gate_XXXXXX"); trap 'rm -rf "$OUT"' EXIT
 # 整步被外面停掉（门禁无进展看门狗、步时限发 TERM）时先说清还有哪几组在跑、各跑了多久、输出尾巴，再退：原先 EXIT 只删临时目录，
 #   11-19 两轮「挂死：连续 300 秒无进展」的红里看不出是哪一组挂住（每组本有 GT 秒时限，看门狗先到说明那组的进程收不掉）
@@ -124,7 +125,13 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
   #   本机连跑 120 次复现不出，查不下去）。留到本树 build/tests/gate_red/，每组只留最近 5 份，路径写进细节
   local keep="${S2A_GATE_RED_KEEP:-build/tests/gate_red}" kf=
   if mkdir -p "$keep" 2> /dev/null; then kf="$keep/$k.$(date +%m%d-%H%M%S).$$.out"; cp "$OUT/$k.out" "$kf" 2> /dev/null || kf=
-    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
+    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
+    # 挂死取证的整份调用栈也留（12-15 nvn_vppack 挂死：栈只在 $OUT/<组>.ns/ 里，门禁一退就随 $OUT 删掉，细节里只有前 2 KB，
+    #   4 个进程只看到 3 个，卡在哪个子进程查不到）。与整份输出同名、后缀 .stacks.log，同样每组只留最近 5 份
+    local sf2 ks; for sf2 in "$OUT/$k.ns"/nostall_stacks.*.log; do [ -f "$sf2" ] || continue
+      ks="${kf%.out}.stacks.log"; [ -n "$kf" ] || ks="$keep/$k.$(date +%m%d-%H%M%S).$$.stacks.log"
+      cat "$sf2" >> "$ks" 2> /dev/null && d="$d"$'\n'"（整份调用栈：$(cd "$(dirname "$ks")" && pwd)/$(basename "$ks")）"; done
+    ls -t "$keep/$k".*.stacks.log 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
   [ -n "$kf" ] && d="$d"$'\n'"（整份输出：$(cd "$(dirname "$kf")" && pwd)/$(basename "$kf")）"
   DET="${DET}✗ 组 ${k}：${why}"$'\n'"$d"$'\n'
 }
@@ -133,8 +140,10 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
 #   按原顺序取「判据 / 红 / 崩溃」特征行 ∪ 末尾 20 行（不重复），封顶约 4 KB、按字节截后去掉截断的半个字。只用于红组，绿组日志不变
 #   判据行（FAIL / ✗ / 不通）排最前：11-23 nvn_hybrid「19 项 1 项不符」三次红，前面几十行【红】环境噪声（地址窗口、着色器库没建）先占满 4 KB，
 #   那条 FAIL 被截掉，留存日志里查不到是哪一项不符。其余特征行与末尾 20 行照原顺序跟在后面
+#   awk 按字节跑（LC_ALL=C，12-11）：macOS 自带 awk 在 UTF-8 区域设置下碰到截断的半个汉字就报 towc 错、整段中止，
+#   一台 Mac 门禁机上「本机没有 libavc 源码包」那行缺件报错因此没进门禁日志，只剩「异常退出（rc=2）」；特征字都是 UTF-8 字节串，按字节照样匹配，输出再由 iconv 清掉坏字节
 red_excerpt() {
-  awk '{ L[NR] = $0 } END { s = NR - 19
+  LC_ALL=C awk '{ L[NR] = $0 } END { s = NR - 19
          for (i = 1; i <= NR; i++) if (L[i] ~ /FAIL|✗|不通/) { print L[i]; P[i] = 1 }
          for (i = 1; i <= NR; i++)
            if (!(i in P) && (i >= s || L[i] ~ /【红】|unrecognized selector|[Aa]ssertion|[Aa]ssert\(|signal|SIG[A-Z]+|Terminating app|uncaught exception|libc\+\+abi|Abort trap|Segmentation fault|Bus error|EXC_[A-Z_]+|panic|Killed/)) print L[i] }' \

@@ -137,13 +137,14 @@ static class Program
         var options = new JsonSerializerOptions { WriteIndented = true };
         foreach (var (name, kind, stage, stageName) in new[] {
             ("fullscreen_vs", "fullscreen", ShaderStage.Vertex, "vs"), ("size_lod0_ps", "size", ShaderStage.Fragment, "ps"),
+            ("size_lod0_old_ps", "size", ShaderStage.Fragment, "ps"),   // 同一支，按没有 S2A_AT / S2A_MSOFF 的旧产物出库（t_nvn_size_abi.m 验旧库碰到 Alpha 测试会报红）
             ("size_lod0_cs", "size", ShaderStage.Compute, "cs"), ("frag_coord_ps", "coord", ShaderStage.Fragment, "ps"),
             ("fetch_lod2_ps", "fetch", ShaderStage.Fragment, "ps"),
             ("legacy_fetch_lod2_ps", "fetch", ShaderStage.Fragment, "ps") })
         {
-            bool sizeTable = name != "legacy_fetch_lod2_ps";
+            bool sizeTable = name != "legacy_fetch_lod2_ps", oldLib = name == "size_lod0_old_ps";
             ShaderProgram program = Compile(stage, kind, sizeTable);
-            string key = Convert.ToHexStringLower(SHA256.HashData(program.BinaryCode))[..16], stem = Path.Combine(libraries, key + "_b");
+            string key = Convert.ToHexStringLower(SHA256.HashData(oldLib ? [.. program.BinaryCode, 1] : program.BinaryCode))[..16], stem = Path.Combine(libraries, key + "_b");
             File.WriteAllBytes(stem + ".spv", program.BinaryCode);
             Run("spirv-val", "--target-env", "vulkan1.1", stem + ".spv");
             string msl = new CliSpvCross(tmpDir: output).Msl(program.BinaryCode, out string error) ?? throw new InvalidOperationException(error);
@@ -167,7 +168,7 @@ static class Program
             if (stage == ShaderStage.Compute) reflection["threadgroup_size"] = new[] { 1, 1, 1 };
             foreach (var field in scale) reflection[field.Key] = field.Value;
             File.WriteAllText(stem + ".res.json", res.ToJsonString(options));
-            File.WriteAllText(stem + ".metal", stage == ShaderStage.Fragment ? DshCompiler.FsFout(DshCompiler.FsAlphaMs(msl)) : msl);   // as production (Dsh.cs): the library's fragment main0 carries the optional S2A_AT / S2A_MSOFF constants (gap families 34 / 37); reflection reads the source without them
+            File.WriteAllText(stem + ".metal", stage == ShaderStage.Fragment && !oldLib ? DshCompiler.FsFout(DshCompiler.FsAlphaMs(msl)) : msl);   // as production (Dsh.cs): the library's fragment main0 carries the optional S2A_AT / S2A_MSOFF constants (gap families 34 / 37); reflection reads the source without them
             File.WriteAllText(stem + ".json", JsonSerializer.Serialize(reflection, options));
             Run("xcrun", "-sdk", "macosx", "metal", "-c", "-fpreserve-invariance", stem + ".metal", "-o", stem + ".air");
             Run("xcrun", "-sdk", "macosx", "metallib", stem + ".air", "-o", stem + ".metallib"); File.Delete(stem + ".air");

@@ -11,16 +11,7 @@ using System.Reflection;
 
 namespace S2A.Services.Tests
 {
-    [AttributeUsage(AttributeTargets.Method)]
-    public sealed class SoloTestAttribute(string mode) : Attribute
-    {
-        public string Mode { get; } = mode;
-        public bool Booted { get; init; }
-    }
-
-    [AttributeUsage(AttributeTargets.Method)]
-    public sealed class SvcCaseAttribute : Attribute { }
-
+    // 特性 SoloTest / SvcCase 在 TestAttributes.cs（单独编测试源的工程也要用，不必带上本文件的发现逻辑）
     static class TestDiscovery
     {
         // 10-30 前在 Program.Main / services/test.sh 里手登的独立模式（原样冻结，新的不要加这里，标 [SoloTest]）

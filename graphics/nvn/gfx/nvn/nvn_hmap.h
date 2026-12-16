@@ -38,14 +38,16 @@ static inline void nvn_hm_val_set(nvn_hmap *m, uint32_t i, void *v) {
     m->ctrl[i] = v ? nvn_hm_tag(nvn_hm_hash(s, m->klen)) : 0;
 }
 static inline void nvn_hm_init(nvn_hmap *m, uint32_t klen) { memset(m, 0, sizeof *m); m->klen = klen; }
-static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
-    if (!m->n) return NULL;
+// 仅供下方 get_and_mark 在同一调用内传递。槽号、探测链和键比较都由各表独立处理。
+typedef struct { uint32_t len; uint64_t h; } nvn_hm_digest;
+static inline void *nvn_hm_get_prehashed(const nvn_hmap *m, const void *k, const nvn_hm_digest *hash) {
+    if (!m->n || (hash && hash->len != m->klen)) return NULL;
     const uint32_t stride = nvn_hm_stride(m->klen), mask = m->cap - 1;
     // 8 字节键（序号、活序号、幽灵、视图缓存、计算管线表，每次绘制查好几次）：按一个字比较，不调 memcmp（照 the reference port「Hash-table lookups of 8-byte keys」，MIT：
     //   M4 Pro 上 3000 项表 6000 万次查找 5.9 → 1.5 ns / 次）。哈希、探测顺序和答案不变
     if (m->klen == 8) {
         uint64_t kw; memcpy(&kw, k, 8);
-        const uint64_t h = nvn_hm_hash(k, 8); const uint8_t tag = nvn_hm_tag(h);
+        const uint64_t h = hash ? hash->h : nvn_hm_hash(k, 8); const uint8_t tag = nvn_hm_tag(h);
         for (uint32_t i = (uint32_t)h & mask;; i = (i + 1) & mask) {
             const uint8_t c = m->ctrl[i];
             if (!c) return NULL;
@@ -55,7 +57,7 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
             if (w == kw) { void *v; memcpy(&v, s + stride - sizeof v, sizeof v); return v; }
         }
     }
-    const uint64_t h = nvn_hm_hash(k, m->klen); const uint8_t tag = nvn_hm_tag(h);
+    const uint64_t h = hash ? hash->h : nvn_hm_hash(k, m->klen); const uint8_t tag = nvn_hm_tag(h);
     for (uint32_t i = (uint32_t)h & mask;; i = (i + 1) & mask) {
         const uint8_t c = m->ctrl[i];
         if (!c) return NULL;
@@ -63,6 +65,9 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
         const uint8_t *s = m->slots + (size_t)i * stride;
         if (!memcmp(s, k, m->klen)) { void *v; memcpy(&v, s + stride - sizeof v, sizeof v); return v; }
     }
+}
+static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
+    return nvn_hm_get_prehashed(m, k, NULL);
 }
 static inline void nvn_hm_grow(nvn_hmap *m) {
     nvn_hmap o = *m;
@@ -85,16 +90,32 @@ static inline void nvn_hm_grow(nvn_hmap *m) {
     free(o.slots);
 }
 // v must not be NULL; returns the old value for the same key (NULL if none)
-static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v) {
+static inline void *nvn_hm_put_hashed(nvn_hmap *m, const void *k, void *v, const nvn_hm_digest *hash) {
+    if (hash && hash->len != m->klen) return NULL;
     if ((m->n + 1) * 4 > m->cap * 3) nvn_hm_grow(m);   // Load factor <= 3/4
     const uint32_t stride = nvn_hm_stride(m->klen), mask = m->cap - 1;
-    const uint64_t h = nvn_hm_hash(k, m->klen); const uint8_t tag = nvn_hm_tag(h);
+    const uint64_t h = hash ? hash->h : nvn_hm_hash(k, m->klen); const uint8_t tag = nvn_hm_tag(h);
     for (uint32_t i = (uint32_t)h & mask;; i = (i + 1) & mask) {
         const uint8_t c = m->ctrl[i];
         uint8_t *s = m->slots + (size_t)i * stride;
         if (!c) { memcpy(s, k, m->klen); memcpy(s + stride - sizeof v, &v, sizeof v); m->ctrl[i] = tag; m->n++; return NULL; }
         if (c == tag && !memcmp(s, k, m->klen)) { void *old; memcpy(&old, s + stride - sizeof old, sizeof old); memcpy(s + stride - sizeof v, &v, sizeof v); return old; }
     }
+}
+static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v) {
+    return nvn_hm_put_hashed(m, k, v, NULL);
+}
+// 查 src，命中才在另一张表 marks 写同一键的非空标记。参数不合约返回 0，不读键也不改表。
+// 返回 1 时，*value 是 src 中的原值，未命中为 NULL。
+static inline int nvn_hm_get_and_mark(const nvn_hmap *src, nvn_hmap *marks, const void *k,
+                                      uint32_t len, void *mark, void **value) {
+    *value = NULL;
+    if (src == marks || !mark || src->klen != len || marks->klen != len) return 0;
+    if (!src->n) return 1;
+    const nvn_hm_digest hash = {len, nvn_hm_hash(k, len)};
+    *value = nvn_hm_get_prehashed(src, k, &hash);
+    if (*value) nvn_hm_put_hashed(marks, k, mark, &hash);
+    return 1;
 }
 // After deletion, shift back later entries on the same probe chain to fill the hole, so that a lookup can stop at the first empty slot
 static inline void *nvn_hm_del(nvn_hmap *m, const void *k) {

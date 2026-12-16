@@ -7,6 +7,7 @@
 #include "nvn_count.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);
+extern int s2a_screen_w(void);
 static void *load(const char *name) {
     void *p = h_nvnBootstrapLoader(name);
     if (!p) { fprintf(stderr, "Missing API: %s\n", name); exit(2); }
@@ -57,6 +58,7 @@ static void *leaf_rec(const char *name, void *fn) {
 }
 #endif
 int main(int argc, char **argv) {
+    setenv("S2A_SCREEN_W", "2346", 1); setenv("S2A_WIDEN_VERIFIED", "1", 1);   // 满屏放宽开着（见「记录层给什么就留什么」）
     if (argc > 2 || (argc == 2 && strcmp(argv[1], CROP) && strcmp(argv[1], NATIVE))) {
         fprintf(stderr, "usage: t_nvn_b [%s|%s]\n", CROP, NATIVE); return 2;
     }
@@ -119,6 +121,17 @@ int main(int argc, char **argv) {
     CHECK(NATIVE, a.pre == guard && a.post == guard && other.pre == guard && other.post == guard);
     CHECK(CROP, b.pre == guard && b.post == guard);
     CHECK(NATIVE, b.pre == guard && b.post == guard);
+
+    // 苹果上屏幕比 16:9 宽时，放宽由回放层做（widen_glue.inc + graphics/widen）：记录层给什么就留什么，宽画布规则（nvn_wide.h）只管安卓 / 鸿蒙。
+    //   两层都放会把裁剪框 1920 → 2346 → 2867，上屏取到没画的列、横向压窄。期望 = 游戏传的原值
+    {
+        CHECK(CROP, s2a_screen_w() == 2346);   // 前提：这一局屏幕确实放宽了（main 开头设的；屏幕宽只算一次）
+        NVNtextureBuilder wb; API(nvnTextureBuilderSetDefaults)(&wb); API(nvnTextureBuilderSetSize2D)(&wb, 1920, 1080);
+        CHECK(CROP, API(nvnTextureBuilderGetWidth)(&wb) == 1920);
+        API(nvnTextureBuilderSetWidth)(&wb, 1920); CHECK(CROP, API(nvnTextureBuilderGetWidth)(&wb) == 1920);
+        API(nvnWindowSetCrop)(&other.value, 0, 0, 1920, 1080); crop_is(&other.value, 0, 0, 1920, 1080);
+        API(nvnWindowSetCrop)(&other.value, 7, 11, 320, 180);
+    }
 
     // 原生窗口交换间隔同步（11-13，hle_nvn.c nat_itv；帧率金手指直接写系统原生窗口 +0xF14）：对象头「dnw_」且 +0xF14 是系统缺省 1 时，
     //   建窗口写进游戏要的间隔、游戏改间隔跟着写、外部改了 GetPresentInterval 读回来；对象头不认就一处都不碰。期望手写

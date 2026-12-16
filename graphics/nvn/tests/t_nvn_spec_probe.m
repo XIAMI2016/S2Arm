@@ -11,7 +11,7 @@
 //   ⑤ 片元声明了函数常量（这款游戏的片元多数如此）：照样建成、计第 3 条，进程不 abort
 //   ⑥ 片元主入口已按 shader_load 换成特化后的函数（函数常量表为空）：同样要套特化描述，不 abort
 //   ⑦ 真实描述开着 alpha-to-one：完整建的描述也开（关着的也关），三样照样建成、计第 5 条（#1020 评审）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

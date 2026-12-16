@@ -5,7 +5,7 @@
 //   mem.bin    游戏地址窗口里有内容的页（mincore 在内存 / 已换出的页，整页为 0 的不存）：对象（tex_t / prog_t / sync_t …都在游戏内存）、命令内存、内存池、描述符池全在里面
 //   state.bin  回放层自己的表：内存池、活着的贴图序号、CPU 写过的贴图序号、贴图 / 采样器登记、交换链贴图、深度模式 / 原点 / 贴图池容量；命令记录所在的宿主块（hle_nvn.c 命令缓冲影子块）按原地址另存
 //   gpu.bin    GPU 私有贴图（渲染目标 / 着色器写过的）的内容，含深度模板、多重采样、压缩格式：回放第一遍之后、尺寸对得上的照原样写回（帧里先读后写的历史缓冲）
-//   subs.bin   上一次出图到这次之间的每次提交（命令句柄数组），这次出图的贴图对象地址、间隔、裁剪框
+//   subs.bin   上一次出图到这次之间的每次提交（命令句柄数组），这次出图的贴图对象地址、间隔、裁剪框，末尾附 CALL 句柄表
 //   manifest.tsv  款、帧号、窗口基址 / 大小、屏幕宽高、宽屏标志、程序号、链号、宿主提交号、录时的 S2A_IN / S2A_GAME_DATA / 现编兜底目录 DM_MSL_FALLBACK
 //   名：给帧号时是 f<出图次数>；自动玩家实时通道「REC:<名>」（tests/autoplay/autoplay.c）在下一次出图录成 <名>
 // 放：S2A_FRAME_REPLAY=<录像目录>（宿主 host_main.c 占好地址窗口后不装游戏，调 nvn_frame_replay）。窗口基址必须与录时相同（不同就报红退出）。
@@ -23,6 +23,8 @@ int s2a_widen_game(void) __attribute__((weak)); int s2a_widen_layout(void) __att
 uint64_t s2a_npdm_program_id(void) __attribute__((weak));
 void s2a_npdm_program_id_set(uint64_t id) __attribute__((weak));   // runtime/src/gfxmode.c
 int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) __attribute__((weak));   // hle_nvn.c
+int s2a_hle_frame_commands_save(FILE *f, void (*cb)(void *, const void *, size_t), void *ctx);
+int s2a_hle_frame_commands_load(FILE *f);
 int s2a_vk_front_used(void) __attribute__((weak));   // graphics/nvn/gfx/vk/hle_vk.m
 int s2a_hle_pk_save(FILE *f); int s2a_hle_pk_load(FILE *f);
 int s2a_hle_vpool_save(FILE *f); int s2a_hle_vpool_load(FILE *f);   // hle_nvn.c：虚拟池地址段与页表（vpool.bin）
@@ -30,7 +32,7 @@ int s2a_vp_arena_has(const void *p, uint64_t n) __attribute__((weak));   // runt
 int mtl_fit_judge_shot(uint64_t tok, const uint8_t *p, size_t w, size_t h, size_t row);
 uint64_t mtl_grab_fit_token(void);
 
-enum { FR_MAGIC = 0x31524653u, FR_REC_REGION = 1, FR_REC_DATA = 2, FR_REC_END = 3 };
+enum { FR_MAGIC = 0x31524653u, FR_REC_REGION = 1, FR_REC_DATA = 2, FR_REC_END = 3, FR_CALLS = 0x314c4143u };   // CAL1，subs.bin 头中原保留字为 0 的旧帧没有句柄表
 static int g_fr_on = -1; static char g_fr_dir[900]; static long g_fr_at[64]; static int g_fr_nat;
 static char g_fr_req[96]; static _Atomic int g_fr_req_set;   // 实时通道要的下一次出图录像名
 static uint64_t *g_fr_h; static size_t g_fr_nh, g_fr_caph; static uint64_t g_fr_pres;   // 本帧提交：[n, 句柄 × n] 依次排；出图计数
@@ -141,19 +143,26 @@ enum { FR_TK_PLAIN = 0, FR_TK_MS = 1 };
 typedef struct { uint32_t bw, bh, bb, opt; } fr_plane;   // 块宽 / 块高 / 每块字节 / blit 选项（MTLBlitOption）
 typedef struct { uint64_t ser; uint32_t type, fmt, w, h, depth, layers, levels, kind, samples, nplane, pad; fr_plane pl[2]; uint64_t bytes; } fr_tex_hd;
 // 贴图内容压缩（即时存档 / 帧录共用）：hd.pad = 0 → 后面原样跟 hd.bytes 字节（旧文件都是这样）；非 0 → 后面跟 hd.pad 字节的分块压缩体：
-//   u32 块数 n、u32 各块压后长度 × n、各块 LZFSE 数据；每块原长 FR_CHUNK（最后一块可短）。分块是为了多核并行压 / 解——整张单线程压
+//   u32 块数 n、u32 各块压后长度 × n、各块压缩数据（LZ4 或 LZFSE，见 fr_tex_algo）；每块原长 FR_CHUNK（最后一块可短）。分块是为了多核并行压 / 解——整张单线程压
 //   在冻结期间要 2.5 秒（大金刚 340 MB 显卡内容），分块后按核数摊开。显卡内容大片是同色 / 空白，三款实测整份 GPU 文件压到 1/20–1/30
 #include <compression.h>
 enum { FR_CHUNK = 256 << 10 };
+// 各块一律用 LZ4 压（12-11 维护方定只留一种写法，原先的 S2A_SNAP_TEX_LZFSE 写回开关已去掉）。即时存档的贴图是游戏停着时压的：iPad Pro 11 M4（8 GB）三份贴图文件 655 MB
+//   用 LZFSE 压 0.55 秒，占游戏停住 1.74 秒的三分之一；LZ4 压、解都快几倍，文件大一些（Mac 创の軌跡 375 MB：压 0.10 → 0.01 秒，文件 27.9 → 39.7 MB）。
+//   读的时候按每块开头认是哪种（系统压缩库的块头：LZ4 以「bv4」开头，LZFSE 以「bvx」开头）：两种文件都读得了，0.8.0 之前存的 LZFSE 快照照常能恢复。
+//   不带这段的旧版本读到 LZ4 块会解压失败（compression_decode_buffer 按 LZFSE 解回 0）
+static int g_fr_tex_lz4 = 1;   // 只给单测造「旧版存的 LZFSE 快照」用（t_nvn_snap_rb），产品没有入口改它
+static compression_algorithm fr_tex_algo(void) { return g_fr_tex_lz4 ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
+static compression_algorithm fr_tex_algo_of(const uint8_t *c, uint64_t n) { return n >= 3 && c[0] == 'b' && c[1] == 'v' && c[2] == '4' ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
 static int fr_w_tex(FILE *f, fr_tex_hd *hd, const void *p, uint64_t n) {
     hd->bytes = n; hd->pad = 0;
     uint32_t nc = n > 4096 && n < 0x7FFFFFFFull ? (uint32_t)((n + FR_CHUNK - 1) / FR_CHUNK) : 0;
     uint8_t *c = nc ? malloc(n) : NULL; uint32_t *cl = nc ? calloc(nc, 4) : NULL; uint64_t tot = 0; int good = c && cl;
     if (good) {
-        __block int bad = 0;
+        __block int bad = 0; compression_algorithm algo = fr_tex_algo();   // 先取好再分给各核（fr_tex_algo 第一次调要读环境变量、写静态量）
         dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
             uint64_t o = (uint64_t)k * FR_CHUNK, m = n - o < FR_CHUNK ? n - o : FR_CHUNK;
-            size_t r = compression_encode_buffer(c + o, m, (const uint8_t *)p + o, m, NULL, COMPRESSION_LZFSE);   // 每块写回自己那段（压后不比原长大才算）
+            size_t r = compression_encode_buffer(c + o, m, (const uint8_t *)p + o, m, NULL, algo);   // 每块写回自己那段（压后不比原长大才算）
             if (!r || r >= m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED); else cl[k] = (uint32_t)r;
         });
         for (uint32_t k = 0; k < nc; k++) tot += cl[k];
@@ -176,7 +185,7 @@ static int fr_r_tex(FILE *f, const fr_tex_hd *hd, void *dst) {
     __block int bad = off[nc] != hd->pad;
     if (!bad) dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
         uint64_t o = (uint64_t)k * FR_CHUNK, m = hd->bytes - o < FR_CHUNK ? hd->bytes - o : FR_CHUNK;
-        if (compression_decode_buffer((uint8_t *)dst + o, m, body + off[k], off[k + 1] - off[k], NULL, COMPRESSION_LZFSE) != m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+        if (compression_decode_buffer((uint8_t *)dst + o, m, body + off[k], off[k + 1] - off[k], NULL, fr_tex_algo_of(body + off[k], off[k + 1] - off[k])) != m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
     });
     free(off); free(body); return !bad;
 }
@@ -302,6 +311,10 @@ static int fr_blit_planes(id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b
 static NSUInteger fr_slices(id<MTLTexture> t) { NSUInteger s = t.arrayLength ? t.arrayLength : 1; return t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? s * 6 : s; }
 // gpu.bin：[FR_GPU_MAGIC][fr_tex_hd, 内容]…；返回存了几张。*skipped 只剩：缓冲 / 父贴图视图之外、确实存不了的（含模板的多重采样、多重采样数组、没有 ShaderRead 的多重采样、> 256 MB、不认的格式）
 void s2a_snap_progress(const char *layer) __attribute__((weak));   // runtime/src/snapshot.c（nvn_snap.inc 同声明）
+// 即时存档存 gfx_gpu 时 nvn_snap_save_body 置 1（只存读档会写回的）/ 2（只记账，S2A_SNAP_GPU_ALL=1）；帧录、诊断重存是 0，照旧全存（nvn_snap_gpu.inc）。
+//   每线程一份：读档后的诊断重存（S2A_SNAP_REDUMP，后台线程）可能和玩家发起的存档同时跑，共用一个开关的话重存也会被挑
+static _Thread_local int g_snap_gpu_pick;
+static void snap_gpu_pick(NSMutableArray *objs, NSMutableArray<NSNumber *> *sers, int drop);
 static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
     FILE *f = fopen(path, "wb"); if (!f) return -1;
     uint32_t mg = FR_GPU_MAGIC; if (!fr_w(f, &mg, 4)) { fclose(f); return -1; }
@@ -309,6 +322,7 @@ static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
     pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_by_serial.cap; i++) if (nvn_hm_val_at(&g_by_serial, i)) { uint64_t s; memcpy(&s, nvn_hm_key_at_c(&g_by_serial, i), 8); [sers addObject:@(s)]; [objs addObject:(__bridge id)nvn_hm_val_at(&g_by_serial, i)]; }
     pthread_mutex_unlock(&g_smu);
+    if (g_snap_gpu_pick) snap_gpu_pick(objs, sers, g_snap_gpu_pick == 1);   // 即时存档只存读档会写回的（nvn_snap_gpu.inc）
     size_t n = objs.count;
     int saved = 0; *bytes = 0; *skipped = 0;
     for (size_t k = 0; k < n; k++) { @autoreleasepool {   // 每张一个自动释放池（同 nvn_snap.inc snap_dump_tex）
@@ -403,18 +417,26 @@ static void fr_capture(const char *name, const tex_t *pt, double period, const i
     mtl_finish_gpu();   // GPU 做完这一帧之前的提交：GPU 私有贴图的内容、事件值都落定
     uint64_t mb = 0, nreg = 0, gb = 0; int skipped = 0;
     snprintf(p, sizeof p, "%s/mem.bin", d); int okm = fr_dump_mem(p, wb, ws, &mb, &nreg);
-    if (okm && s2a_hle_cmdshadow_list) {   // 命令记录所在的宿主块（hle 的影子块，窗口外）：追加在 mem.bin 末尾前
-        FILE *f = fopen(p, "r+b"); if (f) { fseek(f, -4, SEEK_END); int n = s2a_hle_cmdshadow_list(fr_seg_cb, f); uint32_t e = FR_REC_END; fr_w(f, &e, 4); fclose(f); if (n) MLOG("帧录 %s：命令记录宿主块 %d 段一并存（在命令记录区的回放按映射段放回原地址）", name, n); } }
+    snprintf(p, sizeof p, "%s/subs.bin", d);
+    FILE *f = fopen(p, "wb"); int nsub = 0;
+    for (size_t i = 0; i < g_fr_nh; i += 1 + g_fr_h[i]) nsub++;
+    uint64_t pr[3] = {(uint64_t)(uintptr_t)pt, (uint64_t)nsub, FR_CALLS}; double per = period; int cr[4] = {0}; if (crop) memcpy(cr, crop, sizeof cr);
+    int okf = f && fr_w(f, pr, sizeof pr) && fr_w(f, &per, sizeof per) && fr_w(f, cr, sizeof cr) && fr_w(f, &g_fr_nh, sizeof g_fr_nh) && fr_w(f, g_fr_h, g_fr_nh * 8);
+    if (okm && okf) {
+        // 命令字节和句柄表在同一次录制锁内截取。只在第一遍放回命令块后才读取这些表。
+        snprintf(p, sizeof p, "%s/mem.bin", d);
+        FILE *mf = fopen(p, "r+b");
+        int n = mf && !fseek(mf, -4, SEEK_END) ? s2a_hle_frame_commands_save(f, fr_seg_cb, mf) : -1;
+        uint32_t end = FR_REC_END;
+        okm = n >= 0 && !ferror(mf) && fr_w(mf, &end, sizeof end);
+        if (mf && fclose(mf)) okm = 0;
+        if (n > 0) MLOG("帧录 %s：命令记录宿主块 %d 段与 CALL 句柄表一并存", name, n);
+    }
+    if (f) okf = fclose(f) == 0 && okf;
     snprintf(p, sizeof p, "%s/state.bin", d); int oks = fr_dump_state(p);
     { snprintf(p, sizeof p, "%s/progkeys.bin", d); FILE *kf = fopen(p, "wb"); int nk = kf ? s2a_hle_pk_save(kf) : -1; if (!kf || fclose(kf)) oks = 0; else MLOG("帧录 %s：程序键 %d 个", name, nk); }
     { snprintf(p, sizeof p, "%s/vpool.bin", d); FILE *vf = fopen(p, "wb"); int nv = vf ? s2a_hle_vpool_save(vf) : -1; if (!vf || fclose(vf) || nv < 0) oks = 0; else if (nv) MLOG("帧录 %s：虚拟池 %d 个（地址段 + 页表）", name, nv); }
     snprintf(p, sizeof p, "%s/gpu.bin", d); int ng = fr_dump_gpu(p, &gb, &skipped);
-    snprintf(p, sizeof p, "%s/subs.bin", d);
-    FILE *f = fopen(p, "wb"); int nsub = 0;
-    for (size_t i = 0; i < g_fr_nh; i += 1 + g_fr_h[i]) nsub++;
-    uint64_t pr[3] = {(uint64_t)(uintptr_t)pt, (uint64_t)nsub, 0}; double per = period; int cr[4] = {0}; if (crop) memcpy(cr, crop, sizeof cr);
-    int okf = f && fr_w(f, pr, sizeof pr) && fr_w(f, &per, sizeof per) && fr_w(f, cr, sizeof cr) && fr_w(f, &g_fr_nh, sizeof g_fr_nh) && fr_w(f, g_fr_h, g_fr_nh * 8);
-    if (f) okf = fclose(f) == 0 && okf;
     snprintf(p, sizeof p, "%s/manifest.tsv", d);
     f = fopen(p, "w");
     if (f) {
@@ -624,8 +646,9 @@ int nvn_frame_replay(const char *dir) {
     snprintf(p, sizeof p, "%s/subs.bin", dir);
     FILE *f = fopen(p, "rb"); uint64_t pr[3]; double period = 0; int crop[4]; size_t nh = 0; uint64_t *h = NULL;
     int ok = f && fr_r(f, pr, sizeof pr) && fr_r(f, &period, sizeof period) && fr_r(f, crop, sizeof crop) && fr_r(f, &nh, sizeof nh) && (h = malloc(nh * 8 + 8)) && fr_r(f, h, nh * 8);
+    if (ok && pr[2]) ok = pr[2] == FR_CALLS && !s2a_hle_frame_commands_load(f);
     if (f) fclose(f);
-    if (!ok) { MLOG("【红】 回放：subs.bin 读不了"); return 1; }
+    if (!ok) { free(h); MLOG("【红】 回放：subs.bin 提交或 CALL 句柄表读不了"); return 1; }
     const tex_t *pt = (const tex_t *)(uintptr_t)pr[0];
     MLOG("回放 %s：游戏内存 %llu MB 放回、贴图登记 %d 个，%.1f 秒；这一帧 %llu 次提交，出图贴图 ser=%llu", dir, (unsigned long long)(mb >> 20), ntreg, (now_ns() - t0) / 1e9, (unsigned long long)pr[1], (unsigned long long)pt->serial);
     const char *ne = getenv("S2A_FRAME_REPLAY_N"); int N = ne ? atoi(ne) : 3; if (N < 1) N = 1;

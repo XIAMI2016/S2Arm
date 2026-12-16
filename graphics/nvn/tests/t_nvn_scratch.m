@@ -7,7 +7,7 @@
 //      合计 700 MB（原先不还，合计 1300 MB）；还掉的块从驻留集里拿掉
 //   ③ 不超上限不还：空闲 1 × 100 MB，要 200 MB → 新建，空闲块留着
 //   反证：arena_new 去掉超上限还块的循环 → ② 合计 1300、红；最合适改回先到先得 → ① 拿到 200 MB、红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static int bad;
 static void eq(uint64_t got, uint64_t want, const char *what) { printf("%s %s：%llu（期望 %llu）\n", got == want ? "✓" : "✗", what, (unsigned long long)got, (unsigned long long)want); if (got != want) bad++; }
 static NvArena *blk(size_t mb) {   // 一块 GPU 已用完的空闲块（同 arena_new 建块的记账）

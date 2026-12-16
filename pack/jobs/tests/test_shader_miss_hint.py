@@ -31,8 +31,8 @@ class ShaderMissHint(unittest.TestCase):
         ios_fixture(self.c, B, compat=dict(OK, builtBy=dict(version="0.6.0")))   # 当前版打的
         self.c.catalog = lambda: {"games": [{"id": A, "name": "甲"}, {"id": B, "name": "乙"}]}
 
-    def run_hints(self):
-        with patch.object(core, "release_version", lambda e: "0.6.0"), \
+    def run_hints(self, version="0.6.0"):
+        with patch.object(core, "release_version", lambda e: version), \
                 patch.object(rewrite_refresh, "rewriter_id", lambda c: "RID"), patch.object(host_update, "engine_compat", lambda c: dict(hostAbi=2, dmshChain="chain1")), \
                 patch.object(host_update, "ios_direct_lib", lambda c, g: True):
             return {g["gameId"]: g["reasons"] for g in host_update.update_hints(self.c)["games"]}
@@ -54,6 +54,24 @@ class ShaderMissHint(unittest.TestCase):
             gap = Path(layout.ios_pack(self.c, g)) / "shaders/direct"; gap.mkdir(parents=True, exist_ok=True)
             (gap / "runtime_only.txt").write_text("本款离线直连库为空（离线 0 支），运行时首遇现编\n直连库失败：Unreal 着色器存档抽不出\n")
         self.assertEqual(self.run_hints(), {A: ["shaderGap"]}, "A 旧版空库 → 标；B 本版空库、C 旧版有库 → 不标")
+
+    def test_lost_extraction_from_older_build(self):
+        """12-13：0.8.0–0.8.2 在 Windows 上出的包，S2Arm 抽取整步作废、库里只有直连抽取的几支（随包 direct_lib.json：direct 3、s2arm 0）→ 标「重新出包」；
+        两路都有的、本版出的、没有计数的 → 不标。计数照实测的坏包 / 好包手写。
+        12-14：记着 0.8.3 的也可能是残缺库（0.8.3 更新时换上了旧版缓存里的那份），到 0.8.4 要标；0.8.4 重编后仍是 0 支的（本来就没有）→ 不再标"""
+        C, D = "0100000000030000", "0100000000040000"
+        for g, v in ((A, "0.8.2"), (B, "0.8.3"), (C, "0.8.2"), (D, "0.8.0")): ios_fixture(self.c, g, compat=dict(OK, builtBy=dict(version=v)))
+        self.c.catalog = lambda: {"games": [{"id": g, "name": g} for g in (A, B, C, D)]}
+        for g, n in ((A, 0), (B, 0), (C, 115)):
+            d = Path(layout.ios_pack(self.c, g)) / "shaders/direct"; d.mkdir(parents=True, exist_ok=True)
+            (d / "direct_lib.json").write_text(json.dumps(dict(built=3, merge=dict(direct=3, s2arm=n))))
+        with patch.object(host_update, "WINDOWS", True):
+            self.assertEqual(self.run_hints("0.8.3"), {A: ["shaderGap"]})
+            self.assertEqual(self.run_hints("0.8.4"), {A: ["shaderGap"], B: ["shaderGap"]}, "记着 0.8.3 的残缺库：0.8.4 要再提示一次")
+            ios_fixture(self.c, B, compat=dict(OK, builtBy=dict(version="0.8.4")))
+            self.assertEqual(self.run_hints("0.8.5"), {A: ["shaderGap"]}, "0.8.4 已重编过、仍是 0 支：那就是正常包，以后都不标")
+        with patch.object(host_update, "WINDOWS", False):
+            self.assertEqual(self.run_hints("0.8.3"), {}, "同样的计数，不是 Windows → 不标：那里 S2Arm 抽取本来就是 0 支的款是正常包")
 
     def test_no_built_by_counts_as_old(self):
         ios_fixture(self.c, A, compat=OK)   # 这条判据之前出的包：没有 builtBy

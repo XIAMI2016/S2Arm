@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- S2Arm 着色器抽取原生版的 Mac 控制台：参数同 graphics/tools/shbake/nxsh_extract.py，用于和 Python 版逐字节对拍；库源码是上一级目录的 *.cs -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AssemblyName>nxsh_cli</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

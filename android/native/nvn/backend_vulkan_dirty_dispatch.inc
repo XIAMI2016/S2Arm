@@ -68,7 +68,7 @@ static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule m
         .layout = p->dirty_layout,
     };
     VkPipeline result = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &ci, NULL, &result) != VK_SUCCESS) {
+    if (plc_create_aux_compute(&ci, &result) != VK_SUCCESS) {
         if (result) vkDestroyPipeline(g.d, result, NULL);
         return VK_NULL_HANDLE;
     }
@@ -187,9 +187,12 @@ static void dirty_select_writers(struct nvn_gpu_cmd_s *c, struct nvn_gpu_pipe_s 
     }
     VkDescriptorBufferInfo buffer = {d->slot->buf->buffer, word * 4, words * 4};
     dirty_update_set(ds, &buffer, 1);
-    // 游戏的描述符前缀与 push ranges 和原布局完全相同。
+    // 游戏的描述符前缀与 push ranges 和原布局完全相同：仅失效 N=p->nset 及以上，保留 [0, N) 兼容用户组。
     assert(sh->dirty_set_index == p->nset);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->dirty_layout, p->nset, 1, &ds, 0, NULL);
+    const uint32_t keep_mask = p->nset ? ((1u << p->nset) - 1u) : 0u;
+    c->bound[1].valid_mask &= keep_mask;
+    if (!c->bound[1].valid_mask) memset(&c->bound[1], 0, sizeof c->bound[1]);
     *pipeline = variant;
     c->dirty_instrumented += measured;
 }

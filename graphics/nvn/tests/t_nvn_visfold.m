@@ -2,7 +2,7 @@
 // 期望（按 NVN 语义手算，不跑被测实现）：SAMPLES_PASSED 是自上次 ResetCounter 起的累计值；
 //   ① 提交 1 的两个槽（5、7）完成后，环形缓冲被提交 2 复用并改写成 100，提交 2 自己的槽是 100 → 报告 = 5 + 7 + 100 = 112（旧实现读到改写后的值：300）；
 //   ② 10 万次「一个提交一个槽、每次都报告、从不重置」→ 未完成的槽表始终 ≤ 1 项，最后报告累计 = 100000（旧实现槽表涨到 10 万项）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

@@ -3,6 +3,7 @@
 # Copyright 2026 S2Arm contributors
 """Pure runner timeout contracts; never translates or runs shader cases."""
 import ast
+import os
 import contextlib
 import io
 from pathlib import Path
@@ -28,9 +29,17 @@ class BudgetTests(unittest.TestCase):
         timeout = next((k.value for k in calls[0].keywords if k.arg == 'timeout'), None)
         self.assertIsInstance(timeout, ast.Constant)
         self.assertEqual(900, timeout.value)
-        with patch.object(run.subprocess, 'run') as child:
+        env = {k: v for k, v in os.environ.items() if k != 'S2A_DOTNET_LOCK'}
+        with patch.dict(os.environ, env, clear=True), patch.object(run.subprocess, 'run') as child:
             run.command(['dotnet', 'build'], timeout=900)
-        self.assertEqual(900, child.call_args.kwargs['timeout'])
+        self.assertEqual(900, child.call_args.kwargs['timeout'])   # 门禁外：subprocess 计时
+        with patch.dict(os.environ, {'S2A_DOTNET_LOCK': 'lock-set-by-gate'}), patch.object(run.subprocess, 'run') as child:
+            run.command(['dotnet', 'build'], timeout=900)
+        self.assertIsNone(child.call_args.kwargs['timeout'])        # 门禁里（dotnet_lock 包装）：排队等同树 C# 锁不计时
+        self.assertEqual('900', child.call_args.kwargs['env']['S2A_DOTNET_TIMEOUT_S'])   # 900 秒交给包装、拿到锁才起算
+        with patch.dict(os.environ, {'S2A_DOTNET_LOCK': 'lock-set-by-gate'}), patch.object(run.subprocess, 'run') as child:
+            run.command(['synthetic-execution'])
+        self.assertEqual(55, child.call_args.kwargs['timeout'])     # 非编译类照旧
 
     def test_budget_is_visible_to_gate_first_five_lines(self):
         lines = (run.ROOT/'tests/shader_cases_test.sh').read_text().splitlines()[:5]

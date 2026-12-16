@@ -31,9 +31,9 @@ public static class AndroidResultCases
         check(AndroidResult.Subtitle("10AF4N00TA002NC") == "export.done.android.pushed", "android: pushed");
         check(AndroidResult.Subtitle(null) == "export.done.android.built" && AndroidResult.Subtitle("") == "export.done.android.built", "android: not pushed");
 
-        // 推到手机失败：码名不变；五种 reason 各自一句；adb install 才有的 rejected / signature 已删，落 other；没给按 other
+        // 推到手机失败：码名不变；六种 reason 各自一句；adb install 才有的 rejected / signature 已删，落 other；没给按 other
         check(AndroidResult.PushFailedCode == "android_install_failed", "android: push-failed code name unchanged");
-        foreach (var r in new[] { "unauthorized", "offline", "storage", "app_missing", "other" })
+        foreach (var r in new[] { "unauthorized", "offline", "storage", "app_missing", "stalled", "other" })
             check(AndroidResult.ReasonKey(r) == "export.fail.android.reason." + r, "android: reason " + r);
         foreach (var gone in new[] { "rejected", "signature", "bogus" })
             check(AndroidResult.ReasonKey(gone) == "export.fail.android.reason.other", "android: reason " + gone + " → other");

@@ -16,12 +16,12 @@
 // ⑥ #798 偏移表（着色器有前导项时，tbl_view）：偏移 0x50008 的 4096 个 R32F，**本次提交里由 GPU 拷贝写入**（第 i 个 = 5000 + i；CPU 看见的是旧字节）。期望（按语义手写）：
 //   视图在池缓冲上（不拷贝）、缓冲偏移 = 0x50008 向下取整到 64 = 0x50000、宽 4096 + 2；前导数 2；GPU 核按着色器的挪法读 read(i + 前导) = 5000 + i（全部元素），
 //   get_width() − 前导 = 4096。反证：前导按 0 读（着色器没挪）→ 第 0 个读到取整前的字节
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) fails++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
-enum { MEM = 16 << 20, N = 512, BIG = 1052640 };   // BIG：#309 复发现场的元素数（R32UI，4,210,560 字节）
+enum { MEM = 16 << 20, N = 512, BIG = 1052640, Q = 4096 };   // BIG：#309 复发现场的元素数（R32UI，4,210,560 字节）
 static uint8_t *memory; static pool_t *pool;
 
 static void buffer_texture(tex_t *t, int id, size_t off) {
@@ -30,6 +30,67 @@ static void buffer_texture(tex_t *t, int id, size_t off) {
     t->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_R32F, .width = N, .height = 1, .depth = 1, .levels = 1};
     t->pool = pool; t->off = off; t->mem = pool->mem + off; nvn_tex_layout(&t->d, &t->L); nvn_be_tex_init(t);
     nvn_be_reg_tex(id, t, NULL);
+}
+
+// ⑧ All 16 R32F starting positions in a 64-byte alignment unit. The last
+// texel always ends at the pool boundary. Check both ways of reading on the GPU.
+static void check_pool_end(id<MTLComputePipelineState> cp) {
+    enum { POS = 16, STRIDE = Q + 64 };
+    static tex_t tex[POS];
+    id<MTLTexture> views[2 * POS];
+    uint32_t leads[2 * POS] = {0};
+    const size_t start = MEM - Q * sizeof(float);
+    for (int i = 0; i < Q; i++) ((float *)(memory + start))[i] = 20000.0f + i;
+    nvn_be_sub_begin();
+    uint64_t copies = g_tba_copies, bytes = g_tba_bytes;
+    int wrong = 0;
+    for (uint32_t k = 0; k < POS; k++) {
+        int tid = 20 + (int)k;
+        tex_t *x = &tex[k];
+        x->magic = MAGIC('T', 'E', 'X', 0); x->serial = nvn_new_serial();
+        x->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_R32F, .width = Q - k, .height = 1, .depth = 1, .levels = 1};
+        x->pool = pool; x->off = start + k * sizeof(float); x->mem = memory + x->off;
+        nvn_tex_layout(&x->d, &x->L); nvn_be_tex_init(x); nvn_be_reg_tex(tid, x, NULL);
+        id<MTLTexture> v = tex_mtl(x); REQUIRE(v);
+        if (k == 1) {
+            rmu_lock();
+            id<MTLTexture> up = tex_upgrade(x, v, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLPixelFormatR32Float);
+            rmu_unlock();
+            VERIFY(up != v && up.buffer == v.buffer && tbuf_origin(up) == start + 4, "⑧ 升级后仍指向相同的逻辑首元素");
+            v = up;
+        }
+        uint64_t rid = 0;
+        views[k] = tbl_view(tid, v, &leads[k], &rid);
+        wrong += tbuf_origin(v) != start + 4 * k || v.bufferOffset != start || v.width != Q - k ||
+                 leads[k] != k || views[k].width != Q || views[k].bufferOffset != start;
+        wrong += tba_copy(tid, -1) != (k != 0);
+        wrong += tba_copy(tid, -1) != 0;   // retry must hit the copy already in the arena
+        views[POS + k] = tbuf_bind_aligned(tid, v, &rid);
+        REQUIRE(views[k] && views[POS + k]);
+    }
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+    VERIFY(!wrong && g_tba_copies - copies == 15 && g_tba_bytes - bytes == 245280,
+           "⑧ 池末 16 个起点，错 %d，拷贝 %llu 次、%llu 字节（期望 0、15、245280）", wrong,
+           (unsigned long long)(g_tba_copies - copies), (unsigned long long)(g_tba_bytes - bytes));
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2 * POS * STRIDE * sizeof(float) options:MTLResourceStorageModeShared];
+    REQUIRE(out);
+    id<MTLCommandBuffer> cb = [[g_dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; [ce setComputePipelineState:cp];
+    for (int j = 0; j < 2 * POS; j++) {
+        [ce setTexture:views[j] atIndex:0]; [ce setBuffer:out offset:j * STRIDE * sizeof(float) atIndex:0];
+        [ce setBytes:&leads[j] length:4 atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(Q - j % POS, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    int bad[2] = {0};
+    for (int j = 0; j < 2 * POS; j++) {
+        const float *r = (const float *)out.contents + j * STRIDE;
+        int k = j % POS;
+        bad[j / POS] += r[Q] != (float)(Q - k);
+        for (int i = 0; i < Q - k; i++) bad[j / POS] += r[i] != 20000.0f + k + i;
+    }
+    VERIFY(!bad[0] && !bad[1], "⑧ GPU 读到池末，前导 / 副本各 65416 个值和 16 个宽度，不符 %d / %d", bad[0], bad[1]);
 }
 
 int main(void) { @autoreleasepool {
@@ -45,7 +106,7 @@ int main(void) { @autoreleasepool {
     REQUIRE(linear_align(MTLPixelFormatR32Float) == 64);
     nvn_be_sub_begin();
     id<MTLTexture> ta = tex_mtl(&a), tb = tex_mtl(&b); REQUIRE(ta && tb);
-    REQUIRE(ta.textureType == MTLTextureTypeTextureBuffer && ta.bufferOffset == 0x10020);
+    REQUIRE(ta.textureType == MTLTextureTypeTextureBuffer && ta.bufferOffset == 0x10000 && tbuf_origin(ta) == 0x10020);
     uint64_t ra = 0, rb = 0;
     id<MTLTexture> va = tbuf_as_2d(7, ta, 0, &ra), vb = tbuf_as_2d(8, tb, 0, &rb);
     VERIFY(va != nil && va.buffer != nil && va.bufferOffset % 64 == 0 && va.buffer != ta.buffer,
@@ -64,7 +125,7 @@ int main(void) { @autoreleasepool {
         g.pool = pool; g.off = dst; g.mem = pool->mem + dst; nvn_tex_layout(&g.d, &g.L); nvn_be_tex_init(&g); nvn_be_reg_tex(9, &g, NULL);
         nvn_be_sub_begin();
         mtl_sub_copy((uint64_t)(uintptr_t)(memory + src), (uint64_t)(uintptr_t)(memory + dst), len);   // 本次提交里的 GPU 写入
-        id<MTLTexture> tg = tex_mtl(&g); REQUIRE(tg && tg.textureType == MTLTextureTypeTextureBuffer && tg.bufferOffset % 64);
+        id<MTLTexture> tg = tex_mtl(&g); REQUIRE(tg && tg.textureType == MTLTextureTypeTextureBuffer && tg.bufferOffset % 64 == 0 && tbuf_origin(tg) == dst);
         uint64_t c0 = g_tba_copies; int made = tba_copy(9, 0); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         uint64_t rg = 0; id<MTLTexture> vg = tbuf_as_2d(9, tg, 0, &rg);
         VERIFY(made == 1 && g_tba_copies - c0 == 1, "④ 4 MiB、GPU 写入的不对齐缓冲纹理：GPU 上拷 1 次（made %d，拷贝 %llu 次）", made, (unsigned long long)(g_tba_copies - c0));
@@ -81,7 +142,7 @@ int main(void) { @autoreleasepool {
         q.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_R32F, .width = P, .height = 1, .depth = 1, .levels = 1};
         q.pool = pool; q.off = off; q.mem = pool->mem + off; nvn_tex_layout(&q.d, &q.L); nvn_be_tex_init(&q); nvn_be_reg_tex(10, &q, NULL);
         nvn_be_sub_begin();
-        id<MTLTexture> tq = tex_mtl(&q); REQUIRE(tq && tq.textureType == MTLTextureTypeTextureBuffer && tq.bufferOffset % 64);
+        id<MTLTexture> tq = tex_mtl(&q); REQUIRE(tq && tq.textureType == MTLTextureTypeTextureBuffer && tq.bufferOffset % 64 == 0 && tbuf_origin(tq) == off);
         uint64_t c0 = g_tba_copies; int made = tba_copy(10, -1); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         uint64_t rq = 0; id<MTLTexture> vq = tbuf_bind_aligned(10, tq, &rq);
         VERIFY(made == 1 && g_tba_copies - c0 == 1, "⑤ 1D 读、偏移 0x30008 的 261,370 个 R32F：GPU 上拷 1 次（made %d，拷贝 %llu 次）", made, (unsigned long long)(g_tba_copies - c0));
@@ -98,7 +159,7 @@ int main(void) { @autoreleasepool {
         VERIFY(vq && bad < 0, "⑤ GPU 按下标从视图读 = 源数据（%d 个；第一处不符 %ld：读到 %g，期望 %g）", P, bad, bad >= 0 ? r[bad] : 0.0, bad >= 0 ? 3000.0 + bad : 0.0);
     }
     {   // ⑥ #798 偏移表：前导视图原地读、看得见同提交的 GPU 写
-        enum { Q = 4096 }; const size_t src = 0x900000, off = 0x50008;
+        const size_t src = 0x900000, off = 0x50008;
         uint32_t *sv = (uint32_t *)(memory + src); for (uint32_t i = 0; i < Q; i++) { float f = 5000.0f + (float)i; memcpy(&sv[i], &f, 4); }
         memset(memory + off - 8, 0xcd, (size_t)Q * 4 + 16);   // CPU 看见的旧字节（含取整前那 8 字节）
         static tex_t w; memset(&w, 0, sizeof w); w.magic = MAGIC('T', 'E', 'X', 0); w.serial = nvn_new_serial();
@@ -110,6 +171,18 @@ int main(void) { @autoreleasepool {
         uint32_t ld = 0; uint64_t rw = 0; id<MTLTexture> vw = tbl_view(11, tw, &ld, &rw);
         VERIFY(vw && vw.buffer == tw.buffer && vw.bufferOffset == 0x50000 && vw.width == Q + 2 && ld == 2,
                "⑥ 前导视图在池缓冲上（不拷贝）、缓冲偏移 %lu（期望 327680）、宽 %lu（期望 %d）、前导 %u（期望 2）", vw ? (unsigned long)vw.bufferOffset : 0ul, vw ? (unsigned long)vw.width : 0ul, Q + 2, ld);
+        // 相邻两处绑定落在同一条对齐边界上，缓存和前导计数都必须区分实际起点。
+        static tex_t other;
+        other = w; other.serial = nvn_new_serial(); other.off += 4; other.mem = pool->mem + other.off;
+        nvn_be_tex_init(&other); nvn_be_reg_tex(12, &other, NULL);
+        id<MTLTexture> to = tex_mtl(&other); REQUIRE(to);
+        uint32_t lo = 0, again = 0; uint64_t ro = 0, ra = 0;
+        id<MTLTexture> vo = tbl_view(12, to, &lo, &ro);
+        id<MTLTexture> va2 = tbl_view(11, tw, &again, &ra);
+        VERIFY(tw.bufferOffset == 0x50000 && to.bufferOffset == tw.bufferOffset && tw.width == Q && to.width == Q &&
+               tbuf_origin(tw) == off && tbuf_origin(to) == off + 4, "⑦ 对齐建图，保留各自的逻辑偏移和元素数");
+        VERIFY(lo == 3 && vo.width == Q + 3 && vo.bufferOffset == 0x50000 && again == 2 && va2 == vw && ra == rw && ro != rw,
+               "⑦ 同一对齐起点的两张图使用各自前导，切回第一张仍命中原视图");
         uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void k(texture_buffer<float> t [[texture(0)]], device float *o [[buffer(0)]], constant uint &lead [[buffer(1)]], uint i [[thread_position_in_grid]]) { if (i == 0) o[4096] = float(t.get_width() - lead); o[i] = t.read(i + lead).x; }\n" options:nil error:NULL];
         id<MTLComputePipelineState> cp = lib ? [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:NULL] : nil; REQUIRE(cp);
@@ -123,6 +196,7 @@ int main(void) { @autoreleasepool {
             if (!pass) { for (int i = 0; i < Q; i++) if (r[i] != 5000.0f + (float)i) { bad = i; bad0 = r[i]; break; } VERIFY(bad < 0 && r[Q] == (float)Q, "⑥ GPU 按前导读 = GPU 写进去的源数据（%d 个；第一处不符 %ld 读到 %g）、宽度 − 前导 = %g（期望 %d）", Q, bad, bad0, r[Q], Q); }
             else { badz = r[0] == 5000.0f ? -1 : 0; VERIFY(badz == 0, "⑥ 反证：前导按 0 读，第 0 个读到 %g（期望不是 5000：取整前的字节）", r[0]); }
         }
+        check_pool_end(cp);
     }
     printf("%s t_nvn_tbuf_align：%u 项，%u 项失败（不对齐池偏移的缓冲纹理：2D 行 / 1D 读对齐副本、偏移表前导视图，#309 / #798）\n", fails ? "✗" : "✓", checks, fails);
     return fails != 0;

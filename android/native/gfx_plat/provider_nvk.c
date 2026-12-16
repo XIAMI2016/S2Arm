@@ -7,6 +7,7 @@
 //   - activate() 用同一个 device/queue 初始化 nvn_vk 适配层会话（着色器目录取 <revision>/shaders/vulkan/direct）；
 //     出图走 mtl_present → 适配层 swapchain，present 退休证明按 F4.4/F5.3 的判据；
 //   - destroy()/request_stop() 关会话并释放 device 与上下文。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include <android/log.h>
 #include <pthread.h>
 #include <errno.h>
@@ -95,6 +96,9 @@ struct provider_context {
     int offline_profile_available;
     // 编译请求的身份半（与 profile 一起原样进请求）：descriptor 的 closure/directABI + 本上下文的代际。
     char closure[128];
+#ifdef S2A_ANDROID_VK_BACKEND_NVN_VK
+    char buf_pre_title[17], buf_pre_content[72], buf_pre_modules[72];
+#endif
     uint32_t direct_abi;
     uint64_t generation;
 };
@@ -125,7 +129,7 @@ static int ctl_wait_until(int64_t deadline_ns) {
     int64_t left = deadline_ns - ctl_now_ns();
     if (left <= 0) return 0;
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += (time_t)(left / 1000000000ll);
     dl.tv_nsec += (long)(left % 1000000000ll);
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
@@ -133,7 +137,7 @@ static int ctl_wait_until(int64_t deadline_ns) {
     uint64_t epoch = g_ctl_epoch;
     int woke = 0;
     while (g_ctl_epoch == epoch) {
-        if (pthread_cond_timedwait(&g_ctl_cv, &g_ctl_mu, &dl) == ETIMEDOUT) break;
+        if (s2a_cond_wait_mono(&g_ctl_cv, &g_ctl_mu, &dl) == ETIMEDOUT) break;
         woke = 1;
     }
     pthread_mutex_unlock(&g_ctl_mu);
@@ -470,6 +474,10 @@ static void diag_log_manifest(const char *label, const char *dir) {
 // Debug build + existing adb gate + explicit observer opt-in. No environment override.
 static int available(void) { return 1; }
 
+#ifdef S2A_ANDROID_VK_BACKEND_NVN_VK
+void nvn_vk_buf_pre_start(const char *, const char *, const char *, const char *);
+#endif
+
 static int32_t activate_impl(void *context) {
     struct provider_context *ctx = (struct provider_context *)context;
     if (!ctx) return S2A_DIRECT_RES_ARGUMENT;
@@ -530,6 +538,10 @@ static int32_t activate_impl(void *context) {
         __android_log_print(ANDROID_LOG_ERROR, TAG, "direct activate refused: %s", ctx->reason);
         return S2A_DIRECT_RES_DRIVER;
     }
+#ifdef S2A_ANDROID_VK_BACKEND_NVN_VK
+    if (!nvk_session_stop_deadline())
+        nvn_vk_buf_pre_start(ctx->cache_dir, ctx->buf_pre_title, ctx->buf_pre_content, ctx->buf_pre_modules);
+#endif
     // 窗口：从外壳的 WSI lease 取当前 generation。拿不到不算激活失败（会话可以无窗口跑），
     // mtl_present 的 sync 路径会继续要；租约持有到窗口撤销或 Stop，由同一套归还路径收尾。
     {
@@ -915,6 +927,11 @@ static int32_t prepare(const struct s2a_graphics_descriptor_v1 *descriptor, uint
     ctx->generation = 1;   // provider 上下文代际：Stop/重建才有新值；transport 身份，不参与内容键
     ctx->direct_abi = descriptor->direct_abi;
     snprintf(ctx->closure, sizeof ctx->closure, "%s", descriptor->translator_closure);
+#ifdef S2A_ANDROID_VK_BACKEND_NVN_VK
+    memcpy(ctx->buf_pre_title, descriptor->title_id, sizeof ctx->buf_pre_title);
+    memcpy(ctx->buf_pre_content, descriptor->game_content_root, sizeof ctx->buf_pre_content);
+    memcpy(ctx->buf_pre_modules, descriptor->module_set_digest, sizeof ctx->buf_pre_modules);
+#endif
     snprintf(ctx->reason, sizeof ctx->reason, "prepared with %s", ctx->device.driver_name);
     // enabled profile 必须来自本设备实测能力：compiler 侧的 layout hash/ABI/profileHash 由 managed 合成。
     // 合成失败就是 prepare 失败（AUTO 在 commit 前转 generic，显式 direct 直接报红），

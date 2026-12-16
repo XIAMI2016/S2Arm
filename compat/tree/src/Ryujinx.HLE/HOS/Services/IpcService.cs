@@ -99,6 +99,8 @@ namespace Ryujinx.HLE.HOS.Services
             _selfId = -1;
         }
 
+        private const int DomainTargetNotFound = (261 << 9) | 10;
+
         private IdDictionary DomainObjects => _domainObjects ??= new IdDictionary();
 
         public int ConvertToDomain()
@@ -148,6 +150,16 @@ namespace Ryujinx.HLE.HOS.Services
 
                     context.ResponseData.Write(0L);
                     context.ResponseData.Write(0L);
+
+                    if (service == null)
+                    {
+                        // S2Arm: the object was closed (another guest thread unmounted it between this thread's requests) or never existed.
+                        // The real server framework answers sf::cmif ResultTargetNotFound (2010-0261) and the guest sees a failed call; going on would dereference null
+                        context.ResponseData.Write(IpcMagic.Sfco);
+                        context.ResponseData.Write((long)DomainTargetNotFound);
+                        Console.Error.WriteLine($"[s2a] 【黄】服务域请求落到不存在的对象：{GetType().Name} 域对象 {domainObjId}（已被关掉或从没建过），回 2010-0261，不往下执行");
+                        return;
+                    }
                 }
                 else if (domainCmd == 2)
                 {

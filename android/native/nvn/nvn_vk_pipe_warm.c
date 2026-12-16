@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "nvn_vk_warm_options.h"
+#include "nvn_vattr_i2f.h"   // nvn_vattr_is_i2f（无 nvn_vk_format.c 强符号时的静态兜底）；不含 Vulkan 头，宿主单测照常编
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
 #include "nvn_fmt_info.h"
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
@@ -39,13 +40,16 @@ void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) __attribute__((weak
 // 程序清单（nvn_vk_prog_warm.c）：随包种子的状态与「这个身份在不在程序清单里」。宿主单测只链本模块时没有它们 = 不读管线种子。
 int nvk_prog_warm_seed_dir(char *out, size_t n) __attribute__((weak));
 int nvk_prog_warm_contains(const uint8_t identity[32]) __attribute__((weak));
+// 顶点属性 CPU 解码唯一判定来源：生产链 nvn_vk_format.c 的强定义（结合启动行为探针掩码）；
+// 同 rp_draw.c:130/2878 风格弱声明 + 判 NULL，未链 nvn_vk_format.c 的独立单测退回 nvn_vattr_is_i2f。
+int nvn_vattr_must_cpu_decode(uint32_t nvn_format) __attribute__((weak));
 // 程序清单载入时按本局翻译器改算了身份：本清单引用的旧身份经它换成本局身份（-1 = 程序清单还没定）。
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribute__((weak));
 
 // ---- 文件格式 ----
 // 头 32 字节：magic(8) + 格式版本 + 描述版本（=紧凑配方字节数）+ 条目大小 + 条数 + FNV-1a 整份校验。
 // 条目 388 字节：程序身份(32) + 紧凑配方(NVK_PW_DESC_BYTES) + uses(4)。任一项不符整份拒绝。
-#define NVK_PW_FORMAT 2u   // 2：程序身份是代表身份（同一组着色器句柄只记一条），旧清单里同一条管线按身份重复上万条，作废重采
+#define NVK_PW_FORMAT 3u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage. 32 vertex-attribute slots change NVK_PW_DESC_BYTES (352→416), which is in the file name, so old files never match without a format bump.
 #define NVK_PW_ENTRY (32 + NVK_PW_DESC_BYTES + 4)
 #define NVK_PW_HDR 32
 #define NVK_PW_MAX_HARD 8192          // 内存上限：8192 × 400 B ≈ 3.2 MiB
@@ -60,8 +64,21 @@ static const char k_magic[8] = {'S', '2', 'A', 'P', 'W', '1', 0, 0};
 _Static_assert(sizeof(blend_st) == 8 && sizeof(ds_st) == 8 && sizeof(poly_st) == 4 && sizeof(va_st) == 4 &&
                sizeof(vs_st) == 8 && sizeof(color_st) == 4 && sizeof(chmask_st) == 4 && sizeof(ms_st) == 10,
                "NVN 状态记录字节宽变了：nvk_pw_desc_write / pw_desc_read 与 NVK_PW_DESC_BYTES 要同批改");
-#define NVK_PW_DESC_SUM (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u + 16u * 4u + 16u * 8u + 8u + 4u + 4u)
+#define NVK_PW_DESC_SUM (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u + 32u * 4u + 16u * 8u + 8u + 4u + 4u)
 _Static_assert(NVK_PW_DESC_SUM == NVK_PW_DESC_BYTES, "紧凑配方的字段长度与 NVK_PW_DESC_BYTES 不一致");
+
+// 每槽的标签和热度放在一条缓存行。配方留在 recs，由完整路径和落盘读取。
+struct pw_slot_hot {
+    uint32_t gen;           // 0 表示空槽，非 0 是标签代号
+    uint32_t uses;
+    uint32_t seen;
+    uint8_t fresh;
+    uint8_t is_compute;
+    uint8_t pad[10];       // 程序身份位于缓存行后半段
+    uint64_t hash;
+    uint8_t prog_identity[32];
+};
+_Static_assert(sizeof(struct pw_slot_hot) == 64, "pw_slot_hot must be 64 bytes");
 
 // ---- 状态。全部字段受 g.mu 保护；只有这一把锁 ----
 static struct pw_state {
@@ -81,15 +98,10 @@ static struct pw_state {
     uint8_t plan_built[NVK_PW_MAX_HARD];   // 只给驱动探测 miss 日志用
     uint32_t plan_n, plan_i;
     struct nvk_pipe_rec *recs;
-    uint32_t *uses;         // 与 recs 平行：使用次数（落盘用）
-    uint32_t *seen;         // 最近使用序号（同 uses 的淘汰顺序）
-    uint32_t *gen;          // 槽代号：每往槽里写一份新配方（入清单 / 淘汰重用 / 重载）就取一个新值，标签靠它认「还是当初那一份」
-    uint32_t gen_clock;     // 槽代号发号器（从 1 起；0 不会发出去，所以全 0 的标签永远对不上）
-    uint64_t *hash;         // 配方散列（桶定位）
+    struct pw_slot_hot *hot;   // 64 字节对齐，和 recs 使用同一下标
+    uint32_t gen_clock;     // 槽代号发号器，保留 0 给空槽
     int32_t *next;          // 桶链
     int32_t *bucket;        // 桶头（-1 空）
-    uint8_t *used;          // 槽位占用位
-    uint8_t *fresh;         // 本轮碰过（新记 / 命中 / 标签刷新）= 1；载入时全清 0；满表淘汰先挑没碰过的（见 pw_victim_locked）
     int32_t *order;         // take / 落盘的顺序（uses 降序、同 uses 最近优先）
     uint64_t order_gen, note_gen;
     uint64_t clock;         // 单调使用序号
@@ -113,9 +125,10 @@ static void pw_log(int red, const char *fmt, ...) {
     nvn_plat_log(red == 2 ? NVN_PLAT_LOG_WARN : red ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "pipe", b);   // red：0 普通 / 1 红 / 2 黄
 }
 
-static int pw_id_zero(const uint8_t id[32]) {
-    for (int i = 0; i < 32; i++) if (id[i]) return 0;
-    return 1;
+static inline int pw_id_zero(const uint8_t id[32]) {
+    uint64_t w[4];
+    memcpy(w, id, sizeof w);
+    return (w[0] | w[1] | w[2] | w[3]) == 0;
 }
 
 // ---- 逐字段序列化（小端） ----
@@ -163,7 +176,7 @@ static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
     pw_put32(o, &at, (uint32_t)d->color.blend_en | (uint32_t)d->color.logic_op << 8 | (uint32_t)d->color.alpha_func << 12);
     pw_put32(o, &at, d->chmask.mask);
     { const uint8_t *m = &d->ms.enable; for (int i = 0; i < 10; i++) o[at++] = m[i]; }
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < NVN_VATTR_MAX; i++)
         pw_put32(o, &at, (uint32_t)d->attr[i].fmt | (uint32_t)d->attr[i].offset << 8 | (uint32_t)d->attr[i].stream << 27);
     for (int i = 0; i < 16; i++) { pw_put32(o, &at, d->stream[i].stride); pw_put32(o, &at, d->stream[i].divisor); }
     { const ds_st *s = &d->ds;
@@ -176,7 +189,7 @@ static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
     o[at++] = d->rast_discard;
     o[at++] = d->clip_neg1;
     o[at++] = d->origin_ll;
-    o[at++] = d->depth_clamp;
+    o[at++] = (uint8_t)((d->depth_clamp != 0) | ((d->late_depth != 0) << 1));
 }
 
 // 紧凑字节 → 一条 memset 过的管线描述（st[].sh 留空，由 nc 侧用程序身份填）。0 = 字节数不符。
@@ -214,7 +227,7 @@ static int pw_desc_read(const uint8_t *b, uint32_t bytes, nvn_gpu_pipe_desc *d) 
       d->color.blend_en = v & 0xffu; d->color.logic_op = (v >> 8) & 0xfu; d->color.alpha_func = (v >> 12) & 0xfu; }
     d->chmask.mask = pw_get32(b, &at);
     { uint8_t *m = &d->ms.enable; for (int i = 0; i < 10; i++) m[i] = b[at++]; }
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NVN_VATTR_MAX; i++) {
         uint32_t v = pw_get32(b, &at);
         d->attr[i].fmt = v & 0xffu;
         d->attr[i].offset = (v >> 8) & 0x7ffffu;
@@ -234,7 +247,8 @@ static int pw_desc_read(const uint8_t *b, uint32_t bytes, nvn_gpu_pipe_desc *d) 
     d->rast_discard = b[at++];
     d->clip_neg1 = b[at++];
     d->origin_ll = b[at++];
-    d->depth_clamp = b[at++];
+    d->depth_clamp = b[at] & 1u;
+    d->late_depth = (b[at++] >> 1) & 1u;
     return 1;
 }
 
@@ -250,6 +264,12 @@ static uint64_t pw_hash(const uint8_t *desc, const uint8_t ident[32]) {
 static int pw_same(const struct nvk_pipe_rec *r, const uint8_t *desc, const uint8_t ident[32]) {
     return r->bytes == NVK_PW_DESC_BYTES && memcmp(r->desc, desc, NVK_PW_DESC_BYTES) == 0 &&
            memcmp(r->prog_identity, ident, 32) == 0;
+}
+
+static int pw_slot_same(uint32_t slot, const uint8_t *desc, const uint8_t ident[32]) {
+    if (memcmp(g.hot[slot].prog_identity, ident, 32)) return 0;
+    const struct nvk_pipe_rec *r = &g.recs[slot];
+    return r->bytes == NVK_PW_DESC_BYTES && memcmp(r->desc, desc, NVK_PW_DESC_BYTES) == 0;
 }
 
 // ---- 槽位与桶 ----
@@ -270,18 +290,18 @@ static int pw_init_locked(void) {
     while (nb < g.cap) nb <<= 1;
     g.nbucket = nb;
     g.recs = calloc(g.cap, sizeof *g.recs);
-    g.uses = calloc(g.cap, sizeof *g.uses);
-    g.seen = calloc(g.cap, sizeof *g.seen);
-    g.gen = calloc(g.cap, sizeof *g.gen);
-    g.hash = calloc(g.cap, sizeof *g.hash);
+    void *hot;
+    const size_t hot_bytes = (size_t)g.cap * sizeof *g.hot;
+    if (posix_memalign(&hot, 64, hot_bytes) == 0) {
+        g.hot = hot;
+        memset(g.hot, 0, hot_bytes);
+    }
     g.next = calloc(g.cap, sizeof *g.next);
-    g.used = calloc(g.cap, 1);
-    g.fresh = calloc(g.cap, 1);
     g.order = calloc(g.cap, sizeof *g.order);
     g.bucket = malloc((size_t)nb * sizeof *g.bucket);
-    if (!g.recs || !g.uses || !g.seen || !g.gen || !g.hash || !g.next || !g.used || !g.fresh || !g.order || !g.bucket) {
-        free(g.recs); free(g.uses); free(g.seen); free(g.gen); free(g.hash); free(g.next); free(g.used); free(g.fresh); free(g.order); free(g.bucket);
-        g.recs = NULL; g.uses = NULL; g.seen = NULL; g.gen = NULL; g.hash = NULL; g.next = NULL; g.used = NULL; g.fresh = NULL; g.order = NULL; g.bucket = NULL;
+    if (!g.recs || !g.hot || !g.next || !g.order || !g.bucket) {
+        free(g.recs); free(g.hot); free(g.next); free(g.order); free(g.bucket);
+        g.recs = NULL; g.hot = NULL; g.next = NULL; g.order = NULL; g.bucket = NULL;
         return -1;
     }
     for (uint32_t i = 0; i < nb; i++) g.bucket[i] = -1;
@@ -292,7 +312,7 @@ static int pw_init_locked(void) {
 }
 
 static void pw_unlink_locked(uint32_t slot) {
-    uint32_t b = pw_bucket_of(g.hash[slot], g.nbucket);
+    uint32_t b = pw_bucket_of(g.hot[slot].hash, g.nbucket);
     int32_t cur = g.bucket[b], prev = -1;
     while (cur >= 0) {
         if ((uint32_t)cur == slot) {
@@ -394,7 +414,7 @@ static void pw_dg_ev_add(uint64_t h) {
 }
 
 // 紧凑配方字节偏移 → 字段名（布局 = pw_desc_write 的写入顺序）。
-_Static_assert(NVK_PW_DESC_BYTES == 352, "诊断的字段名表按 352 字节布局写：pw_desc_write 改了布局，要同批改 pw_dg_field");
+_Static_assert(NVK_PW_DESC_BYTES == 416, "诊断的字段名表按 416 字节布局写：pw_desc_write 改了布局，要同批改 pw_dg_field");
 static void pw_dg_field(uint32_t off, char *out, size_t n) {
     static const char *const ms_f[10] = {"enable", "samples", "a2c", "a2c_dither", "raster_samples",
                                          "cov_mod", "cov2color_en", "cov2color_out", "sl_en", "sl_grid"};
@@ -411,14 +431,14 @@ static void pw_dg_field(uint32_t off, char *out, size_t n) {
     else if (off < 130) snprintf(out, n, "color");
     else if (off < 134) snprintf(out, n, "chmask");
     else if (off < 144) snprintf(out, n, "ms.%s", ms_f[off - 134]);
-    else if (off < 208) snprintf(out, n, "attr[%u]", (unsigned)((off - 144) / 4));
-    else if (off < 336) snprintf(out, n, "stream[%u].%s", (unsigned)((off - 208) / 8), ((off - 208) % 8) < 4 ? "stride" : "divisor");
-    else if (off < 344) snprintf(out, n, "ds");
-    else if (off < 348) snprintf(out, n, "poly");
-    else if (off == 348) snprintf(out, n, "rast_discard");
-    else if (off == 349) snprintf(out, n, "clip_neg1");
-    else if (off == 350) snprintf(out, n, "origin_ll");
-    else if (off == 351) snprintf(out, n, "depth_clamp");
+    else if (off < 272) snprintf(out, n, "attr[%u]", (unsigned)((off - 144) / 4));
+    else if (off < 400) snprintf(out, n, "stream[%u].%s", (unsigned)((off - 272) / 8), ((off - 272) % 8) < 4 ? "stride" : "divisor");
+    else if (off < 408) snprintf(out, n, "ds");
+    else if (off < 412) snprintf(out, n, "poly");
+    else if (off == 412) snprintf(out, n, "rast_discard");
+    else if (off == 413) snprintf(out, n, "clip_neg1");
+    else if (off == 414) snprintf(out, n, "origin_ll");
+    else if (off == 415) snprintf(out, n, "depth_clamp/late_depth");
     else snprintf(out, n, "?");
 }
 
@@ -547,7 +567,7 @@ static void pw_dg_out_run(const struct pw_dg_out *o) {
 }
 
 // 淘汰目标：表没满 = 第一个空槽。表满了：
-//   · 先在「本轮没碰过」的条目（g.fresh == 0）里挑：uses 最小，同 uses 取最久没用的；
+//   · 先在「本轮没碰过」的条目（fresh == 0）里挑：uses 最小，同 uses 取最久没用的；
 //   · 没有这样的条目（本轮碰过的配方把表占满）= 开新一轮：全部清成没碰过，再在全表里按同一规则挑。
 // 为什么不是只看 uses：满表时载入进来的旧条目 uses 都 ≥ 2，而新记的配方 uses 才 1，只看 uses 的话每条新配方都只能挤掉
 // 上一条新配方——同一批配方记了又被挤、挤了又记（真机 99.9% 的新记是「被淘汰过又插回」），标签永远立不住，
@@ -556,16 +576,18 @@ static void pw_dg_out_run(const struct pw_dg_out *o) {
 static uint32_t pw_victim_locked(void) {
     uint32_t cold = UINT32_MAX, hot = UINT32_MAX;   // 没碰过的最小条目 / 碰过的最小条目
     for (uint32_t i = 0; i < g.cap; i++) {
-        if (!g.used[i]) return i;
+        const struct pw_slot_hot *s = &g.hot[i];
+        if (!s->gen) return i;
         // 计算配方保底不淘汰：每局几十条、单条驱动建 7–8 秒；图形配方流转快（一局首遇几千条），满表时它们先被挤掉的话，
         //   关开关的局（计算配方没人碰）或者换场景后，计算项就全没了（11-29 真机：拉下来的清单计算配方 0 条）。
-        if (g.recs[i].desc[0] == 0x80) continue;
-        uint32_t *best = g.fresh[i] ? &hot : &cold;
-        if (*best == UINT32_MAX || g.uses[i] < g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;
+        if (s->is_compute) continue;
+        uint32_t *best = s->fresh ? &hot : &cold;
+        const struct pw_slot_hot *b = *best == UINT32_MAX ? NULL : &g.hot[*best];
+        if (!b || s->uses < b->uses || (s->uses == b->uses && s->seen < b->seen)) *best = i;
     }
     if (cold != UINT32_MAX) return cold;
     if (hot == UINT32_MAX) return 0;   // 全表都是计算配方（实际碰不到）：照旧淘汰，不拒绝新配方
-    memset(g.fresh, 0, g.cap);   // 全表都碰过了：新一轮，下一次起重新分「碰过 / 没碰过」
+    for (uint32_t i = 0; i < g.cap; i++) g.hot[i].fresh = 0;   // 全表都碰过了：开新一轮
     g.st.epochs++;
     return hot;
 }
@@ -575,14 +597,15 @@ static uint32_t pw_next_gen_locked(void) {
     if (++g.gen_clock == 0) g.gen_clock = 1;   // 回绕后仍不发 0（回绕需要 40 亿次写槽，只为守住「0 = 没设过」这条不变式）
     return g.gen_clock;
 }
-static uint64_t pw_tag_of_locked(uint32_t slot) { return ((uint64_t)g.gen[slot] << 32) | (uint64_t)(slot + 1u); }
+static uint64_t pw_tag_of_locked(uint32_t slot) { return ((uint64_t)g.hot[slot].gen << 32) | (uint64_t)(slot + 1u); }
 
 static uint32_t pw_insert_locked(const uint8_t *desc, const uint8_t ident[32], uint64_t h, uint32_t uses) {
     const uint64_t dg_t0 = dg.on > 0 ? pw_dg_now() : 0;
     uint32_t slot = pw_victim_locked();
     if (dg.on > 0) { dg.c.scans++; dg.c.scan_ns += pw_dg_now() - dg_t0; }   // 诊断：只计数，不影响上面的选择
-    if (g.used[slot]) {
-        if (dg.on > 0) { dg.c.evicts++; pw_dg_ev_add(g.hash[slot]); }      // 诊断：记下被淘汰配方的散列（覆盖之前读）
+    struct pw_slot_hot *s = &g.hot[slot];
+    if (s->gen) {
+        if (dg.on > 0) { dg.c.evicts++; pw_dg_ev_add(s->hash); }      // 诊断：记下被淘汰配方的散列（覆盖之前读）
         __atomic_fetch_add(&g.st.rejected, 1, __ATOMIC_RELAXED);   // 上限满了淘汰最冷的：不拒绝新配方，代价记在这里
         pw_unlink_locked(slot);
         pw_memo_drop_locked((int32_t)slot);
@@ -594,12 +617,13 @@ static uint32_t pw_insert_locked(const uint8_t *desc, const uint8_t ident[32], u
     memcpy(r->prog_identity, ident, 32);
     r->bytes = NVK_PW_DESC_BYTES;
     r->uses = uses;
-    g.uses[slot] = uses;
-    g.seen[slot] = (uint32_t)++g.clock;
-    g.gen[slot] = pw_next_gen_locked();
-    g.hash[slot] = h;
-    g.used[slot] = 1;
-    g.fresh[slot] = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉
+    s->uses = uses;
+    s->seen = (uint32_t)++g.clock;
+    s->gen = pw_next_gen_locked();
+    s->hash = h;
+    s->is_compute = desc[0] == 0x80;
+    memcpy(s->prog_identity, ident, sizeof s->prog_identity);
+    s->fresh = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉
     uint32_t b = pw_bucket_of(h, g.nbucket);
     g.next[slot] = g.bucket[b];
     g.bucket[b] = (int32_t)slot;
@@ -609,11 +633,10 @@ static uint32_t pw_insert_locked(const uint8_t *desc, const uint8_t ident[32], u
     return slot;
 }
 
-static void pw_touch_locked(uint32_t slot) {
-    g.uses[slot]++;
-    g.seen[slot] = (uint32_t)++g.clock;
-    g.fresh[slot] = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过
-    g.recs[slot].uses = g.uses[slot];
+static inline void pw_touch_locked(struct pw_slot_hot *s) {
+    s->uses++;
+    s->seen = (uint32_t)++g.clock;
+    s->fresh = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过
     g.heat_dirty = 1;
 }
 
@@ -665,9 +688,9 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     if (dgon) pw_dg_call_locked(&dgo);
     for (int i = 0; i < NVK_PW_MEMO; i++) {   // 最近 4 条：同散列且整份相等就只 uses ++，不再拷配方
         int32_t slot = g.memo[i].slot;
-        if (slot >= 0 && g.memo[i].h == h && pw_same(&g.recs[slot], desc, prog_identity)) {
+        if (slot >= 0 && g.memo[i].h == h && pw_slot_same((uint32_t)slot, desc, prog_identity)) {
             if (dgon) dg.c.memo_hits++;
-            pw_touch_locked((uint32_t)slot);
+            pw_touch_locked(&g.hot[slot]);
             pw_memo_touch_locked(h, slot);
             if (tag_out) *tag_out = pw_tag_of_locked((uint32_t)slot);
             pthread_mutex_unlock(&g.mu);
@@ -678,9 +701,9 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     {   // 桶链（memo 没挡住时：隔了 4 条以上又回到同一份配方，或第一次见）
         uint32_t b = pw_bucket_of(h, g.nbucket);
         for (int32_t slot = g.bucket[b]; slot >= 0; slot = g.next[slot])
-            if (g.hash[slot] == h && pw_same(&g.recs[slot], desc, prog_identity)) {
+            if (g.hot[slot].hash == h && pw_slot_same((uint32_t)slot, desc, prog_identity)) {
                 if (dgon) dg.c.chain_hits++;
-                pw_touch_locked((uint32_t)slot);
+                pw_touch_locked(&g.hot[slot]);
                 pw_memo_touch_locked(h, (int32_t)slot);
                 if (tag_out) *tag_out = pw_tag_of_locked((uint32_t)slot);
                 pthread_mutex_unlock(&g.mu);
@@ -702,18 +725,28 @@ void nvk_pipe_warm_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[
 // 传进来的程序，才只 uses++ / 刷新最近序号——与完整路径命中已有条目时做的事相同，只是不序列化配方、不散列、
 // 不查备忘和桶链。程序身份这一项是前提的保险：今天一局内同一条管线对象（np）只对应一份程序，将来如果有人
 // 让着色器句柄按内容合并、同一条 np 带着另一份程序身份回来，标签就不算命中，走完整路径按新身份入清单。
-static int pw_touch_tag(uint64_t tag, const uint8_t ident[32]) {
+static inline int pw_touch_tag(uint64_t tag, const uint8_t ident[32]) {
     const uint32_t slot1 = (uint32_t)tag, gen = (uint32_t)(tag >> 32);
+    if (!gen || !slot1) return 0;
     int ok = 0;
     pthread_mutex_lock(&g.mu);
-    if (g.inited && slot1 >= 1 && slot1 <= g.cap && g.used[slot1 - 1] && g.gen[slot1 - 1] == gen &&
-        memcmp(g.recs[slot1 - 1].prog_identity, ident, 32) == 0) {
-        pw_touch_locked(slot1 - 1);
-        g.st.tag_hits++;
-        ok = 1;
+    if (g.inited && slot1 <= g.cap) {
+        struct pw_slot_hot *s = &g.hot[slot1 - 1];
+        if (s->gen == gen && memcmp(s->prog_identity, ident, sizeof s->prog_identity) == 0) {
+            pw_touch_locked(s);
+            g.st.tag_hits++;
+            ok = 1;
+        }
     }
     pthread_mutex_unlock(&g.mu);
     return ok;
+}
+
+static __attribute__((noinline)) void pw_note_prog_slow(const nvn_gpu_pipe_desc *d, const uint8_t ident[32],
+                                                       nvn_gpu_pipe np, int compute) {
+    uint64_t tag = 0;
+    pw_note(d, ident, &tag, compute);
+    if (np && tag && nvn_gpu_pipe_warm_tag_set) nvn_gpu_pipe_warm_tag_set(np, tag);
 }
 
 int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p, nvn_gpu_pipe np) {
@@ -725,23 +758,22 @@ int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p,
         const uint64_t t = nvn_gpu_pipe_warm_tag(np);
         if (t && pw_touch_tag(t, ident)) return 1;
     }
-    uint64_t tag = 0;
-    pw_note(d, ident, &tag, p->is_compute != 0);
-    if (np && tag && nvn_gpu_pipe_warm_tag_set) nvn_gpu_pipe_warm_tag_set(np, tag);
+    pw_note_prog_slow(d, ident, np, p->is_compute != 0);
     return 1;
 }
 
 // ---- take / pending（预热线程） ----
 static int pw_order_cmp(const void *pa, const void *pb) {
     int32_t a = *(const int32_t *)pa, b = *(const int32_t *)pb;
-    if (g.uses[a] != g.uses[b]) return g.uses[a] < g.uses[b] ? 1 : -1;   // uses 降序：热点先建
-    if (g.seen[a] != g.seen[b]) return g.seen[a] < g.seen[b] ? 1 : -1;   // 同 uses：最近用过的在前
+    const struct pw_slot_hot *x = &g.hot[a], *y = &g.hot[b];
+    if (x->uses != y->uses) return x->uses < y->uses ? 1 : -1;   // uses 降序：热点先建
+    if (x->seen != y->seen) return x->seen < y->seen ? 1 : -1;   // 同 uses：最近用过的在前
     return a < b ? -1 : 1;
 }
 
 static void pw_build_order_locked(void) {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < g.cap; i++) if (g.used[i]) g.order[n++] = (int32_t)i;
+    for (uint32_t i = 0; i < g.cap; i++) if (g.hot[i].gen) g.order[n++] = (int32_t)i;
     qsort(g.order, n, sizeof *g.order, pw_order_cmp);
     g.order_gen = g.note_gen;
 }
@@ -876,6 +908,16 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
         goto out;
     }
     for (int st = 0; st < RP_PROG_STAGES; st++) pd.st[st].sh = prog->sh[st];
+    // 配方里若含本局仍需 CPU 解码的顶点格式（如 32 位 UI2F/I2F 或探针未通过的 8/16 位 UI2F/I2F），
+    // 后端不再受理未解码的这类格式：整条跳过，回放层首用时走 CPU 解码现编并重记新配方，不必为旧配方报红。
+    for (int i = 0; i < (int)(sizeof pd.attr / sizeof pd.attr[0]); i++) {
+        const uint32_t afmt = pd.attr[i].fmt;
+        if (afmt && (nvn_vattr_must_cpu_decode ? nvn_vattr_must_cpu_decode(afmt) : nvn_vattr_is_i2f(afmt))) {
+            __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);
+            pw_log(0, "管线预热：配方含需 CPU 解码的顶点格式 %#x，整条跳过（首用时现编）", (unsigned)afmt);
+            goto out;
+        }
+    }
     if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(1);
     nvn_gpu_pipe pipe = NULL;
     nvn_gpu_err err = {0};
@@ -1003,6 +1045,17 @@ static int pw_read_file(const char *path, int installed, uint8_t **out, size_t *
     return 0;
 }
 
+// V2 entries used only bit 0 of the last byte. Retain their coverage when
+// upgrading a local cache or using an older packaged seed.
+static int pw_read_compatible(const char *path, int seed, uint8_t **buf, size_t *bytes, int *missing) {
+    const int rc = pw_read_file(path, seed, buf, bytes, missing);
+    const char *slash = strrchr(path, '/');
+    if (rc || !*missing || !slash) return rc;
+    char legacy[sizeof g.path + 64];
+    snprintf(legacy, sizeof legacy, "%.*s/pipes-v2-%u.bin", (int)(slash - path), path, (unsigned)NVK_PW_DESC_BYTES);
+    return pw_read_file(legacy, seed, buf, bytes, missing);
+}
+
 int nvk_pipe_warm_load(void) {
     pthread_mutex_lock(&g.mu);
     if (g.loaded) { int n = (int)g.count; pthread_mutex_unlock(&g.mu); return n; }
@@ -1019,7 +1072,7 @@ int nvk_pipe_warm_load(void) {
     size_t bytes = 0;
     int capture = nvk_warm_capture_enabled();
     int enoent = capture;
-    if (!capture && pw_read_file(path, 0, &buf, &bytes, &enoent) != 0) {
+    if (!capture && pw_read_compatible(path, 0, &buf, &bytes, &enoent) != 0) {
         pw_log(1, "管线预热清单读失败：%s", path);
         return -1;   // 读不动：让预热线程稍后重试，不把「读失败」当「清单是空的」
     }
@@ -1037,11 +1090,11 @@ int nvk_pipe_warm_load(void) {
             snprintf(seed_path, sizeof seed_path, "%s%s/pipes-v%u-%u.bin", sd, subdir,
                      (unsigned)NVK_PW_FORMAT, (unsigned)NVK_PW_DESC_BYTES);
             int se = 0;
-            int rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);
+            int rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);
             if (!rc && se && alternate) {
                 snprintf(seed_path, sizeof seed_path, "%s/pipes-v%u-%u.bin", sd,
                          (unsigned)NVK_PW_FORMAT, (unsigned)NVK_PW_DESC_BYTES);
-                rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);
+                rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);
             }
             if (rc) pw_log(2, "【黄】管线预热清单随包种子读不动：%s，本局不用种子", seed_path);
             else if (!se) { from_seed = 1; enoent = 0; }
@@ -1057,7 +1110,7 @@ int nvk_pipe_warm_load(void) {
     const char *why = NULL;
     if (bytes < NVK_PW_HDR || memcmp(buf, k_magic, 8) != 0) why = "magic 不符";
     else if ((cnt = pw_r32(buf + 20)) > cap) why = "条数超过本局上限";
-    else if (pw_r32(buf + 8) != NVK_PW_FORMAT) why = "格式版本不符";
+    else if (pw_r32(buf + 8) != NVK_PW_FORMAT && pw_r32(buf + 8) != 2u) why = "格式版本不符";
     else if (pw_r32(buf + 12) != NVK_PW_DESC_BYTES) why = "描述版本不符（配方布局变了）";
     else if (pw_r32(buf + 16) != NVK_PW_ENTRY) why = "条目大小不符";
     else if (bytes != NVK_PW_HDR + (size_t)cnt * NVK_PW_ENTRY) why = "文件长度与条数不符";
@@ -1079,8 +1132,10 @@ int nvk_pipe_warm_load(void) {
     pthread_mutex_lock(&g.mu);
     // 同一进程里第二次 load（测试 / 重新开局）要先清掉上一份的槽位与桶：哈希链是按槽位下标串的，
     // 留着旧链会让新表指到上一份的条目上。
-    memset(g.used, 0, g.cap);
-    memset(g.fresh, 0, g.cap);   // 载入进来的都是旧条目：一次都还没被本轮碰过
+    for (uint32_t i = 0; i < g.cap; i++) {
+        g.hot[i].gen = 0;
+        g.hot[i].fresh = 0;   // 载入进来的都是旧条目：一次都还没被本轮碰过
+    }
     // 最近 4 条备忘里的槽号也随旧表作废：留着的话，载入前记过的配方在已经空出来的槽上「命中」备忘，
     // 只给空槽加 uses、不再记进清单（载入文件里没有它）。
     for (int i = 0; i < NVK_PW_MEMO; i++) { g.memo[i].slot = -1; g.memo[i].h = 0; }
@@ -1105,12 +1160,14 @@ int nvk_pipe_warm_load(void) {
         memcpy(r->desc, e + 32, NVK_PW_DESC_BYTES);
         r->bytes = NVK_PW_DESC_BYTES;
         r->uses = pw_r32(e + 32 + NVK_PW_DESC_BYTES);
-        g.uses[k] = r->uses;
-        g.seen[k] = cnt - i;   // 文件按热点降序写：前面 = 更近
-        g.hash[k] = pw_slot_hash(r->desc, r->prog_identity);
-        g.gen[k] = pw_next_gen_locked();   // 槽里换了一份配方：这之前发出去的标签全部作废
-        g.used[k] = 1;
-        uint32_t b = pw_bucket_of(g.hash[k], g.nbucket);
+        struct pw_slot_hot *s = &g.hot[k];
+        s->uses = r->uses;
+        s->seen = cnt - i;   // 文件按热点降序写：前面 = 更近
+        s->hash = pw_slot_hash(r->desc, ident);
+        s->gen = pw_next_gen_locked();   // 槽里换了一份配方：这之前发出去的标签全部作废
+        s->is_compute = r->desc[0] == 0x80;
+        memcpy(s->prog_identity, ident, sizeof s->prog_identity);
+        uint32_t b = pw_bucket_of(s->hash, g.nbucket);
         g.next[k] = g.bucket[b];
         g.bucket[b] = (int32_t)k;
     }
@@ -1194,7 +1251,7 @@ static int pipe_warm_save(int periodic) {
             const struct nvk_pipe_rec *r = &g.recs[g.order[k]];
             memcpy(buf + o, r->prog_identity, 32); o += 32;
             memcpy(buf + o, r->desc, NVK_PW_DESC_BYTES); o += NVK_PW_DESC_BYTES;
-            pw_w32(buf + o, g.uses[g.order[k]]); o += 4;
+            pw_w32(buf + o, g.hot[g.order[k]].uses); o += 4;
         }
     }
     memcpy(path, g.path, sizeof path);

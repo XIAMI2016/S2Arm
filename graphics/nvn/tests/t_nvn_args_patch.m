@@ -11,7 +11,7 @@
 //   ⑦ DRV0 / DRV2 缓存；⑧ PUSH 同值去重仍打补丁、改值整块；⑨ TEXP 池表安定时打补丁，池快照代号 / 渲染写代号前进、钉住条目待回查时整块；
 //   ⑩ pool_gpu_settled 逐条（pool_gpu 开头每一步有活都判没安定）
 // 反证：args_ubo_patchable 恒返回 0 → ② 打补丁 +0、整块 +1（红）；补丁不重算界长表 → ② 界长表仍 256（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -25,16 +25,77 @@ static NvShader *cb_shader(int extra_kind) {
     return sh;
 }
 static uint64_t slot(NvShader *sh, int i) { return ((const uint64_t *)((const uint8_t *)sh->ab_buf.contents + sh->ab_off))[i]; }
-static uint32_t table0(NvShader *sh) {
+static uint32_t table_at(NvShader *sh, int index) {
     uint64_t g = slot(sh, 1);
-    for (NSArray *list in @[g_sub_arenas, g_arenas]) for (NvArena *a in list) if (g >= a->gpu && g < a->gpu + a->len) return *(const uint32_t *)(a->cpu + (g - a->gpu));
+    for (NSArray *list in @[g_sub_arenas, g_arenas]) for (NvArena *a in list) if (g >= a->gpu && g < a->gpu + a->len) return ((const uint32_t *)(a->cpu + (g - a->gpu)))[index];
     REQUIRE(!"界长表地址不在任何暂存块里"); return 0;
 }
+static uint32_t table0(NvShader *sh) { return table_at(sh, 0); }
 static void bind_cb0(uint64_t addr, uint64_t size) { p_bind_buf b = {1, 0, addr, size}; state_op(OP_BIND_UBO, &b, sizeof b); }
+static void fixed_records(void) {
+    state_reset();
+    // Each fixed record has a different byte count. A rebind must not
+    // dirty the pipeline, nor should padding beyond the record be read.
+    void *slots[]={&S.blend[0],&S.color,&S.chmask,&S.ms,&S.poly,&S.ds};
+    const size_t bytes[]={8,4,4,10,4,8};
+    for (int k=0; k<6; k++) {
+        p_bind_state b={.kind=k};
+        memcpy(b.bytes,slots[k],bytes[k]);
+        b.bytes[bytes[k]-1]^=1;
+        g_dss_dirty=g_pso_dirty=0;
+        state_op(OP_BIND_STATE,&b,sizeof b+8);
+        VERIFY(!memcmp(slots[k],b.bytes,bytes[k]) && g_pso_dirty==(k!=5) && g_dss_dirty==(k==5),
+               "fixed state kind %d, including final byte and dirty class",k);
+        g_dss_dirty=g_pso_dirty=0; b.bytes[bytes[k]]=29;
+        state_op(OP_BIND_STATE,&b,sizeof b+8);
+        VERIFY(!g_dss_dirty && !g_pso_dirty,"same fixed state kind %d ignores trailing bytes",k);
+    }
+    uint64_t word=9;
+    struct { p_bind_tex1 one; uint64_t ptr; } r={{1,7|BIND_TEX1_AT,42,17,23},(uintptr_t)&word};
+    state_op(OP_BIND_TEX1,&r,sizeof r+8);
+    VERIFY(S.tex[1][7]==26,"patchable slot uses current word and keeps a zero sampler");
+    g_args_dirty[1]=0; state_op(OP_BIND_TEX1,&r,sizeof r+8);
+    VERIFY(!g_args_dirty[1],"same patched handle leaves arguments clean");
+    word=(uint64_t)3<<20; state_op(OP_BIND_TEX1,&r,sizeof r+8);
+    VERIFY(g_args_dirty[1] && S.tex[1][7]==(17ull | (26ull<<20)),"re-read patch and both pool bases");
+    for (unsigned n=1; n<=5; n++) {
+        p_bind_handles h={.stage=1,.first=32-n,.n=n,.h={1,2,3,4,5}};
+        uint32_t op[]={OP_BIND_TEX,OP_BIND_IMG,OP_BIND_SAMP};
+        uint64_t *tables[]={S.tex[1],S.img[1],S.samp[1]};
+        for (int i=0; i<3; i++) {
+            h.h[n-1]=77+n+i;
+            state_op(op[i],&h,sizeof h+8);
+            g_args_dirty[1]=0; state_op(op[i],&h,sizeof h+8);
+            VERIFY(!g_args_dirty[1] && !memcmp(tables[i]+h.first,h.h,n*8),"handle table %d count %u",i,n);
+            h.h[n-1]^=1; state_op(op[i],&h,sizeof h+8);
+            VERIFY(g_args_dirty[1] && tables[i][31]==h.h[n-1],"last changed handle %d count %u",i,n);
+        }
+    }
+    p_bind_handles h={.stage=0,.first=2,.n=1,.defer=1,.src=(uintptr_t)&word};
+    p_bind_pool_bases bases={7,9}; memcpy(h.h+1,&bases,sizeof bases);
+    word=5; state_op(OP_BIND_TEX,&h,sizeof h+8);
+    word=6; state_op(OP_BIND_TEX,&h,sizeof h+8);
+    VERIFY(S.tex[0][2]==13,"deferred range refreshed even for one entry");
+    p_bind_vbuf_single vb={.first=14,.size=512,.addr=0x400000001ull};
+    state_op(OP_BIND_VBUF,&vb,sizeof vb+8);
+    VERIFY(S.vbuf[14].address==vb.addr && S.vbuf[14].size==vb.size,"compact vertex binding");
+    p_bind_vbuf list={.first=13,.n=2,.r={{42,10},{53,20}}};
+    state_op(OP_BIND_VBUF,&list,sizeof list+8);
+    VERIFY(S.vbuf[13].address==42 && S.vbuf[14].address==53 && S.vbuf[14].size==20,"full vertex bindings");
+    p_bind_vstream streams={.n=2,.st={{.stride=16},{.stride=32}}};
+    state_op(OP_BIND_VSTREAM,&streams,sizeof streams+8); g_pso_dirty=0;
+    streams.n=1; state_op(OP_BIND_VSTREAM,&streams,sizeof streams+8);
+    VERIFY(g_pso_dirty && S.nstream==1,"a shorter stream list with an identical prefix changes the pipeline");
+    p_bind_buf store={.stage=2,.index=15,.addr=15,.size=128};
+    g_args_dirty[2]=g_args_ubo[2]=0; state_op(OP_BIND_SSBO,&store,sizeof store+8);
+    VERIFY(g_args_dirty[2] && !g_args_ubo[2] && S.ssbo[2][15].size==128,"storage binding invalidates all arguments, not only uniforms");
+    state_reset(); args_dirty_all();
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
     setenv("DM_NVN_ENC_THREAD", "0", 0); setenv("DM_PRESENT_LINK", "0", 1);
-    mtl_init(); arena_begin();
+    mtl_init(); fixed_records(); arena_begin();
     size_t psz = 65536; uint8_t *pool = mmap(NULL, psz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); REQUIRE(pool != MAP_FAILED);
     nvn_be_pool_add(pool, psz);
     NvShader *sh = cb_shader(0);
@@ -61,6 +122,69 @@ int main(void) { @autoreleasepool {
     e0 = g_stat_args_enc; p0 = g_stat_args_patch;
     bind_cb0((uint64_t)(uintptr_t)pool + 16384, 256); g_args_dirty[1] = 1; encode_args(nil, sh, 1, 0);
     VERIFY(g_stat_args_enc == e0 + 1 && g_stat_args_patch == p0 && slot(sh, 0) == A + 16384, "⑥ 换 cb0 同时别的绑定也变：整块 +%llu、打补丁 +%llu（期望 1 / 0）、参数 0 = A + 16384", (unsigned long long)(g_stat_args_enc - e0), (unsigned long long)(g_stat_args_patch - p0));
+    // ⑪ 只换一槽时另一槽仍直读原池。按两个槽的不同界长核对，不允许复制到新块后把未重算的界长放大。
+    {
+        NvShader *pair = cb_shader(NVN_RB_CBUF); pair->rf.b[2].reg = 9;
+        p_bind_buf ninth = {1, 9, (uint64_t)(uintptr_t)pool + 32768, 1024};
+        state_op(OP_BIND_UBO, &ninth, sizeof ninth);
+        args_dirty_all(); encode_args(nil, pair, 1, 0);
+        uint64_t first9 = slot(pair, 2);
+        VERIFY(pair->ab_direct == (1u | (1u << 9)) && table_at(pair, 9) == 64, "⑪ 两个槽都可原位直读");
+        VERIFY(first9 == A + 32768 && table0(pair) == 16, "⑪a 两槽直读同一个池的不同位置");
+        bind_cb0((uint64_t)(uintptr_t)pool, 128);
+        VERIFY(g_args_ubo[1] == 1, "⑪b 换 cb0 只标槽 0");
+        encode_args(nil, pair, 1, 0);
+        VERIFY(slot(pair, 0) == A && table0(pair) == 8 && slot(pair, 2) == first9,
+               "⑪c 换 cb0，界长重算，cb9 仍指向原位置");
+        ninth.addr += 2048; state_op(OP_BIND_UBO, &ninth, sizeof ninth);
+        VERIFY(g_args_ubo[1] == (1u << 9), "⑪d 换 cb9 只标槽 9");
+        bind_cb0((uint64_t)(uintptr_t)pool + 34816, 512);
+        VERIFY(g_args_ubo[1] == (1u | (1u << 9)), "⑪e 补丁前两次换槽要累加");
+        encode_args(nil, pair, 1, 0);
+        VERIFY(slot(pair, 0) == A + 34816 && slot(pair, 2) == A + 34816 && table0(pair) == 32, "⑪f 两个槽都更新");
+        ubd_dirty(ninth.addr + 512, ninth.addr + 1024);
+        VERIFY(g_args_ubo[1] == (1u << 9), "⑪g 延后写与 cb0 恰好相邻，只影响 cb9");
+        ubd_dirty(ninth.addr + 512, ninth.addr + 1024);
+        VERIFY(g_args_ubo[1] == (1u << 9), "⑪g1 相同区间重复写保留待更新位");
+        encode_args(nil, pair, 1, 0);
+        VERIFY(!g_args_ubo[1], "⑪g2 修补完成清空待更新位");
+        ubd_dirty(ninth.addr + 512, ninth.addr + 1024);
+        VERIFY(g_args_ubo[1] == (1u << 9), "⑪g3 修补后再写相同区间也须重查");
+        ubd_dirty(ninth.addr + 504, ninth.addr + 520);
+        VERIFY(g_args_ubo[1] == (1u | (1u << 9)), "⑪h 延后写与两个绑定相交，两个槽都受影响");
+        encode_args(nil, pair, 1, 0);
+        // 画幅副本有效长度只有 80 字节，原绑定有 1024 字节。改另一个槽不能把界长 5 放回 64。
+        int saved = g_wd; g_wd = 1;
+        g_wd_gpu[1][9] = A + 4096; g_wd_last[1][9].len = 80;
+        args_dirty_all(); encode_args(nil, pair, 1, 0);
+        VERIFY(pair->ab_direct == 1 && slot(pair, 2) == A + 4096 && table_at(pair, 9) == 5, "⑪i 改写副本不记成直读");
+        bind_cb0((uint64_t)(uintptr_t)pool, 96); encode_args(nil, pair, 1, 0);
+        VERIFY(slot(pair, 0) == A && table0(pair) == 6 && slot(pair, 2) == A + 4096 && table_at(pair, 9) == 5,
+               "⑪j 改另一个槽之后，短副本的界长仍为 5");
+        g_wd_gpu[1][9] = 0; g_wd_last[1][9].len = 0; g_wd = saved;
+        bind_cb0((uint64_t)(uintptr_t)pool + 16384, 256); args_dirty_all();
+        encode_args(nil, sh, 1, 0);
+    }
+    // ⑫ 只在 UV 变换关闭时复用常驻零表。LOD 偏置表仍重编。
+    {
+        NvShader *uv = cb_shader(NVN_RB_UVX);
+        for (int mode = 0; mode < 4; mode++) {
+            NvShader *stage = mode < 3 ? uv : cb_shader(NVN_RB_LB);
+            g_wd_uvx = mode == 1; g_wd_uvext = mode == 2 ? 1.25f : 0;
+            bind_cb0((uint64_t)(uintptr_t)pool, 256);
+            args_dirty_all(); encode_args(nil, stage, 1, 0);
+            uint64_t old_table = slot(stage, 2);
+            e0 = g_stat_args_enc; p0 = g_stat_args_patch;
+            bind_cb0((uint64_t)(uintptr_t)pool + 4096, 512);
+            encode_args(nil, stage, 1, 0);
+            int fixed = mode == 0;
+            VERIFY(g_stat_args_patch == p0 + fixed && g_stat_args_enc == e0 + !fixed &&
+                   slot(stage, 0) == A + 4096 && table0(stage) == 32 && old_table && slot(stage, 2) == old_table,
+                   "⑫ 辅助表档 %d，补丁期望 %d、实 %llu，整块 %llu", mode, fixed,
+                   (unsigned long long)(g_stat_args_patch-p0), (unsigned long long)(g_stat_args_enc-e0));
+        }
+        g_wd_uvx = 0; g_wd_uvext = 0;
+    }
     // ⑦ DRV0 / DRV2 驱动常量段按暂存代号缓存：SSBO/句柄未变时强制重编直接复用原 GPU 指针，变更或换暂存代号时立刻失效重建
     NvShader *ds = [NvShader new]; ds->stage = 1; ds->arg_len = 16; strcpy(ds->key, "t_drv_cache");
     ds->rf.nb = 2; ds->rf.b = calloc(2, sizeof *ds->rf.b);

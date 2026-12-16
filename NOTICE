@@ -24,6 +24,11 @@ Adapted from nxnative, https://github.com/seedds/nxnative
 Copyright (c) 2026 seedds
 MIT License. 许可全文：runtime/rewriter/LICENSES/nxnative-MIT.txt
 
+离线网页小程序的网页视图（ios/web_page.m：页面注入脚本、手柄标准映射、方向键空间导航、页面结束判定）
+Adapted from nxnative, https://github.com/seedds/nxnative （dm/host/web_apple.m，提交 34a7b06a96d9）
+Copyright (c) 2026 seedds
+MIT License. 许可全文：runtime/rewriter/LICENSES/nxnative-MIT.txt
+
 ns2pro-bridge（runtime/ns2pro）
 Copyright 见 runtime/ns2pro/LICENSE（DanielZhangyc 等）
 MIT License.

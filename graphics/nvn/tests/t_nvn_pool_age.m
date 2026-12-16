@@ -13,10 +13,12 @@
 //   ⑧ 再取址就放回：A 经 pool_res 回到 reg 1、res 1、在 g_res_objects；整局正常路径上检查报的只有 ⑦ 那 1 条
 //   ⑨ 翻倍：A 第二次在第 761 帧取址后，1960 帧查不请出（1199 ≤ 1200），2020 帧查请出（1259 > 1200），请出次数 2
 //   ⑩ S2A_POOL_AGE 的判法：未设 / "1" 开，"0" 关
+//   ⑪ 同起点换大池，取址应把已登记范围扩到新的末字节。重复取址不再使表失效。
 //   反证：去掉 pool_age 里每次查都动 g_pool_gen 那行 → ③ 红（pc_get 照样命中）；去掉 pool_age_keeps 里贴图视图那条 → ⑤ C 红；
 //         去掉交接那行 → ⑥ 红（G 进待放队列）；把 gout_drain 的 res_remove 挪到不等围栏 → ② 里「仍在驻留集」红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
+extern void *h_nvnBootstrapLoader(const char *name);
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int ok = !!(c); failures += !ok; printf("%s ", ok ? "✓" : "✗"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
@@ -41,7 +43,23 @@ int main(void) {
         CHECK(rage_decide(NULL) == 1 && rage_decide("1") == 1 && rage_decide("0") == 0, "⑩ S2A_POOL_AGE：未设 %d、\"1\" %d、\"0\" %d（期望 1 1 0）", rage_decide(NULL), rage_decide("1"), rage_decide("0"));
         uint8_t *A = pool(), *B = pool(), *C = pool(), *E = pool(), *F = pool(), *G = pool();
         REQUIRE(nvn_be_pool_alias(0x10000100000ull, 64, addr(E)));
-        nvn_be_pool_addressed(G, PSZ);   // G 的地址段给过游戏：原始池表列它
+        // 两个池占同一个起点，后一个更大。两次取址中间没有别的池，第二次也要覆盖后半段。
+        uint64_t (*get_addr)(const NVNmemoryPool *) = h_nvnBootstrapLoader("nvnMemoryPoolGetBufferAddress");
+        REQUIRE(get_addr);
+        NVNmemoryPool small = {0}, big = {0};
+        *(pool_t *)&small = (pool_t){.mem = G, .size = PSZ / 2};
+        *(pool_t *)&big = (pool_t){.mem = G, .size = PSZ};
+        uintptr_t lo = (uintptr_t)G;
+        REQUIRE(get_addr(&small) == lo);
+        CHECK(addr_meets(lo, lo + 1) && !addr_meets(lo + PSZ / 2, lo + PSZ), "⑪ 小池只登记前半段");
+        REQUIRE(get_addr(&big) == lo);
+        CHECK(addr_meets(lo + PSZ - 1, lo + PSZ), "⑪ 同起点换大池也登记新增的后半段");
+        uint64_t generation = atomic_load(&g_gmem_pgen);
+        for (int i = 0; i < 128; i++) REQUIRE(get_addr(i & 1 ? &small : &big) == lo);
+        CHECK(atomic_load(&g_gmem_pgen) == generation, "⑪ 已覆盖的范围重复取址不使原始池表失效");
+        CHECK(nvn_be_pool_addressed(G, PSZ) && !nvn_be_pool_addressed(NULL, PSZ),
+              "⑪ 已登记的整段返回成功，空地址不记录成功");
+        CHECK(atomic_load(&g_gmem_pgen) == generation, "⑪ 已覆盖和空地址都不重新建表");
         (void)gmem_map();   // 池表开着（建出访问位图）
         REQUIRE(g_gbits);
         frame(100); nvn_be_sub_begin();

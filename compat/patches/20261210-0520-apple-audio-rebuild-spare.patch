@@ -1,0 +1,96 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index d0893d993f47ab2a3e225c7cbed86a16e163d9be..9235f474d4547297e0043fca233c3576b427a71e 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -110,6 +110,12 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+         private nint _audioQueue;
+         private readonly nint[] _audioQueueBuffers = new nint[NumBuffers];
++        // S2Arm (12-10 D-YWK3 iPad 一款大型开放世界游戏 SIGSEGV)：媒体服务重置后重建队列，旧队列连同它的缓冲已释放（AudioQueueDispose），新队列建不起来
++        //   （rc=561210739，媒体服务还在重置）时 _audioQueueBuffers 仍是旧缓冲的地址；接着无设备播放照样经泵往槽里写（SlotData 读释放掉的
++        //   AudioQueueBuffer 头取数据地址），写到野地址崩溃（DynamicRingBuffer.Read → Memmove，地址 0xed1c7）。
++        //   修法：旧队列一释放，槽就改指本会话自己的一组备用缓冲（头 + 数据，原生内存，会话期内不变）；新队列建成后 CreateQueue 照旧换成真缓冲。
++        //   无设备播放本来就不交设备（Submit 走 S2AVirtualSubmit），写进备用缓冲的声音按采样率当作播完，同中断期间
++        private nint _spareBuffers;
+         // S2Arm (11-12 #767): 交还回调的缓冲→槽号查表——建队时随缓冲整表建好、原子发布（见 CreateQueue），回调免锁只读
+         //   （见 OutputCallback）；回调是实时线程、每次交还都走，不该每次对 32 槽线性扫
+         private Dictionary<nint, int> _bufferSlots;
+@@ -229,6 +235,11 @@ namespace Ryujinx.Audio.Backends.Apple
+         private bool _testNoteEndDone;
+         private static readonly int _testResetAtS = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_RESET_AT"), out int r) ? r : 0;
+         private bool _testNoteDone, _testResetDone;
++        // S2A_AUDIO_TEST_REBUILD_FAIL=<n>：前 n 次重建队列在释放旧队列之后按「新建失败」处理（同 D-YWK3 媒体服务还在重置时 rc=561210739），
++        //   服务层单测 --apple-audio-rebuild-fail 用
++        private static readonly int _testRebuildFail = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_REBUILD_FAIL"), out int rf) ? rf : 0;
++        private const int TestRebuildFailRc = 561210739;
++        private int _testRebuildFailed;
+ 
+         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+         private delegate void AudioQueueOutputCallback(
+@@ -802,10 +813,21 @@ namespace Ryujinx.Audio.Backends.Apple
+                     if (_audioQueue != nint.Zero)
+                     {
+                         AudioQueueDispose(_audioQueue, true);   // 作废的队列回 QueueInvalidated：照样丢开，回调句柄同一个、新队列接着用
++                        _audioQueue = nint.Zero;
+                     }
+ 
++                    S2AUseSpareBuffers();   // 旧缓冲已随旧队列释放：新队列建成前（或建不起来时）泵写备用缓冲，不碰释放掉的地址
+                     Interlocked.Exchange(ref _returnedMask, 0);
+-                    newRc = CreateQueue();
++                    if (_testRebuildFail > 0 && _testRebuildFailed < _testRebuildFail)
++                    {
++                        _testRebuildFailed++;
++                        newRc = TestRebuildFailRc;
++                        Console.Error.WriteLine($"[声] 测试钩子：输出 #{_diag.Index} 第 {_testRebuildFailed} 次重建队列按失败处理（rc={newRc}，同媒体服务还在重置）");
++                    }
++                    else
++                    {
++                        newRc = CreateQueue();
++                    }
+                     _queueDead = newRc != 0;   // 建不起来（媒体服务还在重置）：_audioQueue 为 0，下面回到无设备播放，之后再试
+ 
+                     return 0;   // 旧队列连同它的缓冲已销毁：在途的槽全部收回
+@@ -890,6 +912,30 @@ namespace Ryujinx.Audio.Backends.Apple
+         private ulong GetFrameCount(AudioBuffer buffer) => buffer.DataSize / (ulong)_bytesPerFrame;
+ 
+         // S2Arm: 建 AudioQueue 和它的 32 个缓冲（起会话与媒体服务重置后重建共用）。缓冲放回同一个数组：泵按槽号取，换队列不用换泵
++        // 槽改指备用缓冲（见 _spareBuffers）：第一次用时一次分配 NumBuffers 个缓冲头 + 数据区，会话期内地址不变；交还查表清空（旧队列的地址不再认）
++        private unsafe void S2AUseSpareBuffers()
++        {
++            uint bytes = BufferBytes;
++            int head = sizeof(AudioQueueBuffer);
++            if (_spareBuffers == nint.Zero)
++            {
++                _spareBuffers = (nint)NativeMemory.AllocZeroed((nuint)(NumBuffers * (head + (int)bytes)));
++                for (int i = 0; i < NumBuffers; i++)
++                {
++                    AudioQueueBuffer* b = (AudioQueueBuffer*)(_spareBuffers + i * head);
++                    b->AudioDataBytesCapacity = bytes;
++                    b->AudioData = _spareBuffers + NumBuffers * head + i * (int)bytes;
++                }
++            }
++
++            for (int i = 0; i < NumBuffers; i++)
++            {
++                _audioQueueBuffers[i] = _spareBuffers + i * head;
++            }
++
++            Volatile.Write(ref _bufferSlots, new Dictionary<nint, int>());
++        }
++
+         private int CreateQueue()
+         {
+             // S2Arm (#189): the queue is in the device format — stereo when the explicit downmix folds the 6-channel
+@@ -1795,6 +1841,12 @@ namespace Ryujinx.Audio.Backends.Apple
+                     // Synchronous queue disposal completes callbacks before their
+                     // handle is released. A repeated Dispose cannot free a reused slot. A queue left allocated keeps its handle.
+                     if (_gcHandle.IsAllocated && !leaked) _gcHandle.Free();
++                    // 备用缓冲：送数线程可能还在往里写（卡在读游戏内存）——停得住泵（TrySuspend 可重复调）才放，停不住同队列一样留着不放
++                    if (_spareBuffers != nint.Zero && !leaked && _pump.TrySuspend(TimeSpan.FromMilliseconds(200)))
++                    {
++                        unsafe { NativeMemory.Free((void*)_spareBuffers); }
++                        _spareBuffers = nint.Zero;
++                    }
+                     _diag.Dispose();
+                     Volatile.Write(ref _disposed, true);
+                     _paceEvent.Set();

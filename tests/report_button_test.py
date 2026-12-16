@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 门禁输入：launchers/macos/frontend/Sources/NX2Apple/ launchers/macos/adapter/Sources/S2ArmAppleAdapter/ launchers/windows/launcher/
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 """顶栏「故障报修」与报错页指引（11-13）：Mac / Windows 两端同一位置一个全局按钮，报错页统一一句指引。只读源码与共享规格，标准库。
 期望（按需求手写）：
   ① 共享规格 launcher.items 有 report.button / report.hint，zh-Hans / en 都有；指引里用 {button} 引用按钮名（两份不会写岔）。

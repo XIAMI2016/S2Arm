@@ -122,7 +122,7 @@ class Sizes(JobCase):
     def test_space_free_updates_sizes(self):
         sizes.refresh(self.c, GID)
         library.space_free(self.context("spaceFree", gameId=GID, parts=["ipa"]))
-        self.assertEqual(layout.read_sizes(self.c, GID)["imageIos"], 0)
+        self.assert_mib(layout.read_sizes(self.c, GID)["imageIos"], 0, "imageIos")   # 只剩空目录：目录本身的块随文件系统（APFS 0、ext4 4 KB），按 SLACK 余量比
 
     def test_wire_shaders_counted_and_freed_per_game(self):
         """11-29：本机现编的兜底目录（<库>/temp/<号>/wire/<号>/shaders，补料根修后多存 <键>_b.guest）原先只算进公共 temp、每款释放空间删不到。

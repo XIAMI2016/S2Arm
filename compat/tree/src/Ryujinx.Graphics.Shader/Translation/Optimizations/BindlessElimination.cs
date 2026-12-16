@@ -8,7 +8,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     class BindlessElimination
     {
-        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, GuardedValue guards)
         {
             // We can turn a bindless into regular access by recognizing the pattern
             // produced by the compiler for separate texture and sampler.
@@ -32,7 +32,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                if (!TryConvertBindless(block, resourceManager, gpuAccessor, texOp) &&
+                if (!TryConvertBindless(block, resourceManager, gpuAccessor, guards, texOp) &&
                     !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
                 {
                     // If we can't do bindless elimination, remove the texture operation.
@@ -130,7 +130,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
+        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, GuardedValue guards, TextureOperation texOp)
         {
             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
             {
@@ -143,7 +143,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     bindlessHandle = shuffleOp.GetSource(0);
                 }
 
-                bindlessHandle = Utils.FindLastOperation(bindlessHandle, block, undefTopOnly: gpuAccessor.QueryBindlessPhiSeeThrough());
+                // S2A（直连）：先按守卫条件追，追到常量缓冲字或拼句柄的 OR 才采用；追不到底照旧走下面按层猜的那一套。
+                GuardedValue.Result? guarded = null;
+
+                if (guards != null && bindlessHandle.AsgOp is PhiNode)
+                {
+                    GuardedValue.Result result = guards.Resolve(bindlessHandle, block);
+
+                    if (result.Value.Type == OperandType.ConstantBuffer || result.Value.AsgOp is Operation { Inst: Instruction.BitwiseOr })
+                    {
+                        guarded = result;
+                    }
+                }
+
+                bindlessHandle = guarded?.Value ??
+                    Utils.FindLastOperation(bindlessHandle, block, undefTopOnly: gpuAccessor.QueryBindlessPhiSeeThrough());
 
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
@@ -179,8 +193,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return false;
                 }
 
-                Operand src0 = Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
-                Operand src1 = Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
+                Operand src0 = guarded != null ? guards.ResolveSource(guarded.Value, 0).Value : Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
+                Operand src1 = guarded != null ? guards.ResolveSource(guarded.Value, 1).Value : Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
 
                 // For cases where we have a constant, ensure that the constant is always
                 // the second operand.

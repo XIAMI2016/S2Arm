@@ -16,6 +16,9 @@
 #include "rp_res.h"
 #include "replay_pre_cmd_fixture.h"
 #include <math.h>
+// 跨局首用贴图预上传（rp_tex_pre.inc，经 rp_res.c）与帧录（rp_frec.inc，经 rp_entry.c）要缓存目录：平台件 plat_nvn.c 依赖 android/log.h 宿主编不了。
+//   同一次链接里有强引用（rp_frec.inc）就整符号按强算，--gc-sections 留下的预上传那处弱引用也报 undefined；本测试不测这两样，给空目录 = 都不开
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 int rp_tm_on;

@@ -1,3 +1,4 @@
+<!-- 门禁手动：基准工具：要私有游戏数据（GAL 录像），量宽屏包装层每帧 CPU -->
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- 宽屏包装层 CPU 回放基准（不起局、不用 GPU）：整份 WidenRenderer 套在空渲染器上回放录像。构建请带 artifacts 目录，免得往 compat/tree 里写 obj。
        同一份源码可对旧代码编：没有 graphics/widen/CbufShadow.cs（读到才扫之前）就不定义 WIDEN_LAZY，影子对照不编。 -->

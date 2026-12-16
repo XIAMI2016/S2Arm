@@ -93,17 +93,27 @@ class Selection(unittest.TestCase):
             for f in ('shader_pairs.tsv', 'pso_manifest.tsv', 'notes.txt'):
                 (libs / f).write_text('x\n')
             def rewrite(exefs, out):
-                Path(out).mkdir(parents=True)
+                Path(out).mkdir(parents=True, exist_ok=True)
                 for module in ['main', 'sdk', 'subsdk0', 'subsdk1']:
                     (Path(out) / (module + '.patched.bin')).write_bytes(b'fixture')
             with patch.object(make_pack, 'rewrite', side_effect=rewrite), \
                  patch.object(make_pack, 'stage_system_data', return_value=None), \
                  patch('vulkan_modules.replaced_modules', return_value=[]), \
                  patch.dict('os.environ', {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}):
-                got = sorted(k for k, _ in make_pack.entries_from_root(str(root), str(staging), direct_vulkan=True)
-                             if k.startswith('shaders/direct/'))
-            self.assertEqual(got, ['shaders/direct/b-abc-vk', 'shaders/direct/pso_manifest.tsv',
-                                   'shaders/direct/shader_pairs.tsv'])
+                def tables():
+                    return {k: Path(v) for k, v in make_pack.entries_from_root(str(root), str(staging), direct_vulkan=True)
+                            if k.startswith('shaders/direct/')}
+
+                base = tables()
+                self.assertEqual(sorted(base), ['shaders/direct/b-abc-vk', 'shaders/direct/pso_manifest.tsv',
+                                                'shaders/direct/shader_pairs.tsv'])
+                late = libs / 'pso_late.tsv'
+                late.write_bytes(b'R\tfixture\n')
+                (libs / 'pso_late.tsv.bak').write_bytes(b'not an input')
+                self.assertEqual(tables(), {**base, 'shaders/direct/pso_late.tsv': late})
+                late.unlink()
+                late.mkdir()
+                self.assertEqual(tables(), base)
 
 
 if __name__ == "__main__":

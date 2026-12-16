@@ -38,8 +38,9 @@ ck "③ K=0、上限 1：本机不跑、退出 75（rc=${r}）" '[ "$r" = 75 ] &
 r=$(STUB_K=4 STUB_SLEEP=5 GATE_TAIL_WAIT_S=1 run)
 ck "⑤ 远端慢 5 秒、收尾限时 1 秒：远端子 shell 不被收掉，结论照用、本机不跑、绿（rc=${r}）" '[ "$r" = 0 ] && [ ! -e $T/trace ] && ! grep -q "秒不退，收掉" $T/out'
 # ④ tailwait 抽出来跑
+eval "$(grep '^cutc() {' "$GS")"   # tailwait 用 cutc 按字符截（12-12）
 eval "$(sed -n '/^tailwait() {/,/^  wait 2> \/dev\/null; }$/p' "$GS")"
-o=$(bash -c "$(declare -f tailwait 2> /dev/null); sleep 30 & sp=\$!; echo \$sp > $T/sp; t0=\$SECONDS; GATE_TAIL_WAIT_S=2 tailwait; echo 用时 \$((SECONDS - t0))" 2>&1)
+o=$(bash -c "$(declare -f cutc tailwait 2> /dev/null); sleep 30 & sp=\$!; echo \$sp > $T/sp; t0=\$SECONDS; GATE_TAIL_WAIT_S=2 tailwait; echo 用时 \$((SECONDS - t0))" 2>&1)
 sp=$(cat $T/sp 2> /dev/null); u=$(sed -n 's/.*用时 \([0-9]*\).*/\1/p' <<< "$o")
 #   用时判「没等满子进程的 30 秒」（< 25），不判「≤ 8 秒」：原余量约 5 秒，满载停顿即误红（12-07 墙钟判据清单第 8 项）
 ck "④ 收尾限时：${u:-?} 秒返回（没等满 30 秒）、点名并收掉 30 秒的子进程" '[ -n "$u" ] && [ "$u" -lt 25 ] && grep -q "秒不退，收掉：.*sleep 30" <<< "$o" && ! kill -0 "$sp" 2> /dev/null'

@@ -188,6 +188,8 @@
       "paths": [
         "launchers/macos/Branding/AppIcon-1024.png",
         "launchers/macos/Branding/AppIcon-iOS.png",
+        "launchers/macos/Branding/AppIcon-macOS-1024.png",
+        "launchers/macos/Branding/AppIcon-source.jpg",
         "launchers/macos/Branding/wordmark-transparent.png",
         "launchers/macos/Branding/s-gold.png",
         "shell/Sources/ShellUI/Resources/s-gold.png",
@@ -354,6 +356,17 @@
       ],
       "regex": "(?i)ABCDE12345|FGHIJ67890",
       "reason": "维护方指定的合成团队号占位（与零芯片号同一口径）。"
+    },
+    {
+      "id": "python_env_name",
+      "categories": [
+        "team_id"
+      ],
+      "paths": [
+        "*"
+      ],
+      "regex": "PYTHONUTF8",
+      "reason": "CPython 环境变量名（UTF-8 模式开关），恰好是 10 位大写字母加数字、被引号包着，形似团队号；手机出包宿主设 Python 环境时写到。"
     },
     {
       "id": "diagredact_synthetic",
@@ -617,8 +630,6 @@
       "android/tests/fixtures/input-identity-v1/*.bin",
       "compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures/*.bin",
       "launchers/windows/launcher/App/Assets/Fonts/*.ttf",
-      "launchers/linux/launcher/App/Assets/Fonts/*.ttf",
-      "launchers/linux/launcher/App/Assets/S2Arm.ico",
       "shell/Sources/ShellUI/Resources/*.ttf",
       "runtime/tests/cpatch_loader/module.nso",
       "tests/fixtures/shader_split_reuse/fixture.nso",
@@ -655,13 +666,13 @@
       "launchers/macos/adapter/Sources/S2ArmAppleAdapter/Resources/*.json",
       "android/tests/devprofiles/*.policy.golden",
       "android/app/src/main/assets/touch-layouts/*.json",
+      "android/cpatch/gfx/*/*.pchtxt",
       "ohos/app/AppScope/resources/base/element/*.json",
       "ohos/app/AppScope/resources/base/media/*.svg",
       "ohos/app/entry/src/main/resources/base/element/*.json",
       "ohos/app/entry/src/main/resources/base/media/*.svg",
       "ohos/app/entry/src/main/resources/base/profile/*.json",
       "launchers/windows/launcher/App/Assets/Fonts/*.txt",
-      "launchers/linux/launcher/App/Assets/Fonts/*.txt",
       "launchers/linux/third_party/usbmuxd/*.rules",
       "launchers/windows/launcher/Protocol.Tests/Fixtures/*.ndjson",
       "shell/Sources/ShellUI/Resources/*.txt",

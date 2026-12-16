@@ -1,5 +1,6 @@
 using Ryujinx.Audio.Backends.Common;
 using Ryujinx.Audio.Common;
+using Ryujinx.Audio.Integration;
 using Ryujinx.Memory;
 using System;
 using System.Threading;
@@ -16,7 +17,7 @@ namespace S2A.Audio.AAudio
     // The feeder sleeps until the callback reports that the head buffer finished (the frame
     // position it arms), like the Apple session's per-buffer hand-back: while paused or with
     // nothing queued it does not wake, except for an idle timeout.
-    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase
+    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase, IS2AOutputDepth
     {
         // More than everything a game keeps queued (witcher3: about 85 ms; the Apple pool takes 32 x 50 ms).
         private const int RingMilliseconds = 1000;
@@ -42,6 +43,7 @@ namespace S2A.Audio.AAudio
         private long _wakeups;
         private ulong _framesAccounted;
         private ulong _playedSampleCount;
+        private long _fedFrames;   // frames put into the native ring (S2ABufferedFrames in-flight side)
         private bool _started;
         private float _volume = 1f;
 
@@ -86,6 +88,63 @@ namespace S2A.Audio.AAudio
             }
 
             return stats;
+        }
+
+        // S2Arm (11-13 断音): what the renderer paces by (AudioProcessor.S2ADepthWait): queued in _samples
+        // plus fed into the native ring and not yet credited as played. Without this the session reported
+        // no depth and the renderer ran on the wall clock, dropping whole periods after a stall (audible
+        // gaps under load, e.g. video-decode-heavy cutscenes). -1 while not playing (pre-roll / stopped):
+        // the wall clock fills the prime floor then, as on the Apple session.
+        public long S2ABufferedFrames
+        {
+            get
+            {
+                if (!_started || _closing || _sink == 0)
+                {
+                    return -1;
+                }
+
+                long queued = _samples.Length / _bytesPerFrame;
+                long inFlight = Interlocked.Read(ref _fedFrames) - (long)Interlocked.Read(ref _playedSampleCount);
+
+                return queued + Math.Max(0, inFlight);
+            }
+        }
+
+        // S2Arm (#2505): a backlog queued while the output could not drain. Drop the oldest queued
+        // (not yet fed) samples beyond the keep depth and credit them as played, so their buffers are
+        // released in order; samples already in the ring stay (they are at most the ring's own depth and
+        // the AAudio buffer plays them out in order). Returns frames dropped.
+        public long S2ADropQueuedBeyond(long keepFrames)
+        {
+            if (!_started || _closing || _sink == 0)
+            {
+                return 0;
+            }
+
+            long excess = S2ABufferedFrames - keepFrames;
+            if (excess <= 0)
+            {
+                return 0;
+            }
+
+            long dropBytes = Math.Min(excess * _bytesPerFrame, _samples.Length);
+            dropBytes -= dropBytes % _bytesPerFrame;
+            if (dropBytes <= 0)
+            {
+                return 0;
+            }
+
+            long dropped = _samples.Skip(dropBytes);
+            if (dropped > 0)
+            {
+                // 丢掉的样本从排队里出去、又按已播记账：同时记成「已入环」，在途（入环 − 已播）不变，深度只少这一次。
+                //   不记的话深度被减两遍（丢 51067 帧后深度 28933 而不是保留量 80000，单测 audio-focus-managed）。先加入环再记已播：读者最多短暂多看到一点深度，不会少看
+                Interlocked.Add(ref _fedFrames, dropped / _bytesPerFrame);
+                ProcessPlayedSamples((ulong)dropped);
+            }
+
+            return dropped / _bytesPerFrame;
         }
 
         private void FeedLoop()
@@ -209,7 +268,8 @@ namespace S2A.Audio.AAudio
 
                 fixed (byte* p = chunk)
                 {
-                    AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                    uint written = AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                    Interlocked.Add(ref _fedFrames, written / _bytesPerFrame);
                 }
             }
         }

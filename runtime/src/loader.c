@@ -148,15 +148,6 @@ void *module_sym(module_t *m, const char *name) {
     return NULL;
 }
 void *guest_sym(const char *name) { for (int i = 0; i < g_nmod; i++) { void *p = module_sym(&g_mod[i], name); if (p) return p; } return NULL; }
-// 同 guest_sym，另给符号表里记的函数长度（字节，0 = 没记）与所在模块
-static void *guest_sym_sized(const char *name, uint64_t *size, const module_t **mod) {
-    *size = 0; *mod = NULL;
-    for (int i = 0; i < g_nmod; i++) { module_t *m = &g_mod[i];
-        for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
-            const Elf64_Sym *s = &m->symtab[m->symh[j]];
-            if (!strcmp(m->strtab + s->st_name, name)) { *size = s->st_size; *mod = m; return m->base + s->st_value; } } }
-    return NULL;
-}
 module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; i++) {
         const uint8_t *b = g_mod[i].base;
@@ -438,7 +429,8 @@ static void register_gates_text(module_t *m, struct loader_text *text) {
         char tail; int used = 0;
         if (sscanf(line, "%lx %15s %d %lx %n%c", &ret, kind, &arg, &orig, &used, &tail) != 4)
             die("%s: 门表行格式错误", text->what);
-        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= m->text_end || (ret & 3) || (orig & 3))   // 返回点在任一补丁岛里
+        // 返回点在任一补丁岛里；原址在只读段之前：代码段尾到只读段之间的填充也算代码，社区补丁往这里写新函数，里面的读计时器 / svc 改写器照常走门（rewriter.c 的 w 行尾巴）
+        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= (m->ro_off > m->text_end ? m->ro_off : m->text_end) || (ret & 3) || (orig & 3))
             die("%s: 门返回点或原址越界", text->what);
 #endif
         if (count == 4) {
@@ -489,6 +481,7 @@ static int jump_slot_addend(void) {
 }
 void s2a_nro_table_load(const char *dir); const char *s2a_nro_defer_lookup(const char *name);   // nrodefer.c：romfs NRO 导出表
 uint64_t s2a_direct_lookup(const char *name);
+__attribute__((weak)) uint64_t s2a_guest_why_import(const char *name, uint64_t v) { (void)name; return v; }   // guest_why.c 强定义；只链装载器的单测用这份原样返回的
 #if !defined(__ANDROID__) && !defined(__OHOS__)
 uint64_t s2a_direct_stub(const char *name);   // gfxmode.c：找遍之后，直连模式下 gl* 核心名的安全空实现
 #endif
@@ -641,12 +634,13 @@ static void relocate(module_t *m) {
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
             const Elf64_Rela *r = &tabs[t][i];
-            uint64_t *where = (uint64_t *)(m->base + r->r_offset);
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
+            enum reloc_class rc = reloc_class(type);
+            if (rc == RELOC_NONE) continue;
+            uint64_t *where = (uint64_t *)(m->base + r->r_offset);
             // 同游戏 SDK nn::ro::detail::RoModule::Relocation：JUMP_SLOT 槽的原值（链接时填的 PLT 表头）+ 基址 = 懒绑定入口，
             //   ro_handoff 写进本模块的 RoModule（游戏的 nn::ro 卸 NRO 时 RevertReference 把指向它的函数槽改回这个入口）
             if (type == R_AARCH64_JUMP_SLOT && !m->plt_stub && *where) m->plt_stub = (uint64_t)m->base + *where;
-            enum reloc_class rc = reloc_class(type);
             if (rc == RELOC_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; cnt[0]++; continue; }
             if (rc == RELOC_TLS_LEFT) { ntls++; continue; }   // 同任天堂 rtld：TLS 重定位留给游戏 sdk 的 __nnmusl_init_dso（reloc_class.h）
             if (rc == RELOC_UNKNOWN) die("%s: 不认识的重定位类型 %u", m->name, type);
@@ -660,13 +654,13 @@ static void relocate(module_t *m) {
                     if (nforeign <= 4) snprintf(foreign + strlen(foreign), sizeof foreign - strlen(foreign), "%s%s", nforeign > 1 ? " " : "", nm);
                 }
             } else {
-                s2a_alias_import_note(m->name, nm);   // 带远端内存的新一代 sdk：别名区不收小（svc_mem.c，#1441 第四条）；游戏代码跑之前、第一次问 GetInfo 3 之前（放在 #if 之前：夹进 else 与下一句之间会让 else 只管它、直连 LookupSymbol 跳板被覆盖）
 #if defined(__aarch64__)
                 if (!strcmp(nm, RO_LOOKUP_SYMBOL) && s2a_gfx_mode() == S2A_GFX_DIRECT) v = ro_lookup_bind(m->name);   // 按名查符号：直连先问图形层（上面的跳板）
                 else
 #endif
                 v = s2a_direct_lookup(nm);   // 直连模式（gfxmode.c）：游戏导入的 nvnBootstrapLoader 解析到直连图形层；通用模式恒 0，走下面原路径
                 if (!v) v = resolve_global(nm);
+                if (v) v = s2a_guest_why_import(nm, v);   // __assert_fail / __cxa_throw 先经记录桩再进游戏 sdk（guest_why.c：中止时写明断言 / 异常原文）
                 if (!v) { void *f = s2a_libc_lookup(nm); if (f) { v = (uint64_t)sw_xstack_wrap(nm, f); nlibc++; } }
 #if !defined(__ANDROID__) && !defined(__OHOS__)   // 安卓/鸿蒙没有直连 GL 层（s2a_direct_lookup 在 android/native 自给）
                 if (!v && !s2a_nro_defer_lookup(nm)) v = s2a_direct_stub(nm);   // 都没定义（romfs NRO 也没有）的 gl* 核心名：安全空实现；GL 驱动的带下划线名 _gl* / _egl* 去掉下划线交 GL 层。放最后免得顶掉游戏模块自己的定义（#601）
@@ -1125,24 +1119,20 @@ static void *ro_local_init(void) {
     if (guest_sym("_ZN2nn2ro6detail15g_pAutoLoadListE")) LOG("nn::ro 交接：游戏 SDK 有自动装载表头却既不导出 RoModule::Initialize 也不导出 LoadModule，自动装载表留空（LookupSymbol 查不到符号）");
     return NULL;
 }
-// RoModule 里「懒绑定入口」字段的偏移（rtld 填、SDK 的 Initialize 清零）：从游戏 SDK 导出的 RoModule::RestoreFunctions 读——
+// RoModule 里「懒绑定入口」字段的偏移（rtld 填、SDK 的 Initialize 清零）：从游戏 SDK 导出的 RoModule::RestoreFunction(s) 读——
 //   它把指向被卸模块的函数槽写回这个字段：ldr Xt, [x0, #偏移] 紧跟 str Xt, [Xn, Xm]。本机 11 份 SDK（10.x–20.x）都是 0xc8；读不出回 -1。
-//   老 SDK（11-13 一款第一方游戏）函数名是单数 RoModule::RestoreFunction、字段在 +0xb0，同样两条指令；
-//   更新的 SDK（11-13 两款 Switch 2 游戏）多一个回调参数 RestoreFunctions(RoModule*, void (*)(const char*))、开头先有一条 retab 早退，字段仍在 +0xc8：三个名字都认
+//   函数名与参数各版不同，按名字前缀认、不枚举完整签名（12-11：一款格斗合集的 SDK 是单数 RestoreFunction(unsigned long)，
+//   完整签名对不上就回 -1，诊断库 85 款都报「认不出」）：已见过 RestoreFunctions(RoModule*)、RestoreFunctions(RoModule*, void (*)(const char*))
+//   （更新的 SDK，开头先有一条 retab 早退，字段仍在 +0xc8）、RestoreFunction(RoModule*) / RestoreFunction(unsigned long)（老 SDK，字段在 +0xb0）。
 //   函数开头常有提前返回（表空就 ret；11-13 0100F7E00C70E000 的 SDK：第一个 ret 在 +0x24，那两条指令在 +0x90 / +0x94）：按符号表记的函数长度扫全身，
 //   不在第一个 ret 停；符号没记长度时扫到认出那两条之后的第一个 ret 为止（最多 0x100 条、不越过模块映像末）——
 //   认出前遇到的 ret 是早退（改写器把开头的 retab 换成了 ret，见 pac_strip），不能停。
-//   记的长度越出模块映像（符号表与映像对不上）、或范围内认出两个不同偏移：报红回 -1，不猜
-static long ro_stub_off(void) {
-    uint64_t size = 0; const module_t *m = NULL;
-    const uint32_t *f = guest_sym_sized("_ZN2nn2ro6detail8RoModule16RestoreFunctionsEPS2_", &size, &m);
-    if (!f) f = guest_sym_sized("_ZN2nn2ro6detail8RoModule16RestoreFunctionsEPS2_PFvPKcE", &size, &m);
-    if (!f) f = guest_sym_sized("_ZN2nn2ro6detail8RoModule15RestoreFunctionEPS2_", &size, &m);
-    if (!f) return -1;
+//   记的长度越出模块映像（符号表与映像对不上）、一个函数里认出两个不同偏移、或同前缀的几个函数认出的偏移不一致：报红回 -1，不猜
+static long ro_stub_scan(const uint32_t *f, uint64_t size, const module_t *m) {   // 一个 RestoreFunction(s) 函数体里认出的偏移：没认出 -1；越出映像 / 认出两个不同偏移报红回 -2（调用方整体回 -1）
     uint64_t at = (uint64_t)((const uint8_t *)f - m->base), end = m->patch_off < 0 ? m->image_size : m->key_page_off;   // 映像末：同 ro_handoff 的模块对象边界
     if (at >= end || size > end - at) {
         LOG("【红】nn::ro 交接：%s 的 RestoreFunctions（+%#llx，记长 %#llx 字节）越出模块映像（%#llx），不读", m->name, (unsigned long long)at, (unsigned long long)size, (unsigned long long)end);
-        return -1;
+        return -2;
     }
     uint64_t room = (end - at) / 4;
     int n = size ? (int)(size / 4 < 0x400 ? size / 4 : 0x400) : (int)(room < 0x100 ? room : 0x100);
@@ -1153,9 +1143,30 @@ static long ro_stub_off(void) {
             long off = (long)((l >> 10) & 0xfff) * 8;
             if (found >= 0 && off != found) {
                 LOG("【红】nn::ro 交接：%s 的 RestoreFunctions 里认出两个懒绑定入口偏移（+%#lx / +%#lx），不猜", m->name, (unsigned long)found, (unsigned long)off);
-                return -1;
+                return -2;
             }
             found = off;
+        }
+    }
+    return found;
+}
+static long ro_stub_off(void) {
+    static const char *const pfx[2] = {"_ZN2nn2ro6detail8RoModule16RestoreFunctionsE", "_ZN2nn2ro6detail8RoModule15RestoreFunctionE"};
+    long found = -1; const char *first = NULL;
+    for (int i = 0; i < g_nmod; i++) { const module_t *m = &g_mod[i];
+        for (unsigned k = 1; k < m->nsym; k++) {
+            const Elf64_Sym *s = &m->symtab[k];
+            if (!s->st_shndx || !s->st_value || (s->st_info & 0xf) != 2) continue;   // 只认本模块定义的函数（2 = STT_FUNC）
+            const char *nm = m->strtab + s->st_name;
+            if (strncmp(nm, pfx[0], strlen(pfx[0])) && strncmp(nm, pfx[1], strlen(pfx[1]))) continue;
+            long off = ro_stub_scan((const uint32_t *)(m->base + s->st_value), s->st_size, m);
+            if (off == -2) return -1;
+            if (off < 0) continue;
+            if (found >= 0 && off != found) {
+                LOG("【红】nn::ro 交接：%s 认出懒绑定入口 +%#lx、%s 认出 +%#lx，不猜", first, (unsigned long)found, nm, (unsigned long)off);
+                return -1;
+            }
+            found = off; first = nm;
         }
     }
     return found;
@@ -1382,6 +1393,7 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     }
     if (cpatch_rc != ENOENT) source->release(source->context, &cpatch);
     free(fixups);
+    g_nboot = g_nmod;   // 金手指「main」区换算（s2a_main_region_va）按起局模块走；安卓包的程序模块全装、不剔 GPU 驱动，g_boot_cut 保持缺省（#3163：漏了这行，金手指读写全落空）
     finish_modules();
 }
 #endif

@@ -4,7 +4,7 @@
 //   ② 段表记不下（g_pseg_over：页表探测满或区间池满）后本次提交退回走链：照样逐次相等。造法：每写落一个新页，页数超过页表 4096 格
 //   长度 0 的写按定义也会命中严格包住其地址的查询（a < dst < a + n）——第一版段表把它当「什么都不重叠」漏掉，本测 ① 抓到
 //   ③ 每次提交复位后旧写不再可见
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define VERIFY(c, ...) do { checks++; if (!(c)) { fails++; if (fails <= 10) { printf("FAIL "); printf(__VA_ARGS__); putchar('\n'); } } } while (0)

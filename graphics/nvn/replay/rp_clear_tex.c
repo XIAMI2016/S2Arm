@@ -143,6 +143,8 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
     // 即时与延后清除共用下方按级、层重建的视图。源视图的采样映射与目标类型不参与写入。
     // Vulkan 传输清图只能清 3D 的整级；其余清除用逐片的二维附件。
     const int whole_volume = volume && transfer;
+    const int skip_zero = whole && transfer && !reinterpret && d.target == NVN_TEXTURE_TARGET_2D &&
+        levels == 1 && layers == 1 && nvn_plat_flag("nvk_clear_skip_zero", 1) != 0;
     const int32_t views = whole_volume ? 1 : nz;
     for (int32_t z = 0; z < views; z++) {
         view_t v = {0}; v.set_levels = 1; v.base_level = (uint8_t)lv; v.nlevels = 1;
@@ -158,7 +160,7 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
             if (!nvn_gpu_ok(nvn_gpu_view_create_color_attachment(storage, &v, &gpu, &err)) &&
                 nvn_unimpl("tex", "clear_view_format", rec) == 1)
                 nvn_plat_log(NVN_PLAT_LOG_RED, "clear_view_format", err.why);
-        } else gpu = rp_view_for(t, &v, c);
+        } else gpu = skip_zero ? rp_view_for_attach(t, &v, c) : rp_view_for(t, &v, c);
         if (!gpu) {
             if (rp_tex_fold_count && can_park) rp_tex_fold_count(RP_TF_VIEW_FAILED);
             rp_view_pin_end();
@@ -168,13 +170,17 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
             result = rp_pass_park_tex_clear(c, t, &v, gpu, &cl, is_int);
             if (result == RP_TF_N) {
                 // 与即时清除相同的资源所有权时刻；命令段已保活原视图。
+                if (skip_zero) (void)rp_tex_take_zero(t);
                 rp_view_pin_end(); rp_tex_mark_gpu_written(t);
                 return;
             }
             if (rp_tex_fold_count) rp_tex_fold_count(result);
             if (rp_pass_prepare_tex_clear) rp_pass_prepare_tex_clear(c, NULL, 0);
         }
-        if (transfer) nvn_gpu_clear_view(c, gpu, cl.value.f, cl.value.u, is_int);
+        if (transfer) {
+            if (skip_zero) (void)rp_tex_take_zero(t);
+            nvn_gpu_clear_view(c, gpu, cl.value.f, cl.value.u, is_int);
+        }
         else {
             nvn_gpu_pass_desc pass = {0}; pass.ncolor = 1; pass.w = w; pass.h = h; pass.layers = 1;
             pass.color[0].view = gpu; pass.color[0].load = whole ? NVN_GPU_LOAD_CLEAR : NVN_GPU_LOAD_LOAD;

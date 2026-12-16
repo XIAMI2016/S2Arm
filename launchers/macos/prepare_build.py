@@ -42,6 +42,22 @@ GMAKE_SHA256 = "dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3
 rows = []
 
 
+
+def find_cargo():
+    """cargo：PATH → $HOME/.cargo/bin → 真实用户家目录（pwd 库，不受 HOME 影响）下的 .cargo/bin；用的是真实家目录下的 rustup 代理且
+    $HOME 下没有 .rustup → 补 RUSTUP_HOME / CARGO_HOME 进 os.environ（代理按它们找工具链）。都没有 → None（12-12：门禁步 HOME 是沙箱家目录）"""
+    import os, pwd
+    c = shutil.which("cargo")
+    if c:
+        return c
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    for h in (Path.home(), real):
+        if (h / ".cargo/bin/cargo").is_file():
+            if h == real and h != Path.home() and not os.environ.get("RUSTUP_HOME") and not (Path.home() / ".rustup").is_dir():
+                os.environ.setdefault("RUSTUP_HOME", str(real / ".rustup")); os.environ.setdefault("CARGO_HOME", str(real / ".cargo"))
+            return str(h / ".cargo/bin/cargo")
+    return None
+
 def can_build_on(system, machine):
     """Apple Silicon 出全套；Intel Mac 只做出包启动器（游戏宿主仍是 AArch64 原生执行）。"""
     return system == "Darwin" and machine in ("arm64", "x86_64")
@@ -247,7 +263,7 @@ def prepare_gmake(check_only):
 
 
 def check_cargo():
-    c = shutil.which("cargo") or (str(Path.home() / ".cargo/bin/cargo") if (Path.home() / ".cargo/bin/cargo").is_file() else None)   # rustup 的缺省位置，同 bundle_engine.py
+    c = find_cargo()   # PATH → $HOME → 真实用户家目录（rustup 缺省位置；门禁步 HOME 是沙箱家目录，12-12）
     row("Rust（cargo）", bool(c), c or "没有 cargo（pack/devpush 推资源包工具要编）", "" if c else "按 https://rustup.rs 安装 Rust")
 
 

@@ -38,6 +38,28 @@ final class PerfBrief {
         return Double.isNaN(fps) || fps < 0 ? NONE : Long.toString(Math.round(fps));
     }
 
+    /** 电池温度：BatteryManager.EXTRA_TEMPERATURE 是十分之一摄氏度；读不到（TEMP_NONE）显示「—」。 */
+    static final int TEMP_NONE = Integer.MIN_VALUE;
+    static String tempText(int tenthsC) {
+        return tenthsC == TEMP_NONE ? NONE : String.format(Locale.ROOT, "%.1f℃", tenthsC / 10.0);
+    }
+
+    /** 热状态档：PowerManager.THERMAL_STATUS_NONE(0)…SHUTDOWN(6) 对资源 thermal_levels 的 7 项；档外 / 读不到（-1）显示「—」。 */
+    static String thermalText(String[] levels, int status) {
+        return levels != null && status >= 0 && status < levels.length ? levels[status] : NONE;
+    }
+
+    /** 第二行（#2993）：format 是资源 fps_overlay_thermal，中文「电池 %1$s · 发热 %2$s」。CPU / GPU 温度与占用、分项功耗不显示：
+     *  安卓 12 起普通 App 读不到 /sys 下的这些节点，多数机型只会显示「—」。 */
+    static String thermalLine(String format, String[] levels, int tenthsC, int status) {
+        return String.format(Locale.ROOT, format, tempText(tenthsC), thermalText(levels, status));
+    }
+
+    /** 浮层位置（偏好 display/fps_pos）：0 上中（缺省，原位置）、1 左上、2 右上、3 左下、4 右下；档外按 0。 */
+    static final int POS_TOP = 0, POS_TOP_START = 1, POS_TOP_END = 2, POS_BOTTOM_START = 3, POS_BOTTOM_END = 4;
+    static int position(int stored) { return stored >= POS_TOP && stored <= POS_BOTTOM_END ? stored : POS_TOP; }
+    static boolean atBottom(int pos) { return pos == POS_BOTTOM_START || pos == POS_BOTTOM_END; }
+
     /** 整行。format 是资源 fps_overlay_brief：中文「%1$s 帧 · %2$s」、英文「%1$s FPS · %2$s」，逐字对 s2a_ui_text.h 的 S2A_UI_HUD_BRIEF(_EN)。 */
     static String line(String format, double fps, long memoryKb) {
         return String.format(Locale.ROOT, format, fpsText(fps), memText(memoryKb));

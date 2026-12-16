@@ -232,6 +232,15 @@ struct PhoneJobPanel: View {
                     }
                 }
             }
+            if let first = o.exportNotes.first {   // 包出好了但少了东西（没带上随包管线等，作业层原句）：主区直说（Windows PhoneJobCard 同）
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(loc.backend(first), systemImage: "exclamationmark.triangle.fill").font(.manrope(15, .bold)).foregroundStyle(LauncherPalette.building)
+                    ForEach(Array(o.exportNotes.dropFirst()), id: \.self) { note in
+                        Text(loc.backend(note)).font(.manrope(14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine).accessibilityIdentifier("phone.export.notes")
+            }
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                     Text(line).font(.manrope(14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

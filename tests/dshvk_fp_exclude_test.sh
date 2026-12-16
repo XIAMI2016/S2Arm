@@ -23,5 +23,5 @@ ck "③ xlate_fp 输入含 dsh/Dsh.cs（正对照）" 1 "$(grep -c '/dsh/Dsh\.cs
 ck "③ xlate_fp 输入不含 DshVk.cs" 0 "$(grep -c 'DshVk\.cs' <<< "$F")"
 T=$H/pack/stage_inputs/direct.tsv
 ck "③ 出包直连阶段键含 dsh/Dsh.cs（正对照）" 1 "$(grep -c '^入	graphics/tools/direct/dsh/Dsh\.cs	' "$T")"
-ck "③ 出包直连阶段键不含 DshVk.cs（只看第二列路径，理由文字里提到不算）" 0 "$(awk -F'\t' '$2 ~ /(^|\/)DshVk\.cs$/' "$T" | wc -l | tr -d ' ')"
+ck "③ 出包直连阶段键不含 DshVk.cs（只看「入」行第二列；登记成「外」的不进键，12-14 起工程文件编到的源码都要归类）" 0 "$(awk -F'\t' '$1 == "入" && $2 ~ /(^|\/)DshVk\.cs$/' "$T" | wc -l | tr -d ' ')"
 [ $bad = 0 ] && echo "dshvk_fp_exclude：全过" || echo "dshvk_fp_exclude：有失败"; exit $bad

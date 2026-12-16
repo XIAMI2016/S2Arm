@@ -61,10 +61,18 @@ static int wdraw(NVNwindowOriginMode at_queue, NVNwindowOriginMode origin, NVNfa
     API(nvnCommandBufferSetViewport)(&cmd, 0, 0, W, W); API(nvnCommandBufferSetScissor)(&cmd, 0, 0, W, W);
     NVNpolygonState ps; API(nvnPolygonStateSetDefaults)(&ps); API(nvnPolygonStateSetCullFace)(&ps, cull); API(nvnPolygonStateSetFrontFace)(&ps, front);
     API(nvnCommandBufferBindPolygonState)(&cmd, &ps);
+    // 排列正反面时交替设置非整数宽线和一像素。状态随命令生效，后面的三角形覆盖不应受线宽影响。
+    float width = cull == NVN_FACE_NONE ? 4.5f : 1.0f;
+    size_t used = API(nvnCommandBufferGetCommandMemoryUsed)(&cmd);
+    API(nvnCommandBufferSetLineWidth)(&cmd, width);
+    if (API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) != used + 12) {
+        printf("✗ SetLineWidth 未按 NVN1 记 12 字节\n"); exit(1);
+    }
     API(nvnCommandBufferBindProgram)(&cmd, (const NVNprogram *)&prog, NVN_SHADER_STAGE_ALL_GRAPHICS_BITS);
     API(nvnCommandBufferDrawArrays)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     NVNcommandHandle h = API(nvnCommandBufferEndRecording)(&cmd);
     API(nvnQueueSubmitCommands)(&q, 1, &h); API(nvnQueueFinish)(&q);
+    if (S.line_width != width) { printf("✗ 线宽期望 %g，实测 %g\n", width, S.line_width); exit(1); }
     if (mtl_last_commit_error()) { printf("✗ GPU 报错\n"); exit(1); }
     id<MTLTexture> t = tex_mtl((const tex_t *)&rt); id<MTLBuffer> out = [g_dev newBufferWithLength:W * W * 4 options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> cq = [g_dev newCommandQueue]; id<MTLCommandBuffer> cb = [cq commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];

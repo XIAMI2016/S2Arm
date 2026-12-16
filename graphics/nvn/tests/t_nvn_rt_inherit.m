@@ -3,6 +3,7 @@
 // Real public NVN -> Metal: binding survives completion and recycling of its command record.
 // Present advances the production frame counter; no fake clock or command-shadow writes.
 #include "nvn_protos.h"
+#include "nvn_obj.h"
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,7 +51,10 @@ static void begin(size_t offset) {
     // A fresh CB makes the allocator's first host-block class the same for each recording.
     if (command_initialized) API(nvnCommandBufferFinalize)(&commands);
     REQUIRE(API(nvnCommandBufferInitialize)(&commands,&device)); command_initialized=1;
-    static uint8_t control[4096]; API(nvnCommandBufferAddControlMemory)(&commands,control,sizeof control);
+    // 还要提交的 producer 和 consumer 各有自己的控制描述。复用相同的命令段时才复用控制区。
+    static uint64_t control[POOL_SIZE / SEGMENT][512];
+    REQUIRE(offset < POOL_SIZE && offset % SEGMENT == 0);
+    API(nvnCommandBufferAddControlMemory)(&commands, control[offset / SEGMENT], sizeof control[0]);
     API(nvnCommandBufferAddCommandMemory)(&commands,&command_pool,(ptrdiff_t)offset,SEGMENT);
     API(nvnCommandBufferBeginRecording)(&commands);
 }
@@ -102,13 +106,15 @@ static void run(int reuse) {
     begin(0); API(nvnCommandBufferSetRenderTargets)(&commands,1,targets,NULL,NULL,NULL);
     API(nvnCommandBufferSetScissor)(&commands,0,0,N,N); API(nvnCommandBufferSetViewport)(&commands,0,0,N,N);
     API(nvnCommandBufferClearColor)(&commands,0,red,15); NVNcommandHandle source=submit();
+    const uint8_t *source_block = ((const cmd_t *)&commands)->begin;
     read_expect(&a,NULL,red_bytes);
     if (reuse) retire_source(&a);
     phase=reuse?"reuse: reclaimed host record; inherited RT/clear green":"control: preserved host record; inherited RT/clear green";
     begin(reuse?0:SEGMENT); API(nvnCommandBufferClearColor)(&commands,0,green,15);
     NVNcommandHandle inherited=end();
-    // Public handles are host-record addresses. Equality proves the old record really was
-    // recycled and written, rather than merely overwriting the game's now-shadowed bytes.
+    // 公开句柄现在按控制描述识别。另查真实首记录，确保复用组确实重新用了原宿主块，对照组没有。
+    const uint8_t *block = ((const cmd_t *)&commands)->begin;
+    REQUIRE(reuse ? block == source_block : block != source_block);
     REQUIRE(reuse ? inherited==source : inherited!=source); run_handle(&queue,inherited);
     read_expect(&a,NULL,green_bytes); unload(); API(nvnTextureFinalize)(&a);
 }
@@ -126,11 +132,13 @@ static void sparse_depth(void) {
     API(nvnCommandBufferSetScissor)(&commands,0,0,N,N); API(nvnCommandBufferSetViewport)(&commands,0,0,N,N);
     API(nvnCommandBufferClearColor)(&commands,0,red,15); API(nvnCommandBufferClearColor)(&commands,2,blue,15);
     API(nvnCommandBufferClearDepthStencil)(&commands,0.75f,1,0,0); NVNcommandHandle source=submit();
+    const uint8_t *source_block = ((const cmd_t *)&commands)->begin;
     for (int i=0; i<3; i++) read_expect(textures[i],&view,initial[i]);
     retire_source(&a);
     phase="sparse RT: reclaimed host record; inherit color/depth mip-1 views";
     begin(0); API(nvnCommandBufferClearColor)(&commands,0,green,15); API(nvnCommandBufferClearColor)(&commands,2,yellow,15);
     API(nvnCommandBufferClearDepthStencil)(&commands,0.25f,1,0,0); NVNcommandHandle reused=end();
+    REQUIRE(((const cmd_t *)&commands)->begin == source_block);
     REQUIRE(reused==source); run_handle(&queue,reused);
     for (int i=0; i<3; i++) read_expect(textures[i],&view,inherited[i]);
     unload(); API(nvnTextureFinalize)(&a); API(nvnTextureFinalize)(&b); API(nvnTextureFinalize)(&depth);

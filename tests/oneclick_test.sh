@@ -56,6 +56,8 @@ mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红 0 �
 # ④b 内容清单读不出（#2790）：黄字带上 nx_unpack 的 stderr 末几行（期望手写：假工具吐的两行原样出现在同一行黄字里）
 mk g4b g4b/badkey.nsp; o=$(OC "$T/g4b"); ck "④b 读不出内容清单 → 黄字带 nx_unpack 原因（实得：$(grep "读不出内容清单" <<< "$o" | cut -c1-200)）" \
   'grep "读不出内容清单，跳过" <<< "$o" | grep -q "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）"'
+ck "④c 唯一的文件读不出（#3191）→ 红字点名文件和原因，不说「一个文件夹只放一个游戏」（实得：$(grep "🔴" <<< "$o" | cut -c1-200)）" \
+  'grep -q "🔴 安装包读不出来：badkey.nsp：缺密钥 key_area_key_application_15" <<< "$o" && ! grep "🔴" <<< "$o" | grep -q "一个文件夹只放一个游戏"'
 mk g5 g5/new.nsp; o=$(OC "$T/g5"); ck "⑤ 表外新款 → 款名 t0100abcdef012000" 'grep -q "款 t0100abcdef012000" <<< "$o"'
 # 直连缺省（维护者 10-24 / 10-25 零配置）：有没有直连配置档（graphics/nvn/games/<程序号>/game.tsv，动森有、八方 2 / 表外新款没有）都出直连包；11-07 兼容模式 S2A_DUAL=0 已删
 ck "⑤b 没有手写配置档（八方 2 / 表外新款）→ 照样直连（10-25 直连优先、零配置）" 'grep -q "① 画面：直连" <<< "$(OC "$T/g1")" && grep -q "① 画面：直连" <<< "$o"'

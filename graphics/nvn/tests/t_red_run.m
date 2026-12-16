@@ -137,14 +137,20 @@ static id<MTLLibrary> lib_of(id<MTLDevice> dev, const char *p, const char *what,
     if (lbid) { NSRange r = src ? [src rangeOfString:@"s2a_lb [[id("] : NSMakeRange(NSNotFound, 0); *lbid = r.location == NSNotFound ? -1 : [src substringFromIndex:NSMaxRange(r)].intValue; }
     return l;
 }
-// 四路：v 0 主体（fs_lb 改写过）+ 带偏置的采样器 + 零表（Apple10 那一路：采样器原生加偏置，表写 0）；v 1 主体 + 不带偏置的采样器 + 表写 b（本机不原生那一路）；
-//   v 2 原样 main0 + 带偏置的采样器。v 0 必须与 v 2 逐位相等（任何 GPU：同一个采样器、零表就是原采样）；
+// 原生偏置特化开启时故意给前半张表填非零值，必须仍只用采样器的偏置。旧宿主未设常量时必须能从表施加偏置。
+static id<MTLFunction> lod_entry(id<MTLLibrary> lib, int native, NSError **err) {
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    if (native) { bool on = true; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:106]; }
+    return [lib newFunctionWithName:@"main0" constantValues:cv error:err];
+}
+// 四路：v 0 主体（fs_lb + native_lod）+ 带偏置的采样器 + 表写 b + 设常量；v 1 主体 + 不带偏置的采样器 + 表写 b + 未设常量；
+//   v 2 原样 main0 + 带偏置的采样器。v 0 必须与 v 2 逐位相等（任何 GPU：同一个采样器、特化后就是原采样）；
 //   v 3 原样 main0 + 不带偏置的采样器 = 改写前本机不吃采样器偏置时的样子（反证：b ≠ 0 时必须有对不上手算的）
 enum { NV = 4 };
 static int bias_run(const char *csp, const char *fsp, const char *csl, const char *fsl, int cmp) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> cq = [dev newCommandQueue]; NSError *e = nil;
     int native = s2a_lodbias_native(dev); const char *wh = cmp ? "比较采样 " : "";
-    printf("✓ %sLOD 偏置：本机原生偏置%s（%s）\n", wh, native ? "生效，另核原生一路等于期望" : "不生效，只核模拟一路与零表一路", dev.name.UTF8String);
+    printf("✓ %sLOD 偏置：本机原生偏置%s（%s）\n", wh, native ? "生效，另核原生一路等于期望" : "不生效，只核模拟与原生偏置特化", dev.name.UTF8String);
     int lbc = -1, lbf = -1;
     id<MTLLibrary> lc = lib_of(dev, csp, "计算核", NULL), lf = lib_of(dev, fsp, "片元核", NULL), lcl = lib_of(dev, csl, "计算主体", &lbc), lfl = lib_of(dev, fsl, "片元主体", &lbf);
     if (!lc || !lf || !lcl || !lfl) return 1;
@@ -152,7 +158,8 @@ static int bias_run(const char *csp, const char *fsp, const char *csl, const cha
     id<MTLLibrary> cl[NV] = {lcl, lcl, lc, lc}, fl[NV] = {lfl, lfl, lf, lf};
     id<MTLFunction> cf[NV], ff[NV]; id<MTLComputePipelineState> cps[NV]; id<MTLRenderPipelineState> rps[NV]; id<MTLArgumentEncoder> ace[NV], afe[NV];
     for (int v = 0; v < NV; v++) {
-        cf[v] = [cl[v] newFunctionWithName:@"main0"]; ff[v] = [fl[v] newFunctionWithName:@"main0"];
+        cf[v] = v < 2 ? lod_entry(cl[v], v == 0, &e) : [cl[v] newFunctionWithName:@"main0"];
+        ff[v] = v < 2 ? lod_entry(fl[v], v == 0, &e) : [fl[v] newFunctionWithName:@"main0"];
         if (!cf[v] || !ff[v]) { printf("✗ 缺 main0（第 %d 路）\n", v); return 1; }
         cps[v] = [dev newComputePipelineStateWithFunction:cf[v] error:&e];
         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = [fl[v] newFunctionWithName:@"vs_main"]; rd.fragmentFunction = ff[v];
@@ -166,7 +173,7 @@ static int bias_run(const char *csp, const char *fsp, const char *csl, const cha
     MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:W mipmapped:NO]; od.usage = MTLTextureUsageRenderTarget; od.storageMode = MTLStorageModeShared;
     id<MTLTexture> rt[NV][2]; for (int v = 0; v < NV; v++) for (int a = 0; a < 2; a++) rt[v][a] = [dev newTextureWithDescriptor:od];
     id<MTLBuffer> cout = [dev newBufferWithLength:NV * 2 * 16 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> tz = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared], tb = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];   // 1024：比较采样另读表后半段 [192 + id]（#529），表要覆盖到那里   // s2a_lb 表：零表 / 采样器成员 1、3、5 写 b
+    id<MTLBuffer> tb = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];   // 1024：比较采样另读表后半段 [192 + id]（#529），表要覆盖到那里   // s2a_lb 表的采样器成员 1、3、5 写 b
     id<MTLBuffer> cab[NV], fab[NV];
     for (int v = 0; v < NV; v++) { cab[v] = [dev newBufferWithLength:ace[v].encodedLength options:MTLResourceStorageModeShared]; fab[v] = [dev newBufferWithLength:afe[v].encodedLength options:MTLResourceStorageModeShared]; }
     static const float B[] = {0, 1, -0.5f, 1.25f, 2.5f, -1, 0.75f};
@@ -175,11 +182,11 @@ static int bias_run(const char *csp, const char *fsp, const char *csl, const cha
         for (int v = 0; v < 2; v++) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest; sd.mipFilter = MTLSamplerMipFilterLinear;
             sd.lodMinClamp = 0; sd.lodMaxClamp = 1000; if (!v) sd.lodBias = b; sd.supportArgumentBuffers = YES; if (cmp) sd.compareFunction = MTLCompareFunctionLess;
             ss[v] = [dev newSamplerStateWithDescriptor:sd]; }
-        memset(tz.contents, 0, tz.length); memset(tb.contents, 0, tb.length);
+        memset(tb.contents, 0, tb.length);
         for (int id_ = 1; id_ <= 5; id_ += 2) ((float *)tb.contents)[id_] = b;   // = nvn_mtl.m lb_fill：表下标 = 采样器成员的参数块 id
         id<MTLCommandBuffer> cb = [cq commandBuffer];
         for (int v = 0; v < NV; v++) {
-            id<MTLSamplerState> sv = ss[v == 1 || v == 3]; id<MTLBuffer> tq = v == 1 ? tb : tz;
+            id<MTLSamplerState> sv = ss[v == 1 || v == 3]; id<MTLBuffer> tq = tb;
             [ace[v] setArgumentBuffer:cab[v] offset:0]; [afe[v] setArgumentBuffer:fab[v] offset:0];
             for (int k = 0; k < 3; k++) { [ace[v] setTexture:tx[k] atIndex:2 * k]; [ace[v] setSamplerState:sv atIndex:2 * k + 1]; [afe[v] setTexture:tx[k] atIndex:2 * k]; [afe[v] setSamplerState:sv atIndex:2 * k + 1]; }
             *(uint64_t *)[ace[v] constantDataAtIndex:6] = cout.gpuAddress + 32 * (uint64_t)v;
@@ -212,7 +219,7 @@ static int bias_run(const char *csp, const char *fsp, const char *csl, const cha
             for (int c = 0; c < 8; c++) { float tol = v && c == 3 ? gtol : 0;
                 for (int px = 0; px < W * W; px++) if (!(fabsf(fo[v][c / 4][4 * px + c % 4] - ef[c]) <= tol)) { bad++; if (!first[0]) snprintf(first, sizeof first, "%s 像素 %d 期望 %g 实得 %.9g", fn[c], px, ef[c], fo[v][c / 4][4 * px + c % 4]); break; } }
             fail |= bad != 0;
-            printf("%s %s偏置 %g %s：计算 8 项 + 片元 8 项 × 64 像素等于手算（逐位；模拟一路 gradient 容差 %g/256 级）%s%s\n", bad ? "✗" : "✓", wh, b, v ? "模拟（主体 + 表写 b + 不带偏置的采样器）" : "原生（主体 + 零表 + 采样器 lodBias）", gtol * 256, bad ? "，首个不等：" : "", first);
+            printf("%s %s偏置 %g %s：计算 8 项 + 片元 8 项 × 64 像素等于手算（逐位；模拟一路 gradient 容差 %g/256 级）%s%s\n", bad ? "✗" : "✓", wh, b, v ? "模拟（主体 + 表写 b + 不带偏置的采样器）" : "原生（偏置特化 + 表写 b + 采样器 lodBias）", gtol * 256, bad ? "，首个不等：" : "", first);
         }
         if (b != 0) {   // 反证 v 3：原样 main0 + 不带偏置的采样器（改写前、本机不吃采样器偏置时）与手算对不上的项数（16 项里，要 > 0）
             const float *co = (const float *)cout.contents + 8 * 3; int nb = 0;
@@ -221,7 +228,7 @@ static int bias_run(const char *csp, const char *fsp, const char *csl, const cha
             fail |= nb == 0; printf("%s %s偏置 %g 反证：原样 main0 + 不带偏置的采样器（改写前不吃采样器偏置的 GPU）对不上手算 %d / 15 项（要 > 0）\n", nb ? "✓" : "✗", wh, b, nb);
         }
         { const float *c0 = (const float *)cout.contents; int same = !memcmp(c0, c0 + 16, 32) && !memcmp(fo[0], fo[2], sizeof fo[0]);
-          fail |= !same; printf("%s %s偏置 %g：主体 + 零表与原样 main0（同一个带偏置的采样器）计算 / 片元读回逐位相等\n", same ? "✓" : "✗", wh, b); }
+          fail |= !same; printf("%s %s偏置 %g：偏置特化与原样 main0（同一个带偏置的采样器）计算 / 片元读回逐位相等\n", same ? "✓" : "✗", wh, b); }
         if (b == 0) {   // 这一轮两种采样器都不偏：模拟一路（表写 0）与原样 main0 逐位相等
             const float *c0 = (const float *)cout.contents; int same = !memcmp(c0 + 8, c0 + 16, 32) && !memcmp(fo[1], fo[2], sizeof fo[0]);
             fail |= !same; printf("%s %s偏置 0：主体（表写 0）与原样 main0 计算 / 片元读回逐位相等\n", same ? "✓" : "✗", wh);
@@ -249,7 +256,7 @@ static int dc_run(const char *orig, const char *body) {
     for (int f = 0; f < 2; f++) { tab[f] = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared]; memset(tab[f].contents, 0, 1024); ((float *)tab[f].contents)[192 + 1] = (float)f; }   // = nvn_mtl.m lb_fill：[LB_DC + 采样器成员 id]
     id<MTLLibrary> ls[3] = {lb, lb, lo};
     for (int r = 0; r < 3; r++) {
-        id<MTLFunction> fn = [ls[r] newFunctionWithName:@"main0"]; id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+        id<MTLFunction> fn = r < 2 ? lod_entry(ls[r], 1, &e) : [ls[r] newFunctionWithName:@"main0"]; id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
         if (!ps) { printf("✗ 建管线失败（第 %d 路）：%s\n", r, e.localizedDescription.UTF8String); return 1; }
         id<MTLArgumentEncoder> ae = [fn newArgumentEncoderWithBufferIndex:0]; id<MTLBuffer> ab = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
         [ae setArgumentBuffer:ab offset:0]; [ae setTexture:tx atIndex:0]; [ae setSamplerState:ss atIndex:1];

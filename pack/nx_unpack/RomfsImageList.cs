@@ -84,7 +84,7 @@ static class RomfsImageList {
         Directory.CreateDirectory(parent);
         string stage = Path.Combine(parent, ".romfs-image-" + Guid.NewGuid().ToString("N"));
         try {
-            using (var handle = File.OpenHandle(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.None, total)) {
+            using (var handle = OutputSpace.Create(stage, total)) {
                 RandomAccess.Write(handle, head, 0);
                 RandomAccess.Write(handle, meta, tables);
                 var order = Enumerable.Range(0, files.Count).OrderByDescending(i => files[i].Size).ToArray();   // 大文件先开，尾部不剩一个大文件单线程拖着
@@ -107,19 +107,17 @@ static class RomfsImageList {
             if (n + got > s.Size) throw new InvalidDataException($"RomFS 文件 {s.Rel} 比清单里的 {s.Size} 字节长（来源 {s.From}）");
             hash?.AppendData(buf, 0, got); RandomAccess.Write(dst, buf.AsSpan(0, got), at + n); n += got; Interlocked.Add(ref s_doneBytes, got);
         }
-        using (Stream src = Open(s)) {
+        using (Stream src = Open(s))
             for (int got; (got = src.Read(buf, 0, buf.Length)) > 0;) Put(got);
-        }
         Check(s, n, hash?.GetHashAndReset());
     }
 
     static Stream Open(Src s) {
-        var fs = new FileStream(s.From, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+        var fs = SourceSlice.OpenStream(s.From, 1 << 16);
         try {
             if (s.Codec == "file") return fs;
             if (s.Off + s.Len > fs.Length) throw new InvalidDataException($"RomFS 文件 {s.Rel} 的来源一段越出 {s.From} 末尾");
-            fs.Position = s.Off;
-            Stream part = new Slice(fs, s.Len);
+            Stream part = new Slice(fs, s.Off, s.Len);
             return s.Codec == "raw" ? part : new DecompressionStream(part, 1 << 20, checkEndOfStream: true, leaveOpen: false);
         } catch { fs.Dispose(); throw; }
     }
@@ -146,22 +144,30 @@ static class RomfsImageList {
             => ResultFs.NotImplemented.Value;
     }
 
-    // 来源文件里的一段（从当前位置起 len 字节），读完即止；关闭时连底层文件一起关
+    // 来源文件里 [start, start+len) 一段；关闭时连底层文件一起关。底层可 seek（普通文件）时本段也可 seek：
+    //   zstd 段交给 DecompressionStream(checkEndOfStream: true)，它会问 Length / 位置，不支持就给每个压缩文件抛
+    //   “Stream does not support seeking.”（NUP 镜像形态的真机回归，2026-12-10）。
     sealed class Slice : Stream {
-        readonly Stream inner; long left;
-        public Slice(Stream inner, long len) { this.inner = inner; left = len; }
+        readonly Stream inner; readonly long start; readonly long len; long pos;
+        public Slice(Stream inner, long start, long len) { this.inner = inner; this.start = start; this.len = len; }
         public override int Read(byte[] buffer, int offset, int count) {
+            long left = len - pos;
             if (left <= 0) return 0;
+            if (inner.CanSeek) inner.Position = start + pos;
             int got = inner.Read(buffer, offset, (int)Math.Min(count, left));
             if (got <= 0) throw new EndOfStreamException("来源文件提前结束");
-            left -= got; return got;
+            pos += got; return got;
         }
         protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
-        public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override bool CanRead => true; public override bool CanSeek => inner.CanSeek; public override bool CanWrite => false;
+        public override long Length => len;
+        public override long Position { get => pos; set => pos = value < 0 || value > len ? throw new ArgumentOutOfRangeException(nameof(value)) : value; }
         public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) {
+            long to = origin switch { SeekOrigin.Begin => offset, SeekOrigin.Current => pos + offset, SeekOrigin.End => len + offset, _ => throw new ArgumentOutOfRangeException(nameof(origin)) };
+            if (to < 0 || to > len) throw new IOException($"seek 越出这一段的 {len} 字节");
+            pos = to; return pos;
+        }
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }

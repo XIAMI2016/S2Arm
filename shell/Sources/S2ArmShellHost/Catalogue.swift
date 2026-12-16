@@ -23,9 +23,11 @@ public struct CatalogueEntry: Decodable, Equatable, Sendable {
     public var detail: String?
     /// 程序包清单（program/catalogue.json，0.6.0 写入规则）里指向这一版的版本目录 v-…；App 包清单没有这个字段
     public var dir: String?
+    /// 各语言标题（lproj 代码 → 名字，电脑端读 control.nacp 写入）：按界面语言选（pickTitle）；玩家在电脑上改过名的条目不带它，用 name
+    public var names: [String: String]?
 
     enum CodingKeys: String, CodingKey {
-        case name, banner, icon, state, reason, detail, dir
+        case name, banner, icon, state, reason, detail, dir, names
         case titleID = "title_id", displayVersion = "display_version"
     }
 }
@@ -108,21 +110,48 @@ public struct Catalogue: Equatable, Sendable {
             && !fm.fileExists(atPath: pack.appendingPathComponent(".imported").path)
     }
 
-    /// control.nacp 的标题：16 组语言，每组 0x300 字节、前 0x200 是 UTF-8 名字（同 pack/ns2_dump.py nacp_title）。简中（14）优先，没有取美式英语（0）
-    static func nacpTitle(_ url: URL) -> String? {
-        guard let n = try? Data(contentsOf: url) else { return nil }
-        for lang in [14, 0] where n.count >= lang * 0x300 + 0x200 {
-            let raw = n.subdata(in: lang * 0x300 ..< lang * 0x300 + 0x200)
-            let name = String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
-            if !name.isEmpty { return name }
+    /// 界面语言 → 依次看哪几种语言的标题（同 pack/jobs/library.py UI_PREFER；12-15 #2560 繁体界面游戏名却一直是简体）
+    static let uiPrefer: [String: [String]] = ["zh-Hant": ["zh-Hant", "zh-Hans"], "zh-Hans": ["zh-Hans", "zh-Hant"], "en": ["en", "en-GB"],
+                                               "ja": ["ja"], "es": ["es", "es-419"], "fr": ["fr", "fr-CA"]]
+    /// 界面语言那几种都没有时：简中、繁中、美式英语、英式英语（同 pack/jobs/library.py TITLE_FALLBACK）
+    static let titleFallback = ["zh-Hans", "zh-Hant", "en", "en-GB"]
+    /// lproj 代码 → control.nacp 语言槽（同 pack/display_name.py LPROJ）
+    static let nacpSlot: [String: Int] = ["en": 0, "en-GB": 1, "ja": 2, "fr": 3, "es-419": 5, "es": 6, "fr-CA": 9, "zh-Hant": 13, "zh-Hans": 14]
+
+    /// 壳界面实际用的语言（App 设置选的语言启动时写进 AppleLanguages，主包的 .lproj 按它选），归成 uiPrefer 的键
+    static var uiLanguage: String {
+        let l = Bundle.main.preferredLocalizations.first ?? "en"
+        if l.hasPrefix("zh-Hant") || l.hasPrefix("zh-TW") || l.hasPrefix("zh-HK") || l.hasPrefix("zh-MO") { return "zh-Hant" }
+        if l.hasPrefix("zh") { return "zh-Hans" }
+        return String(l.prefix(2))
+    }
+
+    /// 壳里唯一的取标题规则（同 pack/jobs/library.py pick_title，单测核两边表一致）：界面语言那几种（uiPrefer）→ titleFallback；都没有返回 nil（调用方用 name）
+    static func pickTitle(_ names: [String: String]?, language: String = Catalogue.uiLanguage) -> String? {
+        guard let names else { return nil }
+        return ((uiPrefer[language] ?? []) + titleFallback).lazy.compactMap { names[$0] }.first { !$0.isEmpty }
+    }
+
+    /// control.nacp 各语言标题：16 组语言，每组 0x300 字节、前 0x200 是 UTF-8 名字（同 pack/display_name.py title_names）
+    static func nacpNames(_ n: Data?) -> [String: String] {
+        guard let n else { return [:] }
+        var names: [String: String] = [:]
+        for (code, slot) in nacpSlot where n.count >= slot * 0x300 + 0x200 {
+            let start = n.startIndex + slot * 0x300
+            let name = String(decoding: n[start ..< start + 0x200].prefix { $0 != 0 }, as: UTF8.self)
+            if !name.isEmpty { names[code] = name }
         }
-        return nil
+        return names
+    }
+
+    static func nacpTitle(_ url: URL, language: String = Catalogue.uiLanguage) -> String? {
+        pickTitle(nacpNames(try? Data(contentsOf: url)), language: language)
     }
 
     static func tile(_ e: CatalogueEntry, base: URL, sgradeDirs: [URL]) -> GameTile {
         var state = gameState(e)
         if !isTitleID(e.titleID) { state = .broken(reason: "", detail: "", technical: shellText("title_id \"\(e.titleID)\" is not 16 uppercase hexadecimal digits")) }
-        return GameTile(id: e.titleID, title: e.name, subtitle: e.displayVersion ?? "",
+        return GameTile(id: e.titleID, title: Catalogue.pickTitle(e.names) ?? e.name, subtitle: e.displayVersion ?? "",
                         banner: artwork(e.banner, id: e.titleID + ".banner", base: base),
                         icon: artwork(e.icon, id: e.titleID + ".icon", base: base),
                         state: state, sgrade: sgradeIn(sgradeDirs))
@@ -149,7 +178,7 @@ public struct Catalogue: Equatable, Sendable {
                 problems.append("title_id \"\(e.titleID)\" 不合规，按不可用显示")
             }
             if let b = e.banner, !b.isEmpty { banners[e.titleID] = b.hasPrefix("/") ? URL(fileURLWithPath: b) : baseDirectory.appendingPathComponent(b) }
-            tiles.append(GameTile(id: e.titleID, title: e.name, subtitle: e.displayVersion ?? "",
+            tiles.append(GameTile(id: e.titleID, title: Catalogue.pickTitle(e.names) ?? e.name, subtitle: e.displayVersion ?? "",
                                   banner: artwork(e.banner, id: e.titleID + ".banner", base: baseDirectory),
                                   icon: artwork(e.icon, id: e.titleID + ".icon", base: baseDirectory),
                                   state: state, sgrade: sgradeBuilt(e.titleID, base: baseDirectory, single: file.games.count == 1)))

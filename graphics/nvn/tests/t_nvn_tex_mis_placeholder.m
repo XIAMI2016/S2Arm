@@ -4,7 +4,7 @@
 //   正例 ① 序号 6、4x4x1、1 层 1 级 → 占位
 //   另：3D 贴图在 2D / 2D 数组槽 → 普通行（⑦⑧）；2D 在 3D 槽、缓冲贴图在 2D 槽、3D 在立方槽 → 照旧标红（⑨⑩⑪）
 //   反例 ② 序号 6、8x8 → 不是；③ 序号 500、4x4 → 不是（局中建的小贴图照旧标红）；④ 序号 6、4x4x2（3D 两层深）→ 不是；⑤ 序号 6、4x4、3 级 → 不是；⑥ 序号 0（没登记）→ 不是
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) fails++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

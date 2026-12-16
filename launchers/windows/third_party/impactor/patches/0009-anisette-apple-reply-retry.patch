@@ -1,0 +1,233 @@
+diff --git a/3rdparty/omnisette/Cargo.toml b/3rdparty/omnisette/Cargo.toml
+index d3d10fa..290f762 100644
+--- a/3rdparty/omnisette/Cargo.toml
++++ b/3rdparty/omnisette/Cargo.toml
+@@ -17,6 +17,7 @@ remote-anisette-v3 = [
+     "dep:tokio-tungstenite",
+     "dep:futures-util",
+     "dep:chrono",
++    "dep:tokio",
+ ]
+ aos-kit = []
+ 
+@@ -43,6 +44,8 @@ tokio-tungstenite = { version = "0.27.0", optional = true, features = [
+ futures-util = { version = "0.3.28", optional = true }
+ chrono = { workspace = true, optional = true }
+ anyhow = "1.0"
++# S2Arm: wait between retries of a provisioning step that Apple answered with an error page (remote-anisette-v3)
++tokio = { workspace = true, optional = true, features = ["time"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ dlopen2 = "0.4"
+diff --git a/3rdparty/omnisette/src/remote_anisette_v3.rs b/3rdparty/omnisette/src/remote_anisette_v3.rs
+index 3216bcc..bf10c6f 100755
+--- a/3rdparty/omnisette/src/remote_anisette_v3.rs
++++ b/3rdparty/omnisette/src/remote_anisette_v3.rs
+@@ -8,7 +8,7 @@ use base64::Engine;
+ use base64::engine::general_purpose;
+ use chrono::{DateTime, SubsecRound, Utc};
+ use futures_util::{SinkExt, stream::StreamExt};
+-use log::debug;
++use log::{debug, warn};
+ use plist::{Data, Dictionary};
+ use reqwest::{Client, ClientBuilder, RequestBuilder};
+ use serde::{Deserialize, Deserializer, Serialize, Serializer};
+@@ -183,6 +183,35 @@ pub fn provisioning_identity(_server_client_info: &str, _server_user_agent: &str
+     (crate::identity::apple_client_info().to_string(), crate::identity::apple_user_agent().to_string())
+ }
+ 
++/// S2Arm: how many times a provisioning step (lookup / start / finish) is sent when Apple's reply is not the plist we need,
++/// and how long to wait before the next try. Apple sometimes answers startMachineProvisioning with an error page (HTML or a plain
++/// text sentence); the plist reader then failed with "ExpectedEndOfEventStream { found: String }" and the whole login stopped,
++/// with neither the HTTP status nor the body in the log (#3024: 1 success in 7 tries, same account and request).
++pub const APPLE_STEP_TRIES: u32 = 3;
++pub fn apple_step_delay(failed_tries: u32) -> std::time::Duration {
++    std::time::Duration::from_secs(2u64 << failed_tries.saturating_sub(1).min(4))
++}
++
++/// S2Arm: Apple's reply to a provisioning step → the strings at `paths` (each a key path into the plist dictionary),
++/// or a one-line reason with the HTTP status and the start of the body
++pub fn apple_step_fields(step: &str, status: u16, body: &str, paths: &[&[&str]]) -> Result<Vec<String>, String> {
++    let excerpt: String = body.chars().take(300).collect();
++    if !(200..300).contains(&status) {
++        return Err(format!("{step}: HTTP {status}, body {excerpt:?}"));
++    }
++    let value = plist::Value::from_reader(Cursor::new(body)).map_err(|e| format!("{step}: HTTP {status}, not a plist ({e}), body {excerpt:?}"))?;
++    paths
++        .iter()
++        .map(|path| {
++            let mut v = &value;
++            for key in path.iter() {
++                v = v.as_dictionary().and_then(|d| d.get(key)).ok_or_else(|| format!("{step}: HTTP {status}, no {} in reply, body {excerpt:?}", path.join("/")))?;
++            }
++            v.as_string().map(str::to_string).ok_or_else(|| format!("{step}: HTTP {status}, {} is not a string, body {excerpt:?}", path.join("/")))
++        })
++        .collect()
++}
++
+ fn make_reqwest() -> Result<Client, AnisetteError> {
+     Ok(ClientBuilder::new()
+         .http1_title_case_headers()
+@@ -293,38 +322,49 @@ impl AnisetteClient {
+         }
+     }
+ 
++    /// S2Arm: send one provisioning step to Apple (GET lookup when `url` is None, else POST `body` to `url`) and read the strings
++    /// at `paths`; a reply that is not the plist we need (error page, missing key) or a failed request is logged with the HTTP
++    /// status and the start of the body and sent again, APPLE_STEP_TRIES times in all (see apple_step_fields)
++    async fn apple_step(&self, state: &AnisetteState, step: &str, url: Option<&str>, client_info: &str, body: Option<String>,
++                        paths: &[&[&str]]) -> Result<Vec<String>, AnisetteError> {
++        let mut why = String::new();
++        for attempt in 1..=APPLE_STEP_TRIES {
++            let http_client = make_reqwest()?;
++            let request = match url {
++                None => http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
++                Some(u) => http_client.post(u),
++            };
++            let mut request = self.build_apple_request(state, request, client_info);
++            if let Some(b) = &body {
++                request = request.body(b.clone());
++            }
++            why = match request.send().await {
++                Ok(resp) => {
++                    let status = resp.status().as_u16();
++                    match resp.text().await {
++                        Ok(text) => match apple_step_fields(step, status, &text, paths) {
++                            Ok(fields) => return Ok(fields),
++                            Err(e) => e,
++                        },
++                        Err(e) => format!("{step}: HTTP {status}, body unreadable ({e})"),
++                    }
++                }
++                Err(e) => format!("{step}: request failed ({e})"),
++            };
++            warn!("S2A_ANISETTE_APPLE try {attempt}/{APPLE_STEP_TRIES}: {why}");
++            if attempt < APPLE_STEP_TRIES {
++                tokio::time::sleep(apple_step_delay(attempt)).await;
++            }
++        }
++        Err(AnisetteError::InvalidArgument(format!("Apple did not answer the {step} provisioning step after {APPLE_STEP_TRIES} tries: {why}")))
++    }
++
+     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
+         debug!("Provisioning Anisette");
+-        let http_client = make_reqwest()?;
+-        let resp = self
+-            .build_apple_request(
+-                &state,
+-                http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
+-                LOOKUP_CLIENT_INFO,
+-            )
+-            .send()
++        let urls = self
++            .apple_step(state, "lookup", None, LOOKUP_CLIENT_INFO, None, &[&["urls", "midStartProvisioning"], &["urls", "midFinishProvisioning"]])
+             .await?;
+-        let text = resp.text().await?;
+-
+-        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+-        let urls = protocol_val
+-            .as_dictionary()
+-            .unwrap()
+-            .get("urls")
+-            .unwrap()
+-            .as_dictionary()
+-            .unwrap();
+-
+-        let start_provisioning_url = urls
+-            .get("midStartProvisioning")
+-            .unwrap()
+-            .as_string()
+-            .unwrap();
+-        let end_provisioning_url = urls
+-            .get("midFinishProvisioning")
+-            .unwrap()
+-            .as_string()
+-            .unwrap();
++        let (start_provisioning_url, end_provisioning_url) = (urls[0].as_str(), urls[1].as_str());
+         debug!(
+             "Got provisioning urls: {} and {}",
+             start_provisioning_url, end_provisioning_url
+@@ -370,34 +410,15 @@ impl AnisetteClient {
+                             .await?;
+                     }
+                     ProvisionInput::GiveStartProvisioningData => {
+-                        let http_client = make_reqwest()?;
+                         let body_data = ProvisionBodyData {
+                             header: Dictionary::new(),
+                             request: Dictionary::new(),
+                         };
+-                        let resp = self
+-                            .build_apple_request(
+-                                state,
+-                                http_client.post(start_provisioning_url),
+-                                &self.client_info.client_info,
+-                            )
+-                            .body(plist_to_string(&body_data)?)
+-                            .send()
++                        let fields = self
++                            .apple_step(state, "startMachineProvisioning", Some(start_provisioning_url), &self.client_info.client_info,
++                                        Some(plist_to_string(&body_data)?), &[&["Response", "spim"]])
+                             .await?;
+-                        let text = resp.text().await?;
+-
+-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+-                        let spim = protocol_val
+-                            .as_dictionary()
+-                            .unwrap()
+-                            .get("Response")
+-                            .unwrap()
+-                            .as_dictionary()
+-                            .unwrap()
+-                            .get("spim")
+-                            .unwrap()
+-                            .as_string()
+-                            .unwrap();
++                        let spim = fields[0].as_str();
+ 
+                         debug!("GiveStartProvisioningData");
+                         #[derive(Serialize)]
+@@ -412,30 +433,14 @@ impl AnisetteClient {
+                             .await?;
+                     }
+                     ProvisionInput::GiveEndProvisioningData { cpim } => {
+-                        let http_client = make_reqwest()?;
+                         let body_data = ProvisionBodyData {
+                             header: Dictionary::new(),
+                             request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
+                         };
+-                        let resp = self
+-                            .build_apple_request(
+-                                state,
+-                                http_client.post(end_provisioning_url),
+-                                &self.client_info.client_info,
+-                            )
+-                            .body(plist_to_string(&body_data)?)
+-                            .send()
++                        let fields = self
++                            .apple_step(state, "finishMachineProvisioning", Some(end_provisioning_url), &self.client_info.client_info,
++                                        Some(plist_to_string(&body_data)?), &[&["Response", "ptm"], &["Response", "tk"]])
+                             .await?;
+-                        let text = resp.text().await?;
+-
+-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+-                        let response = protocol_val
+-                            .as_dictionary()
+-                            .unwrap()
+-                            .get("Response")
+-                            .unwrap()
+-                            .as_dictionary()
+-                            .unwrap();
+ 
+                         debug!("GiveEndProvisioningData");
+ 
+@@ -445,8 +450,8 @@ impl AnisetteClient {
+                             tk: &'t str,
+                         }
+                         let end_provisioning = EndProvisioning {
+-                            ptm: response.get("ptm").unwrap().as_string().unwrap(),
+-                            tk: response.get("tk").unwrap().as_string().unwrap(),
++                            ptm: &fields[0],
++                            tk: &fields[1],
+                         };
+                         connection
+                             .send(Message::Text(

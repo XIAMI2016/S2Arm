@@ -263,7 +263,11 @@ public sealed partial class EnvironmentWindow
         if (batchState is null)
         {
             var count = batchDraft.Count(r => r.Platforms.Length > 0);
-            var start = Primary(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync(), count > 0 && !PackBusy && !libraryBusy && !batchRunning);
+            var start = Primary(T("batch.start").Replace("{0}", count.ToString()), () =>
+            {
+                if (MetalMissing && batchDraft.Any(r => r.Iphone)) _ = AskInstallMetalAsync(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync());
+                else _ = StartBatchAsync();
+            }, count > 0 && !PackBusy && !libraryBusy && !batchRunning);
             AutomationId(start, "batch.start");
             Put(start, 3);
         }

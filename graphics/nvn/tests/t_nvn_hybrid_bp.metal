@@ -11,7 +11,13 @@ struct VO { float4 p [[position]]; float4 a [[user(locn0)]]; };
 struct VI { float4 m_0; };
 
 #ifndef T_OLD_PACK
-vertex VO main0_d(constant dm_vlayout& dm_lay [[buffer(16)]], uint dm_vid [[vertex_id]], uint dm_iid [[instance_id]], uint dm_bi [[base_instance]])
+// -DT_BATCHED（mk 另编 cccccccccccccccc_bp.metallib）：批库形状（12-09 起 _bp 按批合编，Unity.VarSrc 给入口加 host_name s<键>_<入口>），库里没有不带前缀的 main0_d
+#ifdef T_BATCHED
+#define T_HN [[host_name("scccccccccccccccc_main0_d")]]
+#else
+#define T_HN
+#endif
+vertex VO main0_d T_HN (constant dm_vlayout& dm_lay [[buffer(16)]], uint dm_vid [[vertex_id]], uint dm_iid [[instance_id]], uint dm_bi [[base_instance]])
 {
     VI in;
     in.m_0 = as_type<float4>(dm_fetch(dm_lay, 0u, dm_vid, dm_iid, dm_bi));

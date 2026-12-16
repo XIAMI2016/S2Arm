@@ -11,6 +11,7 @@
 //
 // 头里同时带 identity 和 result 两份摘要：identity 只证明“这是谁的结果”，result 才能发现
 // 同一身份下的字节损坏。两个都要比，不能只比文件名。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include "installed_seed.h"
 #include "program_cache.h"
 
@@ -507,14 +508,14 @@ int s2a_program_cache_store_async(const char *dir, const uint8_t identity[32],
 
 int s2a_program_cache_drain(uint32_t timeout_ms) {
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += timeout_ms / 1000u;
     deadline.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_lock);
     int rc = 0;
     while (g_pending) {
-        if (pthread_cond_timedwait(&g_idle, &g_lock, &deadline) == ETIMEDOUT) { rc = g_pending ? -1 : 0; break; }
+        if (s2a_cond_wait_mono(&g_idle, &g_lock, &deadline) == ETIMEDOUT) { rc = g_pending ? -1 : 0; break; }
     }
     pthread_mutex_unlock(&g_lock);
     return rc;

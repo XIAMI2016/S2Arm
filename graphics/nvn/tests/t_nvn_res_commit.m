@@ -9,7 +9,7 @@
 //   ⑤ 两个线程各加 100 个缓冲、各自 res_commit：200 个全在集里
 //   反证：res_add 先取 g_res_commit_mu（加改动要等进行中的 commit，即原先的行为）→ ① 红。另测过 res_remove 改回直接 removeAllocation：④ 照样绿，
 //   Metal 驻留集自己把移出的对象留到 commit，④ 只钉住「commit 前活着、之后放掉」这条语义，不单独证明队列
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <pthread.h>
 
 static unsigned checks, failures;

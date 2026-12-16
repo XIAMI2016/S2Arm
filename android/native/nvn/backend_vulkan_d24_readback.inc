@@ -29,7 +29,7 @@ static int d24_readback_open(void) {
     const VkComputePipelineCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = shader, .pName = "main" }, .layout = g_d24_readback.layout };
-    VkResult r = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pi, NULL, &g_d24_readback.pipe);
+    VkResult r = plc_create_aux_compute(&pi, &g_d24_readback.pipe);
     vkDestroyShaderModule(g.d, shader, NULL);
     if (r == VK_SUCCESS) return 1;
 fail:
@@ -140,8 +140,7 @@ static void d24_readback_copy(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
     free(copies);
     c->xfer_dirty = 1;
     es_reset(c);
-    c->desc_layout = VK_NULL_HANDLE;
-    c->desc_dirty = 0xfu;
+    cmd_desc_invalidate(c, 3);
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
     cmd_ref(c, t, REF_TEX);
     cmd_ref(c, dst, REF_BUF);

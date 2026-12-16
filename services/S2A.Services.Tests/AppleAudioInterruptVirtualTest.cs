@@ -40,7 +40,16 @@ namespace S2A.Services.Tests
         }
 
         [SoloTest("--apple-audio-interrupt-virtual")]
-        private static int Check()
+        private static int Check() => Run("1:2500", null);
+
+        // 钩子之前先出过一次别的兜底（12-11 门禁满载红：开播头一秒设备回调晚，「157 ms 没有回调」兜底先进无设备播放、616 ms 后试回设备，之后中断钩子才到；
+        //   原先 ②④ 取日志里第一条「改走无设备播放」「结束无设备播放」，取到的是兜底那两行，产品行为是对的、单测判错）。确定性复现：开播后第 1 秒外部暂停队列
+        //   （S2A_AUDIO_TEST_STALL_AT=1，只能靠「没回调」兜底接 → 无设备播放 → 约 0.6 秒后试回设备），第 2 秒才模拟中断。期望同上 ①–⑤，且只认钩子之后的日志；
+        //   ①b 钩子之前确有一次别的兜底（证明这一项测到了要测的先后）。负对照：②④ 改回取全日志第一条，这一项红
+        [SoloTest("--apple-audio-interrupt-virtual-after-stall")]
+        private static int CheckAfterStall() => Run("2:2500", "1");
+
+        private static int Run(string note, string externalStall)
         {
             if (!AppleHardwareDeviceDriver.IsSupported)   // 平台例外：苹果音频后端单测，只在 macOS 跑
             {
@@ -48,7 +57,8 @@ namespace S2A.Services.Tests
                 return 1;
             }
 
-            Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_NOTE_AT", "1:2500");   // 会话类首次用到前设好（钩子是静态只读字段）
+            Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_NOTE_AT", note);   // 会话类首次用到前设好（钩子是静态只读字段）
+            if (externalStall != null) Environment.SetEnvironmentVariable("S2A_AUDIO_TEST_STALL_AT", externalStall);
             var log = new StringWriter(); TextWriter err = Console.Error;
             Console.SetError(TextWriter.Synchronized(log));
 
@@ -58,8 +68,11 @@ namespace S2A.Services.Tests
                 bad += ok ? 0 : 1;
                 Console.WriteLine($"{(ok ? "✓" : "✗")} 苹果音频中断无设备播放 {name}：{expect} → {actual}");
             }
-            bool WaitLog(string s, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (log.ToString().Contains(s)) return true; Thread.Sleep(10); } return log.ToString().Contains(s); }
-            string Line(string s) { foreach (string l in log.ToString().Split('\n')) if (l.Contains(s)) return l.Trim(); return "—"; }
+            // ②–⑤ 只认中断钩子那一行之后的日志：钩子之前设备可能因别的原因（满载回调晚）进出过一次无设备播放，那两行不是这次中断的
+            int from = 0;
+            string Tail() { string all = log.ToString(); return from < all.Length ? all.Substring(from) : ""; }
+            bool WaitLog(string s, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Tail().Contains(s)) return true; Thread.Sleep(10); } return Tail().Contains(s); }
+            string Line(string s) { foreach (string l in Tail().Split('\n')) if (l.Contains(s)) return l.Trim(); return "—"; }
 
             var reader = new ToneReader();
             var driver = new AppleHardwareDeviceDriver();   // 平台例外：苹果音频后端单测（真 AudioQueue），只在 macOS 跑
@@ -67,16 +80,31 @@ namespace S2A.Services.Tests
             session.Start();
 
             const ulong Bytes = 4800 * 4;   // 100 ms
-            for (int i = 0; i < 80; i++)
+            int queued = 0;
+            void Feed()
             {
-                var b = new AudioBuffer { DataPointer = 0x100000UL + (ulong)i * Bytes, DataSize = Bytes, BufferTag = (ulong)i, SampleReader = reader };
+                var b = new AudioBuffer { DataPointer = 0x100000UL + (ulong)queued * Bytes, DataSize = Bytes, BufferTag = (ulong)queued, SampleReader = reader };
+                queued++;
                 session.RegisterBuffer(b);
                 session.QueueBuffer(b);
             }
+            for (int i = 0; i < 80; i++) Feed();
+            // 全程供数（同 --apple-audio-enqueue-stuck）：原先只排 8 秒，钩子之前多一段无设备播放（按采样率当作播完）时，⑤ 回到设备那会儿已经没东西可播（0 帧）
+            bool feeding = true;
+            var feeder = new Thread(() => { while (Volatile.Read(ref feeding)) { while ((ulong)queued * 4800 < session.GetPlayedSampleCount() + 384000) Feed(); Thread.Sleep(50); } }) { IsBackground = true };
+            feeder.Start();
 
-            bool hook = WaitLog("测试钩子", 3000);
+            bool hook = WaitLog("模拟中断", 4000);
             var sinceHook = Stopwatch.StartNew();
-            Row("① 钩子到点生效", "3 秒内一行「模拟中断…2500 ms 后投递 ended」", hook ? Line("测试钩子") : "没生效", hook && Line("测试钩子").Contains("2500 ms 后投递 ended"));
+            string hookLine = Line("模拟中断");
+            Row("① 钩子到点生效", "4 秒内一行「模拟中断…2500 ms 后投递 ended」", hook ? hookLine : "没生效", hook && hookLine.Contains("2500 ms 后投递 ended"));
+            { string all = log.ToString(); int at = all.IndexOf("模拟中断", StringComparison.Ordinal); if (at >= 0) from = at; }
+            if (externalStall != null)
+            {
+                string before = log.ToString().Substring(0, from);
+                bool stalled = before.Contains("兜底：设备") && before.Contains("改走无设备播放");
+                Row("①b 钩子之前已有一次别的兜底", "钩子之前一行「兜底：设备…没有回调…改走无设备播放」", stalled ? "有" : "没有（没测到要测的先后）", stalled);
+            }
 
             bool virt = WaitLog("改走无设备播放", 1000);
             string vl = Line("改走无设备播放");
@@ -98,8 +126,13 @@ namespace S2A.Services.Tests
             while ((after = session.GetPlayedSampleCount() - p1) < 24000 && sw5.ElapsedMilliseconds < 10000) Thread.Sleep(20);
             Row("⑤ 回到设备后照常播", "10 秒内播完涨到 ≥ 24000 帧", $"{after} 帧（{sw5.ElapsedMilliseconds} ms）", after >= 24000);
 
+            Volatile.Write(ref feeding, false); feeder.Join(2000);
             session.Dispose(); driver.Dispose();
             Console.SetError(err);
+            if (bad != 0)   // 红时整段「[声]」日志打出来，先后一眼看清（12-11 门禁满载红只留了取错的那两行）
+            {
+                foreach (string l in log.ToString().Split('\n')) if (l.Contains("[声]")) Console.WriteLine("  | " + l.Trim());
+            }
             return bad == 0 ? 0 : 1;
         }
     }

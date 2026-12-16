@@ -209,5 +209,22 @@ class RedactCasesTests(unittest.TestCase):
         self.assertEqual(redact.redact_text(known, key_values={known}), '[REDACTED]')
 
 
+
+class PathLengthBeforeIdentityTests(unittest.TestCase):
+    """#2892：出包事务目录名「t<号>@sys-<8>-tz<64 位>-syn.tmp」带 @，原先身份规则先把它换成 [EMAIL] 再量路径，249 字符报成 149。
+    期望手算：路径各段长度相加（不跑被测实现）"""
+    TX = 't01006bb00c6f0000@sys-3bfd4722-tz' + 'c' * 64 + '-syn.tmp'   # 17 + 1 + 15 + 64 + 8 = 105
+    def test_len_counts_original_path(self):
+        root = r'D:\Documents\S2A\j\qpf2\games\Some Game\build\ios\work\roots'   # 60 字符、10 个反斜杠
+        path = root + '\\' + self.TX + '\\OunceTextureHighLinear.dat'               # 60 + 1 + 105 + 1 + 26 = 193、12 个反斜杠
+        self.assertEqual(len(self.TX), 105)
+        self.assertEqual(len(path), 193)
+        out = redact.redact_text('open failed: ' + path, key_values=())
+        self.assertEqual(out, 'open failed: [PRIVATE_PATH len=193 depth=12]')
+
+    def test_tx_name_alone_is_not_email(self):
+        self.assertNotIn('[EMAIL]', redact.redact_text('现行 → ' + self.TX, key_values=()))
+
+
 if __name__ == '__main__':
     unittest.main()

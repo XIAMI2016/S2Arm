@@ -129,6 +129,13 @@ LPROJ = {0: 'en', 1: 'en-GB', 2: 'ja', 3: 'fr', 4: 'de', 5: 'es-419', 6: 'es', 7
          10: 'pt-PT', 11: 'ru', 12: 'ko', 13: 'zh-Hant', 14: 'zh-Hans', 15: 'pt-BR'}
 
 
+def title_names(nacp):
+    """control.nacp 字节 → {lproj 语言代码: 该语言的标题}（只列有名字的）：游戏库 / 手机 App 游戏库按界面语言选名
+    （12-15 #2560 繁体界面一直显示简体名；选名在作业层 pack/jobs/library.py pick_title、手机端 Catalogue.swift pickTitle）"""
+    got, _ = titles(nacp)
+    return {LPROJ[i]: t for i, t in sorted(got.items()) if i in LPROJ and t.strip()}
+
+
 def localized_names(path, suffix='', brand=True):
     """各系统语言的桌面名（11-05 维护者「手机上 App 都叫游戏名 S2Arm」）：nacp 每个有标题的语言槽 → {<lproj>: 「<该语言标题> S2Arm[ 后缀]」}；
     简 / 繁中文槽和开发区域 en 是空的时用 title() 选出的名字（中文系统、以及没有对应标题的系统语言都能看到游戏名）。Info.plist 本体的 CFBundleDisplayName 另走 ascii_display_name"""

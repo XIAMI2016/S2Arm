@@ -5,6 +5,7 @@
 // 每 250 ms 判定一次，其余时间在条件变量上睡眠。
 #include "gpu_turbo.h"
 #include "gpu_turbo_policy.h"
+#include "idle_pace.h"
 #include "system_tuning.h"
 #include <errno.h>
 #include <pthread.h>
@@ -170,10 +171,14 @@ static void log_window(const struct stat_win *s) {
                               s->active ? "开" : s->latched ? "停用" : s->backoff ? "暂缓" : "关");
     if (o < sizeof text && s->max_khz) {
         if (s->avg_khz)
-            snprintf(text + o, sizeof text - o, " | GPU 均频 %u 上限 %u MHz", s->avg_khz / 1000, s->max_khz / 1000);
+            o += (size_t)snprintf(text + o, sizeof text - o, " | GPU 均频 %u 上限 %u MHz", s->avg_khz / 1000, s->max_khz / 1000);
         else
-            snprintf(text + o, sizeof text - o, " | GPU 上限 %u MHz，均频读不到", s->max_khz / 1000);
+            o += (size_t)snprintf(text + o, sizeof text - o, " | GPU 上限 %u MHz，均频读不到", s->max_khz / 1000);
     }
+    // 墙钟时刻（本机时区，同 logcat -v time）：宿主日志没有时间戳，靠它和 logcat 里的段界对齐，不再按局末倒推窗口
+    struct timespec wt; struct tm tmv;
+    if (o < sizeof text && !clock_gettime(CLOCK_REALTIME, &wt) && localtime_r(&wt.tv_sec, &tmv))
+        snprintf(text + o, sizeof text - o, " | 时刻 %02d:%02d:%02d.%03ld", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, wt.tv_nsec / 1000000L);
     turbo_log(text);
 }
 
@@ -201,15 +206,27 @@ static int read_gpu_mode(void) {
     if (!strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "always")) return S2A_TURBO_ALWAYS;
     return S2A_TURBO_AUTO;
 }
-struct gq_src { uint64_t work, time, last_ns; uint32_t cur_khz, max_khz; };
-static uint32_t sysfs_hz_khz(const char *path) {
+struct gq_src { uint64_t work, time, last_ns; uint32_t cur_khz, max_khz; int cur_gone, max_gone; };
+// 打不开是权限拒绝（SELinux：多数机型应用读不了 kgsl 频率）或文件不存在：本局再读也一样，*gone 置 1、记一行，之后不再读。
+//   12-10 vivo（Adreno 830）每秒被拒约 6 次，审计行记在应用名下，挤掉了应用自己的 logcat 行（帧间隔行整局丢）。
+static uint32_t sysfs_hz_khz(const char *path, int *gone) {
     char b[32] = {0};
-    if (sysfs_read(path, b, sizeof b) <= 0) return 0;
+    errno = 0;
+    if (sysfs_read(path, b, sizeof b) <= 0) {
+        const int e = errno;
+        if (e == EACCES || e == EPERM || e == ENOENT) {
+            *gone = 1;
+            char t[160]; snprintf(t, sizeof t, "GPU 频率文件读不了（%s）：%s，本局不再读", e == ENOENT ? "不存在" : "权限拒绝", path);
+            turbo_log(t);
+        }
+        return 0;
+    }
     unsigned long long hz = strtoull(b, NULL, 10);
     return hz >= 1000 && hz / 1000 <= UINT32_MAX ? (uint32_t)(hz / 1000) : 0;
 }
 static void gq_poll(struct gq_src *g, uint64_t now) {
-    uint32_t cur = sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/gpuclk"), max = sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+    uint32_t cur = g->cur_gone ? 0 : sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/gpuclk", &g->cur_gone);
+    uint32_t max = g->max_gone ? 0 : sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/max_gpuclk", &g->max_gone);
     if (cur) {
         if (g->cur_khz && g->last_ns && now > g->last_ns) { uint64_t dt = (now - g->last_ns) / 1000; g->work += (uint64_t)g->cur_khz * dt; g->time += dt; }
         g->cur_khz = cur; g->last_ns = now;
@@ -231,7 +248,7 @@ static void *gpu_turbo_main(void *arg) {
     struct s2a_turbo_state state;
     s2a_turbo_reset_all(&state);
     struct gq_src gq = {0};
-    int active = 0, unavailable = 0, kick = atomic_load(&g_kick);
+    int active = 0, unavailable = 0, calm_wins = 0, kick = atomic_load(&g_kick);
     uint64_t next_tick = 0, next_stat = 0, stat_ns = 0;
     uint64_t stat_proc = 0, stat_thread = 0, stat_fw = 0, stat_ft = 0;
     while (!atomic_load(&g_stop)) {
@@ -240,11 +257,12 @@ static void *gpu_turbo_main(void *arg) {
         if (k != kick) { kick = k; next_tick = 0; }
         if (now >= next_tick) {
             gq_poll(&gq, now);
+            const int idle_now = s2a_idle_is_active();
             const struct s2a_turbo_in in = {
                 .now_ns = now,
                 .frames = atomic_load_explicit(&g_frames, memory_order_relaxed),
-                .period_ns = s2a_android_session_period_ns(),   // 本局最短周期，不是当前周期（system_tuning.h）
-                .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
+                .period_ns = idle_now ? 33333333ULL : s2a_android_session_period_ns(),
+                .mode = (unavailable || idle_now) ? S2A_TURBO_OFF : read_gpu_mode(),
                 .foreground = atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
             };
@@ -286,6 +304,23 @@ static void *gpu_turbo_main(void *arg) {
                     if (gq.time > stat_ft && gq.work >= stat_fw)
                         win.avg_khz = (uint32_t)((gq.work - stat_fw) / (gq.time - stat_ft));
                     log_window(&win);
+                    unsigned slow_cnt = hist[2] + hist[3] + hist[4] + hist[5] + hist[6] + hist[7];
+                    if (active && in.mode == S2A_TURBO_AUTO) {
+                        if (slow_cnt == 0) {
+                            if (++calm_wins >= 2) {
+                                if (!gpu_turbo_set(0)) {
+                                    active = 0;
+                                    calm_wins = 0;
+                                    s2a_turbo_reset_all(&state);
+                                    turbo_log("GPU 锁频关 原因=稳态0慢帧10s自动节能释放");
+                                }
+                            }
+                        } else {
+                            calm_wins = 0;
+                        }
+                    } else {
+                        calm_wins = 0;
+                    }
                 }
                 stat_ns = now;
                 next_stat = now + S2A_TURBO_STAT_NS;

@@ -14,6 +14,9 @@
 //   「恢复默认」回到所有游戏的默认（没设过就是标准键位）；页顶标这款用的是「自定义」还是「默认」，初始状态不标；单款壳不出这一行
 //   「鼠标」组第一行「使用鼠标 / 触控板」（#2072，iPad 独有，缺省打开同 Mac）：关掉时下面几行和每行「…」里的鼠标键置灰、行上不显示鼠标键，
 //   点按触控板当手指（mouse_map.h）。单独存 S2AMouseOff、按款存，和键位一起恢复默认 / 设为所有游戏的默认 / 撤销（keyboard_store.m）；导入导出不带它
+//   页底「高级」（折叠，点一下展开 / 收起；这款已打开时进页面就展开）里的「把键盘原样交给游戏」（#3168，维护方定：每款单独存、缺省关）：
+//   打开后键盘只进 HID 键盘区、改键配置不生效（keyboard_map.h s2a_kbd_route，二选一）；
+//   单独存 S2AKeyboardRaw、只在本款那一层，不跟设为所有游戏的默认 / 撤销 / 恢复默认走；导入导出不带它
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "s2a_l10n.h"
@@ -26,8 +29,8 @@
 static const int kButtons[] = {0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11, 13, 15, 12, 14};   // A B X Y L R ZL ZR 按下左右摇杆 + - 十字键上下左右
 static const int kSticks[] = {17, 19, 16, 18, 21, 23, 20, 22};                         // 左摇杆上下左右、右摇杆上下左右
 static const int kCommonKeys[] = {36, 53, 49, 48, 56, 59, 58};                         // 同 Mac InputSettingsSheet.commonKeys
-// 组：0 按键、1 摇杆、2 鼠标、3 管理键位（导入 / 导出）
-static const NSInteger kMouseSection = 2, kManageSection = 3;
+// 组：0 按键、1 摇杆、2 鼠标、3 管理键位（导入 / 导出）、4 高级（行 0 折叠行；展开后行 1「把键盘原样交给游戏」，#3168，极少数游戏才用，放最后）
+static const NSInteger kButtonsSection = 0, kSticksSection = 1, kMouseSection = 2, kManageSection = 3, kRawSection = 4;
 static const NSTimeInterval kUndoSeconds = 5;   // 「设为所有游戏的默认」提示条停多久（#1987 维护方定约 5 秒；开着旁白时不自动收）
 
 // 按键位显示名（同 Mac InputNames.target：A / B / X / Y / L / R / ZL / ZR 各语言相同，其余走文案）
@@ -83,9 +86,10 @@ static NSString *key_name(s2a_input_key b) {
 static NSUserDefaults *game_layer(NSUserDefaults *__strong *app) { NSUserDefaults *g = nil, *a = nil; s2a_ios_settings_layers(&g, &a); *app = a; return g; }
 static void load_saved(s2a_input_config *out) { NSUserDefaults *app; NSUserDefaults *game = game_layer(&app); s2a_kbd_store_load(game, app, out); }
 static BOOL load_mouse_off(void) { NSUserDefaults *app; NSUserDefaults *game = game_layer(&app); return s2a_kbd_store_mouse_off(game, app) != 0; }
-int s2a_ios_keyboard_customized(void) {   // 改过键位或关了鼠标（#2072）：拔了键盘也列出改键页，能回来打开 / 恢复默认
+static BOOL load_raw(void) { NSUserDefaults *app; NSUserDefaults *game = game_layer(&app); (void)app; return s2a_kbd_store_raw(game) != 0; }
+int s2a_ios_keyboard_customized(void) {   // 改过键位、关了鼠标（#2072）或打开了「把键盘原样交给游戏」（#3168）：拔了键盘也列出改键页，能回来改 / 恢复默认
     NSUserDefaults *d = s2a_ios_settings_defaults();
-    return [d stringForKey:S2AKeyboardMapKey].length > 0 || [d boolForKey:S2AMouseOffKey];
+    return [d stringForKey:S2AKeyboardMapKey].length > 0 || [d boolForKey:S2AMouseOffKey] || [d boolForKey:S2AKeyboardRawKey];
 }
 
 // 导入没成：每类原因一句话（解析器的 s2a_input_config_error_message 是英文、给日志用，不上屏）
@@ -114,6 +118,8 @@ static NSString *import_error(int code) {
 @implementation S2AKeyboardSettings {
     s2a_input_config _map;
     BOOL _mouseOff;   // 「使用鼠标 / 触控板」关掉了（#2072）
+    BOOL _raw;        // 「把键盘原样交给游戏」打开了（#3168）
+    BOOL _advancedOpen;   // 「高级」展开着（不存；进页面时这款已打开就展开）
     int _recording;   // 在录的按键位；-1 = 没在录
     NSURL *_exportDirectory;   // 导出时写文件的临时目录（面板关掉就删）
     BOOL _importing;           // 选文件面板这次是导入（否则是导出）
@@ -123,7 +129,7 @@ static NSString *import_error(int code) {
 }
 - (instancetype)init {
     if (!(self = [super initWithStyle:UITableViewStyleInsetGrouped])) return nil;
-    load_saved(&_map); _mouseOff = load_mouse_off(); _recording = -1;
+    load_saved(&_map); _mouseOff = load_mouse_off(); _raw = load_raw(); _advancedOpen = _raw; _recording = -1;
     self.title = S2AL(@"kbd.title");
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:S2AL(@"common.done") style:UIBarButtonItemStyleDone target:self action:@selector(done)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:S2AL(@"kbd.restoreDefault") style:UIBarButtonItemStylePlain target:self action:@selector(restoreDefault)];
@@ -142,18 +148,21 @@ static NSString *import_error(int code) {
     }
 }
 - (void)done { [self.navigationController dismissViewControllerAnimated:YES completion:nil]; }
-- (int)targetAt:(NSIndexPath *)path { return path.section == 0 ? kButtons[path.row] : kSticks[path.row]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (int)targetAt:(NSIndexPath *)path { return path.section == kButtonsSection ? kButtons[path.row] : kSticks[path.row]; }
+- (BOOL)isTargetSection:(NSInteger)section { return section == kButtonsSection || section == kSticksSection; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 16 : section == 1 ? 8 : section == kMouseSection ? 7 : [self hasAllGames] ? 3 : 2;
+    return section == kRawSection ? (_advancedOpen ? 2 : 1) : section == kButtonsSection ? 16 : section == kSticksSection ? 8 : section == kMouseSection ? 7 : [self hasAllGames] ? 3 : 2;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? S2AL(@"kbd.section.buttons") : section == 1 ? S2AL(@"kbd.section.sticks") : section == kMouseSection ? S2AL(@"kbd.mouse") : S2AL(@"kbd.section.manage");
+    return section == kRawSection ? nil : section == kButtonsSection ? S2AL(@"kbd.section.buttons") : section == kSticksSection ? S2AL(@"kbd.section.sticks")
+         : section == kMouseSection ? S2AL(@"kbd.mouse") : S2AL(@"kbd.section.manage");
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return section == 1 ? S2AL(@"kbd.footer") : section == kMouseSection ? (_mouseOff ? S2AL(@"kbd.mouse.offNote") : S2AL(@"kbd.mouse.note")) : section == kManageSection ? ([self hasAllGames] ? S2AL(@"kbd.manage.noteAll") : S2AL(@"kbd.manage.note")) : nil;
+    return section == kRawSection ? (!_advancedOpen ? nil : _raw ? S2AL(@"kbd.raw.onNote") : S2AL(@"kbd.raw.note")) : section == kSticksSection ? S2AL(@"kbd.footer") : section == kMouseSection ? (_mouseOff ? S2AL(@"kbd.mouse.offNote") : S2AL(@"kbd.mouse.note")) : section == kManageSection ? ([self hasAllGames] ? S2AL(@"kbd.manage.noteAll") : S2AL(@"kbd.manage.note")) : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (path.section == kRawSection) return path.row == 0 ? [self advancedCell] : [self rawCell];
     if (path.section == kMouseSection) return [self mouseCell:path.row];
     if (path.section == kManageSection) return [self manageCell:path.row];
     int target = [self targetAt:path];
@@ -205,10 +214,10 @@ static NSString *import_error(int code) {
 - (void)refreshVisibleRows {
     for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
         UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:path];
-        if (!cell || path.section == kManageSection) continue;   // 「管理键位」两行是固定文字，没有可刷新的
+        if (!cell || path.section == kManageSection || path.section == kRawSection) continue;   // 「管理键位」两行是固定文字；页底开关自己跟着点
         if (path.section == kMouseSection) [self configureMouse:cell row:path.row];
         else [self configure:cell target:[self targetAt:path]];
-        if (path.section < kMouseSection) {   // 「…」菜单里鼠标键的勾跟着换
+        if ([self isTargetSection:path.section]) {   // 「…」菜单里鼠标键的勾跟着换
             UIButton *more = (UIButton *)cell.accessoryView;
             UIMenu *menu = more.menu; NSMutableArray *children = [menu.children mutableCopy];
             if (children.count == 3) {
@@ -311,6 +320,46 @@ static NSString *import_error(int code) {
     [self save];
     [self reloadMouseFooter];
 }
+// ---- 页底「高级」：折叠行 + 「把键盘原样交给游戏」（#3168）一行开关，当场存本款、当场生效（keyboard.m 重装时换交法，按着的键两边都放开）----
+- (UITableViewCell *)advancedCell {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UIListContentConfiguration *c = [UIListContentConfiguration cellConfiguration];
+    c.text = S2AL(@"kbd.advanced");
+    cell.contentConfiguration = c;
+    UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:_advancedOpen ? @"chevron.down" : @"chevron.right"]];
+    chevron.tintColor = UIColor.tertiaryLabelColor;
+    cell.accessoryView = chevron;
+    cell.accessibilityIdentifier = @"kbd.advanced";
+    cell.accessibilityTraits |= UIAccessibilityTraitButton;
+    return cell;
+}
+- (void)toggleAdvanced {
+    [self stopRecording];
+    _advancedOpen = !_advancedOpen;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:kRawSection] withRowAnimation:UITableViewRowAnimationFade];
+    if (_advancedOpen) [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:kRawSection] atScrollPosition:UITableViewScrollPositionNone animated:YES];
+}
+- (UITableViewCell *)rawCell {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UIListContentConfiguration *c = [UIListContentConfiguration cellConfiguration];
+    c.text = S2AL(@"kbd.raw");
+    cell.contentConfiguration = c;
+    UISwitch *toggle = [UISwitch new];
+    toggle.on = _raw;
+    toggle.accessibilityIdentifier = @"kbd.raw";
+    [toggle addTarget:self action:@selector(rawChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    return cell;
+}
+- (void)rawChanged:(UISwitch *)toggle {
+    [self stopRecording];
+    _raw = toggle.on;
+    NSUserDefaults *app; NSUserDefaults *game = game_layer(&app); (void)app;
+    s2a_kbd_store_set_raw(game, _raw);
+    s2a_ios_keyboard_reload();
+    [UIView performWithoutAnimation:^{ [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:kRawSection] withRowAnimation:UITableViewRowAnimationNone]; }];   // 说明随开关换
+}
 // 鼠标组的说明随开关换：只重排这一组（整表重建会让列表跳，见 refreshVisibleRows）
 - (void)reloadMouseFooter {
     [UIView performWithoutAnimation:^{ [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:kMouseSection] withRowAnimation:UITableViewRowAnimationNone]; }];
@@ -334,6 +383,7 @@ static NSString *import_error(int code) {
 // 点按键位：开始录（再点一次同一行取消）
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES];
+    if (path.section == kRawSection) { if (path.row == 0) [self toggleAdvanced]; return; }   // 「高级」折叠行；开关用行内的控件
     if (path.section == kMouseSection) return;   // 鼠标组用行内的开关 / 滑块 / 菜单
     if (path.section == kManageSection) { [self stopRecording]; if (path.row == 0) [self importKeys]; else if (path.row == 1) [self exportKeys]; else [self setAllGamesDefault]; return; }
     int target = [self targetAt:path];

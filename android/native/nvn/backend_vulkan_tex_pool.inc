@@ -17,7 +17,18 @@ enum {
     TEX_STG_MAX = 16u << 20,        // 16 MiB 单块上限
     TEX_STG_SLOTS = 32,             // 空闲池最大块数
 };
-static const uint64_t TEX_STG_CAP_BYTES = 32ull << 20;   // 32 MiB 空闲池总字节上限
+static uint64_t g_tex_stg_high = 32ull << 20;   // 空闲池高水位（按 VkMemoryHeap 容量分档，tex_stg_spec 改）
+static uint64_t g_tex_stg_idle = 16ull << 20;   // 空闲 5s 后 trim 到的低水位
+static uint64_t g_tex_stg_pre  = 0;             // 会话开启预触字节数（nvk_stg_pretouch）
+static uint64_t g_tex_stg_last_ns;              // 最近一次取/还暂存块的时刻
+static int g_tex_stg_used;                      // 本局已经取过暂存块：预触块在首次上传前不裁剪
+typedef void (*nvn_vk_dbg_stg_evict_hook_fn)(void *user);
+static _Atomic(nvn_vk_dbg_stg_evict_hook_fn) g_dbg_stg_evict_hook;
+static _Atomic(void *) g_dbg_stg_evict_hook_user;
+void nvn_vk_dbg_set_stg_evict_hook(nvn_vk_dbg_stg_evict_hook_fn fn, void *user) {
+    atomic_store_explicit(&g_dbg_stg_evict_hook_user, user, memory_order_release);
+    atomic_store_explicit(&g_dbg_stg_evict_hook, fn, memory_order_release);
+}
 
 enum {
     TP_UPLOADS = 0,     // 宿主 tex_upload 拷贝次数
@@ -37,20 +48,42 @@ static uint64_t g_tex_stg_bytes;
 
 static uint64_t tex_stg_round_cap(uint64_t cap) {
     if (!g.tex_upload_pool || cap <= VK_ARENA_MIN || cap > TEX_STG_MAX) return cap;
-    uint64_t b = TEX_STG_MIN;
-    while (b < cap && b < TEX_STG_MAX) b <<= 1;
-    return b;
+    return TEX_STG_MAX;   // >256KB 的统一 16MB 块：块内由 arena bump，消除精确桶碎裂
 }
 
-static int tex_stg_is_bucket(uint64_t bytes) {
-    return bytes >= TEX_STG_MIN && bytes <= TEX_STG_MAX && (bytes & (bytes - 1)) == 0;
-}
+static int tex_stg_is_bucket(uint64_t bytes) { return bytes == TEX_STG_MAX; }
+static int stg_cached_policy(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_stage_cached", 1) != 0; return v; }
+int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget);
+static void tex_stg_evict_one_locked(struct nvn_gpu_buf_s **out);
+static void tex_stg_trim_locked(void);
+static void tex_stg_prewarm(void);
 
+static void tex_stg_spec(const struct s2a_vk_device *dev) {
+    uint64_t local = 0;
+    if (dev) for (uint32_t i = 0; i < dev->memory.memoryHeapCount; i++)
+        if ((dev->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && dev->memory.memoryHeaps[i].size > local)
+            local = dev->memory.memoryHeaps[i].size;   // 主堆（不是所有 device-local 堆之和）
+    const uint64_t gib = 1ull << 30;
+    if (local < 8 * gib) { g_tex_stg_high = 192ull << 20; g_tex_stg_pre = 64ull << 20; g_tex_stg_idle = 32ull << 20; }
+    else if (local < 12 * gib) { g_tex_stg_high = 256ull << 20; g_tex_stg_pre = 128ull << 20; g_tex_stg_idle = 64ull << 20; }
+    else { g_tex_stg_high = 384ull << 20; g_tex_stg_pre = 192ull << 20; g_tex_stg_idle = 64ull << 20; }
+    if (!nvn_plat_flag("nvk_stg_pretouch", 1)) g_tex_stg_pre = 0;
+    { char m[224]; size_t o = 0;
+      o += (size_t)snprintf(m + o, sizeof m - o, "暂存池档位：device-local 堆");
+      if (dev) for (uint32_t i = 0; i < dev->memory.memoryHeapCount && o + 32 < sizeof m; i++)
+          if (dev->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+              o += (size_t)snprintf(m + o, sizeof m - o, " #%u=%llu MB", i, (unsigned long long)(dev->memory.memoryHeaps[i].size >> 20));
+      snprintf(m + o, sizeof m - o, "（取最大 %llu MB → 高 %llu / 预 %llu / 低 %llu MB）", (unsigned long long)(local >> 20),
+               (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(g_tex_stg_pre >> 20), (unsigned long long)(g_tex_stg_idle >> 20));
+      nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m); }
+}
 static void tex_stg_open(void) {
     for (int i = 0; i < TP_N; i++) __atomic_store_n(&g_tp_stat[i], 0, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_seg_mu);
     g_tex_nstg = 0;
     g_tex_stg_bytes = 0;
+    g_tex_stg_last_ns = now_ns();
+    g_tex_stg_used = 0;
     pthread_mutex_unlock(&g_seg_mu);
 }
 
@@ -67,7 +100,9 @@ static void tex_stg_drain_locked(void) {
 static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes) {
     struct nvn_gpu_buf_s *b = NULL;
     pthread_mutex_lock(&g_seg_mu);
-    // 从尾部（最近归还、TLB/缓存更热）找同桶大小
+    tex_stg_trim_locked();
+    g_tex_stg_used = 1;   // 首次取块先吃预触，之后再允许空闲裁剪
+    // 从尾部（最近归还、TLB/缓存更热）找同块大小
     for (uint32_t i = g_tex_nstg; i > 0; i--) {
         if (g_tex_stg[i - 1]->bytes == bytes) {
             b = g_tex_stg[i - 1];
@@ -77,30 +112,76 @@ static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes) {
             break;
         }
     }
+    if (b) g_tex_stg_last_ns = now_ns();
     pthread_mutex_unlock(&g_seg_mu);
     __atomic_fetch_add(&g_tp_stat[b ? TP_STG_HIT : TP_STG_MISS], 1, __ATOMIC_RELAXED);
     return b;
 }
 
+static void tex_stg_evict_one_locked(struct nvn_gpu_buf_s **out) {
+    if (!g_tex_nstg) return;
+    struct nvn_gpu_buf_s *old = g_tex_stg[0];
+    memmove(&g_tex_stg[0], &g_tex_stg[1], (size_t)(g_tex_nstg - 1) * sizeof *g_tex_stg);
+    g_tex_nstg--;
+    g_tex_stg_bytes -= old->bytes;
+    *out = old;
+}
+static void tex_stg_trim_locked(void) {
+    if (!g_tex_stg_used) return;   // 预触是给首次贴图爆传的：第一次取块之前不裁，否则 5s 空闲就把预触块放掉了
+    if (g_seg_closed || g_tex_stg_bytes <= g_tex_stg_idle || !g_tex_stg_last_ns) return;
+    if (now_ns() - g_tex_stg_last_ns < 5000000000ull) return;
+    struct nvn_gpu_buf_s *evict[TEX_STG_SLOTS]; uint32_t nevict = 0;
+    while (g_tex_nstg > 0 && g_tex_stg_bytes > g_tex_stg_idle && nevict < TEX_STG_SLOTS) tex_stg_evict_one_locked(&evict[nevict++]);
+    if (!nevict) return;
+    pthread_mutex_unlock(&g_seg_mu);
+    uint64_t freed = 0;
+    for (uint32_t i = 0; i < nevict; i++) {
+        struct nvn_gpu_buf_s *e = evict[i];
+        freed += e->bytes;
+        pthread_mutex_lock(&g_mu); unlink_buf_locked(&g, e); pthread_mutex_unlock(&g_mu);
+        if (e->mapped) vkUnmapMemory(g.d, e->memory);
+        if (e->buffer) vkDestroyBuffer(g.d, e->buffer, NULL);
+        if (e->memory) vkFreeMemory(g.d, e->memory, NULL);
+        free(e);
+        __atomic_fetch_add(&g_tp_stat[TP_STG_EVICT], 1, __ATOMIC_RELAXED);
+    }
+    if (freed) {
+        char m[160];
+        snprintf(m, sizeof m, "暂存空闲裁剪：释放 %u 块 %llu MB（高水位 %llu MB / 低水位 %llu MB）",
+                 nevict, (unsigned long long)(freed >> 20), (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(g_tex_stg_idle >> 20));
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
+    }
+    pthread_mutex_lock(&g_seg_mu);
+}
+void tex_stg_tick(void) {
+    static uint64_t next;   // 多线程只用来降频，竞争无害；原子读写免 TSan 报数据竞争
+    const uint64_t now = now_ns();
+    if (now < __atomic_load_n(&next, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&next, now + 1000000000ull, __ATOMIC_RELAXED);   // 每秒最多看一次；真正 trim 仍要 5s 空闲
+    pthread_mutex_lock(&g_seg_mu);
+    tex_stg_trim_locked();
+    pthread_mutex_unlock(&g_seg_mu);
+}
 static int tex_stg_give(struct nvn_gpu_buf_s *b) {
     if (!g.tex_upload_pool || !b || !b->mapped || !seg_reuse_on() || !tex_stg_is_bucket(b->bytes)) return 0;
     struct nvn_gpu_buf_s *evict[TEX_STG_SLOTS];
     uint32_t nevict = 0;
     int kept = 0;
     pthread_mutex_lock(&g_seg_mu);
-    if (!g_seg_closed && b->bytes <= TEX_STG_CAP_BYTES) {
-        while (g_tex_nstg > 0 && (g_tex_nstg >= TEX_STG_SLOTS || g_tex_stg_bytes + b->bytes > TEX_STG_CAP_BYTES)) {
-            struct nvn_gpu_buf_s *old = g_tex_stg[0];
-            memmove(&g_tex_stg[0], &g_tex_stg[1], (size_t)(g_tex_nstg - 1) * sizeof *g_tex_stg);
-            g_tex_nstg--;
-            g_tex_stg_bytes -= old->bytes;
-            evict[nevict++] = old;
+    if (!g_seg_closed && b->bytes <= g_tex_stg_high) {
+        while (g_tex_nstg > 0 && (g_tex_nstg >= TEX_STG_SLOTS || g_tex_stg_bytes + b->bytes > g_tex_stg_high)) {
+            struct nvn_gpu_buf_s *old = NULL; tex_stg_evict_one_locked(&old); if (old) evict[nevict++] = old;
         }
         g_tex_stg[g_tex_nstg++] = b;
         g_tex_stg_bytes += b->bytes;
+        g_tex_stg_last_ns = now_ns();
         kept = 1;
     }
     pthread_mutex_unlock(&g_seg_mu);
+    if (nevict) {
+        nvn_vk_dbg_stg_evict_hook_fn hook = atomic_load_explicit(&g_dbg_stg_evict_hook, memory_order_acquire);
+        if (hook) hook(atomic_load_explicit(&g_dbg_stg_evict_hook_user, memory_order_acquire));
+    }
     for (uint32_t i = 0; i < nevict; i++) {
         struct nvn_gpu_buf_s *e = evict[i];
         pthread_mutex_lock(&g_mu);
@@ -113,6 +194,55 @@ static int tex_stg_give(struct nvn_gpu_buf_s *b) {
         __atomic_fetch_add(&g_tp_stat[TP_STG_EVICT], 1, __ATOMIC_RELAXED);
     }
     return kept;
+}
+
+// 会话开启预触：只按堆分档的字节数分配 16MB 块，逐页写 1 字节触发物理页映射（不 memset 全块）。
+// VK_EXT_memory_budget 可用且剩余 < 预触量×3 时缩减/跳过；任何分配失败只停预触，不报错、不崩。
+static void tex_stg_prewarm(void) {
+    if (!g.tex_upload_pool || !g_open || !g_tex_stg_pre || !seg_reuse_on()) return;
+    uint64_t want = g_tex_stg_pre;
+    uint64_t use = 0, bud = 0;
+    if (nvn_gpu_memory_budget(&use, &bud) && bud > use) {
+        const uint64_t avail = bud - use;
+        if (avail < want * 3) want = (avail / 3) & ~(TEX_STG_MAX - 1);
+    }
+    uint64_t made_n = 0;
+    for (uint64_t made = 0; made + TEX_STG_MAX <= want; made += TEX_STG_MAX) {
+        nvn_gpu_err e = {0};
+        nvn_gpu_buf b = NULL;
+        if (!nvn_gpu_ok(buf_create_impl(TEX_STG_MAX, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), NVK_MA_STAGING, &b, &e)) || !b || !b->mapped) {
+            if (b) nvn_gpu_buf_release(b, NULL, NULL);
+            break;
+        }
+        volatile uint8_t *p = b->mapped;
+        for (uint64_t o = 0; o < b->bytes; o += 4096) p[o] = 0;   // 每页一次写：触发物理页映射，不搬整块
+        if (!tex_stg_give(b)) { nvn_gpu_buf_release(b, NULL, NULL); break; }
+        made_n++;
+    }
+    { char m[160];
+      snprintf(m, sizeof m, "暂存预触：计划 %llu MB，实际 %llu 块 %llu MB（堆分档 高 %llu / 预 %llu / 低 %llu MB）",
+               (unsigned long long)(g_tex_stg_pre >> 20), (unsigned long long)made_n, (unsigned long long)((made_n * TEX_STG_MAX) >> 20),
+               (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(g_tex_stg_pre >> 20), (unsigned long long)(g_tex_stg_idle >> 20));
+      nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m); }
+}
+
+// 只给宿主 vk 夹具：临时改高/低水位（0 = 不改），以及把最近使用时刻推老后立即 trim。
+void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) {
+    if (high) g_tex_stg_high = high;
+    if (idle) g_tex_stg_idle = idle;
+}
+void nvn_vk_dbg_stg_trim(void) {
+    pthread_mutex_lock(&g_seg_mu);
+    g_tex_stg_last_ns = now_ns() - 6000000000ull;
+    tex_stg_trim_locked();
+    pthread_mutex_unlock(&g_seg_mu);
+}
+uint64_t nvn_vk_dbg_stg_bytes(void) {
+    pthread_mutex_lock(&g_seg_mu); uint64_t v = g_tex_stg_bytes; pthread_mutex_unlock(&g_seg_mu); return v;
+}
+void nvn_vk_dbg_stg_spec(uint64_t out[3]) {
+    if (!out) return;
+    out[0] = g_tex_stg_high; out[1] = g_tex_stg_idle; out[2] = g_tex_stg_pre;
 }
 
 static int tex_batch_overlaps(const struct nvn_gpu_cmd_s *c, uint32_t aspect, uint32_t level, uint32_t layer,
@@ -160,6 +290,7 @@ static void tex_batch_waw_barrier(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s 
 
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c) {
     if (!c->tb_active) return;
+    if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
     struct nvn_gpu_tex_s *dst = c->tb_dst;
     tex_batch_emit_copies(c);
     // 先清 tb_active 再调 image_barrier，防止 image_barrier_from 递归调用 tex_batch_flush

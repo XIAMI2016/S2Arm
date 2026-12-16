@@ -45,7 +45,54 @@ static void roundtrip(const char *tag, int target, int fmt, uint32_t w, uint32_t
     free(st);
 }
 
+// Check both directions separately against byte addresses. A round trip
+// alone would miss the same permutation mistake in both paths.
+static void check_tiled(nvn_texdesc d, unsigned l, unsigned layer, unsigned padding) {
+    nvn_texlayout L; nvn_tex_layout(&d, &L);
+    uint32_t rb, rows, slices; dims(&d, l, &rb, &rows, &slices);
+    unsigned th, td; nvn_tex_level_tiles(&d, l, &th, &td);
+    size_t pitch = rb + padding, n = pitch * rows * slices;
+    uint8_t *ref = malloc(n), *out = malloc(n), *bl = malloc(L.size), *expect = malloc(L.size);
+    if (!ref || !out || !bl || !expect) abort();
+    memset(ref, 0x37, n); memset(out, 0x37, n);
+    memset(bl, 0xa9, L.size); memset(expect, 0xa9, L.size);
+    uint64_t base = layer * L.layer_size + nvn_tex_level_offset(&d, l);
+    uint32_t cols = nvn_tex_level_gobs(&d, l), bands = ((rows - 1) >> (th + 3)) + 1;
+    for (uint32_t z = 0; z < slices; z++) for (uint32_t y = 0; y < rows; y++) for (uint32_t x = 0; x < rb; x++) {
+        uint64_t block = ((z >> td) * bands + (y >> (th + 3))) * cols + (x >> 6);
+        uint64_t g = (((block << td) | (z & ((1u << td) - 1))) << th) | ((y >> 3) & ((1u << th) - 1));
+        // The two orders exchange bits 5 and 6. Do not use nvn_bl_offset here.
+        unsigned off = (x & 15) | ((y & 1) << 4) | ((y & 4) << 5) | ((x & 32) << 3);
+        off |= nvn_gob_switch2 ? ((x & 16) << 2) | ((y & 2) << 4) : ((x & 16) << 1) | ((y & 2) << 5);
+        if (base + g * 512 + off >= L.size) abort();
+        ref[((size_t)z * rows + y) * pitch + x] = expect[base + g * 512 + off] = rnd();
+    }
+    CHECK(!nvn_swizzle(&d, l, layer, ref, pitch, bl) && !memcmp(bl, expect, L.size),
+          "encode %ux%ux%u order %d pitch %zu, incl. padding and adjacent levels", rb, rows, slices, nvn_gob_switch2, pitch);
+    CHECK(!nvn_deswizzle(&d, l, layer, expect, out, pitch) && !memcmp(out, ref, n),
+          "decode %ux%ux%u order %d pitch %zu, incl. pitch padding", rb, rows, slices, nvn_gob_switch2, pitch);
+    free(ref); free(out); free(bl); free(expect);
+}
+
 int main(void) {
+    // Both orders, one GOB, short final rows, the decode cutoff, padded columns,
+    // compressed blocks, an array mip and a 3D fallback. Keep the old RNG sequence.
+    uint64_t seed = rng;
+    for (nvn_gob_switch2 = 0; nvn_gob_switch2 <= 1; nvn_gob_switch2++) {
+        check_tiled((nvn_texdesc){1, 0x01, 0, 0, 64, 8, 1, 1, 0, 0}, 0, 0, 13);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 128, 136, 1, 1, 0, 0}, 0, 0, 0);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 496, 256, 1, 1, 0, 0}, 0, 0, 0);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 512, 255, 1, 1, 0, 0}, 0, 0, 16);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 512, 256, 1, 1, 0, 0}, 0, 0, 0);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 512, 257, 1, 1, 0, 0}, 0, 0, 13);
+        check_tiled((nvn_texdesc){4, 0x25, 0, 0, 1024, 1024, 2, 2, 0, 0}, 1, 1, 16);
+        check_tiled((nvn_texdesc){1, 0x01, 0, 0, 65, 9, 1, 1, 0, 1}, 0, 0, 1);
+        check_tiled((nvn_texdesc){4, 0x44, 0, 0, 409, 543, 3, 3, 0, 0}, 1, 2, 13);
+        check_tiled((nvn_texdesc){2, 0x25, 0, 0, 83, 89, 7, 1, 0, 0}, 0, 0, 13);
+        check_tiled((nvn_texdesc){1, 0x25, 0, 0, 640, 513, 1, 2, 0, 0x404}, 0, 0, 16);   // 40 columns padded to 48
+        check_tiled((nvn_texdesc){1, 0x8b, 0, 0, 1536, 1536, 1, 1, 0, 0}, 0, 0, 0);
+    }
+    nvn_gob_switch2 = 0; rng = seed;
     printf("A round trip (random data, non-power-of-2 sizes)\n");
     roundtrip("2D 100×37 R8 4 levels", 1, 0x01, 100, 37, 1, 4);
     roundtrip("2D 100×37 RG8 4 levels", 1, 0x0D, 100, 37, 1, 4);

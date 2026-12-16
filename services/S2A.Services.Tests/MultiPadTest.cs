@@ -39,6 +39,13 @@ namespace S2A.Services.Tests
             Row("没导出 + 2 格 → 镜像", "False", InputPump.UsePerPadInput(false, 2, PlayerIndex.Player2, 2).ToString());
             Row("没导出 + 4 格 → 镜像", "False", InputPump.UsePerPadInput(false, 4, PlayerIndex.Player2, 4).ToString());
 
+            // ②b 平台登记的宿主（安卓）：从 Player1 起连续收几个就是几人，小程序上限取小；只收掌机格也算一人
+            Row("收 1–8 号、不限", "8", InputPump.AcceptedPlayers(8, 0xFF).ToString());
+            Row("只收 Player1", "1", InputPump.AcceptedPlayers(8, 0x01).ToString());
+            Row("一个都不收（只收掌机格）", "1", InputPump.AcceptedPlayers(8, 0x00).ToString());
+            Row("收 1–4 号、小程序上限 2", "2", InputPump.AcceptedPlayers(2, 0x0F).ToString());
+            Row("收 1–4 号", "4", InputPump.AcceptedPlayers(8, 0x0F).ToString());
+
             // ③ 4 格各读各的：玩家号依次往后，按键 / 摇杆都来自自己那一槽（不是第一格的副本）
             var states = new List<GamepadInput> { new() { PlayerId = PlayerIndex.Player1 } };
             InputPump.FillPadStates(states, 4, PlayerIndex.Player2, &FakePadRead, 0);

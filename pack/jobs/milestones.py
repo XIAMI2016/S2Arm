@@ -62,6 +62,8 @@ PLANS = {"ipa_dual": ["unpack", "refresh", "analyze", "direct", "ipa"],
          "ipa_downstream": ["unpack", "ipa"],   # 下游深度方案出 iPhone 包：共用解包 → 下游做包工具（pack/jobs/downstream.py）
          "build_dual": ["unpack", "refresh", "analyze", "direct", "host", "install"],
          "android_dual": ["unpack", "refresh", "analyze", "direct", "android"],
+         "android_downstream": ["unpack", "android"],   # 下游深度方案出安卓导入包：共用解包 → 下游做包工具（pack/jobs/downstream.py）
+         "android_downstream_push": ["unpack", "android", "push"],   # 同上，出好接着装到手机
          "android_push": ["unpack", "refresh", "analyze", "direct", "android", "push"],
          "android_repush": ["push"]}
 
@@ -237,6 +239,22 @@ def win_milestone(text, final="ipa"):
     return next((stage for step, stage in WIN_MILESTONES[final] if f"] {step}：" in text), None)
 
 
+SHADERS_PARTIAL = "有一部分着色器没能提前编好："  # 非玩家句
+
+
+class ShaderNotes:
+    """出包逐行输出里「有一部分着色器没能提前编好：<原因>」（pack/orch/oneclick_win.py built_lib）→ 完成页一条黄字，同一原因只报一次；不拦出包"""
+    def __init__(self, c):
+        self.c, self.said = c, set()
+
+    def __call__(self, text):
+        _, hit, why = text.partition(SHADERS_PARTIAL)
+        why = why.strip()
+        if hit and why not in self.said:
+            self.said.add(why)
+            self.c.diagnostic(f"有一部分着色器没能提前编好，原因：{why}", code="direct_partial", severity="warning")
+
+
 class OneclickLines:
     """一键出包逐行输出 → 里程碑（打 iPhone 包、出安卓包共用；作 c.run 的 on_line）：
     Mac「① 认出 …款 <款>」记下款名；「④ 刷新」进准备资源，并起 DirectWatcher 看 <roots> 进分析画面 / 编译着色器库；最后一段的标志行（MAC_FINAL_MARKS）收观察者、进最后一段。
@@ -245,8 +263,10 @@ class OneclickLines:
         self.c, self.roots, self.final = c, roots, final
         self.kuan = None
         self.watcher = None
+        self.notes = ShaderNotes(c)
 
     def __call__(self, text):
+        self.notes(text)
         m = re.search(r"款 ([^）\s，,]+)", text)  # 非玩家句
         if m and self.kuan is None:
             self.kuan = m.group(1)

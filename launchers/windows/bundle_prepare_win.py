@@ -68,13 +68,14 @@ def stamp(directory, ident):
     (directory / ".src_digest").write_text(ident + "\n", encoding="utf-8", newline="\n")
 
 
-def vklib_stamp(directory, exe, xfp):
+def vklib_stamp(directory, exe, xfp, dotnet_exe=None):
     """内置 dsh_vklib 的 .src_digest 与 .vkfpv（VkFp.V，pack/stage_direct.sh 安卓键用；玩家机没有 SDK 算不出），按本仓库源码写（dsh_vklib.py 同一函数）；
-    预编件自报的全指纹（dsh_vklib --fp）= SHA-256("vkfp 1\0" + VkFp.V + "\0" + Xfp) 前 16 位（VkLib.cs VkLib.Fp），对不上 = 没按这份源码编，当场停。Mac bundle_engine 同一个"""
+    预编件自报的全指纹（dsh_vklib --fp）= SHA-256("vkfp 1\0" + VkFp.V + "\0" + Xfp) 前 16 位（VkLib.cs VkLib.Fp），对不上 = 没按这份源码编，当场停。Mac bundle_engine 同一个。
+    dotnet_exe：发版打包已有在用 SDK 时传进来（launchers/linux/bundle_prepare_linux.py 在容器里用装好的那份），不另引导钉版 SDK。"""
     import hashlib
     sys.path.insert(0, str(ROOT / "graphics/tools/direct/vklib"))
     import dsh_vklib
-    v = dsh_vklib.fp_source()
+    v = dsh_vklib.fp_source(dotnet_exe)
     want = hashlib.sha256(("vkfp 1\0" + v + "\0" + xfp).encode()).hexdigest()[:16]
     got = subprocess.run([str(exe), "--fp"], check=True, capture_output=True, text=True).stdout.strip()
     if got != want:
@@ -214,12 +215,19 @@ def bundle(target):
     return tools, files
 
 
-def write_manifest(tools):
-    """prepare.json：逐文件大小 + sha256（同 Mac bundle_engine.write_manifest 的格式），source = 本提交号（工作树有改动加 +dirty）"""
+def source_id():
+    """本提交号（工作树有改动加 +dirty）。在不带 .git 的源码副本里编（launchers/linux/build_portable.sh）由外面算好、经 S2A_SOURCE_ID 给"""
+    if os.environ.get("S2A_SOURCE_ID"):
+        return os.environ["S2A_SOURCE_ID"]
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
+    return head + ("+dirty" if dirty else "")
+
+
+def write_manifest(tools):
+    """prepare.json：逐文件大小 + sha256（同 Mac bundle_engine.write_manifest 的格式），source = source_id()"""
     files = {p.relative_to(tools).as_posix(): [p.stat().st_size, digest(p)] for p in sorted(tools.rglob("*")) if p.is_file() and p.name != "prepare.json"}
-    atomic(tools / "prepare.json", dict(schema=1, source=head + ("+dirty" if dirty else ""), files=files))
+    atomic(tools / "prepare.json", dict(schema=1, source=source_id(), files=files))
     return files
 
 

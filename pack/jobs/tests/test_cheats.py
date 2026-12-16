@@ -59,7 +59,12 @@ class CheatsTests(unittest.TestCase):
         other_bid = "[Breeze beta99m X 1.0 TID: 010013C00E930000 BID: DC3E4B892043EF23]\n[A]\n04000000 00000010 00000001\n"
         other_tid = "[Breeze beta99m X 1.0 TID: 010013C00E930000]\n[A]\n04000000 00000010 00000001\n"
         same = f"[Breeze beta99m Y 1.0 TID: {GID} BID: {BID}]\n[A]\n04000000 00000010 00000001\n"
-        for text in (other_bid, other_tid):
+        # D-EPVQ：标题、TID、BID 分三行写的文件头（照 D-EPVQ 那份的写法），第 3 行声明的构建号不是这款 → 不收
+        split_head = f"[X 1.0.28324]\n[TID: {GID}]\n[BID: DC3E4B892043EF23]\n\n{{Master}}\n04000000 0232039C B940A909\n"
+        self.assertEqual(cheats.declared(split_head), {"TID": GID, "BID": "DC3E4B892043EF23"})          # 第 3 行的 BID 也认
+        self.assertEqual(cheats.declared(f"[X]\n[TID: {GID}]\n[BID: {BID}]\n{{M}}\n04000000 00000010 00000001\n[A]\n[BID: 0000000000000000]\n"),
+                         {"TID": GID, "BID": BID})                                                        # 第一行代码之后的方括号行是条目名，不算文件头
+        for text in (other_bid, other_tid, split_head):
             cheats.fetch(self.c, self.game, lib(text))
             self.assertFalse((self.d / f"{BID}.player.txt").exists())                  # 声明的构建号 / 程序号不是这款：不收
         cheats.fetch(self.c, self.game, lib(same))

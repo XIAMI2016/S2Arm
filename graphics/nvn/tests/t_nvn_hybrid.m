@@ -28,7 +28,7 @@
 //   反证：DM_PSO_HYBRID=0（子进程）→ ② 拿到的是精确管线、g_pso_pull 0
 //   ① ⑥ ⑦ 的首遇经 get_held 取：精确那条闸到这次首遇踢了基础管线或取完。反证（11-24 本机）：⑥ ⑦ 改回直接 pso_get_，并在生产 pso_get_ 踢出精确编译与再查状态之间
 //      临时插 100 ms → 5 项红，拉取 / 踢 / 命中全零，与门禁 11-19..11-21 留下的 FAIL 行逐字同形；带 get_held 插 100 / 300 ms 照旧 19 项全过
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 static unsigned failures, checks;
@@ -109,13 +109,11 @@ static id get_held(NvProg *p) {
 }
 
 static int run(int hybrid) {
-    setenv("DM_NVN_FIRST_SKIP", "0", 1);   // 测的是不能跳的首遇（跳过那条路另有单测）
     if (!hybrid) setenv("DM_PSO_HYBRID", "0", 1);
     char user[] = "/tmp/t_nvn_hybrid_XXXXXX"; int fd = mkstemp(user); REQUIRE(fd >= 0); close(fd); setenv("DM_PSO_USER", user, 1);
     // 映射表放进自己的临时目录：随包归档目录 = 它同级的 pipelines/（pso_archive.h par_open_dir），⑥ 往里放随包基础管线
     char mdir[] = "/tmp/t_nvn_hybrid_map_XXXXXX"; REQUIRE(mkdtemp(mdir)); g_pkg_dir = [@(mdir) stringByAppendingPathComponent:@"pipelines"];
     NSString *map = [@(mdir) stringByAppendingPathComponent:@"shader_map.tsv"]; REQUIRE([@"" writeToFile:map atomically:YES encoding:NSUTF8StringEncoding error:nil]); setenv("DM_NVN_SHMAP", map.UTF8String, 1);
-    setenv("DM_NVN_PSO_FRAME_MS", "0", 1);
     const char *libdir = getenv("T_HYBRID_LIB"); REQUIRE(libdir);   // mk 编好的 aaaaaaaaaaaaaaaa_bp.metallib 所在目录
     mtl_init(); shmap_load();   // 映射表先载（同生产：首个管线之前），随包归档目录跟着它定；它会把库目录设成缺省的，下面再指回 mk 的
     g_msl_dir = @(libdir);   // 没有容器（lib.idx）：lib_from_pack 读 <库目录>/<名>.metallib
@@ -146,6 +144,11 @@ static int run(int hybrid) {
         VERIFY(pz && [pz.name isEqual:@"main0_d"], "⓪ 新包、近平面 0 模式（ventry main0_z）：拉取入口 %s（期望 main0_d）", pz.name.UTF8String ?: "-");
         VERIFY(po && [po.name isEqual:@"main0"] && poz && [poz.name isEqual:@"main0_z"], "⓪ 旧包（库里没有 main0_d）：GL 模式拉取入口 %s（期望 main0）、近平面 0 模式 %s（期望 main0_z）", po.name.UTF8String ?: "-", poz.name.UTF8String ?: "-");
         NvShader *fn0 = shader(lib, @"fa", "eeeeeeeeeeeeeeee_b", 1);
+        // 批库（12-09 起 _bp 按批合编）：库 cccc… 只有 scccc…_main0_d → 载入带前缀的入口；随包文件名仍按入口本名 main0_d（出包基础管线同名）
+        NvShader *vsb = shader(lib, @"main0", "cccccccccccccccc_b", 0); vsb->has_pull = 1; vsb->pull_rt = 1;
+        id<MTLFunction> pb = pull_fn(vsb);
+        VERIFY(pb && [pb.name isEqual:@"scccccccccccccccc_main0_d"] && vsb->pfn_state == 1, "⓪ 批库的拉取入口：%s（期望 scccccccccccccccc_main0_d）、状态 %d（期望 1）", pb.name.UTF8String ?: "-", vsb->pfn_state);
+        VERIFY([hybrid_pkg_name(vsb, fn0) isEqual:pkg_name("cccccccccccccccc_b", "eeeeeeeeeeeeeeee_b")], "⓪ 批库随包文件名：%s（期望 = 入口本名 main0_d 的 shasum）", hybrid_pkg_name(vsb, fn0).UTF8String);
         NSString *n_gl = hybrid_pkg_name(vs, fn0), *n_z = hybrid_pkg_name(vsz, fn0), *n_o = hybrid_pkg_name(vso, fn0), *n_oz = hybrid_pkg_name(vsoz, fn0);
         VERIFY([n_gl isEqual:pkg_name("aaaaaaaaaaaaaaaa_b", "eeeeeeeeeeeeeeee_b")] && [n_z isEqual:n_gl], "⓪ 新包随包文件名：GL 模式 %s、近平面 0 模式 %s（期望都 = 入口 main0_d 的 shasum）", n_gl.UTF8String, n_z.UTF8String);
         VERIFY([n_o isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0")] && [n_oz isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0_z")],

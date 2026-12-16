@@ -37,7 +37,7 @@ def inspect_identity(directory: Path, title_id: str):
 
 
 def validate(value):
-    if not isinstance(value, dict) or set(value) != {"id", "name", "version", "contentIdentity"}:
+    if not isinstance(value, dict) or set(value) - {"contents"} != {"id", "name", "version", "contentIdentity"}:   # contents：#3126 起带，之前出的没有
         raise ValueError("存档游戏身份字段不完整")
     if not isinstance(value["id"], str) or not re.fullmatch(r"[0-9A-Fa-f]{16}", value["id"]):
         raise ValueError("游戏号无效")
@@ -45,6 +45,10 @@ def validate(value):
         raise ValueError("游戏版本或名称无效")
     if not isinstance(value["contentIdentity"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["contentIdentity"]):
         raise ValueError("游戏内容身份无效")
+    if "contents" in value and not (isinstance(value["contents"], list) and value["contents"] and all(
+            isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) and re.fullmatch(r"[0-9A-F]{16}", x[0])
+            and isinstance(x[1], str) and type(x[2]) is int for x in value["contents"])):
+        raise ValueError("游戏内容清单无效")
     return value
 
 

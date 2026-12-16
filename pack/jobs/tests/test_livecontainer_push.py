@@ -174,6 +174,9 @@ class Launch(unittest.TestCase):
         calls = []
         with tempfile.TemporaryDirectory() as work:
             c = types.SimpleNamespace(private=Path(work), env=lambda: dict(os.environ))
+            # diag.devicectl 先看 CoreDevice 框架里有没有 devicectl（只有装了 Xcode 组件的 Mac 有）：放一个假的，真调用由下面的 run 接住
+            fw = Path(work) / "CoreDevice"; (fw / "Resources/bin").mkdir(parents=True)
+            (fw / "Resources/bin/devicectl").write_text("#!/bin/sh\nexit 1\n"); (fw / "Resources/bin/devicectl").chmod(0o755)
             def run(argv, **kwargs):
                 calls.append(argv)
                 # devicectl launch treats everything after the app argument as child argv.
@@ -183,7 +186,7 @@ class Launch(unittest.TestCase):
                     return types.SimpleNamespace(returncode=1, stderr="Missing expected argument '--device'", stdout="")
                 Path(options[options.index("--json-output") + 1]).write_text(json.dumps({"result": {"processIdentifier": 1}}))
                 return types.SimpleNamespace(returncode=0, stderr="", stdout="")
-            with patch.object(livecontainer.diag.subprocess, "run", run):
+            with patch.object(livecontainer.diag.subprocess, "run", run), patch.object(livecontainer.diag, "COREDEVICE", fw):
                 livecontainer.Files(c, "PHONE", HOST).launch({
                     "scheme": "livecontainer", "guest": GUEST, "container": CONTAINER})
         self.assertEqual(calls[0][-1], HOST, "No devicectl options may become guest command-line arguments")

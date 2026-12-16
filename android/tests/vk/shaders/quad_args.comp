@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) buffer Args {uint w[];} args;
+layout(push_constant) uniform Values {uint indexed;uint strip;} v;
+// 记录 i 在 32 + 20 i 字节：画第 i 列的 4 个顶点。顶点数带零头（四边形 +2、带 +1），零头画出来就是错像素。
+void main(){
+    for(uint i=0;i<4;i++){
+        uint b=8+i*5;
+        args.w[b]=v.strip!=0?5:6; args.w[b+1]=1; args.w[b+2]=4*i;
+        args.w[b+3]=0; args.w[b+4]=0;
+    }
+}

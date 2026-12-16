@@ -12,12 +12,14 @@ import java.nio.file.StandardCopyOption;
  * The player's own touch layout, one F01 file per game (iOS keeps one "mine" layout per game too).
  * No Android types: the directory comes from the Activity, so host tests can use a temp folder.
  * A missing file means the game's built-in preset if it has one (APK assets touch-layouts/TITLE.json,
- * same F01 format), else the built-in layout; a damaged one is reported, never half-applied.
+ * same F01 format plus an optional "behavior" object, TouchBehavior), else the built-in layout; a damaged one is
+ * reported, never half-applied.
  */
 final class TouchLayoutStore {
     static final int MAX_IMPORT_BYTES = 65536;
     static final String MINE = "mine";
     static final String PRESET_DIR = "touch-layouts/";
+    static final String BEHAVIOR = "behavior";   // preset-only field (TouchBehavior); never in saved / exported F01
 
     /** Opens a preset by asset path; FileNotFoundException means the game has none. */
     interface Presets { java.io.InputStream open(String path) throws IOException; }
@@ -51,9 +53,29 @@ final class TouchLayoutStore {
 
     /** The game's built-in preset, or null when it has none. */
     TouchLayout loadPreset() throws IOException {
+        java.util.Map<String, Object> doc = presetDocument();
+        if (doc == null) return null;
+        doc.remove(BEHAVIOR);
+        return TouchLayout.fromDocument(doc);
+    }
+
+    /**
+     * The game's touch behaviour: the preset's optional "behavior" object (TouchBehavior), or null.
+     * It applies whether or not the player saved their own geometry. IllegalArgumentException: invalid.
+     */
+    TouchBehavior loadBehavior() throws IOException {
+        java.util.Map<String, Object> doc = presetDocument();
+        if (doc == null || !doc.containsKey(BEHAVIOR)) return null;
+        Object behavior = doc.remove(BEHAVIOR);
+        TouchLayout.fromDocument(doc);   // a preset whose geometry is invalid has no behaviour either
+        return TouchBehavior.parse(behavior);
+    }
+
+    /** The preset file as a JSON object: F01 fields plus the optional "behavior"; null when the game has none. */
+    private java.util.Map<String, Object> presetDocument() throws IOException {
         if (preset == null) return null;
         try (java.io.InputStream input = presets.open(preset)) {
-            return TouchLayout.read(readImport(input));
+            return new java.util.LinkedHashMap<>(TouchLayout.document(readImport(input)));
         } catch (java.io.FileNotFoundException none) {
             return null;
         }

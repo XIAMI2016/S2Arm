@@ -6,7 +6,9 @@
 #include "t_feedback.c"
 #undef main
 #undef nvn_plat_flag
+#include "nvn_unimpl.h"
 static int read_mode, hide_extension, enabled_none, read_trace;
+static int pd_defer_off;
 static unsigned read_cases, read_bad_pass, read_bad_write, read_live, read_np;
 static unsigned read_check_layout, read_bad_layout, read_next_clear;
 static VkRenderPass read_active;
@@ -17,7 +19,9 @@ static unsigned read_nlayout, read_npipe, read_bound_sets, read_bound_pipe, read
 extern __typeof__(vkCreatePipelineLayout) __real_vkCreatePipelineLayout;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineLayout(VkDevice d,const VkPipelineLayoutCreateInfo *p,
         const VkAllocationCallbacks *a,VkPipelineLayout *out) {
-    VkResult r=__real_vkCreatePipelineLayout(d,p,a,out);pthread_mutex_lock(&observed_mu);
+    VkResult r=__real_vkCreatePipelineLayout(d,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
+    pthread_mutex_lock(&observed_mu);
     if(r==VK_SUCCESS){unsigned i=0;while(i<read_nlayout&&read_layouts[i].layout!=*out)i++;
         if(i==read_nlayout){REQUIRE(i<64);read_nlayout++;}read_layouts[i].layout=*out;read_layouts[i].nsets=p->setLayoutCount;}
     pthread_mutex_unlock(&observed_mu);return r;
@@ -25,7 +29,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineLayout(VkDevice d,const Vk
 extern __typeof__(vkCreateGraphicsPipelines) __real_vkCreateGraphicsPipelines;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t n,
         const VkGraphicsPipelineCreateInfo *p,const VkAllocationCallbacks *a,VkPipeline *out) {
-    VkResult r=__real_vkCreateGraphicsPipelines(d,cache,n,p,a,out);pthread_mutex_lock(&observed_mu);
+    VkResult r=__real_vkCreateGraphicsPipelines(d,cache,n,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
+    pthread_mutex_lock(&observed_mu);
     for(uint32_t j=0;j<n;j++)if(out[j]){
         unsigned l=0;while(l<read_nlayout&&read_layouts[l].layout!=p[j].layout)l++;REQUIRE(l<read_nlayout);
         unsigned i=0;while(i<read_npipe&&read_pipes[i].pipe!=out[j])i++;
@@ -41,7 +47,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice d,VkPip
 }
 extern __typeof__(vkCmdBindPipeline) __real_vkCmdBindPipeline;
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBindPipeline(VkCommandBuffer c,VkPipelineBindPoint b,VkPipeline p) {
-    if(b==VK_PIPELINE_BIND_POINT_GRAPHICS){pthread_mutex_lock(&observed_mu);
+    if(atomic_load(&observed_active) && b==VK_PIPELINE_BIND_POINT_GRAPHICS){pthread_mutex_lock(&observed_mu);
         unsigned i=0;while(i<read_npipe&&read_pipes[i].pipe!=p)i++;REQUIRE(i<read_npipe);
         read_bound_pipe=i;read_bound_sets=read_pipes[i].nsets;REQUIRE(read_bound_sets<=16);pthread_mutex_unlock(&observed_mu);}
     __real_vkCmdBindPipeline(c,b,p);
@@ -61,14 +67,26 @@ static PFN_vkVoidFunction read_command(const char *name){
     if(!strcmp(name,"vkCmdSetStencilWriteMask"))return (PFN_vkVoidFunction)__wrap_vkCmdSetStencilWriteMask;
     return !strcmp(name,"vkCmdBindPipeline")?(PFN_vkVoidFunction)__wrap_vkCmdBindPipeline:NULL;
 }
-int nvn_plat_flag(const char *name,int dflt) {
-    if(!strcmp(name,"nvk_fb_read"))return read_mode>=0?read_mode:dflt;
-    return snapshot_plat_flag(name,dflt);
+static void pd_cont_stat(void *user, const char *name, uint64_t value) {
+    if (!strcmp(name, "occl_cont_used")) *(uint64_t *)user = value;
 }
+static uint64_t pd_cont_used(void) {
+    uint64_t value = 0;
+    nvn_gpu_stats(pd_cont_stat, &value, 0);
+    return value;
+}
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_pd_occl_defer") && pd_defer_off) return 0;
+    if (!strcmp(name, "nvk_fb_read")) return read_mode >= 0 ? read_mode : dflt;
+    return snapshot_plat_flag(name, dflt);
+}
+extern void nvn_gpu_vk_test_occl_reserve_fail(uint32_t n);
+extern uint32_t nvn_gpu_vk_test_occl_skip_begin(uint32_t n);
 extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo *p,
         const VkAllocationCallbacks *a,VkRenderPass *out) {
     VkResult r=__real_vkCreateRenderPass(d,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
     pthread_mutex_lock(&observed_mu);
     if(r==VK_SUCCESS){unsigned k=0;while(k<read_np&&read_passes[k].pass!=*out)k++;
         if(k==read_np){REQUIRE(read_np<256);read_np++;}REQUIRE(p->attachmentCount<=9);
@@ -172,11 +190,12 @@ static const struct read_case read_matrix[]={
     {"color-released-attachment",0,0,9,0,0},{"depth-released-attachment",1,0,9,1,0},
 };
 static void read_case_run(struct s2a_vk_device *device,const char *dir,const struct read_case *test) {
+    observer_stop();
+    nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-read";GPU(nvn_gpu_open(&od,&err));
     observer_reset();read_np=read_bad_pass=read_bad_write=read_live=0;read_active=VK_NULL_HANDLE;
     read_nlayout=read_npipe=read_bound_sets=0;
     read_bound_pipe=64;read_stencil_masks[0]=read_stencil_masks[1]=255;
     read_check_layout=test->sequence==8;read_bad_layout=read_next_clear=0;
-    nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-read";GPU(nvn_gpu_open(&od,&err));
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].count=1;ent[i].access=NVN_GPU_ACC_R;ent[i].stages=1u<<NVN_GPU_SH_FS;}
     nvn_gpu_layout layout={.ent=ent,.nent=2};
@@ -259,13 +278,14 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
 // 两个逻辑通道在同一命令段中；中间没有上传、读回或游戏屏障。
 // A 写每列不同的深度；B 保留深度测试并采列 2，把 3/8 编码到颜色目标。
 static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_stage consumer, int detached) {
+    observer_stop();
+    nvn_gpu_open_desc od = {.host_device = device, .app_label = "prefrag-depth"};
+    GPU(nvn_gpu_open(&od, &err));
     observer_reset();
     read_np = read_nlayout = read_npipe = read_bound_sets = 0;
     read_bad_write = read_bad_pass = read_live = 0;
     read_active = VK_NULL_HANDLE;
     read_bound_pipe = 64;
-    nvn_gpu_open_desc od = {.host_device = device, .app_label = "prefrag-depth"};
-    GPU(nvn_gpu_open(&od, &err));
 
     nvn_gpu_layout_ent ent[2] = {
         {.cls = NVN_GPU_RES_TEX, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << consumer},
@@ -364,6 +384,215 @@ static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_
     GPU(nvn_gpu_close(5000000000ull, &err));
 }
 
+struct pd_result {
+    uint32_t status, slots;
+    uint64_t samples;
+};
+static void pd_done(void *user, const nvn_gpu_done *done) {
+    struct pd_result *result = user;
+    result->status = done->status;
+    result->slots = done->nocclusion;
+    if (done->nocclusion && done->occlusion) result->samples = done->occlusion[0];
+}
+
+// 传输写守门：开遮挡通道前先做一次图像传输写（缓冲 → 纹理）。它的待可见位必须在开通道前补掉，不能和附件写一起
+// 留到遮挡通道里——通道附件 LOAD 读没有别的屏障覆盖。被延迟即由 pd_pass_begin 的不变量记一笔
+// （nvn_unimpl("gpu","pd_defer_non_attach")），本用例据此判红。
+static void pd_defer_xfer_case(struct s2a_vk_device *device, const char *dir) {
+    REQUIRE(device->core_features.occlusionQueryPrecise);
+    nvn_gpu_open_desc od = {.host_device=device, .app_label="pd-defer-xfer"};
+    GPU(nvn_gpu_open(&od, &err));
+    nvn_gpu_shader fullscreen = shader(dir, "fullscreen.vert", NVN_GPU_SH_VS, NULL);
+    nvn_gpu_shader green = shader(dir, "solid_green.frag", NVN_GPU_SH_FS, NULL);
+    nvn_gpu_pipe_desc pd = {0};
+    pd.poly.mode = NVN_POLYGON_MODE_FILL;
+    pd.color.logic_op = NVN_LOGIC_OP_COPY;
+    pd.prim = 4;
+    pd.samples = 1;
+    pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    pd.chmask.mask = 15;
+    pd.st[NVN_GPU_SH_VS].sh = fullscreen;
+    pd.st[NVN_GPU_SH_FS].sh = green;
+    nvn_gpu_pipe producer;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &producer, &err));
+
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.width = td.d.height = 4;
+    td.d.depth = td.d.levels = 1;
+    td.d.format = NVN_FORMAT_RGBA8;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    nvn_gpu_tex src, dst;
+    nvn_gpu_view src_view, dst_view;
+    GPU(nvn_gpu_tex_create(&td, &src, &err));
+    GPU(nvn_gpu_view_create(src, NULL, &src_view, &err));
+    GPU(nvn_gpu_tex_create(&td, &dst, &err));
+    GPU(nvn_gpu_view_create(dst, NULL, &dst_view, &err));
+
+    nvn_gpu_cmd_desc cd = {1, "pd-defer-xfer"};
+    nvn_gpu_cmd cmd;
+    GPU(nvn_gpu_cmd_begin(&cd, &cmd, &err));
+    nvn_gpu_pass_desc pass = {.w=4, .h=4, .layers=1, .ncolor=1};
+    pass.color[0] = (nvn_gpu_att){.view=src_view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
+    pass.color[0].clear.f[3] = 1;
+    nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
+    // 第一遍把「段首一律待可见」清掉，之后待可见的写只剩这一段自己记的。
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+
+    unsigned char xpx[64] = {0};   // 4 行 × 16 字节（RGBA8 4×4）
+    nvn_gpu_buf xbuf = NULL;
+    GPU(nvn_gpu_buf_create(sizeof xpx, NVN_GPU_MEM_SHARED, xpx, &xbuf, &err));
+    nvn_gpu_copy_buf_tex(cmd, xbuf, 0, 16, 64, src, 0, 0, &(NVNcopyRegion){0, 0, 0, 4, 4, 1});
+
+    const uint64_t bad0 = nvn_unimpl_count("gpu", "pd_defer_non_attach");
+    pass.color[0].view = dst_view;
+    pass.occlusion = 1;
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_occlusion(cmd, 0);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_occlusion(cmd, -1);
+    nvn_gpu_pass_end(cmd);
+    const uint64_t bad = nvn_unimpl_count("gpu", "pd_defer_non_attach") - bad0;
+
+    struct pd_result result = {.status=UINT32_MAX, .samples=UINT64_MAX};
+    const nvn_gpu_rc rc = nvn_gpu_cmd_commit(cmd, 1, pd_done, &result, &err);
+    printf("pd-defer-xfer: non_attach=%llu\n", (unsigned long long)bad);
+    fflush(stdout);
+    REQUIRE(rc.code == NVN_GPU_OK);
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    REQUIRE(result.status == NVN_GPU_DONE_OK);
+    REQUIRE(bad == 0);   // 传输写的待可见位已在开遮挡通道之前补掉
+
+    nvn_gpu_buf_release(xbuf, NULL, NULL);
+    nvn_gpu_view_release(dst_view);
+    nvn_gpu_view_release(src_view);
+    nvn_gpu_tex_release(dst);
+    nvn_gpu_tex_release(src);
+    nvn_gpu_shader_release(green);
+    nvn_gpu_shader_release(fullscreen);
+    GPU(nvn_gpu_close(5000000000ull, &err));
+}
+
+// 第一遍写颜色附件，第二遍在同一个查询槽下画两笔：先画普通三角形，再从顶点着色器读第一遍的附件。
+// 两笔各覆盖 4×4 像素。延迟屏障需要在两笔之间重开通道，读回时仍应把两段合计为 32 个样本。
+static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, int reserve_fail, int skip_begin) {
+    REQUIRE(device->core_features.occlusionQueryPrecise);
+    nvn_gpu_open_desc od = {.host_device=device, .app_label="pd-occl-defer"};
+    GPU(nvn_gpu_open(&od, &err));
+    nvn_gpu_layout_ent ent[2] = {
+        {.cls=NVN_GPU_RES_TEX, .count=1, .access=NVN_GPU_ACC_R, .stages=1u << NVN_GPU_SH_VS},
+        {.cls=NVN_GPU_RES_SAMP, .binding=1, .count=1, .access=NVN_GPU_ACC_R, .stages=1u << NVN_GPU_SH_VS},
+    };
+    nvn_gpu_layout layout = {.ent=ent, .nent=2};
+    nvn_gpu_shader fullscreen = shader(dir, "fullscreen.vert", NVN_GPU_SH_VS, NULL);
+    nvn_gpu_shader green = shader(dir, "solid_green.frag", NVN_GPU_SH_FS, NULL);
+    nvn_gpu_shader read_vs = shader(dir, "prefrag_depth.vert", NVN_GPU_SH_VS, &layout);
+    nvn_gpu_shader read_fs = shader(dir, "prefrag-pass.frag", NVN_GPU_SH_FS, NULL);
+    nvn_gpu_pipe_desc pd = {0};
+    pd.poly.mode = NVN_POLYGON_MODE_FILL;
+    pd.color.logic_op = NVN_LOGIC_OP_COPY;
+    pd.prim = 4;
+    pd.samples = 1;
+    pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    pd.chmask.mask = 15;
+    pd.st[NVN_GPU_SH_VS].sh = fullscreen;
+    pd.st[NVN_GPU_SH_FS].sh = green;
+    nvn_gpu_pipe producer, reader;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &producer, &err));
+    pd.st[NVN_GPU_SH_VS].sh = read_vs;
+    pd.st[NVN_GPU_SH_FS].sh = read_fs;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &reader, &err));
+
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.width = td.d.height = 4;
+    td.d.depth = td.d.levels = 1;
+    td.d.format = NVN_FORMAT_RGBA8;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    nvn_gpu_tex src, dst;
+    nvn_gpu_view src_view, dst_view;
+    GPU(nvn_gpu_tex_create(&td, &src, &err));
+    GPU(nvn_gpu_view_create(src, NULL, &src_view, &err));
+    GPU(nvn_gpu_tex_create(&td, &dst, &err));
+    GPU(nvn_gpu_view_create(dst, NULL, &dst_view, &err));
+    samp_par sp = {0};
+    nvn_gpu_samp sampler;
+    GPU(nvn_gpu_samp_create(&sp, &sampler, &err));
+
+    nvn_gpu_cmd_desc cd = {1, "pd-occl-defer"};
+    nvn_gpu_cmd cmd;
+    GPU(nvn_gpu_cmd_begin(&cd, &cmd, &err));
+    nvn_gpu_pass_desc pass = {.w=4, .h=4, .layers=1, .ncolor=1};
+    pass.color[0] = (nvn_gpu_att){.view=src_view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
+    pass.color[0].clear.f[3] = 1;
+    nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+
+    pass.color[0].view = dst_view;
+    pass.occlusion = 1;
+    const uint64_t cont0 = pd_cont_used();
+    const uint64_t lost0 = nvn_unimpl_count("gpu", "occlusion_continuation_lost");
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_occlusion(cmd, 0);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_set_pipe(cmd, reader);
+    nvn_gpu_binding bindings[2] = {
+        {.cls=NVN_GPU_RES_TEX, .u.view=src_view},
+        {.cls=NVN_GPU_RES_SAMP, .ent=1, .u.samp=sampler},
+    };
+    nvn_gpu_bind(cmd, NVN_GPU_SH_VS, bindings, 2);
+    if (reserve_fail) nvn_gpu_vk_test_occl_reserve_fail(1);
+    if (skip_begin) nvn_gpu_vk_test_occl_skip_begin(1);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_occlusion(cmd, -1);
+    nvn_gpu_pass_end(cmd);
+
+    const uint64_t continuations = pd_cont_used() - cont0;
+    struct pd_result result = {.status=UINT32_MAX, .samples=UINT64_MAX};
+    const nvn_gpu_rc rc = nvn_gpu_cmd_commit(cmd, 1, pd_done, &result, &err);
+    const uint64_t lost = nvn_unimpl_count("gpu", "occlusion_continuation_lost") - lost0;
+    if (reserve_fail) {
+        nvn_gpu_vk_test_occl_reserve_fail(0);
+        // 与反馈路径同口径：要不到续段槽照样重开提交，只这一个查询读 0 并记丢，整段不失败。
+        REQUIRE(rc.code == NVN_GPU_OK && continuations == 0 && lost == 1);
+        GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+        printf("pd-occl-defer reserve-fail: samples=%llu cont=%llu lost=%llu\n",
+               (unsigned long long)result.samples, (unsigned long long)continuations, (unsigned long long)lost);
+        fflush(stdout);
+        REQUIRE(result.status == NVN_GPU_DONE_OK && result.slots == 1);
+        REQUIRE(result.samples == 0);
+    } else {
+        if (skip_begin) nvn_gpu_vk_test_occl_skip_begin(0);
+        REQUIRE(rc.code == NVN_GPU_OK);
+        GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+        printf("pd-occl-defer off=%d: samples=%llu cont=%llu\n", pd_defer_off,
+               (unsigned long long)result.samples, (unsigned long long)continuations);
+        fflush(stdout);
+        REQUIRE(result.status == NVN_GPU_DONE_OK && result.slots == 1);
+        REQUIRE(result.samples == 32);
+        REQUIRE(continuations == (uint64_t)!pd_defer_off);
+    }
+
+    nvn_gpu_samp_release(sampler);
+    nvn_gpu_view_release(dst_view);
+    nvn_gpu_view_release(src_view);
+    nvn_gpu_tex_release(dst);
+    nvn_gpu_tex_release(src);
+    nvn_gpu_shader_release(read_fs);
+    nvn_gpu_shader_release(read_vs);
+    nvn_gpu_shader_release(green);
+    nvn_gpu_shader_release(fullscreen);
+    GPU(nvn_gpu_close(5000000000ull, &err));
+}
+
 int main(int argc,char **argv) {
     if(argc<5 || argc>7)return 2;
     int detached = argc == 7 && !strcmp(argv[6], "--detached");
@@ -371,7 +600,12 @@ int main(int argc,char **argv) {
     int mask_repro=argc==6&&!strcmp(argv[5],"--mask-repro");
     int prefrag_vs = argc >= 6 && !strcmp(argv[5], "--prefrag-vs");
     int prefrag_fs = argc >= 6 && !strcmp(argv[5], "--prefrag-fs");
-    REQUIRE(argc==5 || mask_repro || prefrag_vs || prefrag_fs);
+    int pd_occl = argc == 6 && !strcmp(argv[5], "--pd-occl-defer");
+    int pd_occl_off = argc == 6 && !strcmp(argv[5], "--pd-occl-defer-off");
+    int pd_occl_fail = argc == 6 && !strcmp(argv[5], "--pd-occl-defer-fail");
+    int pd_occl_skip = argc == 6 && !strcmp(argv[5], "--pd-occl-defer-skip-begin");
+    REQUIRE(argc==5 || mask_repro || prefrag_vs || prefrag_fs || pd_occl || pd_occl_off || pd_occl_fail || pd_occl_skip);
+    pd_defer_off = pd_occl_off;
     read_trace=mask_repro;
     dq_mode=atoi(argv[2]);read_mode=atoi(argv[3]);hide_extension=atoi(argv[4]);
     observed_on_begin=read_begin;observed_on_draw=read_draw;
@@ -381,7 +615,11 @@ int main(int argc,char **argv) {
     uint32_t n=0;REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,NULL)==VK_SUCCESS);
     VkExtensionProperties *ext=calloc(n,sizeof *ext);REQUIRE(ext);REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,ext)==VK_SUCCESS);
     int advertised=0;for(uint32_t i=0;i<n;i++)advertised|=!strcmp(ext[i].extensionName,VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);free(ext);REQUIRE(advertised);
-    if(prefrag_vs || prefrag_fs) prefrag_case(&device,argv[1],prefrag_vs ? NVN_GPU_SH_VS : NVN_GPU_SH_FS, detached);
+    if (pd_occl || pd_occl_off || pd_occl_fail || pd_occl_skip) {
+        pd_occl_defer_case(&device, argv[1], pd_occl_fail, pd_occl_skip);
+        if (pd_occl) pd_defer_xfer_case(&device, argv[1]);   // 传输写守门只在默认档跑（预留失败 / 漏开续段档管同一段逻辑的其它分支）
+    }
+    else if(prefrag_vs || prefrag_fs) prefrag_case(&device,argv[1],prefrag_vs ? NVN_GPU_SH_VS : NVN_GPU_SH_FS, detached);
     else if(mask_repro){const struct read_case test={"color-two-masked-draws",0,0,6,0,0};read_case_run(&device,argv[1],&test);}
     else for(unsigned i=0;i<sizeof read_matrix/sizeof *read_matrix;i++)read_case_run(&device,argv[1],&read_matrix[i]);
     REQUIRE(!s2a_vk_device_destroy(&device,1));

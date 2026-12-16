@@ -68,7 +68,62 @@ static void run(uint32_t klen) {
     printf("  klen %u：%llu 步随机 put / del + 每轮全键对拍；ctrl 全表校验累计 %llu 次（cap %u）\n", klen, (unsigned long long)steps, (unsigned long long)ctrl_checks, m.cap);
 }
 
+// 共用散列只适用于相同键长。用低 6 位和标签相同的两个键，迫使两表各自走探测链。
+static void shared_probe(void) {
+    nvn_hmap src, marks, other;
+    nvn_hm_init(&src, 8); nvn_hm_init(&marks, 8); nvn_hm_init(&other, 4);
+    uint64_t seen[64 * 128] = {0}, a = 0, b = 0;
+    for (uint64_t i = 1; i <= 64 * 128 + 1; i++) {
+        uint64_t h = nvn_hm_hash(&i, sizeof i);
+        unsigned ix = (unsigned)(h & 63) * 128 + (nvn_hm_tag(h) & 127);
+        if (seen[ix]) { a = seen[ix]; b = i; break; }
+        seen[ix] = i;
+    }
+    CHECK(a && b && a != b, "没有找到同槽同标签的两个键");
+    void *v = NULL;
+    nvn_hm_put(&src, &a, (void *)11);
+    CHECK(!nvn_hm_get_and_mark(&src, &src, &a, sizeof a, (void *)1, &v) && nvn_hm_get(&src, &a) == (void *)11,
+          "不允许用标记覆盖源表");
+    CHECK(!nvn_hm_get_and_mark(&src, &marks, &a, sizeof a, NULL, &v) && !marks.cap,
+          "不允许写入空标记");
+    CHECK(!nvn_hm_get_and_mark(&src, &other, &a, sizeof a, (void *)1, &v) && !v && !other.cap,
+          "目标表键短，应拒绝且不扩表");
+    CHECK(!nvn_hm_get_and_mark(&other, &marks, &a, sizeof a, (void *)1, &v) && !v && !marks.cap,
+          "源表键短，应拒绝且不写使用表");
+    CHECK(!nvn_hm_get_and_mark(&src, &marks, &a, sizeof a - 1, (void *)1, &v) && !v && !marks.cap,
+          "实参键长错误，应在读键前拒绝");
+    CHECK(nvn_hm_get_and_mark(&src, &marks, &b, sizeof b, (void *)1, &v) && !v && !marks.n,
+          "同槽同标签但键不同，不应命中或登记");
+    nvn_hm_put(&src, &b, (void *)12);
+    nvn_hm_put(&marks, &b, (void *)1);   // 反序插入，槽号不同
+    CHECK(nvn_hm_get_and_mark(&src, &marks, &a, sizeof a, (void *)2, &v) && v == (void *)11 &&
+          nvn_hm_get(&marks, &a) == (void *)2 && nvn_hm_get(&marks, &b) == (void *)1,
+          "发生冲突时两表应各自比完整键");
+    nvn_hm_grow(&marks);
+    CHECK(marks.cap != src.cap && nvn_hm_get_and_mark(&src, &marks, &b, sizeof b, (void *)3, &v) &&
+          v == (void *)12 && nvn_hm_get(&marks, &b) == (void *)3, "目标扩容后命中应更新原键");
+    nvn_hm_del(&src, &a);
+    CHECK(nvn_hm_get_and_mark(&src, &marks, &a, sizeof a, (void *)4, &v) && !v &&
+          nvn_hm_get(&marks, &a) == (void *)2, "源表删除后未命中不更新使用帧");
+    CHECK(nvn_hm_get_and_mark(&src, &marks, &b, sizeof b, (void *)5, &v) && v == (void *)12 &&
+          nvn_hm_get(&marks, &b) == (void *)5, "碰撞链删除回移后，另一键仍应命中");
+    nvn_hm_clear(&src, NULL); nvn_hm_clear(&marks, NULL); nvn_hm_clear(&other, NULL);
+
+    // 直接向探测层传入完全相同的 64 位散列，单独验证长键的比较。扩容、删除仍用上面的真实散列。
+    uint32_t x[5] = {1, 2, 3, 4, 5}, y[5] = {1, 2, 3, 4, 6};
+    const nvn_hm_digest same = {sizeof x, 123};
+    nvn_hmap collide;
+    nvn_hm_init(&collide, sizeof x);
+    nvn_hm_put_hashed(&collide, x, (void *)7, &same);
+    CHECK(!nvn_hm_get_prehashed(&collide, y, &same), "长键同散列、末字不同，不能误命中");
+    nvn_hm_put_hashed(&collide, y, (void *)8, &same);
+    CHECK(collide.n == 2 && nvn_hm_get_prehashed(&collide, x, &same) == (void *)7 &&
+          nvn_hm_get_prehashed(&collide, y, &same) == (void *)8, "长键散列完全相同仍独立存取");
+    nvn_hm_clear(&collide, NULL);
+}
+
 int main(void) {
+    shared_probe();
     run(8); run(20); run(32);
     nvn_hmap s; nvn_hm_init(&s, 8);
     for (uint64_t v = 1000; v < 1000 + 6442; v++) nvn_hm_put(&s, &v, (void *)1);

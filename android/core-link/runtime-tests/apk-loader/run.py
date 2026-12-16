@@ -93,9 +93,9 @@ def main():
     run([args.cc, *objects, *rw_libs, "-Wl,-dead_strip", "-pthread", "-o", binary], "link")
     nro = out / "synth.nro"
     run([sys.executable, ROOT / "android/tests/synth_nro.py", nro], "synth-nro")
-    passing = ("widen", "widen-policy", "cpatch", "wsp", "wsp-off", "valid", "missing", "weak", "empty-gates", "zero-bias", "nro")
+    passing = ("widen", "widen-policy", "cpatch", "wsp", "wsp-off", "valid", "missing", "weak", "empty-gates", "tail-gate", "zero-bias", "nro")
     rejected = ("cpatch-rejected", "cpatch-nul", "widen-overlap", "widen-malformed", "widen-rejected", "nonzero-bias", "apple", "wrong", "missing-abi", "bad-abi", "duplicate-abi", "bad-gates",
-                "outside-gate", "trailing-gate", "missing-sidecar", "hash-rejected", "nul-fixups",
+                "outside-gate", "ro-gate", "trailing-gate", "missing-sidecar", "hash-rejected", "nul-fixups",
                 "long-fixups", "duplicate-name", "load-twice", "duplicate-gate")
     for name in passing + rejected:
         log = run([binary, name], name, 0 if name in passing else -6)

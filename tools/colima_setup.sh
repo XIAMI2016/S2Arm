@@ -4,7 +4,7 @@
 # 10-29 起因：实例被删后门禁每批 colima start 一次，直连 GitHub 约 13 KB/s，600 秒内下不完约 400 MB 的系统镜像；
 #   与人工重建同时写同一个 .downloading 文件互相改坏，SHA 校验失败；start 失败时 colima 还清空整个缓存目录。
 #   ① 镜像：按本机 colima 版本取镜像地址，经代理下到缓存外临时文件，核对发布页的 .sha512sum 后才放进 ~/Library/Caches/colima/caches/<地址 sha256>
-#   ② 起实例：拿与 tools/colima_up.sh 同一把锁 ~/.colima/s2a-start.lock.flock，colima start --arch aarch64 --cpu 4 --memory 6 --disk 30（rosetta 等其余设置读 ~/.colima/default/colima.yaml）
+#   ② 起实例：拿与 tools/colima_up.sh 同一把锁 ~/.colima/s2a-start.lock.flock，新建实例 colima start --arch aarch64 --cpu ${S2A_COLIMA_CPU:-4} --memory ${S2A_COLIMA_MEM_GB:-6} --disk 30、已有实例按它自己的配置起（rosetta 等其余设置读 ~/.colima/default/colima.yaml）
 #   ③ 虚拟机里装 cmake / g++（apt 经代理：sudo 不带环境变量，显式 -E）
 #   ④ 核：colima 在跑、cmake / g++ 版本、rosetta binfmt、⑤ 的定时器在跑
 #   ⑤ 虚拟机里装定时器 s2a-dropcache.timer：每 15 秒 echo 2 > /proc/sys/vm/drop_caches，释放没人用的 inode / dentry
@@ -38,7 +38,8 @@ else
     colima status > /dev/null 2>&1 && break; say "别的进程（pid $(plock_holder "$L.flock")）在起 colima，等"; sleep 10; done
   [ -n "$PLOCK_PID" ] && lp=$PLOCK_PID
   if [ -n "$lp" ]; then
-    s=$(date +%s); colima status > /dev/null 2>&1 || colima start --arch aarch64 --cpu 4 --memory 6 --disk 30 || { say "【红】colima start 失败"; exit 1; }
+    s=$(date +%s); if colima status > /dev/null 2>&1; then :; elif colima list 2> /dev/null | awk 'NR > 1 && $1 == "default" { f = 1 } END { exit !f }'; then colima start || { say "【红】colima start 失败"; exit 1; }   # 已有实例：按它自己的配置起，不改核数 / 内存
+    else colima start --arch aarch64 --cpu "${S2A_COLIMA_CPU:-4}" --memory "${S2A_COLIMA_MEM_GB:-6}" --disk 30 || { say "【红】colima start 失败"; exit 1; }; fi   # 新建：门禁专用大机器可设 S2A_COLIMA_CPU / S2A_COLIMA_MEM_GB
     plock_release "$lp"; say "② colima 起好（$(( $(date +%s) - s )) 秒）"; fi
 fi
 # lavapipe（Mesa CPU Vulkan）+ libvulkan：安卓 S 级真 Vulkan 用例（android/linux_ctest.sh 末段）要（11-06：登记在 gate-host 跑的 test.sh 里，gate-host / 本机都没有 lavapipe，main 安卓钩子一直红）

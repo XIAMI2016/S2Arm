@@ -80,6 +80,7 @@ static partial class P {
                     };
                     if (kind == null) continue;
                     string name = "", englishName = "", display = "", guestIsa = "unknown", icon = "";
+                    var names = new Dictionary<string, string>();
                     var builds = new Dictionary<string,string>(); int controls = 0;
                     foreach (var content in m.ContentEntries) {
                         string id = Convert.ToHexString(content.NcaId).ToLowerInvariant();
@@ -94,6 +95,8 @@ static partial class P {
                             name = TitleName(nacp, 14) ?? TitleName(nacp, 0) ?? TitleName(nacp, -1) ?? "";
                             // 英文名（美式 → 英式）：库里每款的文件夹按它取名（layout.folder_name）；界面名优先简体中文，两者分开给
                             englishName = TitleName(nacp, 0) ?? TitleName(nacp, 1) ?? "";
+                            foreach (var (slot, code) in TitleLprojs)   // 各语言标题：游戏库按启动器界面语言选（12-15 #2560 繁体界面却一直显示简体名）
+                                if (TitleName(nacp, slot) is { Length: > 0 } t) names[code] = t;
                             display = Encoding.UTF8.GetString(nacp, 0x3060, 16).TrimEnd('\0');
                             if (args.Length > 3) {
                                 Directory.CreateDirectory(args[3]);
@@ -141,7 +144,7 @@ static partial class P {
                     string[] contentIds = m.ContentEntries.Select(c => Convert.ToHexString(c.NcaId).ToLowerInvariant()).Where(Where.ContainsKey).OrderBy(x => x, StringComparer.Ordinal).ToArray();
                     packages.Add(new InspectPackage(m.TitleId.ToString("X16"),
                         (kind == "base" ? m.TitleId : m.ApplicationTitleId).ToString("X16"),
-                        m.TitleVersion.Version, kind, name, englishName, display, builds, guestIsa, icon, controls, contentBytes, contentIds));
+                        m.TitleVersion.Version, kind, name, englishName, display, builds, guestIsa, icon, controls, contentBytes, contentIds, names));
                 }
             }
             if (packages.Count == 0) throw new IOException("No application metadata");

@@ -37,7 +37,13 @@ KT="$KT gap-$GAPK"
 KT="$KT api-${API%%	*}"   # 图形接口类别进键（gfx_api.py 在 direct.tsv 记「外」：判法改了而类别没变的款不重出；与 direct_lib.py 同带 romfs，判出的是同一个类别）
 # NVN 款另带 GL（gfx_api.py --gl-also，direct_lib.py 据此再出一份 GL 着色器库）同样按判出的结果进键：判断结果变了的款才因这一项重出；不带 GL 的款键里没有这一项
 if [ "${API%%	*}" = nvn ]; then GLX=$("$VPY" "$R/graphics/nvn/tools/gfx_api.py" --gl-also "$CUR/exefs" "$CUR/romfs") || { echo "【红】$G 判另带 GL 失败（graphics/nvn/tools/gfx_api.py --gl-also）"; exit 1; }
-  [ "${GLX%%	*}" = 1 ] && KT="$KT gl-also"; fi
+  [ "${GLX%%	*}" = 1 ] && KT="$KT gl-also"
+  # NVN 款另带 Vulkan（gfx_api.py --vk-also，direct_lib.py 据此再出一份 vk/ 着色器库；安卓目标不出，运行时自己编 SPIR-V）：同上按判出的结果进键
+  if [ "${S2A_DIRECT_TARGETS-$([ "${S2A_PACK_PLAT:-ios}" = android ] && echo android)}" != android ]; then
+    VKX=$("$VPY" "$R/graphics/nvn/tools/gfx_api.py" --vk-also "$CUR/exefs" "$CUR/romfs") || { echo "【红】$G 判另带 Vulkan 失败（graphics/nvn/tools/gfx_api.py --vk-also）"; exit 1; }
+    [ "${VKX%%	*}" = 1 ] && KT="$KT vk-also"
+  fi
+fi
 # 改产物的出包环境变量进键（直连线 10-26 核）：出包平台（定只出 iOS 还是两份都出）、调用方给的出库目标
 KT="$KT env-${S2A_PACK_PLAT:-ios}/${S2A_DIRECT_TARGETS-}"
 # 安卓目标（#783）：Vulkan 侧指纹 VkFp（DshVk.cs + graphics/tools/direct/vklib/ 全部源码，vklib/VkFp.targets）进键。这些文件不进 direct.tsv「入」（改它们不让苹果款重出），
@@ -121,11 +127,19 @@ if [ "${S2A_PACK_PLAT:-ios}" = macos ]; then export S2A_DIRECT_PUBLISH=mac; elif
 # 出库退出码（10-25 维护者）：0 = 出成（可部分出库，黄行列没出成的类别与计数）；3 = 内容缺口、本款这次出不了直连库（打黄、refresh 走通用）；其余 = 基础设施出错（报红停住）
 # 抽取缺口（stage_extract.sh 写的 extract/direct_gap.txt，11-05）：NVN 款出一个合法的空直连库，运行时首遇现编——写法在 graphics/tools/direct/runtime_only_lib.sh
 #   （11-06 收成一份：Windows 出包机链 direct_lib.py 现场抽取退 3 时调同一个）。同 OpenGL 款离线 0 支的先例（下面「keys.tsv 为空也算出了库」）
+# 缺口是直连用的工具出错（stage_extract.sh 留的 direct_gap.tool，extract.py 退 4）：各目标都照出运行时现编空库（安卓运行时有现场编译，首遇现编），
+#   工具出错照打一行红（看得见、和合法缺口分得开），但不拦出包：退出码照旧 0。12-10 起安卓目标在这里整单失败，0.8.0 起 Unreal + Oodle 存档这类款
+#   安卓出包 / 更新全部失败（#2584），撤掉
+gap_tool=
+if [ -s "$CUR/extract/direct_gap.txt" ] && [ -e "$CUR/extract/direct_gap.tool" ] && [ "${API%%	*}" != vulkan ] && [ "${API%%	*}" != gl ]; then
+  gap_tool="直连抽取工具出错（不是合法缺口），"
+  echo "【红】$G 直连抽取工具出错：$(head -1 "$CUR/extract/direct_gap.txt" | cut -c1-200)；照出运行时现编空直连库，不拦出包"
+fi
 if [ -s "$CUR/extract/direct_gap.txt" ] && [ "${API%%	*}" != vulkan ] && [ "${API%%	*}" != gl ]; then   # Vulkan / OpenGL 款不抽 NVN 着色器，不会有这个标记
   D=$W/direct.tmp; rm -rf "$D"; TID=$(awk -F'\t' '$1 == "title_id" {print toupper($2); exit}' "$CUR/unpack.tsv" 2> /dev/null) && [ -n "$TID" ] \
     && bash "$R/graphics/tools/direct/runtime_only_lib.sh" "$D" "$CV" "$TID" "${K:0:12}" "$CUR/extract/direct_gap.txt" "${PDIR:+$PDIR/game.tsv}" \
     || { echo "【红】$G 出运行时现编空直连库失败（程序号 / 写文件）"; root_abort "$G" "$TAG"; exit 1; }
-  echo "[直连库] 🟡 ${TID} 离线 0 支、运行时首遇现编（$(head -1 "$CUR/extract/direct_gap.txt" | cut -c1-200)）" > "$W/direct_lib.log"; drc=0
+  echo "[直连库] 🟡 ${TID} ${gap_tool}离线 0 支、运行时首遇现编（$(head -1 "$CUR/extract/direct_gap.txt" | cut -c1-200)）" > "$W/direct_lib.log"; drc=0
 else
 DM_GAMES_DIR="${PDIR:+$(dirname "$PDIR")}${DM_GAMES_DIR:+${PDIR:+:}$DM_GAMES_DIR}" DM_GAMES_FIRST=1 "$VPY" "$R/graphics/tools/direct/direct_lib.py" "$W" "$W/direct.tmp" > "$W/direct_lib.log" 2>&1; drc=$?
 fi

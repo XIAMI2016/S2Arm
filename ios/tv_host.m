@@ -19,6 +19,13 @@
 //   电视不编 vpad.m，这里也得建：原先是空函数，电视上进游戏后手柄 / 遥控一个键都送不进游戏（#2381 / #1758：D-GYFY、D-YWAN 各局没有「系统手柄：启动时枚举」那一行）。
 //   没有虚拟按键可开关，触屏回调给空块（controller.m 每次换手柄都会调它）
 void s2a_vpad_attach(UIView *root) { s2a_controller_attach(root, ^(BOOL enabled) { (void)enabled; }); }
+__attribute__((visibility("default"), used)) uint32_t s2a_vpad_read(int32_t *sticks) {
+    s2a_pad_source source;
+    return s2a_pad_read(sticks, &source);
+}
+__attribute__((visibility("default"), used)) void s2a_vpad_read_ex(s2a_pad_snapshot *out) {
+    s2a_pad_read_ex(out);
+}
 int s2a_vpad_touch_only(void) { return -1; }   // 没挂虚拟手柄（controller.m 外接键盘接管判碰屏幕时用）
 void s2a_vpad_pointer_touch(UITouch *touch, int phase) { (void)touch; (void)phase; }   // 触控板左键当触屏点（controller.m）：电视没有
 
@@ -58,5 +65,6 @@ int s2a_phone_motion_available(void) { return 0; }
 void s2a_phone_motion_enable(int on) { (void)on; }
 int s2a_phone_motion_read(s2a_pad_motion *out) { (void)out; return 0; }
 uint64_t s2a_phone_rumble_session(void) { return 0; }
+int s2a_phone_rumble_supported(void) { return 0; }
 void s2a_phone_rumble_pair(const s2a_pad_vibration v[2]) { (void)v; }
 void s2a_phone_rumble_stop(void) {}

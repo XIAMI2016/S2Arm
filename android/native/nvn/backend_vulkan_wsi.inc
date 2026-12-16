@@ -433,7 +433,7 @@ static nvn_gpu_rc wsi_compose_image(VkExtent2D extent, VkFormat format, VkImageU
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(g.d, &ai, NULL, &memory);
+    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : ma_alloc(g.d, &ai, &memory, NVK_MA_WSI);
     if (r == VK_SUCCESS) r = vkBindImageMemory(g.d, image, memory, 0);
     if (r != VK_SUCCESS) {
         vkDestroyImage(g.d, image, NULL); if (memory) vkFreeMemory(g.d, memory, NULL);
@@ -514,8 +514,16 @@ static int wsi_blit_rects(struct nvn_gpu_view_s *sv, VkExtent2D dstExtent,
     return 1;
 }
 
+// 玩家的「画质提升」（S2A_SCALING_FILTER，外壳在宿主创建前设）：缩放拷贝的滤镜（Nearest = 2D 专用锐利）与上屏放大模式（wsi_upscale_mode）都按它。
+//   平台设置只在后端读；回放核心（graphics/nvn/replay）按分层规矩不碰环境变量，上屏描述里只给缺省的双线性。
+static const char *wsi_scaling_filter(void) {
+    static int read; static const char *f;
+    if (!read) { f = getenv("S2A_SCALING_FILTER"); read = 1; }
+    return f;
+}
 static VkFilter wsi_blit_filter(const nvn_gpu_present_desc *d, const VkFormatProperties *fp) {
-    return d->filter && (fp->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+    const char *sf = wsi_scaling_filter();   // 玩家选「Nearest」（2D 专用锐利）时最近邻
+    return d->filter && !(sf && !strcmp(sf, "Nearest")) && (fp->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
         ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 }
 
@@ -564,15 +572,80 @@ static int wsi_compose_rotate(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s 
     vkCmdPushConstants(c->cb, g_easu.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof transform, &transform);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(c->cb);
+    cmd_desc_invalidate(c, 1);
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     return 1;
 }
 
+// 调试（开关 nvk_diag_stamp，缺省 0）：每次合成在交换链图左上角画一行条码 = 合成序号的低 16 位，
+//   录屏后按图里的序号排先后（设备截图的文件名时间和真正抓屏时刻差几百毫秒，按名字排会排错）。
+//   一行 18 格，格边长 = 图高 / 40，从 (格边, 格边) 起：第 0 格白、第 1 格黑（解码用的参照），后 16 格高位在前，白 = 1。
+//   颜色来自两张 1×1 小图（每帧清成白 / 黑再缩放贴过去），不用着色器。解码见 evidence 的 stamp.py
+static VkImage g_stamp_img[2]; static VkDeviceMemory g_stamp_mem[2]; static int g_stamp_bad;
+static int wsi_stamp_imgs(void) {
+    if (g_stamp_img[0]) return 1;
+    if (g_stamp_bad) return 0;
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) { g_stamp_bad = 1; return 0; }
+    for (int k = 0; k < 2; k++) {
+        VkImageCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM; ci.extent = (VkExtent3D){1, 1, 1};
+        ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (vkCreateImage(g.d, &ci, NULL, &image) != VK_SUCCESS) { g_stamp_bad = 1; return 0; }
+        VkMemoryRequirements req; vkGetImageMemoryRequirements(g.d, image, &req);
+        uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
+        if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
+        VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
+        VkResult r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : ma_alloc(g.d, &ai, &memory, NVK_MA_WSI);
+        if (r == VK_SUCCESS) r = vkBindImageMemory(g.d, image, memory, 0);
+        if (r != VK_SUCCESS) { vkDestroyImage(g.d, image, NULL); if (memory) vkFreeMemory(g.d, memory, NULL); g_stamp_bad = 1; return 0; }
+        g_stamp_img[k] = image; g_stamp_mem[k] = memory;
+    }
+    return 1;
+}
+static int wsi_stamp_on(void) {
+    static int on = -1;
+    if (on < 0) { on = nvn_plat_flag("nvk_diag_stamp", 0) != 0;
+        if (on) nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "【帧号条码】已开（nvk_diag_stamp=1）：左上角 18 格，白黑参照 + 合成序号低 16 位"); }
+    return on;
+}
+// target 须在 TRANSFER_DST_OPTIMAL（缩放拷贝、单遍合成、FSR / EASU 三条合成路径都在各自末尾调）；ext = target 的尺寸
+//   （缩放拷贝画在按窗口方向的中间图上，取逻辑尺寸；直接画进交换链图的两条取交换链尺寸）
+static void wsi_diag_stamp(struct nvn_gpu_cmd_s *c, VkImage target, VkExtent2D ext) {
+    static uint32_t seq;
+    if (!wsi_stamp_on() || !wsi_stamp_imgs()) return;
+    const uint32_t n = ++seq;
+    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    for (int k = 0; k < 2; k++) {
+        VkClearColorValue col; memset(&col, 0, sizeof col); col.float32[3] = 1.0f;
+        if (k == 0) col.float32[0] = col.float32[1] = col.float32[2] = 1.0f;
+        wsi_swap_barrier(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdClearColorImage(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &whole);
+        wsi_swap_barrier(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+    // 条码格和刚贴的游戏画面重叠：写后写要屏障
+    wsi_swap_barrier(c->cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    int32_t cs = (int32_t)ext.height / 40; if (cs < 4) cs = 4;
+    if ((uint32_t)(cs * 19) > ext.width || (uint32_t)(cs * 2) > ext.height) return;
+    for (int i = 0; i < 18; i++) {
+        const int white = i == 0 ? 1 : i == 1 ? 0 : (int)((n >> (15 - (i - 2))) & 1u);
+        VkImageBlit bl; memset(&bl, 0, sizeof bl);
+        bl.srcSubresource = bl.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.srcOffsets[1] = (VkOffset3D){1, 1, 1};
+        bl.dstOffsets[0] = (VkOffset3D){cs * (1 + i), cs, 0}; bl.dstOffsets[1] = (VkOffset3D){cs * (2 + i), cs * 2, 1};
+        vkCmdBlitImage(c->cb, g_stamp_img[white ? 0 : 1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+    }
+}
 // 先按窗口方向合成；非恒等链把结果留给旋转通道，恒等链直接呈现。
 static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
                             struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
-                            const VkFormatProperties *fp, int encode) {
+                            const VkFormatProperties *fp, int encode, uint8_t *hud_slot_out) {
     const int rotate = s->pretransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkImage dst = rotate ? s->upright : s->images[idx];
     VkImage target = encode ? s->encoded : dst;
@@ -597,6 +670,8 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
         bl.dstOffsets[0] = (VkOffset3D){dx, dy, 0}; bl.dstOffsets[1] = (VkOffset3D){dx + dw, dy + dh, 1};
         VkFilter filt = wsi_blit_filter(d, fp);
         vkCmdBlitImage(c->cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, filt);
+        wsi_diag_stamp(c, target, s->logical_extent);   // 调试：左上角帧号条码（nvk_diag_stamp，缺省关）
+        if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 1);
     }
     if (encode) {
         wsi_swap_barrier(c->cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -610,6 +685,26 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
                     VK_PIPELINE_STAGE_TRANSFER_BIT, rotate);
     image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);   // 源图转回常驻布局（见 backend_vulkan.c「图像布局」：别的段一律按 GENERAL 用它）
     return ok;
+}
+
+// 上屏放大模式：0 = 缩放拷贝（双线性；S2A_SCALING_FILTER=Nearest 时最近邻，见 wsi_compose_blit）；1 = 只 EASU；
+// 2 = FSR1（EASU + RCAS，S2A_SCALING_FILTER=Fsr）；3 = 华为 XEngine 空域超分（S2A_SCALING_FILTER=XEngine，不可用时回落 2）；
+// 4 = XEngine AI 超分（只有调试开关 nvk_upscale=4 能选；没有时退空域超分）。
+// 玩家选项由外壳在宿主创建前设（游戏设置「画质提升」）；旧的 S2A_HIGH_QUALITY=1 仍等于 1。
+// 调试开关 nvk_upscale（0–3）设了就以它为准（A/B 用）；锐化：nvk_rcas_sharp（百分之一档，缺省 20 = 0.2 档，AMD 缺省值）、
+// nvk_xeg_sharp（百分比，缺省 50 = 0.5，华为建议 0–1）。
+static int wsi_upscale_mode(void) {
+    static int env_mode = -1;
+    int up = nvn_plat_flag("nvk_upscale", -1);
+    if (env_mode < 0) {
+        const char *f = wsi_scaling_filter(), *hq = getenv("S2A_HIGH_QUALITY");
+        env_mode = f && !strcmp(f, "Fsr") ? 2 : f && !strcmp(f, "XEngine") ? 3 : hq && hq[0] == '1' ? 1 : 0;
+        // 一行写全：外壳给的画质提升、调试开关 nvk_upscale（设了以它为准）、最终模式
+        char b[200]; snprintf(b, sizeof b, "上屏放大：画质提升=%s、调试开关 nvk_upscale=%d → 模式 %d（0 拷贝 / 1 EASU / 2 FSR / 3 XEngine）",
+                              f ? f : "未设", up, up < 0 || up > 4 ? env_mode : up);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+    }
+    return up < 0 || up > 4 ? env_mode : up;
 }
 
 static VkRect2D wsi_present_scissor(const struct nvn_gpu_surface_s *s, const struct easu_rects *r) {
@@ -658,7 +753,7 @@ static VkImageView wsi_single_source_view(struct nvn_gpu_view_s *src) {
 
 // 整图 LOAD_OP_CLEAR 只在遍开头做一次，缩放绘制按 scissor 写有效区，旋转合入采样坐标。
 static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
-                                   const nvn_gpu_present_desc *d, const VkFormatProperties *fp, int encode) {
+                                   const nvn_gpu_present_desc *d, const VkFormatProperties *fp, int encode, uint8_t *hud_slot_out) {
     struct nvn_gpu_view_s *src = d->src;
     struct nvn_gpu_tex_s *st = src->tex;
     if (!easu_is_8bit_rgba(st->format) || !easu_is_8bit_rgba(s->format))
@@ -723,49 +818,139 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
     vkCmdPushConstants(c->cb, g_easu.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(c->cb);
+    cmd_desc_invalidate(c, 1);
+    if (wsi_stamp_on()) {   // 调试：帧号条码（nvk_diag_stamp，缺省关）：转传输目标画条码再交；描述符失效与 HUD 抓取的次序同下面的正常路径
+        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wsi_diag_stamp(c, dst, s->extent);
+        wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+        if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
+        image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
+        return 1;
+    }
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+    if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
     image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
     return 1;
 }
 
-// 可选的上屏 EASU 放大：直接画进交换链图（它本来就带 COLOR_ATTACHMENT 用法）。
+// 可选的上屏放大（mode 见 wsi_upscale_mode：1 EASU / 2 FSR / 3–4 XEngine）：直接画进交换链图（它本来就带 COLOR_ATTACHMENT 用法）。
 // 返回 1 = 已录制；-1 = 自然跳过、未录制；0 = 尝试失败（沿用原诊断与 blit 回退）。
 static int wsi_compose_easu(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
-                            const nvn_gpu_present_desc *d, int encode) {
+                            const nvn_gpu_present_desc *d, int encode, int mode) {
     // EASU（5-tap 与 12-tap）已内置 preTransform 坐标映射，直接单遍画进交换链图 s->images[idx]，
     // 省掉 s->upright 中间图与第二遍旋转 pass。
     VkImage dst = s->images[idx];
     struct easu_rects rect;
-    int fit = easu_rects_prepare(d->src, s->logical_extent, d->crop, d->dst, &rect);
+    // 调试 nvk_upscale_src_pct（1..99，缺省 100 = 关）：只取源左上角这个百分比的区域放大到原目标，逼出非整数倍放大，
+    //   用来在源与屏同尺寸的设备上验证 EASU / FSR / XEngine 这几条路（画面会被放大裁切，只给验收局用）
+    int32_t crop_dbg[4];
+    const int32_t *crop = d->crop;
+    const int src_pct = nvn_plat_flag("nvk_upscale_src_pct", 100);
+    if (src_pct > 0 && src_pct < 100) {
+        const uint32_t lw = d->src->tex->w >> d->src->base_level, lh = d->src->tex->h >> d->src->base_level;
+        const int full = d->crop[2] <= 0 || d->crop[3] <= 0;
+        crop_dbg[0] = full ? 0 : d->crop[0]; crop_dbg[1] = full ? 0 : d->crop[1];
+        crop_dbg[2] = (int32_t)((int64_t)(full ? (int32_t)lw : d->crop[2]) * src_pct / 100);
+        crop_dbg[3] = (int32_t)((int64_t)(full ? (int32_t)lh : d->crop[3]) * src_pct / 100);
+        if (crop_dbg[2] < 1) crop_dbg[2] = 1;
+        if (crop_dbg[3] < 1) crop_dbg[3] = 1;
+        crop = crop_dbg;
+        static _Atomic int said;
+        if (!atomic_fetch_add(&said, 1)) {
+            char m[160]; snprintf(m, sizeof m, "上屏放大：调试只取源 %d%%（%dx%d）", src_pct, crop_dbg[2], crop_dbg[3]);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
+        }
+    }
+    int fit = easu_rects_prepare(d->src, s->logical_extent, crop, d->dst, &rect);
     if (fit == EASU_RECT_SKIP) return -1;
-    const int easu_opt = easu_opt_on();
-    const int full_cover = fit == EASU_RECT_ATTEMPT &&
-        rect.dx == 0 && rect.dy == 0 &&
-        (uint32_t)rect.dw == s->logical_extent.width &&
-        (uint32_t)rect.dh == s->logical_extent.height;
-    if (easu_opt && full_cover) {
-        // 满屏覆盖目标（零黑边）：跳过整图 vkCmdClearColorImage 与多余 TRANSFER 屏障
-        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    if (mode >= 2 && s->pretransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        // FSR / XEngine 按恒等方向的交换链写（中间图、整块拷贝都不带旋转）：预旋转的链改走 EASU（它自带旋转映射）
+        static int logged; if (!logged) { logged = 1; nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "上屏放大：交换链带预旋转，FSR / XEngine 不接旋转，改走 EASU"); }
+        mode = 1;
+    }
+    VkClearColorValue black; memset(&black, 0, sizeof black); black.float32[3] = 1.0f;
+    if (nvn_plat_flag("nvk_bars", 0)) { black.float32[0] = 1.0f; black.float32[2] = 1.0f; }
+    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    int cleared = 0;
+    if (mode >= 3) {   // XEngine：不翻转、不编码、同格式才走；否则这一帧按 FSR
+        static int why_seen = -1;
+        int why = d->flip_y ? 1 : encode ? 2 : d->src->tex->format != s->format ? 3 : 0;
+        if (why != why_seen) { why_seen = why; if (why) { char b[160];
+            snprintf(b, sizeof b, "XEngine 不适用（%s），这类帧按 FSR", why == 1 ? "画面要上下翻转" : why == 2 ? "要做 sRGB 编码" : "源与交换链格式不同");
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); } }
+        if (!why) {
+            // 结果是整块拷进交换链：边框得先整张清黑（拷贝走传输阶段，没有渲染区可借）
+            wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkCmdClearColorImage(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+            cleared = 1;
+            int xs = nvn_plat_flag("nvk_xeg_sharp", 50);
+            if (xeg_compose(c, dst, s->extent, s->format, d->src, crop, d->dst, (float)xs / 100.0f, mode == 4)) {
+                wsi_diag_stamp(c, dst, s->extent);   // 调试：帧号条码（nvk_diag_stamp，缺省关）
+                wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                return 1;
+            }
+        }
+        mode = 2;
+    }
+    const VkRect2D phys_scissor = wsi_present_scissor(s, &rect);
+    int rs = nvn_plat_flag("nvk_rcas_sharp", 20);
+    if (mode == 2 && !cleared) {
+        // FSR：不先整张清黑，RCAS 那一趟渲染区取整张、开场清（省一次整屏写）。录不了就交给缩放拷贝（它自己从 UNDEFINED 起）。
+        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    } else {
-        // 整张图先清黑：渲染通道的 CLEAR 只作用于渲染区，dst 之外的边框得自己清（与 blit 路径同一个黑）。
-        wsi_compose_begin(c->cb, dst, 0);
-        VkClearColorValue black; memset(&black, 0, sizeof black); black.float32[3] = 1.0f;
-        if (nvn_plat_flag("nvk_bars", 0)) { black.float32[0] = 1.0f; black.float32[2] = 1.0f; }
-        VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+        if (!fsr_compose(c, dst, s->extent, s->format, d->src, crop, d->dst, d->flip_y, s->gen, encode,
+                         (float)rs / 100.0f, &black))
+            return 0;
+    } else if (mode == 2) {
+        // XEngine 录不了、已整张清黑：转附件布局后按 FSR，再不行按 EASU
         wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        int done = fsr_compose(c, dst, s->extent, s->format, d->src, crop, d->dst, d->flip_y, s->gen,
+                               encode, (float)rs / 100.0f, NULL);
+        if (!done && (fit != EASU_RECT_ATTEMPT ||
+                      !easu_compose(c, dst, s->extent, s->logical_extent, s->pretransform, phys_scissor,
+                                    0, s->format, d->src, &rect, d->flip_y, s->gen, encode, VK_NULL_HANDLE, 1, 0)))
+            return 0;
+    } else {
+        const int easu_opt = easu_opt_on();
+        const int full_cover = fit == EASU_RECT_ATTEMPT &&
+            rect.dx == 0 && rect.dy == 0 &&
+            (uint32_t)rect.dw == s->logical_extent.width &&
+            (uint32_t)rect.dh == s->logical_extent.height;
+        if (easu_opt && full_cover) {
+            // 满屏覆盖目标（零黑边）：跳过整图 vkCmdClearColorImage 与多余 TRANSFER 屏障
+            wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        } else {
+            // 整张图先清黑：渲染通道的 CLEAR 只作用于渲染区，dst 之外的边框得自己清（与 blit 路径同一个黑）。
+            wsi_compose_begin(c->cb, dst, 0);
+            vkCmdClearColorImage(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+            wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        }
+        if (fit != EASU_RECT_ATTEMPT ||
+            !easu_compose(c, dst, s->extent, s->logical_extent, s->pretransform, phys_scissor,
+                          0, s->format, d->src, &rect, d->flip_y, s->gen, encode, VK_NULL_HANDLE, 1, 0))
+            return 0;
     }
-    const VkRect2D phys_scissor = wsi_present_scissor(s, &rect);
-    if (fit != EASU_RECT_ATTEMPT ||
-        !easu_compose(c, dst, s->extent, s->logical_extent, s->pretransform, phys_scissor,
-                      0, s->format, d->src, &rect, d->flip_y, s->gen, encode))
-        return 0;
+    if (wsi_stamp_on()) {   // 调试：帧号条码（nvk_diag_stamp，缺省关）：转传输目标画条码再交
+        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wsi_diag_stamp(c, dst, s->extent);
+        wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+        return 1;
+    }
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     return 1;
@@ -773,6 +958,7 @@ static int wsi_compose_easu(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
 
 nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const nvn_gpu_present_desc *d, uint64_t ticket,
                            nvn_gpu_presented_fn presented, void *user, nvn_gpu_err *err) {
+    late_depth_present();
     nvn_gpu_err local; if (!err) err = &local;
     nvn_gpu_rc out = rc(NVN_GPU_OK);
     nvn_gpu_shown shown = {ticket, NVN_GPU_SHOWN_DROPPED, 0.0};
@@ -793,6 +979,9 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           snprintf(b, sizeof b, "只读反馈（每帧，近 300 帧，录制计数）：只读采样 %.2f 笔、快照拷贝 %.2f 次、重开 %.2f 次、深度模板留只读免拆 %.2f 笔、快照图新建 %.2f / 复用 %.2f；nvk_fb_read=%d none_ext=%d",
               ro / 300.0, cp / 300.0, split / 300.0, keep_ds / 300.0, snew / 300.0, sreuse / 300.0, feedback_read_enabled(nvn_plat_flag("nvk_fb_copy", 1)), g.dev->load_store_op_none_enabled);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+          { static uint64_t last_ff[130]; int o = snprintf(b, sizeof b, "反馈读法（每帧，要拷快照的采样项；键 = 种类<<5|来源位：种类 1 取数 2 采样，来源 1 片元坐标 2 算术 4 常量缓冲 8 属性 16 其它；128 非片元 129 图池）：");
+            for (int i = 0; i < 130 && o > 0 && o < (int)sizeof b - 24; i++) { uint64_t d = diag_delta(&g_feedback_ff[i], &last_ff[i]); if (d) o += snprintf(b + o, sizeof b - o, " %d=%.2f", i, d / 300.0); }
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
           uint64_t pskip = diag_delta(&g_feedback_stats[3], &last_feedback[3]);
           snprintf(b, sizeof b, "整池数组读数（每帧，近 300 帧，录制计数）：整池数组与写着的附件重叠而免拷 %.2f 笔", pskip / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
@@ -904,7 +1093,9 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           pthread_mutex_unlock(&g_mu);
           snprintf(b, sizeof b, "现存对象：贴图 %llu 张 %llu MB（其中悬着 %llu 张 %llu MB）；缓冲 %llu 个 %llu MB（悬着 %llu 个）；视图 %llu 个；在途段 %llu 个",
               (unsigned long long)nt, (unsigned long long)(tb >> 20), (unsigned long long)ntd, (unsigned long long)(tdb >> 20), (unsigned long long)nb, (unsigned long long)(bb >> 20), (unsigned long long)nbd, (unsigned long long)nvw, (unsigned long long)nq);
-          nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); } } }
+          nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
+        gpl_log_stats("periodic"); } }
+    idle_sig_collect();   // 闲时省电：已完成的上屏画面签名按序交出（backend_vulkan_idle_sig.inc）
     if (!s || !dr || !d || (!d->repeat_last && (!d->src || !d->src->tex))) { out = fail(err, NVN_GPU_E_ARG, "present 参数为空"); goto done; }
     if (!s->gen) { out = fail(err, NVN_GPU_E_REVOKED, "面已撤销"); goto done; }
     if (dr->gen != s->gen || !(dr->token >> 32)) { out = fail(err, NVN_GPU_E_OUTDATED, "drawable 不属于当前交换链"); goto done; }
@@ -926,11 +1117,10 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     out = nvn_gpu_cmd_begin(NULL, &ch, err);
     if (!nvn_gpu_ok(out)) { s->held = idx; s->held_sem = sem; goto done; }
     struct nvn_gpu_cmd_s *c = ch;
-    // 上屏 EASU 放大：玩家选「高画质」时开（S2A_HIGH_QUALITY=1，宿主创建前由外壳设，缺省更省电 = 关）；
-    //   调试构建里 debug.s2a.nvk_upscale 设了就以它为准（A/B 用），发布包 nvn_plat_flag 恒取缺省 -1 → 按玩家选项
-    int upscaled = 0, elig = 0;
-    { static int hq = -1; if (hq < 0) { const char *e = getenv("S2A_HIGH_QUALITY"); hq = e && e[0] == '1'; }
-      int up = nvn_plat_flag("nvk_upscale", -1); if (up < 0) up = hq;
+    struct isig_slot *isig = idle_sig_record(c, d, &fp);   // 只在已无输入 5 秒时录；录了要在下面填呈现段序号或退槽
+    // 上屏放大：按玩家的「画质提升」选项（见 wsi_upscale_mode；缺省 = 缩放拷贝，更省电）；调试开关 nvk_upscale 可覆盖（A/B 用）
+    int upscaled = 0, elig = 0, up = 0;
+    { up = wsi_upscale_mode();
       elig = up && s->color_attachment ? easu_eligible(st, s->format) : 0;
       { static int seen = -1; int now = up * 2 + elig;   // 只在「开关 × 适用」变化时记一行
         if (now != seen) { seen = now; char b[160];
@@ -938,22 +1128,23 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); } }
     }
     int single = 0;
+    uint8_t hud_slot = 0;
     // 旋转或 sRGB 编码会多写一张中间图，表面支持颜色附件时默认合为一遍。
     const int single_default = (rotate || encode) && s->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     const int single_allowed = s->color_attachment && nvn_plat_flag("nvk_wsi_single_pass", single_default);
     if (single_allowed) {
         if (elig) wsi_single_fallback(WSI_SINGLE_EASU, NULL);
-        else single = wsi_compose_single_pass(c, s, idx, d, &fp, encode);
+        else single = wsi_compose_single_pass(c, s, idx, d, &fp, encode, &hud_slot);
     }
     int ok = single;
     if (!single && elig) {
         // EASU 直接单遍输出已预旋转与 sRGB 编码的交换链图，不分配 s->upright / s->encoded，也不走第二遍 rotate。
-        const int er = wsi_compose_easu(c, s, idx, d, encode);
+        const int er = wsi_compose_easu(c, s, idx, d, encode, up);
         if (er == 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "上屏放大：这次不适用，回落缩放拷贝");
         upscaled = er > 0;
         ok = upscaled;
         if (!ok && er < 0 && single_allowed) {
-            single = wsi_compose_single_pass(c, s, idx, d, &fp, encode);
+            single = wsi_compose_single_pass(c, s, idx, d, &fp, encode, &hud_slot);
             ok = single;
         }
     }
@@ -962,12 +1153,16 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         if (nvn_gpu_ok(out) && rotate) out = wsi_prepare_rotation(s, idx, err);
         if (!nvn_gpu_ok(out)) {
             nvn_gpu_cmd_abort(ch);
+            if (isig) isig->pending = 0;
             s->held = idx; s->held_sem = sem;
             goto done;
         }
-        ok = wsi_compose_blit(c, s, idx, st, d, &fp, encode);
+        ok = wsi_compose_blit(c, s, idx, st, d, &fp, encode, &hud_slot);
     }
     const int rotation_ok = !ok || single || upscaled || !rotate || wsi_compose_rotate(c, s, idx);
+    if (ok && rotation_ok && upscaled && !hud_slot) {
+        hud_slot = hud_capture_record(c, s, st, d, &fp, 0);
+    }
     if (ok && rotation_ok && upscaled) {
         image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
     }
@@ -999,16 +1194,19 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     }
     if (r != VK_SUCCESS) {
         pthread_mutex_unlock(&g_submit_mu);
+        if (hud_slot) hud_capture_abort(hud_slot);
         if (fence) vkDestroyFence(g.d, fence, NULL);
         free(seg);
         finish_cmd(c, 0);   // 回滚这一段记下的布局变化
+        if (isig) isig->pending = 0;
         s->held = idx; s->held_sem = sem;
         out = fail(err, !ok ? NVN_GPU_E_ARG : r == VK_ERROR_DEVICE_LOST ? NVN_GPU_E_DEVICE : NVN_GPU_E_OOM, !ok ? "上屏矩形越界" : "呈现段提交失败（%d）", (int)r);
         goto done;
     }
     s->acquire_pending[sem] = 0;   // 这把信号量已交给呈现段去等
-    seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1;
+    seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1; seg->hud_slot = hud_slot;
     seg->wsi_seq = s->acquire_waiter[sem] = ++g.wsi_seq;   // 持 g_submit_mu：序号与入队同序
+    if (isig) isig->seq = seg->wsi_seq;   // 完成线程等到这一段的栅栏（g.wsi_done ≥ 它）后签名可读
     enqueue_segment(&g, seg);
     VkPresentInfoKHR pi; memset(&pi, 0, sizeof pi);
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &s->rendered[idx];

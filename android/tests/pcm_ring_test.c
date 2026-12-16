@@ -14,18 +14,30 @@ static int failures;
 
 #define TOTAL_FRAMES 2000000u
 static struct s2a_pcm_ring shared;
-static struct timespec deadline;
 static _Atomic int stop_writer, writer_done;
 static int writer_complete;
 
-static int before_deadline(void) {
+// The oracle is order and count, not throughput: on a loaded shared host the same
+// 2M frames take 0.3 s or 5 s. Only a stretch with no frame moving at all is a hang.
+#define STALL_S 10
+static _Atomic long long progress_ns;
+
+static long long now_ns(void) {
     struct timespec now;
-    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
-        (now.tv_sec < deadline.tv_sec ||
-         (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
 }
 
-// Also bound a stuck ring call or pthread_join; ctest's 30 s limit is not our oracle.
+static void mark_progress(void) {
+    atomic_store_explicit(&progress_ns, now_ns(), memory_order_relaxed);
+}
+
+static int stalled(void) {
+    return now_ns() - atomic_load_explicit(&progress_ns, memory_order_relaxed) > STALL_S * 1000000000LL;
+}
+
+// Also bound a stuck ring call or pthread_join: the alarm is re-armed on every
+// reader progress, so it fires only after STALL_S + 5 s with nothing moving.
 static void timed_out(int sig) {
     (void)sig;
     // Even stderr may be blocked; the hard deadline must not perform I/O.
@@ -45,14 +57,15 @@ static void *writer(void *arg) {
         uint32_t done = 0;
         while (done < frames * 4) {
             if (atomic_load_explicit(&stop_writer, memory_order_relaxed)) goto finished;
-            if (!before_deadline()) {
-                fputs("pcm ring: writer exceeded 5 s\n", stderr);
+            if (stalled()) {
+                fputs("pcm ring: writer made no progress for 10 s\n", stderr);
                 goto finished;
             }
             uint32_t n = s2a_pcm_ring_write(&shared, (uint8_t *)chunk + done, frames * 4 - done);
             if (n > frames * 4 - done || n % 4) goto finished;
             done += n;
-            if (!n) sched_yield();
+            if (n) mark_progress();
+            else sched_yield();
         }
         next += frames;
     }
@@ -107,14 +120,13 @@ int main(void) {
 
     // One writer thread, this thread reading: every frame arrives once, in order.
     CHECK(s2a_pcm_ring_init(&shared, S2A_PCM_I16, 2, 256) == 0);
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
     struct sigaction action = {0};
     action.sa_handler = timed_out;
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGALRM, &action, NULL) == 0);
     if (failures) return 1;
-    deadline.tv_sec += 5;
-    alarm(10);
+    mark_progress();
+    alarm(STALL_S + 5);
     pthread_t t;
     int created = pthread_create(&t, NULL, writer, NULL);
     CHECK(created == 0);
@@ -123,8 +135,8 @@ int main(void) {
     uint32_t seen = 0;
     int ordered = 1;
     while (seen < TOTAL_FRAMES) {
-        if (!before_deadline()) {
-            fputs("pcm ring: reader exceeded 5 s\n", stderr);
+        if (stalled()) {
+            fputs("pcm ring: reader made no progress for 10 s\n", stderr);
             ordered = 0;
             break;
         }
@@ -153,6 +165,10 @@ int main(void) {
         }
         if (!ordered) break;
         seen += (uint32_t)got;
+        if (got) {
+            mark_progress();
+            alarm(STALL_S + 5);
+        }
         // Acquire completion before checking the queue: a writer may have published
         // the final chunk after this read, so an earlier padded read alone is not EOF.
         if (seen < TOTAL_FRAMES && atomic_load_explicit(&writer_done, memory_order_acquire) &&
@@ -165,6 +181,7 @@ int main(void) {
         if (!got) sched_yield();
     }
     atomic_store_explicit(&stop_writer, 1, memory_order_relaxed);
+    alarm(STALL_S + 5);
     int joined = pthread_join(t, NULL);
     CHECK(joined == 0);
     if (joined) return 1;

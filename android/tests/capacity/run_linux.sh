@@ -10,6 +10,7 @@ CXX=${CXX:-c++}; CC=${CC:-cc}
 "$O/affinity"
 "$O/affinity" tiers
 "$O/affinity" topology
+"$O/affinity" oryon
 "$O/affinity" drift > "$O/drift.log" 2>&1
 grep -Eq 'actual=0,1,2 .*original=0,1,2 .*result=reapplied count=1' "$O/drift.log"
 grep -Eq 'actual=0,1 .*original=0,1,2 .*result=external-drift' "$O/drift.log"

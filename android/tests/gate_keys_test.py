@@ -3,7 +3,12 @@
   ① 真 test.sh：每步恰好一个键、没有陈旧规则、生产 / 消费 $out 产物同键、9 键都有步；
   ② gate_step.sh 的 bash 归键与 gate_keys.py 逐步一致（运行时与静态枚举同一口径）；
   ③ 负对照：没登记的步、陈旧规则、产物跨键各自被 check 点名；
-  ④ GATE_HOOK_LIST=inputs 本平台有步的键各一行、输入 = 钩子路由；keys --platform / --all；gate.sh 认不得的键红；
+  ④ GATE_HOOK_LIST=inputs 本平台有步的键各一行、replay 以外的键输入 = 钩子路由；keys --platform / --all；gate.sh 认不得的键红；
+  ④b replay（DEPS_KEYS，12-12）的声明 = 子步脚本 + 脚手架：变异测试脚本、test.sh、它 source 的 tools/_timeout.sh、bash 调的 jdk17.sh、
+      ccdeps 包装、脚本里字面量写出的接线表与源文件都在；无关的安卓文件（AudioFocusPolicy.java）、别的键的步脚本、整个路由前缀都不在
+      （字面量没写出的 C 依赖靠 ④c 的 .d 进实读补学）
+  ④c ccdeps 包装：照 hot_cheap 的样子单源 -c 编 graphics/nvn/replay/rp_exec.c → 编译成功、.d 写到 S2A_CCDEPS_DIR、
+      里面有 rp_exec.c 与它 include 的仓库头文件的绝对路径（门禁 step.sh 按仓库根换成相对路径进实读）；没设 S2A_CCDEPS_DIR → 原样透传、不写 .d
   ⑤ GATE_ONLY 运行时：只跑名单里的键的步、没登记的步红、认不得的键红。
 在仓库根跑。"""
 import os, platform, subprocess, sys, tempfile
@@ -83,8 +88,34 @@ r = subprocess.run(['bash', 'android/gate.sh'], capture_output=True, text=True, 
 route = ' '.join(l.split('：', 1)[1].strip() for l in open('android/gate.sh', encoding='utf-8') if l.startswith('# 门禁路由：'))
 rows = [l.split('\t') for l in r.stdout.strip().split('\n')]
 want_keys = [k for k in g.KEYS if k != 'dq'] if platform.system() == 'Darwin' else list(g.KEYS)   # 手算：test.sh 里 dq 键只有 Linux 块那一步
-ok(r.returncode == 0 and [x[0] for x in rows] == want_keys and all(x[1] == route.strip() for x in rows),
-   f'GATE_HOOK_LIST=inputs：本平台有步的键各一行（{" ".join(want_keys)}）、输入 = 钩子路由（{route.strip()}）', r.stdout + r.stderr)
+ok(r.returncode == 0 and [x[0] for x in rows] == want_keys and all(x[1] == route.strip() for x in rows if x[0] not in g.DEPS_KEYS),
+   f'GATE_HOOK_LIST=inputs：本平台有步的键各一行（{" ".join(want_keys)}）、replay 以外输入 = 钩子路由（{route.strip()[:80]}…）', r.stdout + r.stderr)
+# ④b replay 的声明
+rp = dict(rows).get('replay', '').split()
+need = ['graphics/nvn/tests/hot_cheap_mutation_test.py', 'android/tests/tbuf_replay_core_test.py', 'android/test.sh', 'android/gate.sh',
+        'android/tools/gate_step.sh', 'tools/_timeout.sh', 'android/tools/jdk17.sh', 'android/tools/ccdeps/cc',
+        'docs/直连_Vulkan回放接线表.tsv', 'graphics/nvn/replay/rp_exec.c']   # 后两项：hot_cheap 脚本里字面量写出的测试程序读表与源文件
+miss = [x for x in need if x not in rp]
+ok(not miss, 'replay 声明含子步脚本与脚手架（变异测试、test.sh、source / bash 调的脚本、ccdeps）', ' '.join(miss))
+leak = [x for x in ('android/app/src/main/java/org/s2arm/android/AudioFocusPolicy.java', 'android/core-link/provider-tests/run.sh', 'android/', 'graphics/') if x in rp]
+ok(not leak, 'replay 声明不含无关安卓文件、别的键的步脚本、整段路由前缀', ' '.join(leak))
+ok(all(os.path.isfile(x) for x in rp), f'replay 声明 {len(rp)} 项都是仓库里存在的文件', ' '.join(x for x in rp if not os.path.isfile(x))[:200])
+# ④c ccdeps 包装
+with tempfile.TemporaryDirectory() as td:
+    env = dict(CLEAN, S2A_CCDEPS_DIR=td, PATH=os.path.join(ROOT, 'android/tools/ccdeps') + os.pathsep + CLEAN.get('PATH', ''))
+    inc = [f'-I{os.path.join(ROOT, x)}' for x in ('.', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex', 'graphics/nvn/replay')]
+    obj = os.path.join(td, 'rp_exec.o')
+    r = subprocess.run(['cc', '-O0', '-std=c11', '-D_DEFAULT_SOURCE', '-w', *inc, '-c', 'graphics/nvn/replay/rp_exec.c', '-o', obj], capture_output=True, text=True, env=env)
+    deps = ' '.join(open(os.path.join(td, f)).read() for f in os.listdir(td) if f.endswith('.d'))
+    ok(r.returncode == 0 and os.path.exists(obj), 'ccdeps 包装照原样编出目标文件', r.stderr[-300:])
+    ok(os.path.join(ROOT, 'graphics/nvn/replay/rp_exec.c') in deps and os.path.join(ROOT, 'graphics/nvn/replay/') in deps.replace('rp_exec.c', '')
+       and os.path.join(ROOT, 'graphics/nvn/gfx/nvn/') in deps, '.d 写到 S2A_CCDEPS_DIR、含 rp_exec.c 与它 include 的仓库头文件（绝对路径）', deps[:300])
+with tempfile.TemporaryDirectory() as td:
+    env = dict(CLEAN, PATH=os.path.join(ROOT, 'android/tools/ccdeps') + os.pathsep + CLEAN.get('PATH', ''))
+    env.pop('S2A_CCDEPS_DIR', None)
+    obj = os.path.join(td, 'rp_exec.o')
+    r = subprocess.run(['cc', '-O0', '-std=c11', '-D_DEFAULT_SOURCE', '-w', *inc, '-c', os.path.join(ROOT, 'graphics/nvn/replay/rp_exec.c'), '-o', obj], capture_output=True, text=True, env=env, cwd=td)
+    ok(r.returncode == 0 and os.path.exists(obj) and not [f for f in os.listdir(td) if f.endswith('.d')], '没设 S2A_CCDEPS_DIR：原样透传、不写 .d', r.stderr[-200:])
 for plat, want in (('Linux', list(g.KEYS)), ('Darwin', [k for k in g.KEYS if k != 'dq'])):
     got = subprocess.run([sys.executable, 'android/tools/gate_keys.py', 'keys', '--platform', plat], capture_output=True, text=True).stdout.split()
     ok(got == want, f'keys --platform {plat}：{" ".join(want)}', ' '.join(got))

@@ -311,6 +311,7 @@ class Program
             [nameof(Capabilities.SupportsCubemapView)] = "View sharing or copy decision",
             [nameof(Capabilities.SupportsViewportSwizzle)] = "Dynamic viewport state",
             [nameof(Capabilities.SupportsIndirectParameters)] = "MME command execution path",
+            [nameof(Capabilities.S2AMaximumComputeWorkGroupInvocations)] = "Read only by the direct compiler's accessor; the Ryujinx GpuAccessor keeps the IGpuAccessor default 0, so host-cache translation never sees it",
             [nameof(Capabilities.TextureBufferOffsetAlignment)] = "VTG view range and dynamic support-buffer offsets",
         };
         var baseline = Context().Capabilities;
@@ -403,6 +404,7 @@ class Program
             [nameof(Capabilities.S2ASpirv15)] = typeof(bool),
             [nameof(Capabilities.S2ASpirvLayerExt)] = typeof(bool),
             [nameof(Capabilities.S2ASpirvLayerNv)] = typeof(bool),
+            [nameof(Capabilities.S2AMaximumComputeWorkGroupInvocations)] = typeof(int),
         };
         Check("capability field names and types are fully classified", fields.Length == expectedTypes.Count && fields.All(field => expectedTypes.TryGetValue(field.Name, out var type) && type == field.FieldType), new { count = fields.Length });
         foreach (var field in fields)

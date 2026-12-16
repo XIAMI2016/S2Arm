@@ -3,6 +3,7 @@
 #include "nvn_obj.h"
 #include "nvn2_cmd.h"
 #include "nvn_backend.h"
+#include "rp_access.h"
 #include "nvn_fmt_info.h"
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
@@ -10,12 +11,17 @@
 #include "../replay/rp_fps_seg.h"
 #include "../replay/rp_res.h"
 #include "../replay/rp_shader.h"
+#ifdef S2A_TEST_STORE_ORDER
+#include "../replay/rp_rec.h"
+#endif
 #include "../replay/rp_pipe_norm.h"   // 预热派生「不挂」变体的键（t_pass_superset ④）
 #include "nvn_refl.h"
 #include "nvn_dirty.h"
 #include "nvn_deswizzle.h"
 #include "../replay/nvn_unimpl.h"
 #include "../replay/nvn_plat.h"
+#include "../replay/rp_pipe_memo.h"   // 回放私有管线备忘的键（t_pipe_memo ⑤）
+static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备忘（产品缺省开）；其余档关，旧用例照旧从替身后端看每次取管线的描述
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -46,7 +52,7 @@ const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_c
 void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
-static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省 1＝允许一格在飞；用例固定 0，测的是「真等」这条契约）
+static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省：鸿蒙 6、其他平台 1；用例固定 0，测的是「真等」这条契约）
 static int g_flag_binst_hoist = -1;   // 用例设：开关 nvk_binst_hoist（-1 = 缺省）
 static int g_flag_compute_warm = -1;  // 用例设：开关 nvk_compute_warm（-1 = 缺省）
 static int g_cwarm_notes;
@@ -62,6 +68,7 @@ static int g_flag_pool_memo = 1;   // 用例设：开关 nvk_pool_memo 的值（
 static int g_flag_land_merge = 1;  // 用例设：开关 nvk_land_merge 的值（缺省同产品：开）；每 256 次登记才重读一次，换值后要用 rp_test_gw_merge_reload() 推一下
 static int g_flag_buf_dirtylog = -1, g_dirtylog_dflt = -1;   // 用例设：开关 nvk_buf_dirtylog（-1 = 没设，取产品写的缺省；--dirtylog-off 整套以 0 跑一遍）。受跟踪的池都有替身日志，见「脏页追加日志替身」
 static int g_flag_land_noresync = -1;
+static int g_flag_mirror2_max_mb = -1;
 static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺省同产品：视图表按存储认视图）；每 256 次取视图重读一次，换值后要用 vf_push() 推一下
 static int g_flag_vf_sets = 1024;   // 用例设：视图表组数（复位时读；钉满整表的用例设 128 = 旧容量，3000 个视图才填得满）
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
@@ -75,22 +82,49 @@ static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   
 static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_flag_gland;   // 用例设：开关 nvk_tex_gpu_land（产品缺省开；这里缺省 0：别的用例不受按需落回的推迟影响）
 static int g_flag_gland_eager;   // 用例设：开关 nvk_gland_eager（主动落回；产品缺省开，这里缺省 0：按需落回各用例照原样验）
+static int g_flag_gland_skip_same = -1;
 static int g_gland_dflt = -1, g_gland_eager_dflt = -1;   // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_flag_linear_wb = -1, g_flag_linear_upload = -1;   // 用例设：开关 nvk_linear_wb / nvk_linear_upload（-1 = 取产品写的缺省）
-static int g_lwb_dflt = -1, g_lup_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
+static int g_lwb_dflt = -1, g_lup_dflt = -1, g_bind_part_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
 static int g_ubo_split_flag = -1, g_count_scalar, g_scalar_lookup[2];
 static void (*g_prebind_observe_draw)(void);
+static void (*g_cbuf_observe_pass_begin)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
+static int g_flag_park_byres = 1;   // 用例设：开关 nvk_park_byres（通道外操作按资源落地挂起清除；同代码缺省：开）
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
+static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
+static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
+static int g_perf_diag_flag = 1, g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+static unsigned g_same_env_reads;
+static _Atomic unsigned g_perf_writes;
+static int g_perf_bind_flag = -1, g_perf_drv_flag = -1;
+void rp_test_same_env_read(void) { g_same_env_reads++; }
+void rp_test_perf_write(void) { atomic_fetch_add_explicit(&g_perf_writes, 1, memory_order_relaxed); }
+#endif
+// 取视图备忘两路 / 沿用开关的代码缺省（替身被问到时记下）：用例没设 T_VIEW_WAYS / T_VIEW_REUSE 时按代码缺省算期望，不在用例里另写一份缺省
+//   （#2893 把两路改缺省 2、沿用改缺省 1 后，t_view_ways 仍按直接映射期望「16 次全未中」，含它的树上必红，门禁误当偶发）
+static int g_vw_dflt = -1, g_vr_dflt = -1;
+static int vw_eff(void) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : g_vw_dflt == 2 ? 2 : 1; }
+static int vr_eff(void) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : g_vr_dflt > 0 ? g_vr_dflt : 0; }
+static int g_cbuf_gwp_flag;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_pipe_memo")) { const char *e = getenv("T_PIPE_MEMO"); return e ? atoi(e) : g_flag_pipe_memo; }   // 负对照：--pipe-memo 档设 T_PIPE_MEMO=0 必须红
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
+    if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
+    if (!strcmp(name, "nvk_hitch_log")) return g_perf_hitch_flag;
+#ifdef S2A_TEST_REPLAY_PERF
+    if (!strcmp(name, "nvk_bind_fast") && g_perf_bind_flag >= 0) return g_perf_bind_flag;
+    if (!strcmp(name, "nvk_drv_memo") && g_perf_drv_flag >= 0) return g_perf_drv_flag;
+#endif
+    if (!strcmp(name, "nvk_park_byres")) return g_flag_park_byres;
     if (!strcmp(name, "nvk_ds_none")) return g_flag_ds_none < 0 ? dflt : g_flag_ds_none;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -101,11 +135,15 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_reupload_diag")) return g_flag_tdiag;
     if (!strcmp(name, "nvk_tex_gpu_land")) { g_gland_dflt = dflt; return g_flag_gland; }
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
+    if (!strcmp(name, "nvk_gland_skip_same")) return g_flag_gland_skip_same < 0 ? dflt : g_flag_gland_skip_same;
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
-    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
+    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return g_cbuf_gwp_flag ? 1 : e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
+    if (!strcmp(name, "nvk_report_ts_no_flush")) return g_flag_report_ts_no_flush < 0 ? dflt : g_flag_report_ts_no_flush;
+    if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
+    if (!strcmp(name, "nvk_mirror2_max_mb")) return g_flag_mirror2_max_mb < 0 ? dflt : g_flag_mirror2_max_mb;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
@@ -130,9 +168,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pass_area")) return g_flag_pass_area < 0 ? dflt : g_flag_pass_area;
     if (!strcmp(name, "nvk_thin_clear")) return 1;   // 薄通道 b 的机制用例照开着跑（同 S2Harmony 整套环境）；安卓产品缺省 NVK_THIN_CLEAR_DEFAULT = 0 不受影响
     if (!strcmp(name, "nvk_view_memo")) { const char *e = getenv("T_VIEW_MEMO"); return e ? atoi(e) : dflt; }   // 整套用例可在取视图备忘开 / 关两档各跑一遍
-    if (!strcmp(name, "nvk_bind_part")) { const char *e = getenv("T_BIND_PART"); return e ? atoi(e) : dflt; }   // 2 = 沿用项再按原路构造一遍逐项比对
-    if (!strcmp(name, "nvk_view_memo_ways")) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : dflt; }   // 2 = 两路组相联：整套用例照跑，取到的视图与直接映射相同
-    if (!strcmp(name, "nvk_view_reuse")) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : dflt; }   // 2 = 沿用一次、按原路再取一次逐次比对：整套用例跑一遍，期望不一致 0 次
+    if (!strcmp(name, "nvk_bind_part")) { g_bind_part_dflt = dflt; const char *e = getenv("T_BIND_PART"); return e ? atoi(e) : dflt; }   // 2 = 沿用项再按原路构造一遍逐项比对
+    if (!strcmp(name, "nvk_view_memo_ways")) { g_vw_dflt = dflt; const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : dflt; }   // 2 = 两路组相联：整套用例照跑，取到的视图与直接映射相同
+    if (!strcmp(name, "nvk_view_reuse")) { g_vr_dflt = dflt; const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : dflt; }   // 2 = 沿用一次、按原路再取一次逐次比对：整套用例跑一遍，期望不一致 0 次
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
     if (!strcmp(name, "nvk_ub_opt")) return g_flag_ub_opt < 0 ? dflt : g_flag_ub_opt;
     if (!strcmp(name, "nvk_split_pass")) return g_flag_split_pass < 0 ? dflt : g_flag_split_pass;
@@ -164,12 +202,22 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 }
 int dm_fps_setting(void) { return 30; }
 int s2a_nvn_rast_flip = 1;   // 建队列时窗口原点在左下（NVN 缺省）
-uint64_t nvn_ga2ca(uint64_t a) { return a + 0x1000; }   // 与恒等不同：证明延后绑定确实做了地址换算
+static uint64_t g_store_vb_ga[2];
+static int g_store_vb_calls[2];
+#ifdef S2A_TEST_STORE_ORDER
+static int g_store_afbc, g_store_afbc_calls, g_store_batch_visits;
+uint64_t rp_test_store_afbc_generation(void) { return g_store_afbc && ++g_store_afbc_calls >= 2; }
+void rp_test_store_note_range(void) { g_store_batch_visits++; }
+#endif
+uint64_t nvn_ga2ca(uint64_t a) {
+    if (a) for (int i = 0; i < 2; i++) if (a == g_store_vb_ga[i]) g_store_vb_calls[i]++;
+    return a + 0x1000;   // 与恒等不同：证明延后绑定确实做了地址换算
+}
 static int g_ft_hit;   // 脏页追踪的替身（真的在 hle_nvn.c）：nvn_ft_written 此刻的答案，用例直接定
 int nvn_ft_written(const tex_t *t) { if (g_ft_hit) nvn_be_tex_cpu_written(t); return g_ft_hit; }   // 与 hle_nvn.c 一致：命中时它自己记「CPU 写过」（会把 GPU 写过的归属清掉）
 
 // ---------- 后端替身：段只记账；完成由用例手动触发 ----------
-struct nvn_gpu_cmd_s { int live, is_pre; uint32_t nts; nvn_gpu_timestamp_result ts[64]; };
+struct nvn_gpu_cmd_s { int live, is_pre; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[64]; };
 static struct nvn_gpu_cmd_s g_fake_cmd, g_fake_pre;   // 主段 / 前置段各一个替身
 // 只供读写顺序夹具：编码时保存写入快照和绘制所用缓冲，最后按各段「前置、主段」顺序模拟 GPU 执行。
 static int g_order_active, g_order_seg, g_order_n, g_order_overflow;
@@ -184,7 +232,7 @@ void nvn_hle_submit_lock(void) { g_rt_locks++; CHECK(g_rt_locks == g_rt_unlocks 
 void nvn_hle_submit_unlock(void) { g_rt_unlocks++; CHECK(g_rt_unlocks == g_rt_locks); }
 static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t y, uint64_t i) { return (uint8_t)(0x40 + layer * 17 + level * 5 + ((uint64_t)yo + y) * 3 + ((uint64_t)xo + i)); }
 static void fake_complete(uint32_t status);   // 定义在本文件后面
-static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
+static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; uint32_t nocc; uint64_t occ[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
 static uint64_t g_fdone;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
@@ -198,14 +246,19 @@ void nvn_gpu_timestamp(nvn_gpu_cmd c, uint32_t slot, uint32_t type) {
     if (g_ts_calls < 128) g_ts_types[g_ts_calls] = type;
     g_ts_calls++; c->ts[slot] = (nvn_gpu_timestamp_result){.host_ns = 1000 + 100 * (uint64_t)g_ts_calls, .valid = 1}; c->nts = slot + 1;
 }
-void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) { (void)c; if (g_nocc_log < 32) g_occ_log[g_nocc_log] = slot; g_nocc_log++; }
+static uint64_t g_fake_occ_per_draw; static int g_fake_auto_idle;
+void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) {
+    if (c) { c->occ_cur = slot; if (slot >= 0 && (uint32_t)slot < 64 && (uint32_t)slot + 1 > c->occ_n) c->occ_n = (uint32_t)slot + 1; }
+    if (g_nocc_log < 32) g_occ_log[g_nocc_log] = slot;
+    g_nocc_log++;
+}
 static int g_begin_fail_at;   // 第几次开主段失败（1 = 下一次；0 = 都成功）
 static int g_pre_fail_once;
 nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err) { (void)err; g_begins++;
     struct nvn_gpu_cmd_s *c = d && d->label && strstr(d->label, "pre") ? &g_fake_pre : &g_fake_cmd;
     if (c == &g_fake_cmd && g_begin_fail_at && !--g_begin_fail_at) { *out = NULL; if (err) err->why[0] = 0; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
     if (c == &g_fake_pre && g_pre_fail_once) { g_pre_fail_once = 0; *out = NULL; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
-    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->live = 1; c->is_pre = c == &g_fake_pre; *out = c;
+    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->occ_cur = -1; c->occ_n = 0; memset(c->occ_val, 0, sizeof c->occ_val); c->live = 1; c->is_pre = c == &g_fake_pre; *out = c;
     if (g_order_active && !c->is_pre) g_order_seg++;
     if (!c->is_pre) g_occ_slots_decl = d ? d->occlusion_slots : 0;
     return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -231,8 +284,11 @@ int nvn_gpu_arena_fill_take(uint64_t t) {
     }
     return 0; }
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { fill_run_to(UINT64_MAX); c->live = 0; g_aborts++; }
+// t_fence_sync：后端收到提交那一刻，被盯的同步对象是否已按这次的栅栏值对游戏线程可见（可见即可能等到后端还没见过的值）
+static const sync_t *g_watch_sync; static int g_watch_pub_at_commit = -1;
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
-    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_npend++; return (nvn_gpu_rc){NVN_GPU_OK}; }
+    if (g_watch_sync) { uint64_t v = 0; g_watch_pub_at_commit = sync_published(g_watch_sync, &v) && v == signal; }
+    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_pend[g_npend].nocc = c->occ_n; memcpy(g_pend[g_npend].occ, c->occ_val, sizeof c->occ_val); g_npend++; if (g_fake_auto_idle && !c->is_pre && (signal % 64u) != 0u) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)timeout_ns; (void)err; if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT}; }
 // 贴图 / 视图 / 采样器 / 上传：只记账。贴图的 echo：第 0 级第 0 层（三维 = 整个体积）最近一次上传的源，copy_tex_buf 读回它（帧回放载回核对）
 struct nvn_gpu_tex_s { nvn_gpu_tex_desc d; uint64_t access_id; int ord; uint32_t px[4][4]; int views, released; uint8_t *echo; uint64_t echo_n, echo_row, echo_slice; }; struct nvn_gpu_view_s { nvn_gpu_tex of; int has_v; int rid; int tag; view_t v; nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; }; struct nvn_gpu_samp_s { int x; };   // ord：后端贴图的递增序号；px：像素替身（4 个 mip × 4 层各一个 32 位字）；v：建视图时收到的视图记录
@@ -341,6 +397,15 @@ void nvn_dirty_slot_stats(int *live, int *used, uint64_t *adds) { *live = 0; *us
 uint64_t nvn_dirty_now(void) { return g_dirty_now; }
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { (void)addr; (void)len; return g_dirty_written > stamp; }
 
+// 回写读时等（rp_exec.c lrw_release / fx_need_wait）的 nvn_dirty 替身：本文件不链 nvn_dirty.c（上面已有一整套 nvn_dirty_* 桩）。
+//   武装成败由用例设；调用次数与参数记下来给用例核（缺页里真等的行为在 t_dirty_readwait 里真缺页测）。
+static int g_lrw_arm_ok = 1, g_lrw_arm_n, g_lrw_land_n;
+static const void *g_lrw_arm_addr; static size_t g_lrw_arm_len; static uint64_t g_lrw_arm_fence;
+int nvn_dirty_rw_arm(const void *a, size_t l, uint64_t f) { g_lrw_arm_n++; g_lrw_arm_addr = a; g_lrw_arm_len = l; g_lrw_arm_fence = f; return g_lrw_arm_ok; }
+void nvn_dirty_rw_land(uint64_t f) { (void)f; g_lrw_land_n++; }
+void nvn_dirty_rw_enable(int (*d)(uint64_t)) { (void)d; }
+void nvn_dirty_rw_stats(uint64_t *o) { memset(o, 0, sizeof(uint64_t) * NVN_DIRTY_RW_ST_N); }
+
 // 缓冲替身：记每次按 GPU 顺序的写（偏移、长度、首 8 字节）
 struct nvn_gpu_buf_s { uint64_t bytes, access_id; uint8_t *cpu; };
 static int g_buf_cpu_auto;   // 1 = 新建的缓冲各带一块自己的 CPU 可见内存（两份池镜像要分得开的用例用）
@@ -365,6 +430,24 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
+static int g_rb_buf_creates, g_rb_inval_calls, g_rb_inval_fail;
+nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) {
+    g_rb_buf_creates++;
+    return nvn_gpu_buf_create(bytes, NVN_GPU_MEM_SHARED, NULL, out, err);
+}
+int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes) {
+    (void)offset; (void)bytes;
+    g_rb_inval_calls++;
+    if (!b || g_rb_inval_fail) return 0;
+    return 1;
+}
+static int g_dm_prep_calls;
+static struct { void *addr; size_t len; } g_dm_prep[64];
+void dm_guest_write_prepare(void *addr, size_t len) {
+    if (g_dm_prep_calls < 64) { g_dm_prep[g_dm_prep_calls].addr = addr; g_dm_prep[g_dm_prep_calls].len = len; }
+    g_dm_prep_calls++;
+}
+static uint8_t g_tb_xor;
 void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out) { memset(out, 0, sizeof *out); (void)t; }   // 调试读回用；用例不开那个开关
 static struct { nvn_gpu_tex s, d; uint32_t sl, sy, dl, dy; NVNcopyRegion sr, dr; } g_ct[8]; static int g_nct;
 void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t slayer, const NVNcopyRegion *sr, nvn_gpu_tex dst, uint32_t dlevel, uint32_t dlayer, const NVNcopyRegion *dr) {
@@ -381,7 +464,7 @@ static int g_tb_misaligned;   // 拷到缓冲的偏移不满足后端规则（4 
 void nvn_gpu_copy_tex_buf(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t level, uint32_t layer, const NVNcopyRegion *r, nvn_gpu_buf dst, uint64_t off, uint64_t row_bytes, uint64_t image_bytes) {
     (void)c; tb_note(0, src, level, layer, r, row_bytes, image_bytes); if (off & 3) g_tb_misaligned++;
     if (g_tb_fill && dst && dst->cpu && r && row_bytes && image_bytes / row_bytes * row_bytes <= dst->bytes - off) {   // 「GPU 内容」= gpu_byte(层, 级, 区域原点, 行, 字节)
-        for (uint64_t y = 0; y < image_bytes / row_bytes; y++) for (uint64_t i = 0; i < row_bytes; i++) dst->cpu[off + y * row_bytes + i] = gpu_byte(layer, level, r->yoffset, r->xoffset, y, i);
+        for (uint64_t y = 0; y < image_bytes / row_bytes; y++) for (uint64_t i = 0; i < row_bytes; i++) dst->cpu[off + y * row_bytes + i] = (uint8_t)(gpu_byte(layer, level, r->yoffset, r->xoffset, y, i) ^ g_tb_xor);
     } else if (src && src->echo && dst && dst->cpu && r && !level && !r->xoffset && !r->yoffset && row_bytes == src->echo_row && image_bytes <= src->echo_slice &&
                (uint64_t)layer * src->echo_slice + image_bytes <= src->echo_n && off + image_bytes <= dst->bytes) {   // 读回最近一次上传的内容（三维 layer = 片号）
         memcpy(dst->cpu + off, src->echo + (uint64_t)layer * src->echo_slice, (size_t)image_bytes);
@@ -390,7 +473,9 @@ void nvn_gpu_copy_buf_tex(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t off, uint64_t
     (void)c; (void)src; (void)off; tb_note(1, dst, level, layer, r, row_bytes, image_bytes); }
 // 同存储不同视图共用代号；释放后再建不能因指针复用而沿用代号。
 static uint64_t g_access_id;
+static unsigned g_buf_span_calls, g_view_span_calls;
 int nvn_gpu_buf_access_span(nvn_gpu_buf b, uint64_t off, uint64_t bytes, nvn_gpu_access_span *out) {
+    g_buf_span_calls++;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     if (!b || !bytes || off > b->bytes || bytes > b->bytes - off) return 0;
@@ -398,6 +483,7 @@ int nvn_gpu_buf_access_span(nvn_gpu_buf b, uint64_t off, uint64_t bytes, nvn_gpu
     out->storage = b->access_id; out->off = off; out->bytes = bytes; return 1;
 }
 int nvn_gpu_view_access_span(nvn_gpu_view v, nvn_gpu_access_span *out) {
+    g_view_span_calls++;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     if (!v) return 0;
@@ -500,6 +586,18 @@ enum { FAKE_LOG_CAP = 64, AUTO_LOG_CAP = 1024 };
 static int g_log_fake_on, g_log_fake_bad; static uint64_t g_log_head, g_log_ident = 7;
 static struct { uintptr_t a, b; } g_log_ev[FAKE_LOG_CAP];
 static uint8_t g_log_unarmed[BLOCK_TEST_PAGES];   // 1 = 这一页加保护被并发解保护挡住（nvn_dirty_page_armed 答 0）
+static uint64_t g_manual_log_reads;
+static uint64_t g_test_log_ser;
+#ifndef T_LOG_APPEND
+#define T_LOG_APPEND() ((void)g_test_log_ser++)   // 一次写缺页：真实现先追加日志事件、推日志序号，再推页代号（draw_same 档在包含本文件前换成它自己的序号）
+#endif
+static int g_test_log_settled;
+#ifdef S2A_TEST_LOG_SERIAL_SKIP
+uint64_t nvn_dirty_log_serial(int *settled) {
+    if (settled) *settled = g_test_log_settled;
+    return g_test_log_ser;
+}
+#endif
 static uint64_t g_alog_events, g_alog_reads;   // 自动日志一共补了多少条事件、被读了几次（用例核「缺省开那一档真走了日志路」）
 static int fake_log_manual(const void *span) { return g_log_fake_on && g_block_mem && span == g_block_mem; }
 static int fake_log_ok(const void *span) { return fake_log_manual(span) && !g_log_fake_bad && !g_block_unreliable; }
@@ -529,6 +627,7 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
 }
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *, uintptr_t, uintptr_t), void *user) {
     if (fake_log_manual(span)) {
+        g_manual_log_reads++;
         if (!fake_log_ok(span) || ident != g_log_ident || g_log_head - *cursor > FAKE_LOG_CAP) return 0;
         for (uint64_t i = *cursor; i < g_log_head; i++) fn(user, g_log_ev[i % FAKE_LOG_CAP].a, g_log_ev[i % FAKE_LOG_CAP].b);
         *cursor = g_log_head; return 1;
@@ -558,10 +657,12 @@ static void fake_log_write(size_t page, uint8_t v) {   // 游戏写一页：内�
 static int g_pass_open, g_bind_outside, g_draw_outside;   // 通道开着没有；图形阶段的绑定在通道外到达的次数（真后端会置粘滞、整段作废）
 static int g_tbuf_created, g_tbuf_in_pass, g_tbuf_binds[6];
 static struct { nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; } g_tbuf_bound[6], g_itbuf_bound;   // g_itbuf_bound：最后一次绑的存储纹素缓冲（IMAGE_TBUF；视图编码后就释放，绑定时记下）
+static int g_tbuf_no_snorm;   // 1 = 替身设备建不出 SNORM 纹素缓冲视图
 nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, uint32_t fmt, nvn_gpu_view *out, nvn_gpu_err *err) {
     (void)err; *out = NULL;
-    // 本单测用到的四字节格式（SNORM 两种也收：负对照时看得到「绑的格式不对」，而不是建视图失败）
-    if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
+    if (g_tbuf_no_snorm && (fmt == NVN_FORMAT_RGBA8SN || fmt == NVN_FORMAT_RG16SN)) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
+    // 本单测用到的格式（SNORM 两种也收：负对照时看得到「绑的格式不对」，而不是建视图失败；R16 / R32F：顶点转计算的属性缓冲纹理）
+    if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_R16 && fmt != NVN_FORMAT_R32F && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
                fmt != NVN_FORMAT_RGBA8SN && fmt != NVN_FORMAT_RG16SN) || !bytes || (off & 3) || (bytes & 3) || off > b->bytes || bytes > b->bytes - off)
         return (nvn_gpu_rc){NVN_GPU_E_ARG};
     nvn_gpu_view v = calloc(1, sizeof *v); if (!v) return (nvn_gpu_rc){NVN_GPU_E_OOM};
@@ -591,6 +692,9 @@ static void area_note(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
     (void)c; if (g_npd < 8) g_pd[g_npd] = *d; g_npd++; g_pass_open = 1;
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_cbuf_observe_pass_begin) g_cbuf_observe_pass_begin();
+#endif
     g_area_set = d->area_w && d->area_h; g_area_x = d->area_x; g_area_y = d->area_y; g_area_w = d->area_w; g_area_h = d->area_h; g_area_fw = d->w; g_area_fh = d->h;
     if (!g_color_sample_test) return;
     g_color_target = d->color[0].view;
@@ -601,7 +705,7 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
         g_color_target->of->px[0][0] = rgba;
     }
 }
-void nvn_gpu_pass_end(nvn_gpu_cmd c) { (void)c; g_pass_ends++; g_pass_open = 0; }
+void nvn_gpu_pass_end(nvn_gpu_cmd c) { if (c) c->occ_cur = -1; g_pass_ends++; g_pass_open = 0; }
 static int g_npd_now(void) { return g_npd; } static int g_ends_now(void) { return g_pass_ends; }
 static int g_ndisp_now(void);
 static struct { uint32_t bits; int ndisp; } g_bar[8]; static int g_nbar;   // 每次屏障：交了哪些位、当时已派发几次
@@ -609,11 +713,15 @@ static int g_fb_notes;   // 回放告诉后端「下一笔反馈快照要重拍�
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd c) { (void)c; g_fb_notes++; }
 void nvn_gpu_barrier_note(nvn_gpu_cmd c, uint32_t bits) { (void)c; (void)bits; }
 static int g_fake_cut_ok = 1;   // 替身：通道中间能不能交段（反馈快照沿用中 = 0）
+static int g_fake_cut_why = -1; // 替身：阻断原因位掩码（<0 按 g_fake_cut_ok 退回 0/4）
 uint64_t nvn_gpu_pass_area_saved(nvn_gpu_cmd c, unsigned *extra_cuts) { (void)c; if (extra_cuts) *extra_cuts = 0; return 0; }   // 档位 2（自动窗口）要后端有这项；替身不报省下的像素
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c);
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) { (void)c; return g_fake_cut_why >= 0 ? (unsigned)g_fake_cut_why : (g_fake_cut_ok ? 0u : 4u); }
 int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c) { (void)c; return g_fake_cut_ok; }
 void nvn_gpu_barrier(nvn_gpu_cmd c, uint32_t bits) { (void)c; g_barrier_bits |= bits; g_barrier_at = g_npd; if (g_nbar < 8) { g_bar[g_nbar].bits = bits; g_bar[g_nbar].ndisp = g_ndisp_now(); } g_nbar++; }
 static int g_compute_read_barriers;
-void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) { (void)c; CHECK(!g_pass_open); g_compute_read_barriers++; }
+static int g_disp_npd = -1, g_cr_npd = -1, g_fill_npd = -1;   // 最近一次派发 / 计算读屏障到达时已开过几个通道（t_park_byres）
+void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) { (void)c; CHECK(!g_pass_open); g_compute_read_barriers++; g_cr_npd = g_npd; }
 // 帧日志替身（生产在 android/native/nvn/nvn_vk_frame_log.c，回放核心按弱引用调）：记次数与最后一次读数（#1501 D①）
 static int g_fl_presents, g_fl_fences; static uint64_t g_fl_acq_ns, g_fl_pres_ns;
 void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) { g_fl_presents++; g_fl_acq_ns = acquire_ns; g_fl_pres_ns = present_ns; }
@@ -671,11 +779,11 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
 struct nvn_gpu_shader_s { int x; }; struct nvn_gpu_pipe_s { int x; };
 static struct nvn_gpu_shader_s g_fsh[5]; static struct nvn_gpu_pipe_s g_fpipe;
 static struct rp_prog g_fprog, g_variant_prog; static struct nvn_gpu_shader_s g_variant_fs; static int g_rt_variant;
-static int g_resolves, g_resolve_rc; static struct rp_shader_req g_last_req;
+static int g_resolves, g_resolve_rc; static struct rp_shader_req g_last_req; static struct rp_shader_req g_req_log[8]; static int g_req_n;   // g_req_log：逐次取程序的请求（用例自己清 g_req_n）
 static struct rp_prog g_gprog2; static const struct rp_prog *g_gresolve_next;   // 图形出库回退用例：拒收后解析交「现编版」g_gprog2
 static const struct rp_prog *g_resolve_seq[4]; static int g_resolve_seq_n, g_resolve_seq_i;   // 分层通道用例：逐次解析依次交这几份程序（最后一份一直用）
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
-    g_resolves++; g_last_req = *q;
+    g_resolves++; g_last_req = *q; if (g_req_n < 8) g_req_log[g_req_n] = *q; g_req_n++;
     if (!g_resolve_rc && g_resolve_seq_n) { *out = g_resolve_seq[g_resolve_seq_i < g_resolve_seq_n ? g_resolve_seq_i++ : g_resolve_seq_n - 1]; return 0; }
     *out = g_resolve_rc ? NULL : g_gresolve_next ? g_gresolve_next : (g_rt_variant && q->rt_format[0] == NVN_FORMAT_RGBA32UI ? &g_variant_prog : &g_fprog);
     return g_resolve_rc;
@@ -685,6 +793,7 @@ static struct rp_prog g_cprog; static int g_cresolves, g_cresolve_rc, g_cpipe_ge
 static nvn_gpu_buf g_disp_ind; static uint64_t g_disp_off;
 static int g_ndisp_now(void) { return g_ndisp; }
 static nvn_gpu_binding g_cb[16]; static uint32_t g_ncb; static int g_cbinds;
+static struct { nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; } g_cbt[16];   // 计算阶段最后一次绑定里每一项缓冲纹理视图的内容（绑定时记下：视图派发后就释放）
 static struct rp_prog g_cprog2; static const struct rp_prog *g_cresolve_next; static int g_lib_reject_calls;
 int rp_shader_resolve_compute(const struct rp_prog **out) { g_cresolves++; *out = g_cresolve_rc ? NULL : (g_cresolve_next ? g_cresolve_next : &g_cprog); return g_cresolve_rc; }
 // rp_shader_lib_reject 的替身：出库版标坏并切到「现编版」（计算 g_cprog2 / 图形 g_gprog2）；非出库版（lib_sourced=0）原样报 0
@@ -702,11 +811,17 @@ static struct { uint32_t stream; uint64_t off; } g_vb[4]; static int g_nvb;
 static nvn_gpu_binding g_fb[5][16]; static uint32_t g_nfb[5];
 static _Alignas(16) uint8_t g_arena[1 << 18]; static uint64_t g_arena_used; static struct nvn_gpu_buf_s g_arena_buf = { .bytes = sizeof g_arena, .cpu = g_arena };
 static uint32_t g_fs_spec_log[16]; static int g_fs_spec_n;   // 取管线时片元第 0 条特化常量（号 << 16 | 值），选层折叠逐层画用
+static int g_pipe_fail_nth;   // 非 0：第这么多次 pipe_get 报 UNSUPPORTED（只这一次；用例自己清）
 nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) { (void)mode; g_pipe_gets++; g_last_pdesc = *d;
+    if (g_pipe_fail_nth && g_pipe_gets == g_pipe_fail_nth) { *out = NULL; if (err) { memset(err, 0, sizeof *err); err->rc.code = NVN_GPU_E_UNSUPPORTED; snprintf(err->why, sizeof err->why, "fixture: pipe %d unsupported", g_pipe_fail_nth); } return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED}; }
     if (d->st[1].nspec && g_fs_spec_n < 16) g_fs_spec_log[g_fs_spec_n++] = (uint32_t)d->st[1].spec[0].id << 16 | (d->st[1].spec[0].bits & 0xffffu);
     *out = g_pipe_rc ? NULL : &g_fpipe; if (err) { memset(err, 0, sizeof *err); err->rc.code = g_pipe_rc; if (g_pipe_rc && g_pipe_why) snprintf(err->why, sizeof err->why, "%s", g_pipe_why); } return (nvn_gpu_rc){g_pipe_rc}; }
 void nvn_gpu_set_pipe(nvn_gpu_cmd c, nvn_gpu_pipe p) { (void)c; (void)p; g_set_pipes++; }
 static struct nvn_gpu_pipe_s g_fcpipe;
+// 间接四边形的换算（rp_indirect_quads.inc）要装一支固定的计算着色器；换算结果由 android/tests/vk 的真 Vulkan 夹具核，这里只给得出句柄
+nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out, nvn_gpu_err *err) { (void)s; (void)err; *out = (nvn_gpu_shader)(uintptr_t)0x1940; return (nvn_gpu_rc){NVN_GPU_OK}; }
+void nvn_gpu_shader_release(nvn_gpu_shader s) { (void)s; }
+void nvn_gpu_push(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t off, const void *data, uint32_t bytes) { (void)c; (void)st; (void)off; (void)data; (void)bytes; }
 nvn_gpu_rc nvn_gpu_cpipe_get(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) { (void)mode; (void)err; g_cpipe_gets++; g_cpipe_sh = cs->sh; *out = &g_fcpipe; return (nvn_gpu_rc){NVN_GPU_OK}; }
 static int g_ncopy4;   // 4 字节的缓冲拷贝：间接绘制把 GPU 侧 base instance 拷进驱动段 c0 + 0x644
 // 每次 4 字节拷贝的源 / 目标与录它时已发了几笔绘制（核「前移的拷贝排在生产者之后」）；每笔绘制发出时两阶段驱动段绑在哪（核「每笔一个切片、读到自己的记录」）
@@ -716,7 +831,7 @@ static int g_ncopyv, g_ncopy1; static uint32_t g_copyv_stages;   // 多区域拷
 static int g_hz_bump_at = -1;   // 第几笔绘制发出时把 rp_gpu_wr_gen 加一（替身：主段里录了一次写镜像的传输）
 // 按 GPU 顺序做的缓冲拷贝 / 填充（#1022：改 / 拷游戏内存的命令碰到还没落地的 GPU 写时走它）：g_gx_rec 开着就记下来
 static int g_gx_rec, g_ngx; static struct { char op; nvn_gpu_buf s, d; uint64_t soff, doff, n; uint32_t v; } g_gx[8];
-void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value) { (void)c;
+void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value) { (void)c; g_fill_npd = g_npd;
     CHECK(g_gx_rec); if (g_ngx < 8) { g_gx[g_ngx].op = 'f'; g_gx[g_ngx].d = dst; g_gx[g_ngx].doff = off; g_gx[g_ngx].n = bytes; g_gx[g_ngx].v = value; g_ngx++; } }
 void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {
     if (bytes == 4) { (void)c; g_ncopy1++; if (g_nc4 < 64) { g_c4[g_nc4].s = src; g_c4[g_nc4].soff = soff; g_c4[g_nc4].d = dst; g_c4[g_nc4].doff = doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; return; }
@@ -727,7 +842,7 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages) { (void)c; g_ncopyv++; g_copyv_stages |= stages;
     for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
 static int g_disp_in_pass;   // 派发到达时通道开着的次数（派发必须在通道外）
-void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp_in_pass += g_pass_open; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
+void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_npd = g_npd; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp_in_pass += g_pass_open; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
 static int g_bind_calls[5];   // 图形各阶段各发了几次绑定
@@ -740,7 +855,9 @@ void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uin
     for (uint32_t i = 0; i < n; i++) if (b[i].cls == NVN_GPU_RES_IMAGE_TBUF && b[i].u.view) {
         nvn_gpu_view v = b[i].u.view; g_itbuf_bound.buf = v->buf; g_itbuf_bound.off = v->off; g_itbuf_bound.bytes = v->bytes; g_itbuf_bound.format = v->format;
     }
-    if (st == NVN_GPU_SH_CS) { g_cbinds++; g_ncb = n; memcpy(g_cb, b, (n < 16 ? n : 16) * sizeof *b); return; }
+    if (st == NVN_GPU_SH_CS) { g_cbinds++; g_ncb = n; memcpy(g_cb, b, (n < 16 ? n : 16) * sizeof *b); memset(g_cbt, 0, sizeof g_cbt);
+        for (uint32_t i = 0; i < n && i < 16; i++) if (b[i].cls == NVN_GPU_RES_TBUF && b[i].u.view) { nvn_gpu_view v = b[i].u.view; g_cbt[i].buf = v->buf; g_cbt[i].off = v->off; g_cbt[i].bytes = v->bytes; g_cbt[i].format = v->format; }
+        return; }
     CHECK(st >= NVN_GPU_SH_VS && st <= NVN_GPU_SH_TES);
     if (st < NVN_GPU_SH_VS || st > NVN_GPU_SH_TES) return;
     if (!g_pass_open) g_bind_outside++;
@@ -754,6 +871,7 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
         else { int i = g_order_n++; g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 1; g_order_ev[i].buf = g_order_vbuf; g_order_ev[i].off = g_order_voff; }
     }
     g_gdraws++; g_last_da = *a; if (!g_pass_open) g_draw_outside++;
+    if (g_fake_occ_per_draw && c && c->occ_cur >= 0 && (uint32_t)c->occ_cur < 64) c->occ_val[c->occ_cur] += g_fake_occ_per_draw;
     if (g_last_dyn.has_sc) area_note(g_last_dyn.sc[0], g_last_dyn.sc[1], (uint32_t)g_last_dyn.sc[2], (uint32_t)g_last_dyn.sc[3]); else area_note(0, 0, g_area_fw, g_area_fh);
     if (g_color_sample_test) {
         nvn_gpu_view src = NULL;
@@ -771,9 +889,10 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
 }
 static uint32_t g_caps_remove;
 static uint32_t g_caps_extra;   // 用例临时打开的能力位（如间接计数多绘）
+static uint32_t g_caps_writable_stages;
 static uint32_t g_caps_min_ssbo; static uint64_t g_caps_max_ssbo;   // 用例临时设的 minStorageBufferOffsetAlignment / maxStorageBufferRange（0 = 不报，其余用例的口径）
 static uint32_t g_caps_min_texel, g_caps_max_texel; static uint64_t g_caps_max_ubo; static uint32_t g_caps_max_patch;   // g_caps_max_ubo / g_caps_max_patch：用例临时设的上限（0 = 不报）
-void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
+void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->storage_stages = g_caps_writable_stages; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
     out->min_texel_align = g_caps_min_texel; out->max_texel_elems = g_caps_max_texel; out->max_ubo_range = g_caps_max_ubo; out->max_patch_size = g_caps_max_patch; }
 static int g_arena697_fail;
 nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nvn_gpu_slice *out, nvn_gpu_err *err) { (void)c; (void)err;
@@ -812,7 +931,11 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
 #endif
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
-        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
+        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ ? g_fake_occ : (g_fake_occ_per_draw ? g_pend[i].occ : NULL); d.nocclusion = g_fake_occ ? g_fake_nocc : (g_fake_occ_per_draw ? g_pend[i].nocc : 0); d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
+        if (g_duration_only && d.time_kind == NVN_GPU_TIME_DEVICE) {
+            d.time_kind = NVN_GPU_TIME_DURATION;
+            d.gpu_t0 = d.gpu_t1 = 0;
+        }
 #ifdef S2A_GPU_LAND_TEST
         if (g_fake_bitmap && i == g_npend - 1) {
             d.readback_masks = g_fake_masks;
@@ -895,8 +1018,18 @@ static void t_fence_sync(void) {
     sync_t s; memset(&s, 0, sizeof s); stream a = {0};
     uint8_t *r = put(&a, OP_FENCE_SYNC, 8); sync_t *ps = &s; memcpy(r, &ps, 8); end(&a);
     uint64_t f0 = nvn_be_last_fence();
-    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
-    uint64_t got = 0; CHECK(sync_published(&s, &got) == 1 && got == f0 + 64 && nvn_be_last_fence() == f0 + 64);
+    g_watch_sync = &s; g_watch_pub_at_commit = -1;
+    submit1(&a);
+    g_watch_sync = NULL;
+    // 提交交给后端之前不许可见：否则游戏线程等这个值，后端回「从未提交过」、前端报超时
+    CHECK(g_watch_pub_at_commit == 0);
+    uint64_t got = 0; CHECK(sync_published(&s, &got) == 1 && got == f0 + 64 && nvn_be_last_fence() == f0 + 64);   // 提交之后：按这次提交的栅栏值发布
+    fake_complete(NVN_GPU_DONE_OK);
+    // 同一次提交里先录栅栏、后等它（首次围栏的对象）：队列内顺序成立，不报未实现
+    sync_t s2; memset(&s2, 0, sizeof s2); stream b = {0}; sync_t *p2 = &s2;
+    uint8_t *r1 = put(&b, OP_FENCE_SYNC, 8); memcpy(r1, &p2, 8); uint8_t *r2 = put(&b, OP_WAIT_SYNC, 8); memcpy(r2, &p2, 8); end(&b);
+    const uint64_t un0 = nvn_unimpl_count("sync", "wait_sync_unpublished"); submit1(&b); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_unimpl_count("sync", "wait_sync_unpublished") == un0 && sync_published(&s2, &got) == 1 && got == f0 + 128);
 }
 
 // CALL 目标核对替身（真身在 hle_nvn.c，本单测不链前端）：缺省都算活录制；用例把 g_call_reused 设成某个句柄，它就回 -1（块已被复用）
@@ -972,8 +1105,7 @@ static void t_deferred_bind(void) {   // 延后绑定：回放到这条时才读
     CHECK(rp_S.samp_bound[1][11] && rp_S.samp[1][11] == ((uint64_t)10 << 20)); // 句柄 0 属于录制时的池
 }
 
-// OP_BIND_TEX1 快路：非 defer / 无 AT / 单槽直接写 S->tex + 脏位；同值不脏；tbase/sbase 照加；
-// 128 起的分离槽要升 rp_tex_sep_gen；带 AT 的仍走通用解包（读游戏内存里的句柄）。
+// OP_BIND_TEX1：同值不脏，128 起的槽升分离槽代号，AT 每次读游戏内存。
 static void t_tex1_fast(void) {
     rp_state_reset();
     p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 7u | 3u << 20, .tbase = 0, .sbase = 0 };
@@ -994,6 +1126,119 @@ static void t_tex1_fast(void) {
     at.b.stage = 1; at.b.slot = 6 | BIND_TEX1_AT; at.guest = (uint64_t)(uintptr_t)&guest_h;
     CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][6] == guest_h);
     if (rp_S.tex[1][6] != guest_h) printf("RED S5-at：AT 槽 6 = %#llx，期望 %#llx\n", (unsigned long long)rp_S.tex[1][6], (unsigned long long)guest_h);
+    const int slots[] = {0, 127, 128, 255, 256, -1};
+    for (int is_at = 0; is_at < 2; is_at++) for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++) {
+        const int slot = slots[i];
+        const int valid = (unsigned)slot < RP_NTEX;
+        rp_state_reset();
+        rp_args_dirty[1] = 0;
+        const uint64_t sep = rp_tex_sep_gen[1], ver = rp_V.tex[1];
+        uint64_t patched = 0xabcdef0100100000ull;   // id 0、sampler 1；高 32 位不参与换算
+        at.b = (p_bind_tex1){1, slot | (is_at ? BIND_TEX1_AT : 0), is_at ? 0 : patched, 9, -2};
+        at.guest = (uint64_t)(uintptr_t)&patched;
+        CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1);
+        CHECK(rp_args_dirty[1] == valid && (rp_V.tex[1] != ver) == valid);
+        CHECK(rp_tex_sep_gen[1] == sep + (valid && slot >= NVN_SEPTEX_SLOT0));
+        if (valid) {
+            CHECK(rp_S.tex[1][slot] == ((UINT64_MAX << 20) | 9));
+            if (is_at) {
+                patched = 3;   // sampler 0 不加池起点，必须重读原位补丁
+                CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][slot] == 12);
+            }
+        }
+    }
+    at.b.stage = 6;
+    at.b.slot = BIND_TEX1_AT;
+    at.guest = (uint64_t)(uintptr_t)&guest_h;
+    const struct rp_ver bad_ver = rp_V;
+    CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && !memcmp(&rp_V, &bad_ver, sizeof rp_V));
+}
+
+
+static void t_state_apply_bindings(void) {
+    rp_state_reset();
+    memset(rp_args_dirty, 0, sizeof rp_args_dirty);
+    memset(rp_bind_dirty, 0, sizeof rp_bind_dirty);
+    rp_pso_dirty = rp_dss_dirty = 0;
+    const struct rp_state original = rp_S;
+    const struct rp_target original_target = rp_R;
+    const struct rp_ver original_ver = rp_V;
+    const uint64_t sep = rp_tex_sep_gen[1];
+    struct rp_state predicted = rp_S;
+    struct rp_target target = rp_R;
+    uint8_t chg = RP_CHG_DSS;
+    const uint64_t tex1_patch = 5u | 7u << 20;
+    const struct { p_bind_tex1 b; uint64_t guest; } tex1 = {
+        {1, 255 | BIND_TEX1_AT, 0, 0, 0}, (uint64_t)(uintptr_t)&tex1_patch
+    };
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX1, &tex1, sizeof tex1 + 8, &chg) == 1);
+    CHECK(predicted.tex[1][255] == tex1_patch && chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    p_bind_handles plain = {.stage = 1, .first = 127, .n = 2, .h = {11, 12}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &plain, sizeof plain + 8, &chg) == 1);
+    CHECK(predicted.tex[1][127] == 11 && predicted.tex[1][128] == 12);
+
+    uint64_t guest[] = {3u | 4u << 20, 2};
+    p_bind_handles later = {.stage = 1, .first = 128, .n = 2, .defer = 1, .src = (uint64_t)(uintptr_t)guest};
+    const p_bind_pool_bases bases = {10, 20};
+    memcpy(later.h + 2, &bases, sizeof bases);
+    p_bind_handles saved = later;
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &later, sizeof later + 8, &chg) == 1);
+    CHECK(predicted.tex[1][128] == (13u | 24u << 20) && predicted.tex[1][129] == 12);
+    CHECK(!memcmp(&later, &saved, sizeof later));   // 推演不能改录制里的句柄数组
+    if (memcmp(&later, &saved, sizeof later)) puts("RED S6-defer-record");
+
+    const p_bind_vbuf_single single = {.first = 15, .size = UINT32_MAX, .addr = 0x123400005678ull};
+    const p_bind_vbuf multi = {.first = 0, .n = 2, .r = {{200, 24}, {300, 0x100000050ull}}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &single, sizeof single + 8, &chg) == 1);
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &multi, sizeof multi + 8, &chg) == 1);
+    CHECK(predicted.vbuf[15].address == single.addr && predicted.vbuf[15].size == UINT32_MAX);
+    CHECK(predicted.vbuf[0].address == 200 && predicted.vbuf[1].address == 300 && predicted.vbuf[1].size == 0x100000050ull);
+
+    for (int i = 0; i < 2; i++) {
+        const uint32_t op = i ? OP_BIND_SSBO : OP_BIND_UBO;
+        const p_bind_buf ordinary = {1, 15, 0x8900, 0x200000004ull};
+        const NVNbufferRange range = {0x8800, 96};
+        const p_bind_buf deferred = {1 | BIND_BUF_DEFER, 14, (uint64_t)(uintptr_t)&range, 17};
+        p_bind_buf (*dst)[16] = i ? predicted.ssbo : predicted.ubo;
+        CHECK(rp_state_apply(&predicted, &target, op, &ordinary, sizeof ordinary + 8, &chg) == 1);
+        CHECK(rp_state_apply(&predicted, &target, op, &deferred, sizeof deferred + 8, &chg) == 1);
+        CHECK(dst[1][15].addr == 0x8900 && dst[1][15].size == ordinary.size);
+        CHECK(dst[1][14].stage == 1 && dst[1][14].index == 14 && dst[1][14].addr == 0x9800 && dst[1][14].size == 96);
+    }
+    CHECK(!memcmp(&rp_S, &original, sizeof rp_S) && !memcmp(&rp_R, &original_target, sizeof rp_R));
+    CHECK(!memcmp(&rp_V, &original_ver, sizeof rp_V) && rp_tex_sep_gen[1] == sep);
+    CHECK(!rp_pso_dirty && !rp_dss_dirty && !rp_args_dirty[1] && !rp_bind_dirty[1] && !rp_args_ubo[1]);
+
+    guest[0] = 22u | 6u << 20;
+    CHECK(rp_state_op(OP_BIND_TEX, &later, sizeof later + 8) == 1);
+    CHECK(rp_S.tex[1][128] == (32u | 26u << 20) && rp_S.tex[1][129] == 12);
+    CHECK(later.h[0] == rp_S.tex[1][128] && rp_tex_sep_gen[1] == sep + 1);
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1);
+    const uint64_t vbuf_ver = rp_V.vbuf;
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1 && rp_V.vbuf == vbuf_ver);
+    p_bind_vbuf_single longer = single;
+    longer.size--;
+    CHECK(rp_state_op(OP_BIND_VBUF, &longer, sizeof longer + 8) == 1);
+    CHECK(rp_S.vbuf[15].size == longer.size && rp_V.vbuf != vbuf_ver);
+    if (rp_S.vbuf[15].size != longer.size || rp_V.vbuf == vbuf_ver) puts("RED S7-vbuf-size");
+
+#ifdef S2A_TEST_TREG_SCRUB
+    // 推演查开关时不许替真实回放缓存它。两次读取之间模拟诊断配置变化。
+    rp_state_reset();
+    predicted = rp_S;
+    chg = RP_CHG_DSS;
+    const int split = g_ubo_split_flag;
+    g_ubo_split_flag = 0;
+    const p_bind_buf ubo = {1, 0, 0x1000, 4};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_UBO, &ubo, sizeof ubo + 8, &chg) == 1);
+    CHECK(chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    g_ubo_split_flag = 1;
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo + 8) == 1 && rp_args_ubo[1] && !rp_args_dirty[1]);
+    if (!rp_args_ubo[1] || rp_args_dirty[1]) puts("RED S8-live-ubo-policy");
+    g_ubo_split_flag = split;
+    rp_state_reset();
+#endif
 }
 
 static void t_program_stages(void) {
@@ -1214,7 +1459,7 @@ static void t_pool_many(void) {
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c（rp_draw.c 也是就地声明）
 typedef struct { uint64_t a, n; int live; } pm_ref_t;
 enum { PM_SLOTS = 24 };
-static pm_ref_t g_pmr[PM_SLOTS]; static uint8_t g_pm_arena[0x10000];
+static pm_ref_t g_pmr[PM_SLOTS]; static _Alignas(4096) uint8_t g_pm_arena[0x10000];
 static int pm_ref_find(uint64_t addr, uint64_t len, uint64_t *a, uint64_t *n) {
     int cand = -1;
     for (int i = 0; i < PM_SLOTS; i++) {
@@ -1250,12 +1495,13 @@ static void t_pool_memo(void) {
     for (int i = 0; i < NP; i++) pm_del(i);
     for (int i = 0; i < NP; i++) CHECK(pm_check(B + 0x8000 + (uint64_t)i * 0x200 + 0x10, 8) && rp_pool_find(B + 0x8000 + (uint64_t)i * 0x200 + 0x10, 8, NULL, NULL) == 0);
     pm_add(0, 0x0000, 0x1000); pm_add(1, 0x2000, 0x1000); pm_add(2, 0x4000, 0x2000);
-    // ① 命中：第一次走锁内二分并记下，同池另一处再问就命中备忘（两个入口各一次）
-    CHECK(pm_check(B + 0x10, 0x20));
+    // ① 第一次查 P0 的零长度尾端，预热 16 格备忘；换到 P1 后，回查 P0 的另一页，走原有备忘。
+    CHECK(pm_check(B + 0x1000, 0));
+    CHECK(pm_check(B + 0x2100, 0x40));
     uint64_t h0 = pm_hits();
     CHECK(pm_check(B + 0x800, 0x100));
     CHECK(pm_hits() == h0 + 2);
-    CHECK(pm_check(B + 0x2100, 0x40));                       // 另一个池：第一问走锁内二分并记下
+    CHECK(pm_check(B + 0x2100, 0x40));                       // 两池之间切换后仍能沿用旧记录
     uint64_t h1 = pm_hits(); CHECK(pm_check(B + 0x2200, 0x40) && pm_hits() == h1 + 2);
     // ② 装得下才算：越过池尾、池间空隙、恰好到池尾
     CHECK(pm_check(B + 0xf80, 0x100));                       // 越过 P0 尾：没有
@@ -1309,6 +1555,133 @@ static void t_pool_memo(void) {
     }
     for (int i = 0; i < PM_SLOTS; i++) if (g_pmr[i].live) pm_del(i);
     pm_flag(1);
+    CHECK(rp_pool_count() == n0);
+}
+
+// 存储缓冲「池剩余长度」备忘：同一地址连问复用；池换大小（代际推进）后必须重算，不能拿旧长度。
+#ifdef S2A_GPU_LAND_TEST
+extern uint64_t rp_test_sb_len(uint64_t addr, uint32_t size, int sbufp);
+static void t_sb_len_memo(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);   // 同址：备忘直接答
+    pm_del(4); pm_add(4, 0x2000, 0x1000);                 // 同起点缩成 4 KB：代际推进，旧长度作废
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x800);    // 同一个地址（备忘里存着 0x1800）：代际变了必须重算
+    CHECK(rp_test_sb_len(B + 0x3000, 0, 1) == 0);        // 原来 8 KB 池里的尾段，现在已在池外
+    CHECK(rp_test_sb_len(B + 0x2400, 0, 1) == 0xc00);
+    pm_del(4);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0);        // 池删了：同址也不在池里了
+    pm_add(4, 0x2000, 0x2000);                             // 池回来（地址没在备忘里留「不在池里」的旧答案）
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4);
+    CHECK(rp_pool_count() == n0);
+}
+// 代际来源缺席（弱符号 rp_pool_mirror_epoch 没链进来）：备忘没法知道池表变了，必须绕过备忘。
+//   同一地址调两次、中间改池，第二次必须跟着变——拿常量代际去比的写法在这里答旧长度。
+extern uint64_t rp_test_sb_len_noepoch(uint64_t addr, uint32_t size, int sbufp);
+static void t_sb_len_memo_noepoch(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4); pm_add(4, 0x2000, 0x1000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x800);
+    pm_del(4);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0);
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4);
+    CHECK(rp_pool_count() == n0);
+}
+#endif
+
+// 计算读扫描位图：有读访问位或 CBUF 的项置位，写项 / 无访问位项不置位。
+static void t_prog_read_mask(void) {
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p);
+    p.nent[0] = 3;
+    p.ent[0][0].access = NVN_GPU_ACC_R;
+    p.ent[0][1].src_kind = NVN_RB_CBUF;
+    p.ent[0][2].access = NVN_GPU_ACC_W;
+    p.nent[1] = 2;
+    p.ent[1][0].src_kind = NVN_RB_TEX; p.ent[1][0].access = NVN_GPU_ACC_R;
+    p.ent[1][1].src_kind = NVN_RB_TEX;
+    p.nent[2] = 70;                                        // 第二个 64 位字：第 69 项可读，第 64 项只写
+    p.ent[2][69].access = NVN_GPU_ACC_R; p.ent[2][64].access = NVN_GPU_ACC_W;
+    rp_prog_read_mask_update(&p);
+    CHECK(p.read_mask_ready);
+    CHECK(p.read_mask[0][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 1)) && p.read_mask[0][1] == 0);
+    CHECK(p.read_mask[1][0] == (UINT64_C(1) << 0) && p.read_mask[1][1] == 0);
+    CHECK(p.read_mask[2][0] == 0 && p.read_mask[2][1] == (UINT64_C(1) << 5));
+    CHECK(p.read_mask[3][0] == 0 && p.read_mask[3][1] == 0 && p.read_mask[4][0] == 0 && p.read_mask[4][1] == 0);
+}
+
+// 前置直接映射备忘（rp_entry.c pool_tls.l2）：16 格 MRU 之前先 1 次探测，命中不再扫 MRU。
+// 填池的散列格刻意避开目标池那一格（同格会被覆盖，测的就不是前置命中了）。
+static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & 511u; }
+static void t_pool_l2_memo(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    static uint8_t arena[1 << 20];
+    const int n0 = rp_pool_count();
+    const uint64_t base = (uint64_t)(uintptr_t)arena;
+    const unsigned tgt = pool_l2_slot_test(base + 0x10);
+    uint64_t fill[24]; int nf = 0;
+    for (uint64_t off = 0x4000; off + 0x400 <= sizeof arena && nf < 20; off += 0x4000)
+        if (pool_l2_slot_test(base + off) != tgt) fill[nf++] = base + off;
+    CHECK(nf == 20);
+    nvn_be_pool_add(arena, 0x400);
+    for (int i = 0; i < nf; i++) nvn_be_pool_add((const void *)(uintptr_t)fill[i], 0x400);
+    const uint8_t *m = NULL; uint64_t n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池（同时填前置直接映射）
+    CHECK(rp_pool_find(fill[0] + 8, 0x10, NULL, NULL) == 1);   // 只把全局单格换成别的池，目标仍在 16 格 MRU 里
+    const uint64_t l2_warm = rp_pool_l2_hits();
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() == l2_warm + 1);   // 前置直接映射先答（仍先扫 MRU 时这里红）
+    for (int i = 0; i < nf; i++) CHECK(rp_pool_find(fill[i] + 8, 0x10, NULL, NULL) == 1);                 // 挤掉 16 格 MRU
+    const uint64_t l2_0 = rp_pool_l2_hits();
+    m = NULL; n = 0;
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() > l2_0);   // 从第二级答出（L2 被撤掉 / 写坏时这里红）
+    for (int i = 0; i < nf; i++) nvn_be_pool_del((const void *)(uintptr_t)fill[i]);
+    nvn_be_pool_del(arena);
+    CHECK(rp_pool_count() == n0);
+}
+
+// 前置直接映射的可答区间守卫（pool_find_memo 里 l2 探测的 addr >= d->lo / addr < d->lim）：直接映射散列只看
+// addr >> 12，两个守卫要能被单测杀死，查询就得落在「同一 4 KiB 页、却分属不同池」的地址上。这里把外层池、
+// 嵌套小池、紧接在后的池排进同一页：外层池条目暖进直接映射格后，页内低于下界 / 高于上界的地址都必须被挡住。
+static uint8_t g_l2b_arena[1 << 20] __attribute__((aligned(0x1000)));
+static void t_pool_l2_bounds(void) {
+    extern uint64_t rp_pool_l2_hits(void);
+    const int n0 = rp_pool_count();
+    const uint64_t B = (uint64_t)(uintptr_t)g_l2b_arena;
+    const uint64_t BIG = 1u << 20, SMALL = 0x100, IN_SMALL = 0x10000, AFTER = 0x10200;
+    CHECK(pool_l2_slot_test(B + 0x10080) == pool_l2_slot_test(B + 0x10180) &&
+          pool_l2_slot_test(B + AFTER + 0x80) == pool_l2_slot_test(B + 0x10180));   // 前提：页内三个地址同格
+    nvn_be_pool_add(g_l2b_arena, BIG);                                   // 外层池，覆盖整块
+    nvn_be_pool_add((const void *)(uintptr_t)(B + IN_SMALL), SMALL);     // 嵌套在小池尾之前
+    nvn_be_pool_add((const void *)(uintptr_t)(B + AFTER), SMALL);        // 紧接其后：外层池条目的可答上界就是它的起点
+    const uint8_t *m = NULL; uint64_t n = 0;
+    // 暖外层池的条目：越过后一个池的起点之前、还在同一页。锁内二分答外层池，可答区间 [0x10100, 0x10200)
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 先查外层池里另一页的地址，把本线程单格（rp_entry.c pool_tls.last）换成别的条目：下一次同址查找才落到直接映射这一级
+    CHECK(pool_l2_slot_test(B + 0x40000) != pool_l2_slot_test(B + 0x10180));
+    CHECK(rp_pool_find(B + 0x40000, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    const uint64_t l2a = rp_pool_l2_hits();
+    CHECK(rp_pool_find(B + 0x10180, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2a + 1);                                 // 直接映射格确实拿着外层池的条目
+    // 上界：越过 0x10200 的同页地址，不能由外层池的条目答（那条目的区间到 0x10200 为止）
+    CHECK(rp_pool_find(B + AFTER + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + AFTER && n == SMALL);
+    // 重新暖回外层池的条目（MRU 里那条还在，命中时写回直接映射格）
+    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 下界：小池里的同页地址，低于外层池条目的下界 0x10100，不能由它答
+    CHECK(rp_pool_find(B + 0x10080, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + IN_SMALL && n == SMALL);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + AFTER));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + IN_SMALL));
+    nvn_be_pool_del(g_l2b_arena);
     CHECK(rp_pool_count() == n0);
 }
 
@@ -1689,6 +2062,154 @@ static void t_alias_take_over_batch(void) {
     nvn_be_alias_drop_pool(&g_tp);
     CHECK(rp_res_tex_built() == 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 池地址是别名身份的一部分。大量别的池有相同偏移和描述，
+// 接管仍只应检查目标池，且别的池写过也不能盖掉目标池的活贴图。
+#ifdef S2A_TEST_ALIAS_POOL
+extern uint64_t g_alias_overwrite_scan_slots, g_alias_drop_scan_slots;
+extern uint32_t rp_test_alias_pool_count(void);
+#endif
+static void t_alias_pool_index(void) {
+    enum { POOLS = 128, ALIASES = 4, TARGET = 41, FOREIGN = POOLS - 1 };
+    pool_t pools[POOLS];
+    nvn_gpu_tex original[POOLS];
+    res_fresh();
+    const int c0 = g_tex_creates, r0 = g_tex_releases;
+
+    nvn_be_sub_begin();
+    for (int p = 0; p < POOLS; p++) {
+        const size_t pool_bytes = sizeof g_tmem / POOLS;
+        pools[p] = (pool_t){.mem = g_tmem + p * pool_bytes, .size = pool_bytes,
+                           .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        for (int a = 0; a < ALIASES; a++) {
+            tex_t t = mk_tex(30000 + p * ALIASES + a, a * 4096, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+            t.pool = &pools[p];
+            t.mem = pools[p].mem + t.off;
+            nvn_gpu_tex storage = rp_tex_resolve(&t, NULL);
+            CHECK(storage != NULL);
+            if (!a) {
+                original[p] = storage;
+                if (p) CHECK(storage != original[p - 1]);
+            }
+            if (a || (p != TARGET && p != FOREIGN)) nvn_be_tex_release(&t);
+        }
+    }
+    CHECK(rp_res_tex_built() == POOLS * ALIASES);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    subs_pass(20);
+
+    tex_t old = mk_tex(30000 + TARGET * ALIASES, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    old.pool = &pools[TARGET];
+    old.mem = pools[TARGET].mem;
+    tex_t foreign = old;
+    foreign.pool = &pools[FOREIGN];
+    foreign.mem = pools[FOREIGN].mem;
+    foreign.serial = 30000 + FOREIGN * ALIASES;
+    tex_t writer = old;
+    writer.serial = 40000;
+    writer.d.width = 12;
+    nvn_tex_layout(&writer.d, &writer.L);
+
+    nvn_be_sub_begin();
+    rp_tex_mark_gpu_written(&foreign);
+    uint64_t scans = g_alias_scan_slots;
+#ifdef S2A_TEST_ALIAS_POOL
+    uint64_t overwrites = g_alias_overwrite_scan_slots;
+#endif
+    nvn_gpu_tex new_storage = rp_tex_resolve(&writer, NULL);
+    const uint64_t foreign_scans = g_alias_scan_slots - scans;
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t foreign_overwrites = g_alias_overwrite_scan_slots - overwrites;
+#endif
+    CHECK(new_storage != NULL && new_storage != original[TARGET]);
+    CHECK(rp_tex_backend_by_serial(old.serial) == original[TARGET]);
+    CHECK(rp_tex_backend_by_serial(foreign.serial) == original[FOREIGN]);
+    CHECK(rp_res_tex_built() == POOLS * ALIASES + 1);
+    rp_tex_mark_gpu_written(&writer);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    subs_pass(20);
+
+    nvn_be_sub_begin();
+    rp_tex_mark_gpu_written(&writer);
+    tex_t takeover = old;
+    takeover.serial = 40001;
+    takeover.d.width = 8;
+    nvn_tex_layout(&takeover.d, &takeover.L);
+    scans = g_alias_scan_slots;
+#ifdef S2A_TEST_ALIAS_POOL
+    overwrites = g_alias_overwrite_scan_slots;
+#endif
+    CHECK(rp_tex_resolve(&takeover, NULL) != NULL);
+    const uint64_t takeover_scans = g_alias_scan_slots - scans;
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t takeover_overwrites = g_alias_overwrite_scan_slots - overwrites;
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    CHECK(rp_tex_backend_by_serial(old.serial) == NULL);
+    CHECK(rp_tex_backend_by_serial(writer.serial) == new_storage);
+    CHECK(rp_res_tex_built() == POOLS * ALIASES + 1);
+
+    tex_t exact = foreign;
+    exact.serial = 40002;
+    exact.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    CHECK(rp_tex_resolve(&exact, NULL) == original[FOREIGN]);
+    nvn_be_tex_release(&exact);
+    nvn_be_tex_release(&takeover);
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t drops = g_alias_drop_scan_slots;
+#endif
+    nvn_be_alias_drop_pool(&pools[TARGET]);
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t drop_scans = g_alias_drop_scan_slots - drops;
+    CHECK(rp_test_alias_pool_count() == POOLS - 1);
+#endif
+    CHECK(rp_tex_backend_by_serial(writer.serial) == new_storage);
+    CHECK(rp_tex_backend_by_serial(foreign.serial) == original[FOREIGN]);
+    CHECK(rp_res_tex_built() == (POOLS - 1) * ALIASES + 1);
+
+    // 在相同池地址、相同描述重建。被留住的旧序号只能通过序号表访问。
+    tex_t reused = writer;
+    reused.serial = 40003;
+    nvn_gpu_tex reused_storage = rp_tex_resolve(&reused, NULL);
+    CHECK(reused_storage != NULL && reused_storage != new_storage);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    nvn_be_tex_release(&writer);
+    nvn_be_tex_release(&reused);
+    nvn_be_alias_drop_pool(&pools[TARGET]);
+    CHECK(rp_res_tex_built() == (POOLS - 1) * ALIASES);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS - 1);
+#endif
+    nvn_be_tex_release(&foreign);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+
+    rp_res_reset();
+    CHECK(rp_res_tex_built() == 0 && rp_res_tex_serials() == 0);
+    CHECK(g_tex_creates - c0 == POOLS * ALIASES + 3);
+    CHECK(g_tex_releases - r0 == g_tex_creates - c0);
+    printf("alias pool: pools=%d aliases=%d foreign-scan=%llu takeover-scan=%llu creates=%d releases=%d\n",
+           POOLS, POOLS * ALIASES, (unsigned long long)foreign_scans, (unsigned long long)takeover_scans,
+           g_tex_creates - c0, g_tex_releases - r0);
+    CHECK(foreign_scans <= ALIASES);
+    CHECK(takeover_scans <= ALIASES + 2);
+#ifdef S2A_TEST_ALIAS_POOL
+    printf("alias pool scan: foreign-overlap=%llu local-overlap=%llu drop=%llu pools-after-reset=%u\n",
+           (unsigned long long)foreign_overwrites, (unsigned long long)takeover_overwrites,
+           (unsigned long long)drop_scans, rp_test_alias_pool_count());
+    CHECK(foreign_overwrites == ALIASES);
+    CHECK(takeover_overwrites > 0 && takeover_overwrites <= ALIASES + 1);
+    CHECK(drop_scans == ALIASES + 1);
+    CHECK(rp_test_alias_pool_count() == 0);
+#endif
 }
 
 // 视图表按存储认视图（rp_res.c g_vf）：游戏每帧把瞬态渲染目标 Finalize 再按同描述重建——新序号、同一份存储（共用表）。视图只由（存储，视图记录）决定，
@@ -2200,11 +2721,44 @@ static void t_linear_rt_video_pool_upload(void) {
     const int n1 = g_nup;
     CHECK(rp_tex_resolve(&uv, &g_fake_cmd) != NULL && g_nup == n1 + 1 && g_up[n1].pitch == 8 && g_up[n1].img == 16);
     { int same = 1; for (int i = 0; i < 16 && same; i++) same &= g_up[n1].first[i] == (uint8_t)(0x40 + i); CHECK(same); }
-    // 负对照：放行只认 R8 / RG8 视频面。同池 RGBA8 的「只有 LINEAR_RENDER_TARGET」贴图照旧拒收、填零（内容非零也不读）
+    // 判据不看形状 / 格式，看「这段内存宿主 GPU 写过没有」（#2853）。
+    // ① 没被宿主 GPU 写过、内容非零：存储就是权威内容，照传。场景：01004B10157F2000 逐字字形贴图，48x48 RGBA8，
+    //    只带 LINEAR_RENDER_TARGET，在 CPU 不可访问池；从没当过目标，内容是游戏建池前后用 CPU 写进那块内存的字形
     tex_t c = mk_tex(9353, 0xC000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
     c.d.stride = 16; nvn_tex_layout(&c.d, &c.L); c.mem = g_tmem + c.off;
-    memset(c.mem, 0x66, (size_t)c.L.size);
-    { const int nc = g_nup; CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && (g_nup == nc || g_up[nc].first[0] == 0)); }
+    for (int i = 0; i < 32; i++) c.mem[i] = (uint8_t)(0x60 + i);
+    { const int nc = g_nup;
+      CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && g_nup == nc + 1 && g_up[nc].pitch == 16 && g_up[nc].img == 32 && nvn_unimpl_kinds() == 0);
+      int same = g_nup == nc + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[nc].first[i] == (uint8_t)(0x60 + i); CHECK(same); }
+    // ② 同一张贴图游戏又写了（换字）：按脏页重传，传的是新字节
+    for (int i = 0; i < 32; i++) c.mem[i] = (uint8_t)(0xA0 + i);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    { const int nc = g_nup;
+      CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && g_nup == nc + 1);
+      int same = g_nup == nc + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[nc].first[i] == (uint8_t)(0xA0 + i); CHECK(same); }
+    // 负对照（971e54045 守的本质：不把宿主 GPU 画过、客体内存已陈旧的那段当真上传）：同一段内存最后一次写是另一个贴图对象当目标画的，
+    //   之后 CPU 没再写过，再在上面建「只有 LINEAR_RENDER_TARGET」的线性贴图 → 不读存储、填零（内容非零也不读）
+    tex_t rt = mk_tex(9355, 0x20000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    CHECK(rp_tex_resolve(&rt, &g_fake_cmd) != NULL);
+    rp_tex_mark_gpu_written(&rt);
+    tex_t st = mk_tex(9356, 0x20000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+    st.d.stride = 16; nvn_tex_layout(&st.d, &st.L); st.mem = g_tmem + st.off;
+    memset(st.mem, 0x66, (size_t)st.L.size);
+    { const int ns = g_nup; CHECK(rp_tex_resolve(&st, &g_fake_cmd) != NULL && (g_nup == ns || g_up[ns].first[0] == 0)); }
+    // ③ 「最后一次写来自谁」（#2853 作者实测：30 张字形落在更早 UI 渲染目标画过的池内存上，建贴图时已是字形、到显示不变）：
+    //    同一段先被宿主 GPU 画过，之后游戏 CPU 又写了新内容，再建贴图 → 游戏内存为准，照传 CPU 写的字节。
+    //    记 GPU 写时必须把写的那段设写保护（否则之后的 CPU 写推不动页代号，这条判不出来）
+    tex_t rt2 = mk_tex(9357, 0x24000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    CHECK(rp_tex_resolve(&rt2, &g_fake_cmd) != NULL);
+    rp_tex_mark_gpu_written(&rt2);
+    CHECK(g_prot_addr == rt2.mem && g_prot_len == (size_t)rt2.L.size);
+    tex_t st2 = mk_tex(9358, 0x24000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+    st2.d.stride = 16; nvn_tex_layout(&st2.d, &st2.L); st2.mem = g_tmem + st2.off;
+    for (int i = 0; i < 32; i++) st2.mem[i] = (uint8_t)(0xC0 + i);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    { const int n2 = g_nup;
+      CHECK(rp_tex_resolve(&st2, &g_fake_cmd) != NULL && g_nup == n2 + 1);
+      int same = g_nup == n2 + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[n2].first[i] == (uint8_t)(0xC0 + i); CHECK(same); }
     // 负对照：虚拟池（宿主读不到）里的 R8 视频面照旧拒收、填零
     g_tp.flags |= NVN_MEMORY_POOL_FLAGS_VIRTUAL;
     tex_t vy = mk_tex(9354, 0x10000, NVN_FORMAT_R8, 8, 4, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
@@ -2212,7 +2766,7 @@ static void t_linear_rt_video_pool_upload(void) {
     memset(vy.mem, 0x5A, (size_t)vy.L.size);
     { const int nv = g_nup; CHECK(rp_tex_resolve(&vy, &g_fake_cmd) != NULL && (g_nup == nv || g_up[nv].first[0] == 0)); }
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
-    nvn_be_tex_release(&y); nvn_be_tex_release(&uv); nvn_be_tex_release(&c); nvn_be_tex_release(&vy); res_fresh();
+    nvn_be_tex_release(&y); nvn_be_tex_release(&uv); nvn_be_tex_release(&c); nvn_be_tex_release(&rt); nvn_be_tex_release(&st); nvn_be_tex_release(&rt2); nvn_be_tex_release(&st2); nvn_be_tex_release(&vy); res_fresh();
 }
 // 主动落回（nvk_gland_eager）：GPU 写过、没人读的项提交末尾主动暂存，完成回调里当场落回游戏内存（游戏 CPU 直接读就能读到 GPU 内容）；
 //   每项最多每 30 帧主动一次；开关关掉时照旧不动游戏内存。期望值同 t_tex_gpu_land：gpu_byte 线性内容经 nvn_swizzle 排进空白存储，不经被测实现
@@ -2255,6 +2809,75 @@ static void t_tex_gpu_land_eager(void) {
         for (int f = 1; f <= 40; f++) { nvn_be_set_frame(1100 + (uint64_t)f); nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
         CHECK(rp_tex_gland_eager() == ez && rp_tex_gland_count() == cz && all_zero(z.mem, z.L.size));
     }
+    g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
+}
+uint64_t rp_tex_gland_skip_same(void);
+static void t_tex_gpu_land_fast(void) {
+    res_fresh(); nvn_unimpl_reset();
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, rb2 = g_caps_readback[2];
+    g_buf_cpu_auto = 1; g_tb_fill = 1; g_tb_xor = 0; g_flag_gland = 1; g_flag_gland_eager = 1; g_flag_gland_skip_same = 1;
+    g_caps_readback[2] = NVN_FORMAT_RG8;
+    // 128x128 RG8 = 32 KiB (8 个 4 KiB 块)：验证读回缓冲走缓存口、读前失效、连续脏页合并单次 dm_guest_write_prepare、线性源哈希跳过未变重交织，以及负对照
+    tex_t a = mk_tex(9451, 0, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    static uint8_t lin[128 * 128 * 2], want[128 * 128 * 2 + 8192], want2[128 * 128 * 2 + 8192];
+    for (int y = 0; y < 128; y++) for (int i = 0; i < 256; i++) lin[y * 256 + i] = gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i);
+    memset(want, 0, sizeof want); CHECK(a.L.size <= sizeof want && a.L.size >= 32768 && nvn_swizzle(&a.d, 0, 0, lin, 256, want) == 0);
+    for (int y = 0; y < 128; y++) for (int i = 0; i < 256; i++) lin[y * 256 + i] = (uint8_t)(gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i) ^ 0x5Au);
+    memset(want2, 0, sizeof want2); CHECK(nvn_swizzle(&a.d, 0, 0, lin, 256, want2) == 0);
+
+    // ① 首次落回：走 nvn_gpu_buf_create_readback + 读前 nvn_gpu_buf_invalidate_cpu + 连续 8 块合并成 1 次 dm_guest_write_prepare
+    const int rb0 = g_rb_buf_creates, inv0 = g_rb_inval_calls;
+    const uint64_t sk0 = rp_tex_gland_skip_same();
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2000);
+    gland_gpu_write(&a, 1);
+    CHECK(g_rb_buf_creates == rb0 + 1 && g_rb_inval_calls == inv0 + 1);
+    CHECK(g_dm_prep_calls == 1 && g_dm_prep[0].addr == a.mem && g_dm_prep[0].len == (size_t)a.L.size);
+    CHECK(rp_tex_gland_skip_same() == sk0 && !memcmp(a.mem, want, a.L.size));
+
+    // ② GPU 再写完全相同像素：30 帧后再次主动落回，命中线性源哈希跳过，不调 dm_guest_write_prepare，内容不变
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2030);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 0 && !memcmp(a.mem, want, a.L.size));
+
+    // ③ 负对照 1：CPU 改写客体内存后，GPU 再写与上次相同的像素 V → gland_note 查出客体内存变了并清 land_src_ok，不得误跳过，必须把 V 落回覆盖 CPU 旧字节
+    a.mem[8192 + 7] ^= 0xFFu;
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2060);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 1 && !memcmp(a.mem, want, a.L.size));
+
+    // ④ 负对照 2：GPU 写不同像素 V2 → 不得误跳过，落回 V2，并把整段连续块合并成 1 次 dm_guest_write_prepare
+    g_tb_xor = 0x5Au;
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2090);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 1 && g_dm_prep[0].len == (size_t)a.L.size && !memcmp(a.mem, want2, a.L.size));
+
+    // ⑤ 中间 1 块被 CPU 在 GPU 写之后改过（kept）：合并拆成前后 2 段 dm_guest_write_prepare，中间块原样保留不碰
+    g_tb_xor = 0;
+    g_flag_gland_eager = 0;
+    tex_t b = mk_tex(9452, 0x40000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    gland_gpu_write(&b, 1);
+    b.mem[8192 + 13] = 0xCC;   // 第 2 块（offset 8192..12288）被 CPU 改过
+    g_dm_prep_calls = 0;
+    tex_t rb = mk_tex(9453, 0x41000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    CHECK(gland_read(&rb) == 2);
+    CHECK(g_dm_prep_calls == 2 && g_dm_prep[0].addr == b.mem && g_dm_prep[0].len == 8192 &&
+          g_dm_prep[1].addr == b.mem + 12288 && g_dm_prep[1].len == (size_t)b.L.size - 12288);
+    CHECK(b.mem[8192 + 13] == 0xCC && !memcmp(b.mem, want, 8192) && !memcmp(b.mem + 12288, want + 12288, b.L.size - 12288));
+
+    // ⑥ 负对照 3：nvn_gpu_buf_invalidate_cpu 失败时不得用脏缓存覆写客体内存
+    g_flag_gland_eager = 1;
+    g_rb_inval_fail = 1;
+    tex_t c = mk_tex(9454, 0x80000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2120);
+    gland_gpu_write(&c, 1);
+    CHECK(g_dm_prep_calls == 0 && all_zero(c.mem, c.L.size));
+
+    g_rb_inval_fail = 0; g_tb_xor = 0; g_flag_gland_skip_same = -1;
     g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
 }
 static void t_tex_gpu_land(void) {
@@ -3137,7 +3760,9 @@ static nvn_gpu_pool_table g_pool_retired;
 static uint64_t g_pool_written;
 static unsigned g_pool_patched;
 static nvn_gpu_pool_item g_pool_last[16]; static uint32_t g_pool_last_n, g_pool_last_kind;
+static void (*g_pool_create_hook)(void);   // 建表回调里插一件事（rp_pool_table 建表在锁外、逐项取完视图之后调它）：模拟建表期间别的线程的事件
 nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *out, nvn_gpu_err *err) {
+    if (g_pool_create_hook) g_pool_create_hook();
     (void)err; g_pool_creates++; g_pool_last_n = d->count; g_pool_last_kind = d->kind;
     g_pool_written += d->count;
     for (uint32_t i = 0; i < d->count && i < 16; i++) g_pool_last[i] = d->items[i];
@@ -3148,9 +3773,11 @@ nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *o
         if (d->items[i].state == NVN_GPU_POOL_READY) (*out)->views[i] = d->items[i].resource.view;
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
+static void (*g_pool_update_hook)(void);   // 增量补丁回调里插一件事（pool_update_delta 逐槽解析完、交还唤醒位之前调它）：模拟增量期间别的线程的 CPU 写
 nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch *p, uint32_t n,
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) {
     (void)err;
+    if (g_pool_update_hook) g_pool_update_hook();
     *out = NULL;
     if (old->kind != NVN_GPU_POOL_IMAGE) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     g_pool_patched += n;
@@ -3308,6 +3935,88 @@ static void t_pool_table_inc(void) {
         rp_view_pin_end();
     }
     g_flag_bindless_inc = 0;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 整池组表只按图像作废（rp_res.c pool_wake_replay_locked、tex_free、rp_res_tex_gone）。池起点 16、长 16，号 18（第 2 槽）登记贴图 a。期望（手算）：
+//   ① 整表建表期间（建表回调里）游戏 CPU 写了 a → 建完下一次取表：建表 +0、补丁 1 项（只补 a 那槽）。改前：建表期间内容纪元变了 → 整表作废 → 建表 +1
+//   ② 放掉一张不在表里的贴图 c（号 40 建过存储，先注销再放）→ 再取表原表照用：建表 +0、补丁 0。改前：全局换底 → 建表 +1
+//   ③ 放掉表里 a 的贴图对象 → 它那槽重取：建表 +0、补丁 1 项
+static tex_t g_pwt_a;
+static void pwt_cpu_write(void) { nvn_be_tex_cpu_written(&g_pwt_a); }
+static void t_pool_wake_targeted(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    g_pwt_a = mk_tex(981, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t c = mk_tex(982, 0x8000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &g_pwt_a, NULL);
+    const char *why = NULL;
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    g_pool_create_hook = pwt_cpu_write;
+    nvn_gpu_pool_table t1 = rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why);
+    g_pool_create_hook = NULL;
+    CHECK(t1 && !why && g_pool_creates - c0 == 1);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full1 = g_pool_creates - c0 - 1; const unsigned patch1 = g_pool_patched - p0;
+    nvn_be_reg_tex(40, &c, NULL);
+    CHECK(rp_view_by_id(40, &g_fake_cmd, NULL) != NULL);
+    nvn_be_unreg_tex_range(40, 1);
+    nvn_be_tex_release(&c);
+    p0 = g_pool_patched; int c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full2 = g_pool_creates - c1; const unsigned patch2 = g_pool_patched - p0;
+    nvn_be_tex_release(&g_pwt_a);
+    p0 = g_pool_patched; c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full3 = g_pool_creates - c1; const unsigned patch3 = g_pool_patched - p0;
+    printf("pool wake targeted: cpu-write-in-build full=%d patch=%u; free-unrelated full=%d patch=%u; free-member full=%d patch=%u expected=0/1 0/0 0/1\n",
+           full1, patch1, full2, patch2, full3, patch3);
+    CHECK(full1 == 0 && patch1 == 1 && full2 == 0 && patch2 == 0 && full3 == 0 && patch3 == 1);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 增量补丁期间又有别的图被 CPU 写（过场后游戏几乎每帧都写）：已补过的槽要清掉唤醒位，只留新写的那张。
+//   改前只有「这期间一次唤醒都没有」才清位，CPU 写不停时唤醒位只增不减，每次增量都把历史上唤醒过的槽全部重解析一遍，
+//   耗时随时间线性涨（12-08 安卓 vivo 一款大型 3D 游戏过场后：整表 0 次，增量 5 次/帧 42 → 2100 ms）。
+//   期望（手算）：表里 A、B 两张图；CPU 写 A 后取表，补丁期间 CPU 写 B → 这次补 1（A）；再取补 1（只有 B）；再取补 0。改前第二次补 2（A 又补一次）
+static tex_t g_pwr_b;
+static void pwr_cpu_write_b(void) { nvn_be_tex_cpu_written(&g_pwr_b); }
+static void t_pool_wake_clears_patched(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    tex_t a = mk_tex(983, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    g_pwr_b = mk_tex(984, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &a, NULL); nvn_be_reg_tex(19, &g_pwr_b, NULL);
+    const char *why = NULL;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);   // 建表期间可能有的唤醒先补掉，之后从 0 数
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    nvn_be_tex_cpu_written(&a);
+    g_pool_update_hook = pwr_cpu_write_b;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    g_pool_update_hook = NULL;
+    const unsigned d1 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d2 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d3 = g_pool_patched - p0;
+    const int full = g_pool_creates - c0;
+    printf("pool wake clears patched: patch=%u/%u/%u full=%d expected=1/1/0 full=0\n", d1, d2, d3, full);
+    CHECK(d1 == 1 && d2 == 1 && d3 == 0 && full == 0);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
     res_fresh();
     nvn_be_sub_commit();
     fake_complete(NVN_GPU_DONE_OK);
@@ -3881,6 +4590,7 @@ static void t_stencil_sample_mode(void) {
 
 // 第二份镜像首次申请失败。本次已同步第一份，只有下一次使用才能换到新镜像。
 static void t_mirror_selected(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     extern void rp_buf_frame_flip(void);
     for (int batch = 0; batch < 2; batch++) {
         nvn_be_shutdown_session();
@@ -3904,6 +4614,7 @@ static void t_mirror_selected(void) {
         nvn_be_pool_del(g_pmem);
     }
     nvn_be_shutdown_session();
+    g_flag_mirror2_max_mb = -1;
 }
 static void t_buf_mirror_fail_once(void) {   // 池镜像建不出来：同一个池只尝试一次，之后直接按未接返回；池释放再登记会重试
     nvn_be_sub_begin();
@@ -3923,6 +4634,207 @@ static void t_buf_mirror_fail_once(void) {   // 池镜像建不出来：同一�
     CHECK(g_buf_creates - c0 == 2);
     nvn_be_shutdown_session();
 }
+#ifdef S2A_TEST_SHADOW_IC
+uint64_t rp_test_shadow_map_reads(void);
+static void t_shadow_ic_count(int baseline) {
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    const uint64_t addr = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t before = rp_test_shadow_map_reads();
+    for (int i = 0; i < 1000; i++) CHECK(rp_buf_resolve(&g_fake_cmd, addr, 16, NULL, NULL) == 1);
+    const uint64_t calls = rp_test_shadow_map_reads() - before;
+    printf("shadow map lookups: %llu/1000\n", (unsigned long long)calls);
+    CHECK(calls == (baseline ? 1000 : 1));
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+}
+
+#ifndef S2A_TEST_SHADOW_BASELINE
+int rp_test_shadow_ic_at(unsigned slot, const void *mem);
+unsigned rp_test_shadow_ic_used(void);
+int rp_test_shadow_lookup_state(const uint8_t *mem);
+void rp_buf_pool_gone(const void *mem);
+void rp_buf_frame_flip(void);
+void rp_buf_reset(void);
+
+static unsigned expected_shadow_slot(const void *mem) {
+    return (unsigned)(((uint64_t)(uintptr_t)mem * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
+}
+
+// 两层查找缓存叠用（池区间线程内最近一格 + 池镜像查找缓存）：同一地址删池后按更小的长度重建，
+//   两层都不能拿删池前的那一项回答——旧长度内、新长度外的地址查不到池，新长度内的地址建新镜像。
+static void t_shadow_ic_pool_stack(void) {
+    static _Alignas(64) uint8_t pool[4 * PG];
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    g_pg_tracked = 0;
+    g_buf_cpu_auto = 1;
+    pm_flag(1);
+    const unsigned slot = expected_shadow_slot(pool);
+    nvn_be_pool_add(pool, sizeof pool);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 3 * PG, 16, NULL, NULL));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 16, 16, NULL, NULL));   // 同池跨页：两次都留在最近一格和镜像缓存里
+    CHECK(rp_test_shadow_ic_at(slot, pool));
+    nvn_be_pool_del(pool);
+    nvn_be_pool_add(pool, PG);
+    const uint8_t *mem = NULL; uint64_t bytes = 0;
+    const int stale_last = !(rp_pool_find((uintptr_t)pool + 16, 8, &mem, &bytes) && mem == pool && bytes == PG);
+    CHECK(!stale_last);
+    const uint64_t reads = rp_test_shadow_map_reads(); const int creates = g_buf_creates;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 16, 16, NULL, NULL));
+    const int stale_shadow = rp_test_shadow_map_reads() == reads || g_buf_creates != creates + 1;
+    CHECK(!stale_shadow);
+    const int stale_range = rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 3 * PG, 16, NULL, NULL);
+    CHECK(!stale_range);
+    nvn_be_pool_del(pool);
+}
+static void t_shadow_ic_lifetime(void) {
+    static _Alignas(64) uint8_t pools[65][PG];
+    uint8_t *first[64] = {0}, *a = NULL, *b = NULL;
+    for (unsigned i = 0; i < 65; i++) {
+        unsigned slot = expected_shadow_slot(pools[i]);
+        if (first[slot]) { a = first[slot]; b = pools[i]; break; }
+        first[slot] = pools[i];
+    }
+    CHECK(a && b);
+    if (!a || !b) return;
+    const unsigned slot = expected_shadow_slot(a);
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像（「第二份镜像失败沿用第一份」那段靠帧翻转换份；会话复位后第一次取镜像读它）
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    g_pg_tracked = 0;
+    g_buf_cpu_auto = 1;
+    nvn_be_pool_add(a, PG);
+    nvn_be_pool_add(b, PG);
+
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)b, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_at(slot, b) && !rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_mirrors() == 2);
+    const uint64_t before = rp_test_shadow_map_reads();
+    const uint8_t *source = NULL;
+    CHECK(rp_buf_cpu_read_source((uintptr_t)a, 16, &source) == 0 && source == a);
+    CHECK(rp_test_shadow_map_reads() == before + 1 && rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(rp_test_shadow_map_reads() == before + 1);
+
+    // 删掉撞槽但没占槽的 b，a 仍然命中。
+    nvn_be_pool_del(b);
+    CHECK(rp_test_shadow_ic_at(slot, a));
+    nvn_be_pool_del(a);
+    const int dropped = !rp_test_shadow_ic_at(slot, a);
+    CHECK(dropped);
+    if (!dropped) { g_flag_mirror2_max_mb = -1; return; }
+    CHECK(rp_buf_mirrors() == 0);
+
+    // 同一地址复用，旧影子释放后重新建，读到的是新池内容。
+    memset(a, 0x72, PG);
+    nvn_be_pool_add(a, PG);
+    int creates = g_buf_creates;
+    nvn_gpu_buf mirror = NULL;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, &mirror, NULL));
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_buf_creates == creates + 1 && mirror && mirror->cpu && mirror->cpu[0] == 0x72);
+
+    // 第二份镜像失败时沿用第一份，健康条目仍命中。
+    rp_buf_frame_flip();
+    g_buf_fail_bytes = PG;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, &mirror, NULL));
+    CHECK(g_buf_creates == creates + 2 && rp_test_shadow_ic_at(slot, a));
+    g_buf_fail_bytes = 0;
+
+    uint8_t *other = NULL;
+    for (unsigned i = 0; i < 65; i++) {
+        if (expected_shadow_slot(pools[i]) != slot) { other = pools[i]; break; }
+    }
+    CHECK(other);
+    if (!other) { g_flag_mirror2_max_mb = -1; return; }
+    nvn_be_pool_add(other, PG);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)other, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_used() == 2);
+    rp_buf_reset();
+    const int reset = rp_test_shadow_ic_used() == 0;
+    CHECK(reset);
+    if (!reset) { g_flag_mirror2_max_mb = -1; return; }
+    CHECK(rp_buf_mirrors() == 0);
+    creates = g_buf_creates;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(g_buf_creates == creates + 1);
+    nvn_be_pool_del(a);
+    nvn_be_pool_del(other);
+    nvn_be_shutdown_session();
+    g_buf_cpu_auto = 0;
+    g_flag_mirror2_max_mb = -1;
+}
+
+static void t_shadow_ic_failed(void) {
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    g_buf_fail_bytes = sizeof g_pmem;
+    const int creates = g_buf_creates;
+    const uint64_t before = rp_test_shadow_map_reads();
+    CHECK(!rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    CHECK(rp_test_shadow_lookup_state(g_pmem) == -1);
+    const int failed_uncached = rp_test_shadow_ic_used() == 0;
+    CHECK(failed_uncached);
+    if (!failed_uncached) return;
+    CHECK(!rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    CHECK(rp_test_shadow_map_reads() == before + 3 && g_buf_creates == creates + 1);
+    CHECK(nvn_unimpl_count("gpu", "buf_create_pool_mirror") == 2);
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+    g_buf_fail_bytes = 0;
+}
+
+struct shadow_ic_stress {
+    const uint8_t *mem;
+    _Atomic unsigned reads, errors;
+    _Atomic int done;
+};
+
+static void *shadow_ic_observe(void *arg) {
+    struct shadow_ic_stress *test = arg;
+    do {
+        const uint8_t *source = NULL;
+        if (rp_buf_cpu_read_source((uintptr_t)test->mem, 16, &source) || source != test->mem)
+            atomic_fetch_add(&test->errors, 1);
+        atomic_fetch_add(&test->reads, 1);
+    } while (!atomic_load(&test->done) || atomic_load(&test->reads) < 256);
+    return NULL;
+}
+
+static void t_shadow_ic_threads(void) {
+    nvn_be_shutdown_session();
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    struct shadow_ic_stress test = {.mem = g_pmem};
+    pthread_t thread;
+    const int created = pthread_create(&thread, NULL, shadow_ic_observe, &test);
+    CHECK(!created);
+    if (created) return;
+    while (!atomic_load(&test.reads)) sched_yield();
+    const int creates = g_buf_creates;
+    for (int i = 0; i < 64; i++) {
+        rp_buf_pool_gone(g_pmem);
+        const unsigned reads = atomic_load(&test.reads);
+        while (atomic_load(&test.reads) - reads < 2) sched_yield();
+        CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    }
+    atomic_store(&test.done, 1);
+    CHECK(!pthread_join(thread, NULL));
+    CHECK(atomic_load(&test.errors) == 0 && g_buf_creates == creates + 64);
+    printf("shadow IC concurrent: %u lookups, 64 replacements\n", atomic_load(&test.reads));
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+}
+#endif
+#endif
+
 static void t_buf_mirror(void) {   // 池镜像：首次使用建一份、按页同步；没写过的页不重传；按使用点的先后保证 GPU 顺序
     nvn_be_sub_begin();
     nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_nbw = 0; g_dirty_now = 100;
@@ -3986,6 +4898,7 @@ static void t_buf_multi_tail(void) {
 
 // 批量解析每一段交出的镜像必须就是为它同步的那一份：GPU 写过未落地的段跟着写它的那一份，其余用当前这一份；与逐段解析一致。
 static void t_buf_multi_mirror(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     extern void rp_buf_frame_flip(void);
@@ -4013,6 +4926,7 @@ static void t_buf_multi_mirror(void) {
     rp_buf_gpu_write_land(key, id, 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_pool_del(g_pmem); rp_buf_frame_flip(); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
+    g_flag_mirror2_max_mb = -1;
 }
 
 // 采样器备忘：钉住窗口里同一组重取还是同一个；采样器重登记、贴图换成不能线性过滤的格式，都必须立刻看见。两档（T_VIEW_MEMO=0/1）期望一样。
@@ -4140,6 +5054,7 @@ static void t_gwp_seq(void) {
 // 修前（没有这条路）：开关开着也走逐页路径，「全池已同步、只有别的池写了」时整段 256 页逐页查。
 static uint64_t sync_bytes_now(void) { extern void rp_buf_stats(uint64_t *, uint64_t *); uint64_t b = 0, r = 0; rp_buf_stats(&b, &r); return b; }
 static void t_buf_dirtylog(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     extern void rp_buf_frame_flip(void);
@@ -4227,6 +5142,112 @@ static void t_buf_dirtylog(void) {
     g_block_unreliable = 0;
     nvn_be_pool_del(g_block_mem); nvn_be_shutdown_session();
     g_block_mem = NULL; g_buf_cpu_auto = 0; g_flag_buf_dirtylog = g_dirtylog_dflt; g_log_fake_on = 0;
+    g_flag_mirror2_max_mb = -1;
+}
+
+// 同一全局序号下，镜像与贴图分别只读一次各自的日志。
+static void t_dirty_log_serial_skip(void) {
+#ifdef S2A_TEST_LOG_SERIAL_SKIP
+    const int skip = 1;
+#else
+    const int skip = 0;
+#endif
+    enum { PROBES = 32 };
+    nvn_be_shutdown_session(); res_fresh();
+    g_buf_cpu_auto = g_pg_tracked = g_flag_buf_dirtylog = g_log_fake_on = 1;
+    g_log_fake_bad = g_block_unreliable = 0;
+    g_log_head = 0;
+    g_log_ident++;
+    g_test_log_ser = 7;
+    g_test_log_settled = 1;
+    memset(g_log_unarmed, 0, sizeof g_log_unarmed);
+    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    const uint64_t base = (uintptr_t)g_block_mem;
+    memset(g_block_mem, 0x22, BLOCK_TEST_PAGES * PG);
+    memset(g_block_gen, 0, sizeof g_block_gen);
+    nvn_be_pool_add(g_block_mem, BLOCK_TEST_PAGES * PG);
+    tex_t t = mk_tex(17001, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    t.mem = g_block_mem + 16 * PG;
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+
+    g_manual_log_reads = 0;
+    for (int i = 0; i < PROBES; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, NULL, NULL));
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    printf("dirty-log mirror reads: %llu (expected %d)\n", (unsigned long long)g_manual_log_reads, skip ? 1 : PROBES);
+    CHECK(g_manual_log_reads == (skip ? 1 : PROBES));
+
+    g_manual_log_reads = 0;
+    for (int i = 0; i < PROBES; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    printf("dirty-log texture reads: %llu (expected %d)\n", (unsigned long long)g_manual_log_reads, skip ? 1 : PROBES);
+    CHECK(g_manual_log_reads == (skip ? 1 : PROBES));
+
+    // 两个新事件。第一次只同步第 0 页；第二次即使跳过日志，也必须把第 1 页的旧位同步掉。
+    g_test_log_ser += 2;
+    fake_log_write(0, 0x55); fake_log_write(1, 0x66);
+    nvn_gpu_buf mirror = NULL;
+    g_manual_log_reads = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[0] == 0x55 && mirror->cpu[PG] == 0x22);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 1);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[PG] == 0x66);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == (skip ? 1 : 2));
+
+    // 写者先拿序号，连续两次核对时还未发布事件。完成时序号不变，仍须读取。
+    g_test_log_ser++;
+    g_test_log_settled = 0;
+    int uploads = g_nup;
+    g_manual_log_reads = 0;
+    for (int i = 0; i < 2; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL));
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    CHECK(g_manual_log_reads == 4 && g_nup == uploads);
+    g_test_log_settled = 1;
+    fake_log_write(16, 0x77);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL));
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 6 && g_nup == uploads + 1);
+
+    // 贴图上传会重新起游标。随后换底作废，不追加事件，镜像和贴图均回原核对。
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    g_test_log_ser++;
+    g_log_fake_bad = 1;
+    memset(g_block_mem, 0x88, PG);
+    memset(t.mem, 0x99, t.L.size);
+    g_dirty_written = ++g_dirty_now;
+    g_block_gen[0] = g_block_gen[16] = g_dirty_written;
+    g_manual_log_reads = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[0] == 0x88);
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 2 && g_nup == uploads + 2);
+
+    nvn_be_tex_release(&t);
+    nvn_be_pool_del(g_block_mem);
+    nvn_be_shutdown_session();
+    g_block_mem = NULL;
 }
 
 static int g_readset_grow_fail;   // 用例设：区间表扩容失败（rp_test_readset_grow_fail）
@@ -4278,6 +5299,7 @@ static void t_buf_read_exact(void) {
 // 修前：不受跟踪的池每次使用都整段重传，每次再因「同一次提交里的第二次同步」把当前通道切开
 // （真机重场景一帧 1678 次这类解析、池镜像同步 3.09 GB、约 936 次切通道）。
 static void t_buf_untracked_once(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     extern void rp_buf_frame_flip(void);
@@ -4345,6 +5367,7 @@ static void t_buf_untracked_once(void) {
     nvn_be_pool_del(g_pmem); rp_buf_frame_flip();
 #endif
     nvn_be_shutdown_session(); g_pg_tracked = tracked; g_dirty_map++; g_buf_cpu_auto = 0;
+    g_flag_mirror2_max_mb = -1;
 }
 
 static void t_buf_ops(void) {   // 缓冲类命令只改游戏内存；GPU 顺序由使用点同步保证：先用的看到旧内容，后用的看到新内容
@@ -4569,6 +5592,64 @@ static void t_pass_fresh_zero(void) {
       submit1(&s); fake_complete(NVN_GPU_DONE_OK);
       CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[1] == 0.75f && g_nup == 0); }   // 整屏清除：按它的值
 }
+
+static void t_clear_skip_zero(void) {
+    // Step 2D7-A 契约（开关 nvk_clear_skip_zero，缺省 1；0 = 退回旧行为）：
+    // ① 全层 2D_ARRAY（单级多层 + layered 视图覆盖全部层）附件：开时延后给通道 LOAD_CLEAR（g_nup==0），关时照旧逐层填零（g_nup==4）。
+    // ② 负对照（部分层视图、多 mip 的 2D_ARRAY 附件）：即使开关开也必须保留填零（未覆盖区不得跳过）。
+    for (int mode = 0; mode < 2; mode++) {
+        const int on = mode == 0;
+        g_flag_clear_skip_zero = on ? -1 : 0;
+
+        // 全层 2D_ARRAY（单级 4 层，分层通道覆盖全部 4 层）+ 挂起整面清除
+        pass_fresh();
+        tex_t arr = mk_tex(796, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        p_set_rt rt = {.n = 1, .color = {&arr}};
+        rp_pass_set_rt(&g_fake_cmd, &rt);
+        p_clear_color cc = {.index = 0, .mask = 0xf, .rgba = {0.0f, 0.0f, 0.5f, 1.0f}};
+        rp_pass_clear_color(&g_fake_cmd, &cc, NULL);
+        rp_pass_prepare_draw(&g_fake_cmd, 0xfu);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_flush(&g_fake_cmd);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == (on ? 0 : 4) && g_npd == 1 && g_pd[0].layers == 4 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR);
+    }
+
+    // 负对照：部分层视图 / 多 mip 的 2D_ARRAY 附件在开关开时绝不跳过填零
+    g_flag_clear_skip_zero = -1;
+    {
+        pass_fresh();
+        tex_t arr = mk_tex(800, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        stream s = {0};
+        put_set_rt(&s, &arr, NULL);   // 非分层通道只挂第 0 层：未覆盖的 1..3 层必须填零
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 4);
+    }
+    {
+        pass_fresh();
+        tex_t marr = mk_tex(801, 0, NVN_FORMAT_RGBA8, 16, 16, 2, 0);
+        marr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; marr.d.depth = 2; nvn_tex_layout(&marr.d, &marr.L);
+        stream s = {0};
+        put_set_rt(&s, &marr, NULL);
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        nvn_be_exec(s.b);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        CHECK(g_nup == 4);   // 2 级 × 2 层：mip 1 未覆盖，必须填零
+    }
+    g_flag_clear_skip_zero = -1; pass_fresh(); nvn_unimpl_reset();
+}
 static void t_pass_target_persists(void) {   // 目标跨提交保留，且不依赖已经被复用的命令内存
     pass_fresh();
     tex_t a = mk_tex(63, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
@@ -4684,6 +5765,45 @@ static void ts_report(stream *s, uint64_t *rec) {
     uint64_t type = NVN_COUNTER_TYPE_TIMESTAMP, addr = (uint64_t)(uintptr_t)rec;
     uint8_t *p = put(s, OP_REPORT_COUNTER, 16); memcpy(p, &type, 8); memcpy(p + 8, &addr, 8);
 }
+// 同帧跨提交：首条写回 30 ms，后条原值 31 ms。后段之前有 10 ms 空等，不能把后条扣到 21 ms。
+static void t_calibrated_order(void) {
+    const uint64_t saved = g_tick;
+    uint64_t first[2], second[2];
+    stream a = {0}, b = {0};
+    ts_report(&a, first); end(&a); ts_report(&b, second); end(&b);
+    g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP;
+    for (int k = 0; k < 5; k++) {
+        nvn_be_shutdown_session(); nvn_be_set_frame(4700 + k);
+        g_tick = 576000; // 30 ms @ 19.2 MHz
+        g_seg_t[0][0] = 1; g_seg_t[0][1] = 1000000;
+        g_seg_t[1][0] = 11000000; g_seg_t[1][1] = 12000000;
+        g_seg_i = 0; g_nseg_t = 1;
+        if (k == 1) {
+            // 先有计时段，后一个报告所在段的时长缺样，独立校准结果仍可用。
+            stream plain = {0}; end(&plain); submit1(&plain); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_seg_i == 1);
+        }
+        submit1(&a); CHECK(g_npend == 1 && g_pend[0].nts == 1);
+        g_pend[0].ts[0].host_ns = 5760000; // 替身按 ns / 10 换算
+        if (k != 1) g_pend[0].ts[0].valid = 0;
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(first[0] == 576000 && first[1] == first[0]);
+        if (k == 3) nvn_be_set_frame(4800);
+        g_nseg_t = 2;
+        submit1(&b); CHECK(g_npend == 1 && g_pend[0].nts == 1);
+        g_pend[0].ts[0].host_ns = k == 2 ? 5568000 : k == 4 ? 8064000 : 5952000;
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(second[0] == second[1]);
+        if (k == 0) CHECK(second[0] == first[0]);  // 首条回落
+        if (k == 1) CHECK(second[0] == 576000);    // 首条段时长缺样
+        if (k == 2) CHECK(second[0] == 364800);    // 原始 29 < 30，仍可乱序
+        if (k == 3) CHECK(second[0] == 595200);    // 跨帧没有空等
+        if (k == 4) CHECK(second[0] == 614400);    // 原始 42 ms，照扣到 32 ms
+    }
+    g_tick = saved; g_nseg_t = g_seg_i = 0; g_caps_extra = 0;
+    nvn_be_set_frame(0); nvn_be_shutdown_session(); nvn_unimpl_reset();
+}
+
 static void t_report_position(void) {
     nvn_be_shutdown_session(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
     uint64_t rec[2][2] = {{99, 99}, {88, 88}}; stream a = {0};
@@ -4742,6 +5862,23 @@ static void t_report_position(void) {
     ts_report(&split, rec[1]); end(&split); g_ts_calls = 0; submit1(&split);
     CHECK(g_npend == 2 && g_pend[0].nts == 1 && g_pend[1].nts == 1);
     fake_complete(NVN_GPU_DONE_OK); CHECK(rec[0][0] == 110 && rec[1][0] == 120);
+    // 校准时刻各取自己所在段之前的空等。1 ms = 19200 tick；第二段贴近前一条时不能扣成倒序。
+    for (int i = 0; i < 3; ++i) {
+        nvn_be_shutdown_session(); nvn_be_set_frame(4000 + i); submit1(&split);
+        CHECK(g_npend == 2 && g_pend[0].nts == 1 && g_pend[1].nts == 1);
+        g_pend[0].ts[0].host_ns = 10000000;
+        g_pend[1].ts[0].host_ns = i ? 10100000 : 11000000;
+        if (i == 2) g_pend[1].ts[0].valid = 0;
+        g_seg_t[0][0] = 1; g_seg_t[0][1] = 2000000;
+        g_seg_t[1][0] = 3000000; g_seg_t[1][1] = 4000000;
+        g_seg_i = 0; g_nseg_t = 2; fake_complete(NVN_GPU_DONE_OK);
+        CHECK(rec[0][0] == 1000000 && rec[0][1] == 1000000);
+        CHECK(rec[1][0] == rec[1][1]);
+        if (i == 0) CHECK(rec[1][0] == 1080800);   // 校准时刻 1100000，扣本段之前的 1 ms
+        if (i == 1) CHECK(rec[1][0] == 1000000);   // 两段独立校准的误差不能引入倒序
+        if (i == 2) CHECK(rec[1][0] == g_tick);    // 校准结果无效，回落时不扣
+    }
+    g_nseg_t = g_seg_i = 0; nvn_be_set_frame(0);
     g_caps_extra = 0; nvn_be_shutdown_session(); nvn_unimpl_reset();
 }
 
@@ -4754,6 +5891,80 @@ static void q_env(stream *s) {
     p_viewports *vp = put(s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 64; vp->v[0][3] = 36;
 }
 static void q_draw(stream *s) { p_draw *d = put(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+
+static void t_report_ts_no_flush(void) {
+    // 校准时间戳（NVN_GPU_CAP_REPORT_TIMESTAMP，dev == 0）路径：
+    // 缺省 nvk_report_ts_no_flush=1 时 post_report 不强制 rp_pass_flush（不把挂起清除逼成纯清除通道、不切开已开的渲染通道）；
+    // 设为 0 时退回旧 rp_pass_flush 行为以供 ABBA 对照；无后续绘制时提交末仍须落地挂起清除。
+    for (int mode = 0; mode < 2; mode++) {
+        // mode 0: 缺省开（-1）；mode 1: 显式关（0，ABBA 旧路径）
+        const int expect_no_flush = mode == 0;
+        g_flag_report_ts_no_flush = expect_no_flush ? -1 : 0;
+
+        // ① 挂起颜色清除 + OP_REPORT_COUNTER(TIMESTAMP) + 绘制：开时挂起清除折进绘制通道（1 通道 LOAD_CLEAR）；关时先拆纯清除通道（2 通道）
+        pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+        const int d0 = g_gdraws;
+        tex_t col = mk_tex(791, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        uint64_t rec[2] = {99, 99};
+        stream s = {0}; q_env(&s); put_set_rt(&s, &col, NULL);
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.25f; cc->rgba[1] = 0.5f; cc->rgba[2] = 0.75f; cc->rgba[3] = 1.0f;
+        ts_report(&s, rec);
+        q_draw(&s); end(&s);
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_ts_calls == 1 && rec[0] == 110 && rec[1] == 110 && g_gdraws - d0 == 1 && nvn_unimpl_kinds() == 0);
+        if (expect_no_flush) {
+            CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f);
+        } else {
+            CHECK(g_npd == 2 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD);
+        }
+
+        // ② 已开通道内插 OP_REPORT_COUNTER(TIMESTAMP_TOP) + 第二笔绘制：开时不切通道（1 通道 2 笔）；关时切开（2 通道）
+        pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+        const int d1 = g_gdraws;
+        uint64_t rec_top[2] = {77, 77};
+        stream s2 = {0}; q_env(&s2); put_set_rt(&s2, &col, NULL);
+        q_draw(&s2);
+        { uint64_t tp = NVN_COUNTER_TYPE_TIMESTAMP_TOP, ad = (uint64_t)(uintptr_t)rec_top;
+          uint8_t *r = put(&s2, OP_REPORT_COUNTER, 16); memcpy(r, &tp, 8); memcpy(r + 8, &ad, 8); }
+        q_draw(&s2); end(&s2);
+        submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_ts_calls == 1 && rec_top[0] == 110 && rec_top[1] == 110 && g_gdraws - d1 == 2 && nvn_unimpl_kinds() == 0);
+        CHECK(g_npd == (expect_no_flush ? 1 : 2));
+    }
+
+    // ③ 挂起颜色清除 + OP_REPORT_COUNTER(TIMESTAMP) + 无后续绘制：提交末仍由 rp_pass_flush_submit 落地（绝不丢清除）
+    g_flag_report_ts_no_flush = -1;
+    pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+    tex_t col2 = mk_tex(792, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    uint64_t rec_tail[2] = {55, 55};
+    stream s3 = {0}; q_env(&s3); put_set_rt(&s3, &col2, NULL);
+    p_clear_color *cc3 = put(&s3, OP_CLEAR_COLOR, sizeof *cc3);
+    cc3->index = 0; cc3->mask = 0xf; cc3->rgba[0] = 0.5f; cc3->rgba[3] = 1.0f;
+    ts_report(&s3, rec_tail);
+    end(&s3);
+    submit1(&s3); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.5f);
+    CHECK(g_ts_calls == 1 && rec_tail[0] == 110 && rec_tail[1] == 110 && nvn_unimpl_kinds() == 0);
+
+    // ④ 挂起颜色+深度清除 + TIMESTAMP + 绘制 + TIMESTAMP_TOP：整段只开 1 个通道，双清除折入且双时间戳顺序回写
+    pass_fresh(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
+    tex_t ds = mk_tex(793, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+    uint64_t rec_a[2] = {0, 0}, rec_b[2] = {0, 0};
+    stream s4 = {0}; q_env(&s4); put_set_rt(&s4, &col2, &ds);
+    p_clear_color *cc4 = put(&s4, OP_CLEAR_COLOR, sizeof *cc4); cc4->index = 0; cc4->mask = 0xf; cc4->rgba[1] = 0.75f;
+    p_clear_ds *cd4 = put(&s4, OP_CLEAR_DS, sizeof *cd4); cd4->depth_mask = 1; cd4->depth = 1.0f; cd4->stencil_mask = 0xff; cd4->stencil = 0;
+    ts_report(&s4, rec_a);
+    q_draw(&s4);
+    { uint64_t tp = NVN_COUNTER_TYPE_TIMESTAMP_TOP, ad = (uint64_t)(uintptr_t)rec_b;
+      uint8_t *r = put(&s4, OP_REPORT_COUNTER, 16); memcpy(r, &tp, 8); memcpy(r + 8, &ad, 8); }
+    end(&s4);
+    submit1(&s4); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].depth.load == NVN_GPU_LOAD_CLEAR);
+    CHECK(g_ts_calls == 2 && rec_a[0] == 110 && rec_b[0] == 120 && nvn_unimpl_kinds() == 0);
+
+    g_flag_report_ts_no_flush = -1; g_caps_extra = 0; pass_fresh(); nvn_unimpl_reset();
+}
 // 每笔绘制要看的开关在开提交、换目标时读一次，不按笔读：同一组目标画 4 笔和画 40 笔，读的次数相同。
 // 中途改开关：下一次提交 / 换目标起生效（鸿蒙的开关是起局时的环境变量，安卓 setprop 本来也有 250 毫秒的缓存，没有用例或诊断在一次提交里切换）。
 static int hot_flag_reads(int draws) {
@@ -4966,11 +6177,11 @@ static void t_pass_area_guards(void) {
 }
 
 static void put_set_rt_v(stream *s, const tex_t *color, const view_t *cv);
-// 主线程近路（nvk_hot_cheap）：分时计数主线程记单写者数组、别的线程照旧原子加，取数时并起来一个不丢；T_HOT=1 才有意义
+// 主线程近路（nvk_hot_cheap，#2893 起缺省开）：分时计数主线程记单写者数组、别的线程照旧原子加，取数时并起来一个不丢；T_HOT=0 才走原子加旧路
 void rp_hot_test_claim(void); void rp_hot_test_reset(void); int rp_hot_own(void);
 static void *hot_other(void *u) { (void)u; for (int i = 0; i < 1000; i++) rp_perf_add(RP_PERF_N - 1, 3); return NULL; }
 static void t_hot_cheap(void) {
-    const int on = getenv("T_HOT") && atoi(getenv("T_HOT")); rp_hot_test_reset(); rp_hot_test_claim();
+    const int on = getenv("T_HOT") ? atoi(getenv("T_HOT")) != 0 : 1; rp_hot_test_reset(); rp_hot_test_claim();   // 没设 T_HOT = 缺省开
     CHECK(rp_hot_own() == on);   // 开着：这条线程成了主线程
     uint64_t out[RP_PERF_N]; rp_perf_take(out);
     pthread_t th; pthread_create(&th, NULL, hot_other, NULL);
@@ -5336,13 +6547,14 @@ static void t_draw_tex_lib_fallback(int target, int format, int lib_cls, int act
 void rp_view_reuse_stats(uint64_t w[3]); void rp_res_tex_gone(uint64_t serial);
 static nvn_gpu_view vr_get(int id) { return rp_view_by_id_decl(id, NVN_TEXTURE_TARGET_2D + 1, 0, 0, &g_fake_cmd, NULL); }
 static void t_view_reuse(void) {
-    const char *on = getenv("T_VIEW_REUSE"); const int m = on ? atoi(on) : 0, memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
+    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
     nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_set_tex_pool_n(0);
     rp_view_pin_begin();
     uint64_t s0[3], s1[3];
     tex_t a = mk_tex(8501, 0x10000, NVN_FORMAT_RGBA8, 16, 16, 1, 0), b = mk_tex(8502, 0x30000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
     nvn_be_reg_tex(40, &a, NULL); nvn_be_reg_tex(41, &b, NULL);
     nvn_gpu_view va = vr_get(40); CHECK(va && vr_get(40) == va && vr_get(41) != va);
+    const int m = vr_eff();   // 取过视图后替身已记下代码缺省
     // ① 采样器登记、别的号登记、别的序号新建，都不该动 40 号：仍是同一个，且（开 1、备忘开时）是沿用的
     vr_get(40); rp_view_reuse_stats(s0);
     samp_par sp; memset(&sp, 0, sizeof sp); nvn_be_reg_samp(60, &sp); nvn_be_reg_samp(60, &sp);
@@ -5378,17 +6590,95 @@ static void t_view_reuse(void) {
       for (int k = 0; k < 24; k++) { nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
       nvn_be_sub_begin(); rp_view_pin_begin();
       tex_t ov = mk_tex(8602, 0, NVN_FORMAT_RGBA8, 64, 64, 1, 0); nvn_be_reg_tex(47, &ov, NULL); CHECK(vr_get(47) != NULL);   // 与 8601 的存储重叠、描述不同：接管
-      const int c0 = g_tex_creates; nvn_gpu_view y2 = vr_get(46); CHECK(y2 && g_tex_creates == c0 + 1); }
+      // 46 号的备忘项依赖的序号与存储都已作废：沿用档（1 / 2）不得把它当有效——既不算沿用命中，也不进比对。
+      //   只靠比对档的「沿用的视图 != 原路取到的」会漏：旧视图放掉后新视图可能分配到同一地址，指针相等（Linux 上变异体约 1/4 漏网）
+      uint64_t r0[3], r1[3]; rp_view_reuse_stats(r0);
+      const int c0 = g_tex_creates; nvn_gpu_view y2 = vr_get(46); CHECK(y2 && g_tex_creates == c0 + 1);
+      rp_view_reuse_stats(r1); if (m && memo) CHECK(r1[0] == r0[0] && r1[1] == r0[1]); }
     rp_view_reuse_stats(s1); CHECK(s1[2] == 0);   // 比对档：不一致 0 次
     rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_unimpl_reset(); res_fresh();
 }
+
+#ifdef S2A_TEST_TREG_SCRUB
+static void t_samp_memo_narrow(void) {
+    const int memo = nvn_plat_flag("nvk_view_memo", 0);
+    const int mode = nvn_plat_flag("nvk_view_reuse", 0);
+    if (!memo || (mode != 1 && mode != 2)) return;
+    enum { SID = 3, TID = 7 };
+    res_fresh();
+    nvn_unimpl_reset();
+    tex_t tex = mk_tex(8610, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t other = mk_tex(8611, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    samp_par sp = {.magf = NVN_MAG_FILTER_LINEAR, .minf = NVN_MIN_FILTER_LINEAR, .ws = NVN_WRAP_MODE_REPEAT};
+    g_caps_nofilter = NVN_FORMAT_R16;
+    nvn_be_reg_tex(TID, &tex, NULL);
+    nvn_be_reg_samp(SID, &sp);
+
+    rp_view_pin_begin();
+    nvn_gpu_samp first = rp_samp_for_tex(SID, TID);
+    CHECK(first && first->x == NVN_WRAP_MODE_REPEAT);
+    rp_view_track_begin();
+    CHECK(rp_samp_for_tex(SID, TID) == first);
+    struct rp_view_track track;
+    CHECK(rp_view_track_end(&track) == (mode == 1));
+
+    nvn_be_reg_tex(TID + 1, &other, NULL);
+    CHECK(!rp_view_track_reuse(&track));
+    uint64_t checked0[3], checked1[3];
+    rp_view_reuse_stats(checked0);
+    rp_view_track_begin();
+    g_scalar_lookup[1] = 0;
+    g_count_scalar = 1;
+    const int creates = g_samp_creates;
+    CHECK(rp_samp_for_tex(SID, TID) == first);
+    g_count_scalar = 0;
+    rp_view_reuse_stats(checked1);
+    printf("采样器窄作废档 %d：无关登记后原路取用 %d 次，构造 %d 次，比对 %llu 次\n",
+           mode, g_scalar_lookup[1], g_samp_creates - creates, (unsigned long long)(checked1[1] - checked0[1]));
+    CHECK(g_scalar_lookup[1] == (mode == 2) && g_samp_creates == creates);
+    CHECK(checked1[1] == checked0[1] + (mode == 2) && checked1[2] == checked0[2]);
+    CHECK(rp_view_track_end(&track) == (mode == 1));
+
+    rp_view_track_begin();
+    CHECK(rp_samp_for_tex(SID, TID) == first);
+    const int releases = g_samp_releases;
+    sp.ws = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+    nvn_be_reg_samp(SID, &sp);
+    CHECK(!rp_view_track_end(&track));
+    CHECK(g_samp_releases == releases);
+    nvn_gpu_samp updated = rp_samp_for_tex(SID, TID);
+    CHECK(updated && updated != first && updated->x == NVN_WRAP_MODE_CLAMP_TO_EDGE);
+
+    tex.d.format = NVN_FORMAT_R16;
+    nvn_be_reg_tex(TID, &tex, NULL);
+    nvn_gpu_samp nearest = rp_samp_for_tex(SID, TID);
+    CHECK(nearest && nearest != updated && g_samp_last.magf == NVN_MAG_FILTER_NEAREST &&
+          g_samp_last.minf == NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST);
+    CHECK(rp_samp_for_tex(SID, -1) == updated);
+    const view_t view = {.set_format = 1, .format = NVN_FORMAT_RGBA8};
+    nvn_be_reg_tex(TID, &tex, &view);
+    CHECK(rp_samp_for_tex(SID, TID) == updated);
+    nvn_be_unreg_tex_range(TID, 1);
+    CHECK(rp_samp_for_tex(SID, TID) == updated);
+    rp_view_pin_end();
+    CHECK(g_samp_releases == releases + 1);
+
+    res_fresh();
+    rp_view_pin_begin();
+    CHECK(rp_samp_for_tex(SID, TID) == NULL);
+    rp_view_pin_end();
+    g_caps_nofilter = ~0u;
+    nvn_unimpl_reset();
+    res_fresh();
+}
+#endif
 
 // 取视图备忘两路（nvk_view_memo_ways=2）：直接映射里撞同一格的两个号，两路时交替取都命中、不互踢；三个号撞同一对格时最近没用过的被换掉。
 //   直接映射（1）时同样两个号交替取每次都未中（对照）。T_VIEW_MEMO=1 才有意义；取到的视图任何档都必须是各号自己的。
 void rp_view_memo_way2(uint64_t *n); void rp_view_memo_stats(uint64_t *hit, uint64_t *miss);
 static void t_view_ways(void) {
     { extern void rp_hot_test_claim(void); rp_hot_test_claim(); }   // nvk_hot_cheap 开着（T_HOT=1）时测试线程认定为回放属主：命中计数走属主那份，下面按读数核两份相加
-    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO")), ways = getenv("T_VIEW_WAYS") ? atoi(getenv("T_VIEW_WAYS")) : 1, nr = getenv("T_VIEW_REUSE") ? atoi(getenv("T_VIEW_REUSE")) : 0;
+    const int memo = getenv("T_VIEW_MEMO") && atoi(getenv("T_VIEW_MEMO"));
     nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_set_tex_pool_n(0);
     rp_view_pin_begin();
     // 找三个号：直接映射落同一格 h（键里 dtt = 2D + 1、dcls = 0，同 vr_get）
@@ -5401,6 +6691,7 @@ static void t_view_ways(void) {
     // 先把三个号的存储都建出来（第一次取会新建存储、动代号，那次不记进备忘），之后代号不再动
     for (int r = 0; r < 2; r++) for (int k = 0; k < 3; k++) (void)vr_get(ids[k]);
     nvn_gpu_view v0 = vr_get(ids[0]), v1 = vr_get(ids[1]); CHECK(v0 && v1 && v0->of != v1->of);
+    const int ways = vw_eff(), nr = vr_eff();   // 热身取过后替身已记下代码缺省
     uint64_t h_a, m_a, h_b, m_b, w_a, w_b;
     rp_view_memo_stats(&h_a, &m_a); rp_view_memo_way2(&w_a);
     for (int k = 0; k < 8; k++) { CHECK(vr_get(ids[0]) == v0); CHECK(vr_get(ids[1]) == v1); }
@@ -6208,6 +7499,17 @@ static void t_tbuf_replay(void) {
           g_cprog.dcls[0][0] = 0; v.format = sn[k][0]; nvn_be_reg_tex(3, &t, &v); rp_dispatch(&g_fake_cmd, &dp, NULL);
           CHECK(g_ndisp == nd + 1 && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm && g_tbuf_bound[NVN_GPU_SH_CS].format == sn[k][1]);
       }
+      // 出库版没有那段规范化（出包时不知道格式）：按原 SNORM 格式绑；设备建不出就换现编版（SINT）；数值类不符也换现编版，同一笔派发出去
+      const struct rp_prog keep = g_cprog, keep2 = g_cprog2;
+      v.format = NVN_FORMAT_RGBA8SN; nvn_be_reg_tex(3, &t, &v);
+      for (int k = 0; k < 3; k++) {
+          g_cprog = keep; g_cprog.dcls[0][0] = 0; g_cprog2 = g_cprog; g_cprog.lib_sourced = 1; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = k == 1;
+          if (k == 2) { v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog2.dcls[0][0] = 1; }
+          const int nd = g_ndisp; const unsigned long long mm = nvn_unimpl_count("draw", "tbuf_format_mismatch"); rp_dispatch(&g_fake_cmd, &dp, NULL);
+          CHECK(g_ndisp == nd + 1 && g_lib_reject_calls == (k != 0) && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm);
+          CHECK(g_tbuf_bound[NVN_GPU_SH_CS].format == (k == 0 ? NVN_FORMAT_RGBA8SN : k == 1 ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI));
+      }
+      g_cprog = keep; g_cprog2 = keep2; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = 0;
       g_cprog.dcls[0][0] = 1; n = g_ndisp - 3; }
     v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog.dtt[0][0] = 0;
     rp_dispatch(&g_fake_cmd, &dp, NULL);
@@ -6229,6 +7531,116 @@ static void t_tbuf_replay(void) {
     CHECK(g_ndisp == n + 3 && nvn_unimpl_count("draw", "tbuf_texture_unresolved") == 1);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     g_pg_tracked = tracked; nvn_be_pool_del(g_pmem); pass_fresh();
+}
+// 使用真实提交和回放，只有着色器设置访问位这一步由替身完成。首次冷读不把整个池搬进来，
+// 栅栏完成后同一地址才可读，注销后旧表的热度不能使这个地址继续生效。
+static void t_gmem_lookup(void) {
+    enum { map_bytes = 8192 * 32, header = map_bytes + 1024 };
+    // 使用独立地址，避免注销同一块共享测试内存上更早登记的另一份池。
+    static _Alignas(4096) uint8_t pool[8 * PG];
+    pass_fresh();
+    int old_auto = g_buf_cpu_auto;
+    g_buf_cpu_auto = 1;
+    g_caps_max_ssbo = 1 << 20; g_caps_writable_stages = 1 << NVN_GPU_SH_CS;
+    rp_draw_reset();
+    nvn_be_pool_add(pool, sizeof pool);
+    pool[33] = 0x9d;
+    g_cresolves = g_cresolve_rc = g_cpipe_gets = g_ndisp = g_cbinds = 0;
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){ .cls = NVN_GPU_RES_SSBO,
+        .src_kind = NVN_RB_GMEM, .access = NVN_GPU_ACC_RW, .count = 1 };
+    for (int turn = 0; turn < 3; turn++) {
+        g_ncb = 0;
+        p_dispatch dp = {.x=1, .y=1, .z=1};
+        nvn_be_sub_begin();
+        rp_dispatch(&g_fake_cmd, &dp, NULL);
+        CHECK(g_ndisp == (turn == 2 ? 4 : turn+1) && g_ncb == 1 && g_cb[0].u.b.buf);
+        if (g_ncb == 1 && g_cb[0].u.b.buf) {
+            uint8_t *bytes = nvn_gpu_buf_cpu(g_cb[0].u.b.buf);
+            // 同一会话还会登记其它池，索引由实际地址的排序决定。
+            uint64_t row[3]; unsigned i = 1;
+            for (; i < 8192; i++) {
+                memcpy(row, bytes+i*32, sizeof row);
+                if (row[0] >= (uintptr_t)pool) break;
+            }
+            CHECK(g_cb[0].u.b.len == header + (turn == 1 ? sizeof pool : 0));
+            if (turn == 0) {
+                CHECK(row[0] == (uintptr_t)pool && row[1] == row[0] && row[2] == row[0]+sizeof pool);
+                bytes[map_bytes+(i-1)/8] |= 1u << ((i-1)%8);
+            } else if (turn == 1) {
+                CHECK(row[0] == (uintptr_t)pool && row[0]+row[2] == header && row[1] == row[0]+sizeof pool);
+                if (g_cb[0].u.b.len > header+33) CHECK(bytes[header+33] == 0x9d && bytes[map_bytes+(i-1)/8] == 0);
+                // 这个独立池不受写保护，CPU 写后没有脏页事件。同一提交的下一次派发仍要读到新值，
+                // 且此前派发已引用的缓冲不能被 CPU 直接覆盖。
+                g_nbw = 0; pool[2] = 0xc7;
+                rp_dispatch(&g_fake_cmd, &dp, NULL);
+                CHECK(g_ndisp == 3 && g_nbw == 1 && g_bw[0].off == header &&
+                      g_bw[0].len == sizeof pool && g_bw[0].head[2] == 0xc7);
+                if (g_cb[0].u.b.len > header+2) CHECK(bytes[header+2] == 0);
+                g_nbw = 0; pool[2] = 0;
+            } else CHECK(row[0] != (uintptr_t)pool);
+        }
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        if (turn == 1) nvn_be_pool_del(pool);
+    }
+    g_caps_max_ssbo = g_caps_writable_stages = 0; g_buf_cpu_auto = old_auto;
+    pass_fresh();
+}
+
+static void t_tbufu_replay(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0;
+    g_bind_outside = g_draw_outside = g_pass_open = 0;
+    g_tbuf_created = g_tbuf_in_pass = 0; memset(g_tbuf_binds, 0, sizeof g_tbuf_binds);
+    memset(g_tbuf_bound, 0, sizeof g_tbuf_bound); memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint32_t v3[4] = {11, 22, 33, 44}, v4[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    memcpy(g_pmem + 2 * PG + 256, v3, sizeof v3);
+    memcpy(g_pmem + 3 * PG + 256, v4, sizeof v4);
+    static pool_t pool; memset(&pool, 0, sizeof pool); pool.mem = g_pmem; pool.size = sizeof g_pmem;
+    tex_t t3 = mk_tex(88811, 0, NVN_FORMAT_R32UI, 4, 1, 1, 0);
+    t3.d.target = NVN_TEXTURE_TARGET_BUFFER; t3.mem = g_pmem + 2 * PG + 256; t3.off = 2 * PG + 256; t3.pool = &pool;
+    nvn_tex_layout(&t3.d, &t3.L);
+    tex_t t4 = mk_tex(88812, 0, NVN_FORMAT_R32UI, 8, 1, 1, 0);
+    t4.d.target = NVN_TEXTURE_TARGET_BUFFER; t4.mem = g_pmem + 3 * PG + 256; t4.off = 3 * PG + 256; t4.pool = &pool;
+    nvn_tex_layout(&t4.d, &t4.L);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(3, &t3, NULL); nvn_be_reg_tex(4, &t4, NULL);
+    uint32_t h3 = 3u, h4 = 4u;
+    memcpy(g_pmem + PG + 16, &h3, 4);
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[1][0];
+    e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUFU; e->src_reg = 0; e->src_off = 16; e->src_reg2 = 0; e->count = 1; e->access = NVN_GPU_ACC_R;
+    g_fprog.nusrc = 1; g_fprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 0, .off = 16}};
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_BUFFER + 1; g_fprog.dcls[1][0] = 1;
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = (uint64_t)(uintptr_t)(g_pmem + PG); ub->size = 64;
+    q_draw(&s);
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 4); uint64_t d = (uint64_t)(uintptr_t)(g_pmem + PG + 16), n = 4; memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memcpy(r + 16, &h4, 4); }
+    q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 2 && g_tbuf_binds[NVN_GPU_SH_FS] == 2 && g_resolves == 2);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_FS].buf && g_tbuf_bound[NVN_GPU_SH_FS].off == 3 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_FS].bytes == 32 && g_tbuf_bound[NVN_GPU_SH_FS].format == NVN_FORMAT_R32UI);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 1;
+    e = &g_cprog.ent[0][0]; e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUFU; e->src_reg = 0; e->src_off = 16; e->src_reg2 = 0; e->count = 1; e->access = NVN_GPU_ACC_R;
+    g_cprog.nusrc = 1; g_cprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 0, .off = 16}};
+    g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_BUFFER + 1; g_cprog.dcls[0][0] = 1;
+    rp_S.ubo[5][0].addr = (uint64_t)(uintptr_t)(g_pmem + PG); rp_S.ubo[5][0].size = 64;
+    int n = g_ndisp; p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &dp, NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == n + 1 && g_tbuf_binds[NVN_GPU_SH_CS] == 1);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_CS].buf && g_tbuf_bound[NVN_GPU_SH_CS].off == 3 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_CS].bytes == 32 && g_tbuf_bound[NVN_GPU_SH_CS].format == NVN_FORMAT_R32UI);
+    // 分离双 UBO 句柄（如文明六 c15/c16）：槽 12 放采样器高 12 位（低 20 位为 0），槽 13 放真实缓冲贴图号 3；两字 OR 起来取贴图号
+    uint32_t s_word = 0x102u << 20;
+    memcpy(g_pmem + 4 * PG + 0, &s_word, 4);
+    memcpy(g_pmem + 5 * PG + 16, &h3, 4);
+    g_cprog.usrc[0] = (struct rp_usrc){.tex = {.reg = 12, .off = 0, .pair = 1, .pair_reg = 13, .pair_off = 16}};
+    rp_S.ubo[5][12].addr = (uint64_t)(uintptr_t)(g_pmem + 4 * PG); rp_S.ubo[5][12].size = 64;
+    rp_S.ubo[5][13].addr = (uint64_t)(uintptr_t)(g_pmem + 5 * PG); rp_S.ubo[5][13].size = 64;
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &dp, NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == n + 2 && g_tbuf_binds[NVN_GPU_SH_CS] == 2);
+    CHECK(g_tbuf_bound[NVN_GPU_SH_CS].buf && g_tbuf_bound[NVN_GPU_SH_CS].off == 2 * PG + 256 &&
+          g_tbuf_bound[NVN_GPU_SH_CS].bytes == 16 && g_tbuf_bound[NVN_GPU_SH_CS].format == NVN_FORMAT_R32UI);
+    nvn_be_pool_del(g_pmem); pass_fresh();
 }
 // 存储缓冲的绑定窗口（同 Ryujinx AlignDown(基址, 宿主对齐)）：基址不对齐时窗口从 基址 & −对齐 起、长度补余数（着色器按这个起点取数）；
 // 长度夹到 maxStorageBufferRange，被夹短时具名记账、照画。图形（开通道前解析）与计算（发绑定时解析）两条路；UBOP 来源起点不动。
@@ -6936,10 +8348,138 @@ static void t_split_pass(void) {
     CHECK(af_run(7, &b, &f0) == 1 && g_npd == 2);                     // 不够阈值：不断
     g_fake_cut_ok = 0;
     CHECK(af_run(20, &b, &f0) == 1 && g_npd == 2 && g_gdraws == 21);  // 反馈快照沿用中：不断
+    // 后端阻断原因码分账正控：依次返回 4(借快照) / 8(变换反馈) / 1(不在通道→其他) / 16(未知退回→其他)，验证各计数 +1 且 0 交段
+    {
+        static const struct { int why; int idx; } cases[4] = {
+            {4, RP_PERF_SPLIT_PASS_BLK_FB},
+            {8, RP_PERF_SPLIT_PASS_BLK_XFB},
+            {1, RP_PERF_SPLIT_PASS_BLK_OTHER},
+            {16, RP_PERF_SPLIT_PASS_BLK_OTHER},
+        };
+        uint64_t pf[RP_PERF_N];
+        rp_perf_take(pf);
+        for (int ci = 0; ci < 4; ci++) {
+            g_fake_cut_why = cases[ci].why;
+            CHECK(af_run(9, &b, &f0) == 1 && g_npd == 2 && g_gdraws == 10);
+            rp_perf_take(pf);
+            CHECK(pf[RP_PERF_SPLIT_PASS] == 0);
+            CHECK(pf[RP_PERF_SPLIT_PASS_FB] == 1);
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_FB]    == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_FB));
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_XFB]   == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_XFB));
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_OTHER] == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_OTHER));
+        }
+        g_fake_cut_why = -1;
+    }
     g_fake_cut_ok = 1;
     rp_split_draws = 0;
     CHECK(af_run(20, &b, &f0) == 1 && g_npd == 2);                    // 整次提交只交一段：通道中间也不交
     rp_split_draws = keep; rp_split_idle_pass_draws = keep_p; pass_fresh();
+}
+
+// 活动遮挡查询跨段自然收槽正控：遮挡计数进行中时通道中间交段，验证 1/2/3 次切段与
+// 复位后 / 报告前 / 报告恰好落在切点上 / 切后再复位等边界下累计样本精确等于 N 笔 × k，且无槽号错位或耗尽。
+static void t_split_pass_occl(void) {
+    const int keep_draws = rp_split_draws, keep_idle = rp_split_idle_pass_draws, keep_max = rp_split_pass_max;
+    const uint64_t K = 13;
+    pass_fresh(); nvn_unimpl_reset();
+    // 预热：先让会话进入 g_occ_seg = 1（稳态），同时保证切段前 GPU 处于空闲态
+    {
+        uint64_t r0[2] = {0, 0};
+        stream w = {0}; q_env(&w); q_counter(&w, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        q_draw(&w); q_counter(&w, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r0); end(&w);
+        rp_split_idle_pass_draws = 0;
+        submit1(&w); fake_complete(NVN_GPU_DONE_OK);
+    }
+    g_fake_cut_ok = 1; g_fake_cut_why = -1; g_fake_occ_per_draw = K;
+    rp_split_draws = 500; rp_split_idle_pass_draws = 8; rp_split_pass_max = 16;
+
+    // 1) 单次切段（不自动完成中途段：首切后 GPU 变忙，整次提交切 1 次 = 2 段）
+    {
+        uint64_t rep[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex(7201, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        static stream s; memset(&s, 0, sizeof s);
+        q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+        q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        for (int i = 0; i < 20; i++) q_draw(&s);
+        q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep); end(&s);
+        CHECK(s.n <= sizeof s.b);
+        g_fake_auto_idle = 0; g_main_commits = 0; g_npd = 0; g_gdraws = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == 2 && g_gdraws == 20 && g_npd == 2);
+        CHECK(g_pd[0].occlusion == 1 && g_pd[1].occlusion == 1 && g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD);
+        CHECK(rep[0] == 20u * K);
+    }
+
+    // 2) 连续切 2 次（20 笔、阈值 8 → 8+8+4）与 3 次（28 笔、阈值 8 → 8+8+8+4）
+    for (int want_cuts = 2; want_cuts <= 3; want_cuts++) {
+        const int ndraws = want_cuts == 2 ? 20 : 28;
+        uint64_t rep[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex((uint64_t)(7210 + want_cuts), 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        static stream s; memset(&s, 0, sizeof s);
+        q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+        q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        for (int i = 0; i < ndraws; i++) q_draw(&s);
+        q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep); end(&s);
+        CHECK(s.n <= sizeof s.b);
+        g_fake_auto_idle = 1; g_main_commits = 0; g_npd = 0; g_gdraws = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == want_cuts + 1 && g_gdraws == ndraws && g_npd == want_cuts + 1);
+        for (int p = 0; p < g_npd; p++) CHECK(g_pd[p].occlusion == 1);
+        CHECK(rep[0] == (uint64_t)ndraws * K);
+    }
+
+    // 3) 切点落在复位之后 / 报告之前（且复位前绘制不得串入）、报告恰好落在切点上、切后复位再报告
+    {
+        rp_split_idle_pass_draws = 6;
+        uint64_t r_mid[2] = {~0ull, ~0ull}, r_at1[2] = {~0ull, ~0ull}, r_at2[2] = {~0ull, ~0ull}, r_after[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex(7220, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            for (int i = 0; i < 3; i++) q_draw(&s);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 10; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_mid); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits == 3 && g_gdraws == 13 && r_mid[0] == 10u * K);
+        }
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 6; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_at1);
+            for (int i = 0; i < 6; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_at2); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits == 2 && g_gdraws == 12 && r_at1[0] == 6u * K && r_at2[0] == 12u * K);
+        }
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 10; i++) q_draw(&s);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 4; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_after); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits >= 2 && g_gdraws == 14 && r_after[0] == 4u * K);
+        }
+    }
+
+    CHECK(nvn_unimpl_kinds() == 0);
+    g_fake_occ_per_draw = 0; g_fake_auto_idle = 0;
+    rp_split_draws = keep_draws; rp_split_idle_pass_draws = keep_idle; rp_split_pass_max = keep_max;
+    pass_fresh();
 }
 
 // 超长通道中途先交（rp_exec.c pass_split）：同一个通道里自开（或上次切）以来画满 N 笔，下一笔之前结束通道、交出这一段，下一笔按 LOAD 续开。
@@ -7286,6 +8826,204 @@ static void t_vtx_store_war(void) {
     }
     pass_fresh();
 }
+static void t_pass_store_vertex_ranges(void) {
+    const int misc = g_flag_misc_fast;
+#ifdef S2A_TEST_STORE_ORDER
+    const int modes = 3;
+#else
+    const int modes = 2;
+#endif
+    for (int ready = 0; ready < 2; ready++) for (int mode = 0; mode < modes; mode++) {
+        const int rebind = mode == 1;
+        pass_fresh();
+        g_flag_misc_fast = 1;   // 索引与顶点流合批，索引地址仍不进通道账
+        g_resolve_rc = g_lib_reject_calls = 0;
+        g_gresolve_next = NULL;
+        stream s = {0}; q_env(&s);
+        g_fprog.attr_mask = 3;
+        const uint64_t base = (uintptr_t)g_pmem;
+        memset(g_pmem, 0, sizeof g_pmem);
+        nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        tex_t tex = mk_tex(684, 0, NVN_FORMAT_RGBA8UI, 16, 16, 1, 0);
+        samp_par sampler = {0};
+        if (rebind) {
+            nvn_be_reg_tex(7, &tex, NULL); nvn_be_reg_samp(3, &sampler);
+            g_fprog.nent[1] = 1;
+            g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX_SAMP, .count = 1, .src_kind = NVN_RB_TEX, .src_reg = 5, .src_reg2 = UINT16_MAX};
+            g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1; g_fprog.lib_sourced = 1;
+            g_gprog2 = g_fprog; g_gprog2.lib_sourced = 0; g_gprog2.dcls[1][0] = 1; g_gprog2.attr_mask = 2;
+            p_bind_handles *bh = put(&s, OP_BIND_TEX, sizeof *bh); bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = 7 | 3 << 20;
+        }
+        p_bind_vattr *va = put(&s, OP_BIND_VATTR, sizeof *va); va->n = 2;
+        p_bind_vstream *vs = put(&s, OP_BIND_VSTREAM, sizeof *vs); vs->n = 3;
+        for (int i = 0; i < 2; i++) {
+            const va_st attr = {.fmt = 0x2a, .stream = i + 1};
+            memcpy(&va->st[i], &attr, sizeof attr);
+            vs->st[i + 1].stride = 16;
+            p_bind_vbuf_single *vb = put(&s, OP_BIND_VBUF, sizeof *vb);
+            vb->first = i + 1; vb->size = 64; vb->addr = base + (i + 1) * PG + 64 - 0x1000;
+            g_store_vb_ga[i] = vb->addr; g_store_vb_calls[i] = 0;
+        }
+        p_draw_idx *di = put(&s, OP_DRAW_IDX, sizeof *di);
+        di->prim = 4; di->itype = 1; di->count = 3; di->instances = 1; di->ibuf = base + 3 * PG + 64;
+        end(&s);
+        if (ready) {
+            rp_prog_read_mask_update(&g_fprog);
+            if (rebind) rp_prog_read_mask_update(&g_gprog2);
+        }
+#ifdef S2A_TEST_STORE_ORDER
+        g_store_afbc = mode == 2; g_store_afbc_calls = 0;
+#endif
+        const int draws = g_gdraws;
+        nvn_be_sub_begin(); nvn_be_exec(s.b);
+        const int streamed[2] = {rp_pass_sb_hit(g_store_vb_ga[0] + 0x1000, g_store_vb_ga[0] + 0x1040),
+                                 rp_pass_sb_hit(g_store_vb_ga[1] + 0x1000, g_store_vb_ga[1] + 0x1040)};
+        const int index = rp_pass_sb_hit(di->ibuf, di->ibuf + 6);
+        printf("store VB %s ready=%d: ga2ca=%d/%d expected=1/%d ledger=%d/%d IB=%d\n",
+               mode == 2 ? "afbc-retry" : rebind ? "rebind" : "normal", ready,
+               g_store_vb_calls[0], g_store_vb_calls[1], 1 + rebind, streamed[0], streamed[1], index);
+        CHECK(g_gdraws == draws + 1 && g_lib_reject_calls == rebind);
+        CHECK(g_store_vb_calls[0] == 1 && g_store_vb_calls[1] == 1 + rebind);
+        CHECK(streamed[0] == !rebind && streamed[1] && !index);
+        if (g_store_vb_calls[0] != 1 || g_store_vb_calls[1] != 1 + rebind) puts("RED store-vb-translation");
+        if (streamed[0] != !rebind || !streamed[1]) puts("RED store-vb-ledger");
+        if (index) puts("RED store-index-ledger");
+#ifdef S2A_TEST_STORE_ORDER
+        if (g_store_afbc) {
+            CHECK(g_store_afbc_calls == 5);   // 第一次准备发现换底，重绑再完成前、后两次核对
+            g_store_afbc = 0;
+        }
+#endif
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        memset(g_store_vb_ga, 0, sizeof g_store_vb_ga);
+        g_gresolve_next = NULL;
+    }
+    g_flag_misc_fast = misc;
+    pass_fresh();
+}
+#ifdef S2A_TEST_STORE_ORDER
+int rp_test_pass_store_order(const struct rp_prog *pg, int nv, const uint64_t *vaddr, const uint64_t *vlen);
+
+static void store_check(int ok, const char *tag) {
+    CHECK(ok);
+    if (!ok) printf("RED store-%s\n", tag);
+}
+static nvn_gpu_layout_ent store_binding(unsigned kind, unsigned reg, unsigned access) {
+    return (nvn_gpu_layout_ent){.src_kind = kind, .src_reg = reg, .access = access};
+}
+static void t_pass_store_facts(void) {
+    pass_fresh();
+    const uint64_t base = (uintptr_t)g_pmem;
+    static struct rp_prog pg;
+    static struct rp_tess_layout tess[RP_PROG_STAGES - RP_PROG_INLINE_STAGES];
+    struct rp_rec *const rec = rp_rec_current();
+    const uint64_t vb[2] = {base + 2 * PG, base + 3 * PG}, sizes[2] = {24, 64};
+    for (int ready = 0; ready < 2; ready++) {
+        memset(&pg, 0, sizeof pg);
+        pg.nent[0] = 4;
+        pg.ent[0][0] = store_binding(NVN_RB_SBUFP, 1, NVN_GPU_ACC_R);
+        pg.ent[0][1] = store_binding(NVN_RB_SBUFP, 4, NVN_GPU_ACC_RW);
+        pg.ent[0][2] = store_binding(NVN_RB_SBUFP, 7, NVN_GPU_ACC_RW);
+        pg.ent[0][3] = store_binding(NVN_RB_SBUFP, 16, NVN_GPU_ACC_RW);   // 无效槽不登记区间
+        pg.nent[1] = pg.nent[2] = 1;
+        pg.ent[1][0] = store_binding(NVN_RB_SBUFP, 3, NVN_GPU_ACC_W);
+        pg.ent[2][0] = store_binding(NVN_RB_SBUFP, 2, NVN_GPU_ACC_R);
+        rp_S.ssbo[0][1] = (p_bind_buf){.addr = base + 64, .size = 32};
+        rp_S.ssbo[0][4] = (p_bind_buf){.addr = base + 128, .size = 16};
+        rp_S.ssbo[0][7] = (p_bind_buf){.addr = base + 192, .size = 32};
+        rp_S.ssbo[1][3] = (p_bind_buf){.addr = base + 256, .size = 64};
+        rp_S.ssbo[2][2] = (p_bind_buf){.addr = base + 512, .size = 64};
+        if (ready) {
+            rp_prog_read_mask_update(&pg);
+            store_check(pg.sbo_ordered && pg.sbo_ssbo_stages == 7 && pg.sbo_ssbo_mask[0] == 0x92 &&
+                        pg.sbo_ssbo_prew[0] == 0x90 && !pg.sbo_ssbo_prew[1] && !pg.sbo_ssbo_prew[2], "mask-prew");
+        }
+        store_check(rp_test_pass_store_order(&pg, 2, vb, sizes) == 1, "shader-writes");
+        const uint64_t lo[] = {base + 64, base + 128, base + 192, base + 256, base + 512, vb[0], vb[1]};
+        const uint64_t len[] = {32, 16, 32, 64, 64, sizes[0], sizes[1]};
+        const uint8_t wr[] = {0, 1, 1, 0, 0, 0, 0};
+        store_check(rec->sbo_n == 7 && !rec->sbo_wany && !memcmp(rec->sbo_lo, lo, sizeof lo) &&
+                    !memcmp(rec->sbo_w, wr, sizeof wr), "mixed");
+        for (int i = 0; i < 7; i++) CHECK(rec->sbo_hi[i] == lo[i] + len[i]);
+        rp_S.ssbo[0][4].addr = 0;
+        rp_test_pass_store_order(&pg, 0, NULL, NULL);
+        CHECK(rec->sbo_n == 4 && rec->sbo_lo[1] == base + 192);
+
+        // 重复槽必须保留布局顺序和条数，尤其是满表后才遇见的写。
+        pg.nent[1] = pg.nent[2] = 0;
+        pg.nent[0] = RP_SBO_MAX + 1;
+        for (int i = 0; i < RP_SBO_MAX; i++) pg.ent[0][i] = store_binding(NVN_RB_SBUFP, 7, NVN_GPU_ACC_R);
+        pg.ent[0][RP_SBO_MAX] = store_binding(NVN_RB_SBUFP, 7, NVN_GPU_ACC_W);
+        if (ready) {
+            rp_prog_read_mask_update(&pg);
+            store_check(!pg.sbo_ordered && pg.sbo_ssbo_mask[0] == 0x80 && pg.sbo_ssbo_prew[0] == 0x80, "layout-order");
+        }
+        rp_test_pass_store_order(&pg, 0, NULL, NULL);
+        store_check(rec->sbo_n == RP_SBO_MAX && rec->sbo_wany && !rec->sbo_w[0], "overflow");
+        pg.nent[0] = 2;
+        pg.ent[0][1] = store_binding(NVN_RB_SBUFP, 1, NVN_GPU_ACC_W);
+        if (ready) rp_prog_read_mask_update(&pg);
+        rp_test_pass_store_order(&pg, 0, NULL, NULL);
+        store_check(rec->sbo_n == 2 && !rec->sbo_wany && rec->sbo_lo[0] == base + 192 && rec->sbo_lo[1] == base + 64 &&
+                    !rec->sbo_w[0] && rec->sbo_w[1], "layout-order");
+
+        // 升序位图同样要处理 48 个可记槽之后的第一个写。
+        pg.tess = tess;
+        for (int st = 0; st < 4; st++) {
+            pg.nent[st] = st == 3 ? 1 : 16;
+            nvn_gpu_layout_ent *ent = st < RP_PROG_INLINE_STAGES ? pg.ent[st] : tess[st - RP_PROG_INLINE_STAGES].ent;
+            for (unsigned reg = 0; reg < pg.nent[st]; reg++) {
+                ent[reg] = store_binding(NVN_RB_SBUFP, reg, st == 3 ? NVN_GPU_ACC_W : NVN_GPU_ACC_R);
+                rp_S.ssbo[st][reg] = (p_bind_buf){.addr = base + (st * 16 + reg) * 64, .size = 32};
+            }
+        }
+        if (ready) rp_prog_read_mask_update(&pg);
+        rp_test_pass_store_order(&pg, 0, NULL, NULL);
+        store_check(rec->sbo_n == RP_SBO_MAX && rec->sbo_wany && rec->sbo_lo[47] == base + 47 * 64, "overflow");
+
+        memset(pg.nent, 0, sizeof pg.nent);
+        const unsigned kinds[] = {NVN_RB_GMEM, NVN_RB_IMG, NVN_RB_IMGU, NVN_RB_IMGA, NVN_RB_SBUFQ, NVN_RB_UBOP};
+        for (unsigned i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+            for (int st = 0; st < 2; st++) for (int w = 0; w < 2; w++) {
+                pg.ent[st][0] = store_binding(kinds[i], 0, w ? NVN_GPU_ACC_W : NVN_GPU_ACC_R);
+                pg.nent[st] = 1;
+                if (ready) rp_prog_read_mask_update(&pg);
+                const int writes = i < 5 && w;
+                store_check(rp_test_pass_store_order(&pg, 0, NULL, NULL) == writes, "shader-writes");
+                store_check(rec->sbo_n == 0 && rec->sbo_wany == (writes && st == 0), "unknown-write");
+                pg.nent[st] = 0;
+            }
+        }
+    }
+    memset(rp_S.ssbo, 0, sizeof rp_S.ssbo);
+    pass_fresh();
+}
+
+static void t_pass_store_batch(void) {
+    pass_fresh();
+    uint64_t lo[34], hi[34];
+    for (int i = 0; i < 34; i++) { lo[i] = 0x1000 + i * 32; hi[i] = lo[i] + 8; }
+    g_store_batch_visits = 0;
+    rp_pass_sb_note_batch(lo, hi, 34);
+    CHECK(g_store_batch_visits == 0);
+    stream s = {0}; q_env(&s); q_draw(&s); end(&s);
+    nvn_be_sub_begin(); nvn_be_exec(s.b);
+    rp_pass_sb_note_batch(lo, hi, 0);
+    CHECK(g_store_batch_visits == 0);
+    rp_pass_sb_note(lo[0], hi[0]);   // 单条和批量共用同一份通道账
+    rp_pass_sb_note_batch(lo + 1, hi + 1, 30);
+    CHECK(g_store_batch_visits == 30 && rp_pass_sb_hit(lo[0], hi[0]) && rp_pass_sb_hit(lo[30], hi[30]));
+    CHECK(!rp_pass_sb_hit(lo[31], hi[31]) && !rp_pass_sb_hit(1, 2));
+    g_store_batch_visits = 0;
+    rp_pass_sb_note_batch(lo + 31, hi + 31, 3);
+    store_check(g_store_batch_visits == 2 && rp_pass_sb_hit(1, 2), "batch-break");
+    g_store_batch_visits = 0;
+    rp_pass_sb_note_batch(lo, hi, 34);
+    store_check(g_store_batch_visits == 0, "batch-overflow");
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
+#endif
 // 高级混合每笔强制重拍反馈快照（rp_draw.c rp_pass_force_feedback）：片元读「本笔之前」的颜色附件，同一通道里连着几笔，后一笔要看到前一笔，
 //   不能等游戏屏障（反馈快照到屏障才重拍，android/fb-bar）。期望手算：每笔带高级混合事实的绘制前告诉后端 1 次；普通程序不告诉；
 //   游戏发过纹理失效屏障后的那一笔照旧告诉 1 次（屏障与高级混合在同一笔只告诉一次）。
@@ -7618,13 +9356,14 @@ static void t_occl_first_reset_cap(void) {
 //     不带索引：索引缓冲纹理 = R32UI 的 0..39（160 字节）；带索引：游戏索引所在的那段，纹素对齐 256 时往前取整、余数 8 字节 = 2 个 u32 进 geometry_counts.w。
 //   客体存储缓冲（NVN 槽 2）计算版可写、登记 GPU 写：段完成后镜像里的内容（替身 0xEE = 「GPU 写的值」）回到游戏内存，只回那 256 字节。
 //   负对照：同一份程序去掉计算版 → 不派发、游戏内存保持初值 0x11。具名跳过：首顶点 ≠ 0、带索引且开着重启、间接。
+//   读顶点属性（第 8 轮）：属性缓冲纹理与 vb_info 的步长 / 偏移按游戏的属性 / 流 / 缓冲状态现填（期望见那一轮的注释）。
 static void t_vertex_store_split(void) {
     static struct rp_vac vac; static struct nvn_gpu_shader_s vsh;
     static uint8_t mirror[sizeof g_pmem];
-    for (int round = 0; round < 8; round++) {   // 6 带原子、不带索引（照派发一次）；7 带原子、带索引（拒）；0 不带索引；1 负对照：没有计算版；2 带索引（纹素对齐 256、索引起点偏 8 字节）；3 首顶点 ≠ 0；4 带索引 + 重启；5 间接
+    for (int round = 0; round < 9; round++) {   // 8 不带索引、计算版读顶点属性（位置 0 有、位置 2 没设）；6 带原子、不带索引（照派发一次）；7 带原子、带索引（拒）；0 不带索引；1 负对照：没有计算版；2 带索引（纹素对齐 256、索引起点偏 8 字节）；3 首顶点 ≠ 0；4 带索引 + 重启；5 间接
         pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_arena_used = 0; g_nbw = 0; g_buf_cpu_fake = NULL;
         g_ndisp = g_cbinds = g_gdraws = g_disp_in_pass = g_draw_outside = g_bind_outside = 0; g_ncb = 0; memset(g_disp, 0, sizeof g_disp);
-        g_caps_min_texel = round == 2 ? 256 : 0; rp_draw_reset();
+        g_caps_min_texel = round == 2 || round == 8 ? 256 : 0; rp_draw_reset();
         for (unsigned i = 0; i < sizeof g_pmem; i++) g_pmem[i] = 0x11;
         uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
         uint32_t *idx = (uint32_t *)(void *)(g_pmem + 4 * PG + 8); for (uint32_t i = 0; i < 40; i++) idx[i] = 39 - i;
@@ -7640,9 +9379,18 @@ static void t_vertex_store_split(void) {
         for (int r = 0; r < 3; r++) { e[2 + r].src_kind = NVN_RB_VAC; e[2 + r].src_reg = (uint16_t)r; e[2 + r].access = r == 1 ? NVN_GPU_ACC_RW : NVN_GPU_ACC_R; }
         e[2].cls = NVN_GPU_RES_UBO; e[3].cls = NVN_GPU_RES_SSBO; e[4].cls = NVN_GPU_RES_TBUF;
         vac.prog.nent[0] = 5;
+        if (round == 8) {   // 属性缓冲纹理：位置 0（src_reg 3）与位置 2（src_reg 5）
+            for (int r = 0; r < 2; r++) { e[5 + r].cls = NVN_GPU_RES_TBUF; e[5 + r].src_kind = NVN_RB_VAC; e[5 + r].src_reg = (uint16_t)(3 + 2 * r); e[5 + r].access = NVN_GPU_ACC_R; }
+            vac.prog.nent[0] = 7;
+        }
         g_fprog.vac = round == 1 ? NULL : &vac;
         p_bind_buf *sb = put(&s, OP_BIND_SSBO, sizeof *sb); sb->stage = 0; sb->index = 2; sb->addr = base + PG + 64; sb->size = 256;
         if (round == 4) { p_prim_restart *r = put(&s, OP_PRIM_RESTART, sizeof *r); r->on = 1; r->index = 0xFFFFFFFFu; }
+        if (round == 8) {   // 位置 0：RGBA16（0x2A）、偏移 6、流 1；流 1 步长 20；流 1 的缓冲在第 2 页 +32、64 字节（记录里是 GPU 地址，替身换算 +0x1000）
+            p_bind_vattr *va = put(&s, OP_BIND_VATTR, sizeof *va); va->n = 1; va_st a0 = {.fmt = 0x2A, .offset = 6, .stream = 1}; memcpy(&va->st[0], &a0, 4);
+            p_bind_vstream *vs = put(&s, OP_BIND_VSTREAM, sizeof *vs); vs->n = 2; vs->st[1].stride = 20;
+            p_bind_vbuf_single *vb = put(&s, OP_BIND_VBUF, sizeof *vb); vb->first = 1; vb->size = 64; vb->addr = base + 2 * PG + 32 - 0x1000;
+        }
         if (round == 2 || round == 4 || round == 7) {
             p_draw_idx *d = put(&s, OP_DRAW_IDX, sizeof *d); d->prim = 4; d->itype = 2; d->count = 40; d->instances = 3; d->base_instance = 5; d->ibuf = base + 4 * PG + 8;
         } else {
@@ -7667,29 +9415,84 @@ static void t_vertex_store_split(void) {
         CHECK(g_ndisp == 1 && g_disp[0] == 2 && g_disp[1] == 3 && g_disp[2] == 1 && g_disp_in_pass == 0 && g_disp_ind == NULL);
         { int after = 0; for (int k = 0; k < g_nbar && k < 8; k++) if (g_bar[k].ndisp == 1 && (g_bar[k].bits & NVN_BARRIER_INVALIDATE_SHADER_BIT)) after = 1;
           CHECK(after); }   // 派发之后、绘制之前一道屏障：计算写对这笔绘制与之后的读可见
-        CHECK(g_cbinds == 1 && g_ncb == 5);
+        CHECK(g_cbinds == 1 && g_ncb == (round == 8 ? 7u : 5u));
         CHECK(g_cb[0].cls == NVN_GPU_RES_SSBO && g_cb[0].u.b.buf != &g_arena_buf && g_cb[0].u.b.off == PG + 64 && g_cb[0].u.b.len == 256);   // 客体存储缓冲：池镜像里那一段
         { const uint8_t *c0 = g_arena + g_cb[1].u.b.off; uint64_t a; uint32_t n, bi;
           memcpy(&a, c0 + 0x110 + 16 * 2, 8); memcpy(&n, c0 + 0x110 + 16 * 2 + 8, 4); memcpy(&bi, c0 + 0x644, 4);
           CHECK(g_cb[1].u.b.buf == &g_arena_buf && a == base + PG + 64 && n == 256 && bi == 5); }   // 顶点阶段口径的驱动段：存储缓冲表第 2 项、base instance
-        { uint32_t w[264]; memcpy(w, g_arena + g_cb[2].u.b.off, sizeof w);
-          int rest0 = 1; for (int k = 8; k < 264; k++) if (w[k]) rest0 = 0;
+        { uint32_t w[264], want_rest[264]; memcpy(w, g_arena + g_cb[2].u.b.off, sizeof w); memset(want_rest, 0, sizeof want_rest);
+          if (round == 8) {   // 期望手算：位置 0 = R16 × 4，步长 20 ÷ 2 = 10、起点第 2 页 +38 按 256 对齐余 38 ÷ 2 = 19；位置 2 没设 = 哑纹理（R32F × 4）步长 0
+              want_rest[8] = 10; want_rest[9] = want_rest[10] = want_rest[11] = 1;   // vertex_strides[0]（字 8 起）
+              want_rest[16] = 0; want_rest[17] = want_rest[18] = want_rest[19] = 1;  // vertex_strides[2]
+              want_rest[136] = 19;                                                    // vertex_offsets[0]（字 8 + 128 = 136 起）
+          }
+          int rest0 = 1; for (int k = 8; k < 264; k++) if (w[k] != want_rest[k]) rest0 = 0;
           CHECK(g_cb[2].cls == NVN_GPU_RES_UBO && g_cb[2].u.b.len == 1056 && w[0] == 40 && w[1] == 3 && w[2] == 0 && w[3] == 5 &&
                 w[4] == 13 && w[5] == 0 && w[6] == 0 && w[7] == (round == 2 ? 2u : 0u) && rest0); }
         CHECK(g_cb[3].cls == NVN_GPU_RES_SSBO && g_cb[3].u.b.buf == &g_arena_buf && g_cb[3].u.b.len == 1920);
         { nvn_gpu_view v = g_cb[4].cls == NVN_GPU_RES_TBUF ? g_cb[4].u.view : NULL;
-          CHECK(v && g_tbuf_bound[NVN_GPU_SH_CS].format == NVN_FORMAT_R32UI);
-          if (round == 0 || round == 6) {
-              int seq = g_tbuf_bound[NVN_GPU_SH_CS].buf == &g_arena_buf && g_tbuf_bound[NVN_GPU_SH_CS].bytes == 160;
-              for (uint32_t i = 0; i < 40 && seq; i++) { uint32_t x; memcpy(&x, g_arena + g_tbuf_bound[NVN_GPU_SH_CS].off + 4 * i, 4); seq = x == i; }
+          CHECK(v && g_cbt[4].format == NVN_FORMAT_R32UI);
+          if (round == 0 || round == 6 || round == 8) {
+              int seq = g_cbt[4].buf == &g_arena_buf && g_cbt[4].bytes == 160;
+              for (uint32_t i = 0; i < 40 && seq; i++) { uint32_t x; memcpy(&x, g_arena + g_cbt[4].off + 4 * i, 4); seq = x == i; }
               CHECK(seq);   // 顺序索引 0..39
-          } else CHECK(g_tbuf_bound[NVN_GPU_SH_CS].buf != &g_arena_buf && g_tbuf_bound[NVN_GPU_SH_CS].off == 4 * PG && g_tbuf_bound[NVN_GPU_SH_CS].bytes == 168);   // 游戏索引：往前取整 8 字节
+          } else CHECK(g_cbt[4].buf != &g_arena_buf && g_cbt[4].off == 4 * PG && g_cbt[4].bytes == 168);   // 游戏索引：往前取整 8 字节
+        }
+        if (round == 8) {   // 位置 0：池镜像里第 2 页起 (64 − 6 + 38) ÷ 2 × 2 = 96 字节、R16；位置 2：环形区 16 字节全零、R32F
+            CHECK(g_cb[5].cls == NVN_GPU_RES_TBUF && g_cbt[5].buf && g_cbt[5].buf != &g_arena_buf && g_cbt[5].off == 2 * PG && g_cbt[5].bytes == 96 && g_cbt[5].format == NVN_FORMAT_R16);
+            int zero = g_cbt[6].buf == &g_arena_buf && g_cbt[6].bytes == 16 && g_cbt[6].format == NVN_FORMAT_R32F;
+            for (int k = 0; k < 16 && zero; k++) zero = g_arena[g_cbt[6].off + k] == 0;
+            CHECK(g_cb[6].cls == NVN_GPU_RES_TBUF && zero);
         }
         g_buf_cpu_fake = mirror; memset(mirror, 0xEE, sizeof mirror); fake_complete(NVN_GPU_DONE_OK); g_buf_cpu_fake = NULL;
         CHECK(g_pmem[PG + 63] == 0x11 && g_pmem[PG + 64] == 0xEE && g_pmem[PG + 64 + 255] == 0xEE && g_pmem[PG + 64 + 256] == 0x11);   // 计算版写的那 256 字节落回游戏内存
         nvn_be_pool_del(g_pmem);
     }
     g_caps_min_texel = 0; g_fprog.vac = NULL; rp_draw_reset(); pass_fresh();
+}
+// 计算版派发夹在两笔绘制之间（#506 MateBook 过场回归：第一份计算版派发之后，后续绘制按「当时颜色目标的数值类型」核对出包库程序，84 份被拒）：
+//   同一通道连画三笔——普通程序、带计算版的程序（派发前断开通道）、普通程序。期望：第三笔取程序时看到的颜色目标（个数、各槽格式）与第一笔逐项相同，
+//   派发恰一次、三笔都画了。目标取 RGBA16UI（数值类型 Uint，与缺省 Float 区分得开）
+static void t_vac_keeps_target(void) {
+    static struct rp_vac vac; static struct nvn_gpu_shader_s vsh; static struct rp_prog plain;
+  for (int fail = 0; fail < 2; fail++) {   // fail 1：第二笔带计算版、自己的图形管线却建失败（MateBook 现场：5ffc67a3 / 7dd3a282 要 vertexPipelineStoresAndAtomics）
+    // 两半同生同死：图形那半建不成，计算版不派发、它写的那段游戏内存不动（fail 0 是正对照：派发了、写入落回游戏内存）
+    pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_arena_used = 0; g_nbw = 0; g_buf_cpu_fake = NULL;
+    g_ndisp = g_cbinds = g_gdraws = g_disp_in_pass = g_draw_outside = g_bind_outside = 0; g_ncb = 0; g_caps_min_texel = 0; rp_draw_reset();
+    for (unsigned i = 0; i < sizeof g_pmem; i++) g_pmem[i] = 0x11;
+    uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    g_pipe_gets = 0; g_pipe_fail_nth = fail ? 2 : 0;   // 第一笔的图形管线是第 1 次，第二笔是第 2 次
+    stream s = {0}; q_env(&s);
+    tex_t rtt = mk_tex(93, 0, NVN_FORMAT_RGBA16UI, 64, 36, 1, 0); put_set_rt(&s, &rtt, NULL);
+    g_fprog.nent[0] = 1;
+    g_fprog.ent[0][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[0][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][0].src_reg = 2; g_fprog.ent[0][0].access = NVN_GPU_ACC_R;
+    memset(&vac, 0, sizeof vac);
+    vac.prog.is_compute = 1; vac.prog.sh[0] = &vsh; vac.prog.support_bytes = 2608; vac.local[0] = 32; vac.local[1] = 1; vac.local[2] = 1; vac.out_bytes = 16;
+    for (int i = 0; i < RP_PROG_ENT_MAX; i++) vac.prog.ent[0][i].src_reg2 = UINT16_MAX;
+    nvn_gpu_layout_ent *e = vac.prog.ent[0];
+    e[0].cls = NVN_GPU_RES_SSBO; e[0].src_kind = NVN_RB_SBUFP; e[0].src_reg = 2; e[0].access = NVN_GPU_ACC_RW;
+    e[1].cls = NVN_GPU_RES_UBO; e[1].src_kind = NVN_RB_DRV0;
+    for (int r = 0; r < 3; r++) { e[2 + r].src_kind = NVN_RB_VAC; e[2 + r].src_reg = (uint16_t)r; e[2 + r].access = r == 1 ? NVN_GPU_ACC_RW : NVN_GPU_ACC_R; }
+    e[2].cls = NVN_GPU_RES_UBO; e[3].cls = NVN_GPU_RES_SSBO; e[4].cls = NVN_GPU_RES_TBUF;
+    vac.prog.nent[0] = 5;
+    plain = g_fprog; plain.vac = NULL; g_fprog.vac = &vac;
+    g_resolve_seq[0] = &plain; g_resolve_seq[1] = &g_fprog; g_resolve_seq[2] = &plain; g_resolve_seq_n = 3; g_resolve_seq_i = 0; g_req_n = 0;
+    p_bind_buf *sb = put(&s, OP_BIND_SSBO, sizeof *sb); sb->stage = 0; sb->index = 2; sb->addr = base + PG + 64; sb->size = 256;
+    { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+    { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 5; d->count = 40; d->instances = 1; }   // 换图元 → 重新取程序，取到带计算版的那份
+    { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+    end(&s); submit1(&s);
+    CHECK(g_ndisp == (fail ? 0 : 1) && g_gdraws == (fail ? 2 : 3) && g_disp_in_pass == 0);
+    CHECK(g_req_n == 3 && g_req_log[0].rt_count == 1 && g_req_log[0].rt_format[0] == NVN_FORMAT_RGBA16UI);
+    CHECK(g_req_n == 3 && g_req_log[2].rt_count == g_req_log[0].rt_count && !memcmp(g_req_log[2].rt_format, g_req_log[0].rt_format, sizeof g_req_log[0].rt_format));
+    if (g_req_n == 3 && memcmp(g_req_log[2].rt_format, g_req_log[0].rt_format, sizeof g_req_log[0].rt_format))
+        fprintf(stderr, "vac keeps target (fail=%d): draw 1 rt %u fmt0 %#x, draw 3 rt %u fmt0 %#x\n", fail, g_req_log[0].rt_count, g_req_log[0].rt_format[0], g_req_log[2].rt_count, g_req_log[2].rt_format[0]);
+    static uint8_t mirror[sizeof g_pmem]; memset(mirror, 0xEE, sizeof mirror); g_buf_cpu_fake = mirror;   // 替身：GPU 写过的镜像整块 0xEE
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_pmem[PG + 64] == (fail ? 0x11 : 0xEE));   // 计算版读写的存储缓冲 [PG+64, PG+320)：派发了才回写
+    g_buf_cpu_fake = NULL; nvn_be_pool_del(g_pmem);
+    g_resolve_seq_n = 0; g_fprog.vac = NULL; g_pipe_fail_nth = 0; rp_draw_reset(); pass_fresh();
+  }
 }
 static void t_dispatch(void) {
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_arena_used = 0; g_nbw = 0;
@@ -7972,6 +9775,7 @@ static void t_land_noresync(void) {
 }
 static void t_land_masked_mirrors(int tracked, int log) {
     pass_fresh();
+    g_flag_mirror2_max_mb = 0;   // 显式构造旧策略的两份镜像及重叠登记。
     g_buf_cpu_auto = 1; g_pg_tracked = tracked; g_flag_buf_dirtylog = log;
     ++g_dirty_map;
     memset(g_pmem, 0x5c, sizeof g_pmem);
@@ -8022,6 +9826,7 @@ static void t_land_masked_mirrors(int tracked, int log) {
     CHECK(!memcmp(writer->cpu + PG, g_pmem + PG, PG));
 done:
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_pool_del(g_pmem);
+    g_flag_mirror2_max_mb = -1;
     g_pg_tracked = 1; g_buf_cpu_auto = 0; g_flag_buf_dirtylog = g_dirtylog_dflt;
     pass_fresh();
 }
@@ -8051,6 +9856,7 @@ static void t_gpu_land_count_cleanup(void) {
 //   ⑤ 走真提交路径：同一次提交里三笔登记（[600,616)+[608,624)+[616,640) 重叠）→ 落地 1 次共 40 字节；开关关 → 3 次共 56 字节（16+16+24，落地总字节随条数走）；
 //   ⑥ 已开始落地（拷贝在锁外、拷到一半）的登记不再扩：首尾相接的新登记另起一条，落地的那条撤账后新的一条原样还在。
 static void t_gpu_land_merge(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     extern void rp_test_gw_merge_reload(void); extern int rp_test_gw_get(uint64_t, int, uint64_t *, uint64_t *);
     extern uint64_t rp_buf_gpu_write_note2(uint64_t, uint64_t, uint64_t *, int *);
     pass_fresh(); g_buf_cpu_auto = 1; g_pg_tracked = 0; g_nbw = 0; memset(g_pmem, 0x11, sizeof g_pmem);
@@ -8156,6 +9962,7 @@ static void t_gpu_land_merge(void) {
     CHECK(rp_test_gw_live() == 0);
     printf("GPU 落地合并：三笔重叠登记并成一条后落地 1 次 / 40 字节；开关关 3 次 / 56 字节\n");   // 读数行：期望 → 真结果见上面的 CHECK
     nvn_be_pool_del(g_pmem); g_pg_tracked = 1; g_buf_cpu_auto = 0; pass_fresh();
+    g_flag_mirror2_max_mb = -1;
 }
 static void t_gpu_land_destroy(void) {
     pass_fresh(); g_buf_cpu_auto = 1; g_pg_tracked = 0; memset(g_pmem, 0x11, sizeof g_pmem);
@@ -8199,6 +10006,14 @@ static void t_frame_gap_report(void) {
       stream b = {0}; q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP_TOP, b0); q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, b1); end(&b); submit1(&b);
       g_seg_t[0][0] = 500 * ms; g_seg_t[0][1] = 510 * ms; g_seg_t[1][0] = 513 * ms; g_seg_t[1][1] = 525 * ms; g_nseg_t = 2; g_seg_i = 0; fake_complete(NVN_GPU_DONE_OK); }
     CHECK(a0[1] == 2457600); CHECK(b0[1] == 2400000 && b1[1] == 2400000);
+    // 同样两段和 3 ms 间隔，只报 DURATION 的无校准后端保留两条 CPU 回落。
+    nvn_be_set_frame(4999); g_seg_i = 0; g_duration_only = 1;
+    { stream a = {0}, b = {0};
+      q_counter(&a, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP_TOP, a0); end(&a); submit1(&a);
+      q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, b0); end(&b); submit1(&b);
+      fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_seg_i == 2 && a0[1] == 2457600 && b0[1] == 2457600);
+    g_duration_only = 0;
     g_nseg_t = 0; nvn_be_set_frame(5001);
     { stream c = {0}; q_counter(&c, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, c0); end(&c); submit1(&c); stream c2 = {0}; q_counter(&c2, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, d0); end(&c2); submit1(&c2); fake_complete(NVN_GPU_DONE_OK); }
     CHECK(c0[1] == 2457600 && d0[1] == 2457600);   // 设备没给段时刻：不减
@@ -8293,6 +10108,7 @@ static void pool_del_other_thread(const void *mem) {
     if (r == 0) pthread_join(th, NULL);
 }
 static void t_pool_gone_hold(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     pass_fresh(); g_buf_cpu_auto = 1; g_pg_tracked = 0; memset(g_pmem, 0x11, sizeof g_pmem);
     const uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_gpu_buf b = NULL; int r0;
     // ① 窗口开着，别的线程销毁：回放线程手里已取到的缓冲此刻还活着（录制它合法），池的影子照撤，窗口收尾才放
@@ -8349,13 +10165,160 @@ static void t_pool_gone_hold(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_buf_releases == r0 + 2 * NPG);
     g_pg_tracked = 1; g_buf_cpu_auto = 0; pass_fresh();
+    g_flag_mirror2_max_mb = -1;
 }
 
 static void fake_complete_first(int n) {   // 只做完最早交的 n 段
     for (int i = 0; i < n && i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = NVN_GPU_DONE_OK; g_pend[i].fn(g_pend[i].user, &d); g_fdone = g_pend[i].signal; }
     int k = n < g_npend ? n : g_npend; memmove(&g_pend[0], &g_pend[k], (size_t)(g_npend - k) * sizeof g_pend[0]); g_npend -= k;
 }
+static void mirror_dirty(uint8_t *mem, uint64_t *gen, size_t page, uint8_t byte) {
+    memset(mem + page * PG, byte, PG);
+    T_LOG_APPEND();
+    gen[page] = ++g_dirty_now;
+}
+
+static void t_mirror_on_demand(void) {
+    pass_fresh();
+    g_flag_finish_lag = 1;
+    g_pg_tracked = g_buf_cpu_auto = 1;
+    const uint64_t base = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    mirror_dirty(g_pmem, g_pg_gen, 0, 0xA1);
+    mirror_dirty(g_pmem, g_pg_gen, 1, 0x51);
+    rp_buf_frame_flip();
+    const int initial_creates = g_buf_creates;
+    nvn_gpu_buf b0 = NULL, b1 = NULL, bx = NULL;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, &b0, NULL) && b0);
+    CHECK(g_buf_creates == initial_creates + 1);   // 翻转后的首遇也只建一次
+    nvn_be_sub_commit();
+    (void)nvn_be_finish_publish();
+
+    g_nbw = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, &bx, NULL) && bx == b0);
+    CHECK(g_buf_creates == initial_creates + 1 && g_nbw == 0);   // 在途但未改写
+    nvn_be_sub_commit();
+    fake_complete_first(1);
+
+    // m[0] 上一帧还在读，干净范围第一次绑定以后再遇到脏页，当前提交只能有序拷。
+    (void)nvn_be_finish_publish();
+    mirror_dirty(g_pmem, g_pg_gen, 1, 0x52);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &bx, NULL) && bx == b0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, PG, &bx, NULL) && bx == b0);
+    CHECK(g_buf_creates == initial_creates + 1 && g_nbw == 1);
+    nvn_be_sub_commit();
+    const uint64_t last_m0 = nvn_be_last_fence();
+    fake_complete_first(1);
+
+    // 下一提交第一次就遇到 m[0] 已初始化的脏页，应直接建可写的第二份。
+    mirror_dirty(g_pmem, g_pg_gen, 0, 0xB2);
+    nvn_be_sub_begin();
+    const uint64_t ep = rp_buf_epoch();
+    const int writes = g_nbw;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, &b1, NULL) && b1 && b1 != b0);
+    CHECK(g_buf_creates == initial_creates + 2 && g_nbw == writes && rp_buf_epoch() != ep);
+    CHECK(b1 && b1->cpu && b1->cpu[0] == 0xB2 && b1->cpu[PG] == 0x52 && b0->cpu[0] == 0xA1);
+
+    // 整窗口按一份 resolve，逐行登记 / 带前补的 SSBO 不能改选。
+    uint64_t row_key = 0, ssbo_key = 0;
+    const uint64_t row_id = rp_buf_gpu_write_note(base + PG + 64, 64, &row_key);
+    const uint64_t ssbo_id = rp_buf_gpu_write_note_ssbo(base + 16, 32, 32, &ssbo_key, NULL, b1, 16);
+    CHECK(row_id && ssbo_id && row_key == base && ssbo_key == base);
+    const struct rp_gpu_write_ref refs[2] = {{row_key, row_id, 0}, {ssbo_key, ssbo_id, 1}};
+    nvn_gpu_readback_span spans[2] = {0};
+    rp_buf_gpu_write_snapshot(refs, 2, spans);
+    CHECK(spans[0].src == b1 && spans[0].offset == PG + 64 && spans[0].bytes == 64);
+    CHECK(spans[1].src == b1 && spans[1].offset == 16 && spans[1].compute_writes_only);
+    nvn_be_sub_commit();
+    // m[0] 的前置和主段都退休，m[1] 仍在途且保留写登记。
+    while (g_npend && !rp_fence_done(last_m0)) fake_complete_first(1);
+    CHECK(rp_fence_done(last_m0) && !rp_fence_done(nvn_be_last_fence()));
+    mirror_dirty(g_pmem, g_pg_gen, 0, 0xC3);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &bx, NULL) && bx == b1);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG + 64, 64, &bx, NULL) && bx == b1);
+    if (b1 && b1->cpu) {
+        memset(b1->cpu + PG + 64, 0x81, 64);
+        memset(b1->cpu + 16, 0x82, 32);
+    }
+    rp_buf_gpu_write_land(row_key, row_id, 1);
+    rp_buf_gpu_write_land(ssbo_key, ssbo_id, 1);
+    CHECK(g_pmem[PG + 64] == 0x81 && g_pmem[16] == 0x82);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    g_flag_finish_lag = g_buf_cpu_auto = 0;
+    pass_fresh();
+}
+
+static void t_mirror_no_switch(void) {
+    for (unsigned cause = 0; cause < 3; cause++) {
+        pass_fresh();
+        g_pg_tracked = g_buf_cpu_auto = 1;
+        const uint64_t base = (uintptr_t)g_pmem;
+        nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const int before = g_buf_creates;
+        nvn_gpu_buf a = NULL, b = NULL;
+        mirror_dirty(g_pmem, g_pg_gen, 0, 0x11);
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &a, NULL) && a);
+        nvn_be_sub_commit();
+        // 未初始化的页、跟踪不可靠、以及第 1 份申请失败。
+        const unsigned page = cause == 0;
+        mirror_dirty(g_pmem, g_pg_gen, page, 0x22);
+        g_block_unreliable = cause == 1;
+        if (cause == 2) g_fail_buf_attempt = before + 2;
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + page * PG, PG, &b, NULL) && b == a);
+        CHECK(g_buf_creates == before + 1 + (cause == 2));
+        g_block_unreliable = 0;
+        g_fail_buf_attempt = 0;
+        CHECK(rp_buf_resolve(&g_fake_cmd, base + page * PG, PG, &b, NULL) && b == a);
+        CHECK(g_buf_creates == before + 1 + (cause == 2));  // 本提交不会重复尝试
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_buf_cpu_auto = 0;
+        pass_fresh();
+    }
+}
+
+static void t_mirror_cap(void) {
+    const int saved_dirtylog = g_flag_buf_dirtylog;
+    for (unsigned test = 0; test < 3; test++) {
+        pass_fresh();
+        g_pg_tracked = g_buf_cpu_auto = 1;
+        g_flag_buf_dirtylog = 0;
+        g_flag_mirror2_max_mb = test == 2 ? 2 : -1;
+        g_block_mem = g_block_arena;
+        const uint64_t base = (uintptr_t)g_block_mem;
+        g_span_len = (BLOCK_TEST_PAGES + (test != 0)) * PG;
+        nvn_be_pool_add(g_block_mem, g_span_len);
+        const int before = g_buf_creates;
+        nvn_gpu_buf a = NULL, b = NULL;
+        mirror_dirty(g_block_mem, g_block_gen, 0, 0x11);
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &a, NULL) && a);
+        nvn_be_sub_commit();
+        mirror_dirty(g_block_mem, g_block_gen, 0, 0x22);
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &b, NULL) && b);
+        if (test == 1) CHECK(b == a && g_buf_creates == before + 1);
+        else CHECK(b != a && g_buf_creates == before + 2);
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+        g_span_len = BLOCK_TEST_PAGES * PG;
+        g_block_mem = NULL;
+        g_flag_buf_dirtylog = saved_dirtylog;
+        g_flag_mirror2_max_mb = -1;
+        g_buf_cpu_auto = 0;
+        pass_fresh();
+    }
+}
+
 static void t_frame_overlap(void) {
+    g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -8408,6 +10371,7 @@ static void t_frame_overlap(void) {
     nvn_be_sub_begin(); CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &bx, NULL) == 1 && bx == b1); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 前面一共放行 5 次：停在第二份
     int rel0 = g_buf_releases; nvn_be_pool_del(g_pmem); CHECK(g_buf_releases - rel0 == 2);   // 池销毁：两份都放
     g_buf_cpu_auto = 0; pass_fresh();
+    g_flag_mirror2_max_mb = -1;
 }
 
 // 计算阶段「用户 UBO 当存储缓冲」（反射映射 NVK_STORAGE_UBO_PTR → 核心来源 NVN_RB_UBOP，#725）：
@@ -9074,6 +11038,109 @@ static void t_graphics_image(void) {
     memset(rp_S.img[1], 0, sizeof rp_S.img[1]); memset(rp_S.tex[1], 0, sizeof rp_S.tex[1]);
 }
 
+static void t_compute_access_bloom(void) {
+    struct rp_compute_access access = {0};
+    const nvn_gpu_access_span buf = {.storage = 1, .off = 16, .bytes = 16};
+    const nvn_gpu_access_span img = {.storage = 1, .aspects = 1, .levels = 1, .layers = 1};
+    CHECK(rp_access_reserve(&access, 2));
+    if (!access.span) return;
+    rp_access_write(&access, &buf);
+    CHECK(access.buf_bloom != 0 && access.img_bloom == 0);
+    rp_access_write(&access, &img);
+    CHECK(rp_access_read(&access, &img));   // 同 storage 的图像位独立设置
+    CHECK(rp_access_read(&access, &buf));
+
+    nvn_gpu_access_span read = buf;
+    read.storage = 988;   // 两位与 1 碰撞
+    CHECK(rp_access_bloom_bits(read.storage) == rp_access_bloom_bits(buf.storage));
+    CHECK(!rp_access_read(&access, &read));   // 位命中，storage 不等
+    read = buf;
+    read.off = 32;
+    CHECK(!rp_access_read(&access, &read));   // 位、storage 都命中，范围首尾相接
+    read = img;
+    read.layer = 1;
+    CHECK(!rp_access_read(&access, &read));   // 位、storage 都命中，层不重叠
+
+    // 白盒探针：给过滤器另一份摘要，故意保留被排除的区间。
+    // 若读路径仍进入扫描，数组里的同一项会返回命中。
+    struct rp_compute_access filtered = access;
+    filtered.buf_bloom = rp_access_bloom_bits(2);
+    CHECK((filtered.buf_bloom & rp_access_bloom_bits(buf.storage)) != rp_access_bloom_bits(buf.storage));
+    CHECK(!rp_access_read(&filtered, &buf));
+
+    rp_access_clear(&access);
+    CHECK(access.n == 0 && access.buf_bloom == 0 && access.img_bloom == 0 && access.cap >= 2);
+    CHECK(!rp_access_read(&access, &buf) && !rp_access_read(&access, &img));
+    rp_access_reset(&access);
+}
+
+// 两种挂起写都实际派发。另一个类别的读无需查 span，同类别的别名仍要发布。
+static void t_compute_access_classes(int image_write) {
+    pass_fresh();
+    g_arena_used = 0;
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    tex_t image = mk_tex(669, 4 * PG, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    const samp_par sampler = {0};
+    nvn_be_reg_tex(3, &image, NULL);
+    nvn_be_reg_samp(0, &sampler);
+    nvn_be_set_tex_pool_n(8);
+    rp_S.img[5][0] = 3;
+    rp_S.tex[1][0] = 3;
+    rp_S.ssbo[5][0] = rp_S.ssbo[1][0] = (p_bind_buf){.addr = base + PG, .size = 64};
+
+    const nvn_gpu_layout_ent ssbo = {.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP,
+                                    .src_reg2 = UINT16_MAX, .count = 1};
+    const nvn_gpu_layout_ent img = {.cls = NVN_GPU_RES_IMAGE, .src_kind = NVN_RB_IMG,
+                                   .src_reg2 = UINT16_MAX, .count = 1};
+    const nvn_gpu_layout_ent sampled = {.cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX,
+                                       .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_R};
+    memset(&g_cprog, 0, sizeof g_cprog);
+    g_cprog.is_compute = 1;
+    g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = image_write ? img : ssbo;
+    g_cprog.ent[0][0].access = NVN_GPU_ACC_W;
+    g_cprog.dtt[0][0] = image_write ? NVN_TEXTURE_TARGET_2D + 1 : 0;
+
+    stream producer = {0};
+    p_dispatch *dp = put(&producer, OP_DISPATCH, sizeof *dp);
+    dp->x = dp->y = dp->z = 1;
+    end(&producer);
+    const int dispatches = g_ndisp, draws = g_gdraws, barriers = g_compute_read_barriers;
+    submit1(&producer);
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == dispatches + 1);
+
+    stream draw = {0};
+    q_env(&draw);
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0] = image_write ? ssbo : sampled;
+    g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+    g_fprog.dtt[1][0] = image_write ? 0 : NVN_TEXTURE_TARGET_2D + 1;
+    q_draw(&draw);
+    end(&draw);
+    g_buf_span_calls = g_view_span_calls = 0;
+    submit1(&draw);
+    fake_complete(NVN_GPU_DONE_OK);
+    printf("compute access cross-class: image_write=%d buf_calls=%u view_calls=%u barriers=%d\n",
+           image_write, g_buf_span_calls, g_view_span_calls, g_compute_read_barriers - barriers);
+    if (image_write) CHECK(g_buf_span_calls == 0);
+    else CHECK(g_view_span_calls == 0);
+    CHECK(g_gdraws == draws + 1 && g_compute_read_barriers == barriers);
+
+    g_fprog.ent[1][0] = image_write ? sampled : ssbo;
+    g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+    g_fprog.dtt[1][0] = image_write ? NVN_TEXTURE_TARGET_2D + 1 : 0;
+    rp_dirty_all();   // 同一替身程序换绑定，强制重新发绑定。
+    submit1(&draw);
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == draws + 2 && g_compute_read_barriers == barriers + 1);
+    CHECK(nvn_unimpl_count("draw", "graphics_read_span_unresolved") == 0);
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
 static void t_compute_query_sampler(void) {
     pass_fresh(); res_fresh(); g_arena_used = 0;
     tex_t image = mk_tex(665, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
@@ -9546,6 +11613,48 @@ static void pf_draws(unsigned n, unsigned prim, int cull) {
     for (unsigned i = 0; i < n; i++) { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = prim; d->count = 3; }
     end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
 }
+// 回放私有管线备忘（rp_pipe_memo.h）。期望都按「同一配方后端只取一次」直接数出来，不跑被测实现推：
+//   ① A / B / A / B：每段新提交（换 cmd 必重取），后端只在第一次见到 A、B 时各取 1 次，共 2 次；每笔照常设管线、照常画。
+//   ② 换一个字段（剔除背面）是新配方：再取 1 次；同配方再来 0 次。
+//   ③ 会话重开（pass_fresh → rp_draw_reset）整表清空：A 再来取 1 次。
+//   ④ 取失败的配方不进表：后端失败后下一段改能建，照常再交后端（不会拿到空句柄）。
+//   ⑤ 键：描述 cfmt 起到末尾任一字节、任一阶段着色器、前 nspec 条特化常量变了都必须是不同的键；nspec 之外的特化常量不进键（后端也不比）。
+static void t_pipe_memo(void) {
+    pf_setup(); g_pipe_rc = 0;
+    int gets = g_pipe_gets, sets = g_set_pipes, draws = g_gdraws;
+    pf_draws(1, 4, -1); pf_draws(1, 5, -1); pf_draws(1, 4, -1); pf_draws(1, 5, -1);
+    printf("PIPE_MEMO aba: backend gets %d (expect 2), set_pipe %d, draws %d\n", g_pipe_gets - gets, g_set_pipes - sets, g_gdraws - draws);
+    CHECK(g_pipe_gets - gets == 2 && g_set_pipes - sets == 4 && g_gdraws - draws == 4);
+    gets = g_pipe_gets;
+    pf_draws(1, 4, NVN_FACE_BACK); CHECK(g_pipe_gets - gets == 1 && g_last_pdesc.poly.cull == NVN_FACE_BACK);
+    pf_draws(1, 4, NVN_FACE_BACK); CHECK(g_pipe_gets - gets == 1);
+    pf_setup(); gets = g_pipe_gets;
+    pf_draws(1, 4, -1); CHECK(g_pipe_gets - gets == 1);
+    pf_draws(1, 4, -1); CHECK(g_pipe_gets - gets == 1);
+    pf_setup(); gets = g_pipe_gets; draws = g_gdraws; g_pipe_why = "t"; 
+    g_pipe_rc = NVN_GPU_E_OOM; nvn_be_set_frame(0); pf_draws(1, 6, -1);
+    g_pipe_rc = 0; nvn_be_set_frame(30); pf_draws(1, 6, -1); nvn_be_set_frame(31); pf_draws(1, 6, -1);
+    printf("PIPE_MEMO fail: backend gets %d (expect 2), draws %d (expect 2)\n", g_pipe_gets - gets, g_gdraws - draws);
+    CHECK(g_pipe_gets - gets == 2 && g_gdraws - draws == 2);
+    g_pipe_why = NULL;
+    nvn_gpu_pipe_desc d; memset(&d, 0, sizeof d);
+    d.st[0].sh = &g_fsh[0]; d.st[1].sh = &g_fsh[1]; d.st[1].nspec = 1; d.st[1].spec[0] = (nvn_gpu_spec){.id = 1026, .type = NVN_GPU_SPEC_UINT, .bits = 3};
+    d.cfmt[0] = NVN_FORMAT_RGBA8; d.prim = 4;
+    struct rp_pm_key k0, k1; uint64_t h0 = 0, h1 = 0;
+    CHECK(rp_pm_key_of(&d, &k0, &h0));
+    int same_tail = 0;
+    for (size_t i = offsetof(nvn_gpu_pipe_desc, cfmt); i < sizeof d; i++) {
+        nvn_gpu_pipe_desc m = d; ((uint8_t *)&m)[i] ^= 0x01;
+        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0)) same_tail++;
+    }
+    nvn_gpu_pipe_desc m = d; m.st[2].sh = &g_fsh[0]; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].spec[0].bits = 4; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].nspec = 0; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].spec[1].bits = 9; CHECK(rp_pm_key_of(&m, &k1, &h1) && !memcmp(&k0, &k1, sizeof k0) && h1 == h0);
+    m = d; m.st[0].nspec = RP_PM_SPEC_MAX; CHECK(!rp_pm_key_of(&m, &k1, &h1));   // 合计 5 条 > 4：不进表
+    printf("PIPE_MEMO key: tail bytes %zu, flips giving same key %d (expect 0)\n", sizeof d - offsetof(nvn_gpu_pipe_desc, cfmt), same_tail);
+    CHECK(same_tail == 0);
+}
 static void t_pipe_fail_table(void) {
     const char *reason; uint64_t fails, cached; char sum[1024];
     // 1. 确定性（COMPILE）：一段 5 笔只交后端 1 次，其余 4 笔失败表挡下；再来一段 5 笔 0 次；后端改成能建也不再试（整局不重建）
@@ -9611,6 +11720,146 @@ static void t_pipe_fail_table(void) {
     printf("PIPE_FAIL classes: %s\n", sum);
     g_pipe_rc = 0; g_pipe_why = NULL; nvn_be_set_frame(0); pass_fresh();
 }
+
+#ifdef S2A_TEST_PFAIL_BLOOM
+uint64_t rp_test_pfail_hash_count(void);
+
+static struct nvn_gpu_shader_s g_pfail_bloom_sh[1000];
+
+static void t_pfail_bloom_draws(int baseline) {
+    pf_setup();
+    const int before_gets = g_pipe_gets, before_draws = g_gdraws;
+    g_pipe_rc = NVN_GPU_E_COMPILE;
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == before_gets + 1);
+    g_pipe_rc = 0;
+    const uint64_t before_hashes = rp_test_pfail_hash_count();
+    const nvn_gpu_shader failed = g_fprog.sh[0];
+    for (unsigned i = 0; i < sizeof g_pfail_bloom_sh / sizeof g_pfail_bloom_sh[0]; i++) {
+        g_fprog.sh[0] = &g_pfail_bloom_sh[i];
+        pf_draws(1, 4, -1);
+    }
+    const uint64_t hashes = rp_test_pfail_hash_count() - before_hashes;
+    printf("PFAIL Bloom unrelated draws: full hashes %llu/1000\n", (unsigned long long)hashes);
+    CHECK(g_pipe_gets == before_gets + 1001 && g_gdraws == before_draws + 1000);
+    CHECK(baseline ? hashes == 1000 : hashes <= 12);
+    g_fprog.sh[0] = failed;
+    pf_draws(5, 4, -1);
+    CHECK(g_pipe_gets == before_gets + 1001);
+    CHECK(nvn_unimpl_count("gpu", "pipe_get_cached_fail") == 5);
+    pass_fresh();
+}
+
+#ifndef S2A_TEST_PFAIL_BASELINE
+uint64_t rp_test_pfail_mask(const nvn_gpu_pipe_desc *d);
+uint64_t rp_test_pfail_bits(void);
+size_t rp_test_pfail_retry_count(void);
+void rp_test_pfail_record(const nvn_gpu_pipe_desc *d);
+void rp_test_pfail_peek(const uint8_t *rec, const p_set_rt *rt);
+static nvn_gpu_pipe_desc g_pfail_peek_desc;
+static unsigned g_pfail_peek_kicks;
+
+int rp_shader_peek(const struct rp_state *state, const struct rp_shader_req *req, const struct rp_prog **out) {
+    (void)state; (void)req;
+    *out = &g_fprog;
+    return 0;
+}
+int nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *d, const uint8_t identity[32],
+                                  nvn_gpu_pipe *out, int *fresh) {
+    (void)identity; (void)fresh;
+    g_pfail_peek_kicks++;
+    g_pfail_peek_desc = *d;
+    *out = &g_fpipe;
+    return 2;   // RP_FU_DEMAND_READY
+}
+
+static void t_pfail_mask_stages(void) {
+    nvn_gpu_pipe_desc d = {0};
+    for (unsigned i = 0; i < 5; i++) d.st[i].sh = &g_fsh[i];
+    const uint64_t seed = rp_test_pfail_mask(&d);
+    for (unsigned i = 0; i < 5; i++) {
+        int changed = 0;
+        for (unsigned j = 0; j < 64; j++) {
+            d.st[i].sh = &g_pfail_bloom_sh[j];
+            changed |= rp_test_pfail_mask(&d) != seed;
+        }
+        CHECK(changed);
+        d.st[i].sh = &g_fsh[i];
+    }
+    d.poly.mode = NVN_POLYGON_MODE_LINE;
+    CHECK(rp_test_pfail_mask(&d) == seed);
+}
+
+static void pf_draw_line(void) {
+    stream s = {0};
+    put_set_rt(&s, &g_pf_rt, NULL);
+    p_bind_state *bs = put(&s, OP_BIND_STATE, sizeof *bs);
+    bs->kind = 4;
+    const poly_st poly = {0, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_LINE, 0};
+    memcpy(bs->bytes, &poly, sizeof poly);
+    q_draw(&s);
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+}
+static void t_pfail_bloom_retry(void) {
+    pf_setup();
+    const int gets = g_pipe_gets;
+    nvn_be_set_frame(100); g_pipe_rc = NVN_GPU_E_OOM;
+    pf_draws(1, 4, -1);
+    CHECK(rp_test_pfail_retry_count() == 1);
+    nvn_be_set_frame(129);
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == gets + 1);
+    nvn_be_set_frame(130); g_pipe_rc = 0;
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == gets + 2 && rp_test_pfail_retry_count() == 0);
+    CHECK(rp_test_pfail_bits() != 0);
+    const uint64_t before = rp_test_pfail_hash_count();
+    pf_draws(1, 4, -1);
+    CHECK(rp_test_pfail_hash_count() == before);
+
+    pf_setup();
+    CHECK(rp_test_pfail_bits() == 0);
+    const int before_fallback = g_pipe_gets;
+    g_pipe_rc = NVN_GPU_E_UNSUPPORTED;
+    pf_draw_line();
+    CHECK(nvn_unimpl_count("gpu", "polygon_mode_not_fill") == 1);
+    CHECK(g_pipe_gets == before_fallback + 2 && g_last_pdesc.poly.mode == NVN_POLYGON_MODE_FILL);
+    g_pipe_rc = 0;
+    pf_draws(1, 4, NVN_FACE_NONE);   // 同一组着色器的填充管线不应被失败的线框键挡下。
+    CHECK(g_pipe_gets == before_fallback + 3);
+    pf_draw_line();
+    CHECK(g_pipe_gets == before_fallback + 3 && nvn_unimpl_count("gpu", "pipe_get_cached_fail") == 1);
+    nvn_be_set_frame(0);
+    pass_fresh();
+}
+static void t_pfail_bloom_peek(void) {
+    pf_setup();
+    g_fprog.identity[0] = 1;
+    stream s = {0};
+    q_draw(&s);
+    const p_set_rt rt = {.n = 1, .color = {&g_pf_rt}};
+    g_pfail_peek_kicks = 0;
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 1);
+    rp_test_pfail_record(&g_pfail_peek_desc);
+    const uint64_t before = rp_test_pfail_hash_count();
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 1 && rp_test_pfail_hash_count() == before + 1);
+    nvn_gpu_pipe_desc other = g_pfail_peek_desc;
+    for (unsigned i = 0; i < 64; i++) {
+        other.st[0].sh = &g_pfail_bloom_sh[i];
+        const uint64_t mask = rp_test_pfail_mask(&other);
+        if ((rp_test_pfail_bits() & mask) != mask) break;
+    }
+    const uint64_t unrelated = rp_test_pfail_mask(&other);
+    CHECK((rp_test_pfail_bits() & unrelated) != unrelated);
+    g_fprog.sh[0] = other.st[0].sh;
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 2 && rp_test_pfail_hash_count() == before + 1);
+    pass_fresh();
+}
+#endif
+#endif
 
 // 状态记录里不是状态的位（位域没占满的填充：游戏状态对象没写到的内存残留）不进管线描述：每类状态、残留填什么，交给后端的描述都逐字节等于残留为 0 的那份
 //   （后端按整份字节判等与散列，逐字节相等就是同一条管线；按需后台的待定表也按整份字节比）。负对照：只差一个有定义的位，描述必须不同。
@@ -10368,6 +12617,15 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     CHECK(g_gdraws == d0 + 19);   // 新拓扑6笔 + 点模式1笔成功 + #977 重启值改写 3 笔；不支持的线模式不绘制
     uint64_t dr_n = 0, sk_n = 0; rp_draw_stats(&dr_n, &sk_n); CHECK(dr_n == 22 && sk_n == 5);   // #977 间接 + 非全 1 重启值跳过 1 笔
     g_resolve_rc = 0; t_draw_mdi(); t_draw_ind_binst(); t_draw_mdi_binst();   // 间接计数多绘：放在 t_draw 末尾、池和贴图还没释放时，沿用同一套绑定（它多画的几笔不扰动上面按笔数的断言）
+    {   // NVN2 一次绑 20 条属性（上限 32）：整条绑定不丢，着色器读的第 18 条进管线描述（NVN1 的 16 上限下整条被丢、管线里没有它）
+      g_resolve_rc = 0; g_fprog.attr_mask = 1u | 1u << 18;
+      stream v = {0}; p_bind_vattr *v20 = put(&v, OP_BIND_VATTR, offsetof(p_bind_vattr, st) + 4 * 20); v20->first = 0; v20->n = 20;
+      memset(v20->st, 0, 4 * 20); va_st b0 = {.fmt = 0x2A, .offset = 0, .stream = 1}, b18 = {.fmt = 0x2A, .offset = 8, .stream = 1};
+      memcpy(&v20->st[0], &b0, 4); memcpy(&v20->st[18], &b18, 4);
+      di = put(&v, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; end(&v);
+      submit1(&v); fake_complete(NVN_GPU_DONE_OK);
+      CHECK(g_last_pdesc.attr[0].fmt == 0x2A && g_last_pdesc.attr[18].fmt == 0x2A && g_last_pdesc.attr[18].offset == 8 && g_last_pdesc.attr[18].stream == 1);
+      g_fprog.attr_mask = 1; }
     g_resolve_rc = 0; nvn_be_tex_release(&rtt); nvn_be_tex_release(&tx); nvn_be_pool_del(g_pmem); pass_fresh();
 }
 
@@ -10418,7 +12676,7 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
 //   每档各跑「前 k 步」的流，核最后一笔交给后端的常量内容、长度、驱动段；另核「另一条全新提交」从头发。
 void rp_bind_part_stats(uint64_t w[4]);
 static __attribute__((unused)) void t_bind_part(void) {   // 同上
-    const char *me = getenv("T_BIND_PART"); const int mode = me ? atoi(me) : 0; uint64_t st0[4], st1[4]; rp_bind_part_stats(st0);
+    const char *me = getenv("T_BIND_PART"); uint64_t st0[4], st1[4]; rp_bind_part_stats(st0);
     const uint8_t B1[6] = {0x11, 0x22, 0x22, 0x33, 0x33, 0x33}, C1[6] = {0xC1, 0xC1, 0xD1, 0xC1, 0xC1, 0xD1}; const uint32_t L2[6] = {64, 64, 64, 64, 32, 32}; const uint32_t BI[6] = {0, 0, 0, 0, 0, 5};
     for (int k = 1; k <= 7; k++) {   // 7：换存储缓冲地址（驱动段里有存储缓冲表），同时换 3 号
         pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0; g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
@@ -10456,6 +12714,8 @@ static __attribute__((unused)) void t_bind_part(void) {   // 同上
         memset(g_bind_calls, 0, sizeof g_bind_calls); submit1(&t); fake_complete(NVN_GPU_DONE_OK); CHECK(g_bind_calls[0] == 1 && g_fb[0][0].u.b.off >= mark && g_fb[0][1].u.b.off >= mark && g_fb[0][3].u.b.off >= mark);   // 换提交：上一段的暂存不能带过来
     }
     rp_bind_part_stats(st1);
+    // 档位与产品同源：没设 T_BIND_PART 时按产品读开关时给的缺省值（#2893 起缺省 1），不在测试里另写一份缺省
+    CHECK(g_bind_part_dflt >= 0); const int mode = me ? atoi(me) : g_bind_part_dflt;
     if (mode == 0) CHECK(st1[0] == st0[0] && st1[2] == st0[2]);
     if (mode == 1) CHECK(st1[0] - st0[0] >= 10 && st1[2] == st0[2]);   // 步 2、3 各沿用 3 项（支持块、另一块常量、驱动段），前 k 步的流各算一次
     if (mode == 2) CHECK(st1[2] - st0[2] >= 10 && st1[3] == st0[3]);   // 逐项比对：不等 0
@@ -11544,6 +13804,92 @@ static void t_sync_mid(void) {
     nvn_be_pool_del(g_pmem); g_buf_cpu_auto = 0;
 }
 
+// 回写读时等（rp_exec.c lrw_release / fx_need_wait，开关 nvk_lwb_readwait 安卓缺省 128）：
+//   放行区间 (上一帧, 刚上屏这一帧] 里每一笔会写游戏内存的副作用都要有保证——
+//   线性回写：武装读保护（游戏读到该页时在缺页里等）；武装失败 / 超长 / 连续回写太多 → 放行前只等到那一笔落地；
+//   事件 / 计数器 / 遮挡 / 显卡写缓冲：放行前等到区间里最后一笔这样的提交；只有时间戳或什么都没有：不等（同 nvk_finish_lag=1 / mid_only_ts 口径）。
+//   期望值手算：一次提交在时间线上占 64（SUB_STEP），区间按 (prev, cur] 切。
+#ifdef S2A_TEST_LRW   // 读数函数只在 -DS2A_TEST_LRW 时声明 / 定义（rp_exec.h）；其余测试脚本不带这个宏也要编得过
+static void t_lrw_readwait(void) {
+    g_flag_sync_lag = 6; g_buf_cpu_auto = 1;
+    g_lrw_arm_ok = 1; g_lrw_arm_n = g_lrw_land_n = 0;
+    memset(g_pmem, 0, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    // 上一帧：只读提交（栅栏 64），做完
+    nvn_be_sub_begin(); nvn_be_sub_commit();
+    const uint64_t fp = nvn_be_last_fence();
+    CHECK(fp == 64);
+    fake_complete(NVN_GPU_DONE_OK);
+    // 本帧：一笔 64 字节线性回写（栅栏 128），不落地
+    rp_lrw_note((uint64_t)(uintptr_t)g_pmem + 64, 64);
+    nvn_be_sub_begin(); nvn_be_sub_commit();
+    const uint64_t f1 = nvn_be_last_fence();
+    CHECK(f1 == 128);
+    g_rp_present_prev_fence = fp; g_rp_present_fence = f1;
+    // ① 武装成功：放行、不真等；武装的就是这一笔的目标
+    CHECK(nvn_be_wait(f1, 0) == 1);
+    CHECK(g_lrw_arm_n == 1 && g_lrw_arm_addr == (const void *)(g_pmem + 64) && g_lrw_arm_len == 64 && g_lrw_arm_fence == f1);
+    CHECK(rp_test_lrw_wait_n() == 0 && rp_test_fx_wait_n() == 0);
+    fake_complete(NVN_GPU_DONE_OK);                                        // 落地：陷阱按栅栏解除
+    CHECK(g_lrw_land_n >= 1);
+    // ② 武装失败（不在跟踪范围 / 页正被别人改保护）：放行前只等到这一笔落地（读数 +1），放行本身不取消
+    g_lrw_arm_ok = 0;
+    rp_lrw_note((uint64_t)(uintptr_t)g_pmem + 128, 64);
+    nvn_be_sub_begin(); nvn_be_sub_commit();
+    const uint64_t f2 = nvn_be_last_fence();
+    CHECK(f2 == 192);
+    g_rp_present_prev_fence = f1; g_rp_present_fence = f2;
+    CHECK(nvn_be_wait(f2, 0) == 1);
+    CHECK(g_lrw_arm_n == 2 && rp_test_lrw_wait_n() == 1);
+    fake_complete(NVN_GPU_DONE_OK);
+    // ③ 超长（256 > 上限 128）：不武装，放行前只等到这一笔落地
+    g_lrw_arm_ok = 1;
+    rp_lrw_note((uint64_t)(uintptr_t)g_pmem + 256, 256);
+    nvn_be_sub_begin(); nvn_be_sub_commit();
+    const uint64_t f3 = nvn_be_last_fence();
+    CHECK(f3 == 256);
+    g_rp_present_prev_fence = f2; g_rp_present_fence = f3;
+    CHECK(nvn_be_wait(f3, 0) == 1);
+    CHECK(g_lrw_arm_n == 2 && rp_test_lrw_wait_n() == 2);                  // 超长的不调武装
+    fake_complete(NVN_GPU_DONE_OK);
+    // ④ 只有事件（EFX_FX，没有读保护）：放行前等到这一笔落地
+    volatile uint32_t ev = 0; stream a = {0}; uint32_t mode = 0, value = 7;
+    uint8_t *r = put(&a, OP_SIGNAL_EVENT, 16); volatile uint32_t *pv = &ev;
+    memcpy(r, &pv, 8); memcpy(r+8, &mode, 4); memcpy(r+12, &value, 4); end(&a);
+    submit1(&a);
+    const uint64_t f4 = nvn_be_last_fence();
+    CHECK(f4 == 320);
+    g_rp_present_prev_fence = f3; g_rp_present_fence = f4;
+    CHECK(nvn_be_wait(f4, 0) == 1 && rp_test_fx_wait_n() == 1);
+    fake_complete(NVN_GPU_DONE_OK); CHECK(ev == 7);
+    // ⑤ 只有时间戳：按同一口径（测量值）不等
+    uint64_t ts[2] = {0, 0}; stream t = {0}; g_tick = 4242;
+    q_counter(&t, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, ts); end(&t);
+    submit1(&t);
+    const uint64_t f5 = nvn_be_last_fence();
+    CHECK(f5 == 384);
+    g_rp_present_prev_fence = f4; g_rp_present_fence = f5;
+    CHECK(nvn_be_wait(f5, 0) == 1 && rp_test_fx_wait_n() == 1);            // 没增：时间戳不算
+    fake_complete(NVN_GPU_DONE_OK); CHECK(ts[1] == 4242);
+    // ⑥ 区间里没有副作用：不等
+    nvn_be_sub_begin(); nvn_be_sub_commit();
+    const uint64_t f6 = nvn_be_last_fence();
+    CHECK(f6 == 448);
+    g_rp_present_prev_fence = f5; g_rp_present_fence = f6;
+    CHECK(nvn_be_wait(f6, 0) == 1 && rp_test_fx_wait_n() == 1 && rp_test_lrw_wait_n() == 2);
+    fake_complete(NVN_GPU_DONE_OK);
+    // ⑦ 环溢出（区间早于环里最老项，证明不了）：保守等
+    for (int i = 0; i < rp_test_efx_ring() + 1; i++) { stream e = {0}; volatile uint32_t v2 = 0; uint8_t *q = put(&e, OP_SIGNAL_EVENT, 16);
+        volatile uint32_t *p2 = &v2; memcpy(q, &p2, 8); memcpy(q+8, &mode, 4); memcpy(q+12, &value, 4); end(&e); submit1(&e); }
+    const uint64_t f7 = nvn_be_last_fence();
+    g_rp_present_prev_fence = f6; g_rp_present_fence = f7;
+    CHECK(nvn_be_wait(f7, 0) == 1);
+    CHECK(rp_test_fx_ring_ovf_n() >= 1 && rp_test_fx_wait_n() == 2);
+    while (g_npend) fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem); g_buf_cpu_auto = 0;
+}
+#endif
+
 // ---------- 「分时」按游戏申请的帧率分段（rp_fps_seg.h）----------
 // 一个窗口里 60 → 30 → 60：各段的目标、帧数、实际帧率、达标比例、慢帧计数都按手算的对；空窗口 0 值也打。时间都是整纳秒，期望值手算：
 //   段 1 间隔 1：100.000 秒起每 1/60 秒一帧共 100 帧，再隔 120 毫秒一帧（101 帧；慢帧 1.5 倍 1、100 毫秒 1）；101.800 秒游戏设间隔 2
@@ -11625,6 +13971,249 @@ static void t_frame_take_delta(void) {
     rp_exec_totals(&tn, &ts); CHECK(ts >= 3);              // 累计只增：至少有本例这 3 次
 }
 
+// 帧级绘制笔数（g_fr_draws）改成每层列表局部累加、出口一次归并：每个出口都要归并，读数与逐笔原子加逐位相同。
+//   期望值按记录数手算：外层 2 笔 DRAW + 1 笔 DRAW_IDX、CALL 进去的子列表 2 笔（子列表自己的出口归并）→ 5；
+//   坏记录出口（按 END 处理）：坏记录之前 3 笔、之后 1 笔不执行 → 3；空列表 → 0。
+static void t_frame_draws_merge(void) {
+    uint64_t ns = 0, dr = 0, sb = 0;
+    rp_frame_take(&ns, &dr, &sb);                          // 先清掉之前用例留下的账
+    stream sub = {0}; q_draw(&sub); q_draw(&sub); end(&sub);
+    stream a = {0}; q_env(&a); q_draw(&a);
+    uint64_t h = (uint64_t)(uintptr_t)sub.b; memcpy(put(&a, OP_CALL, 8), &h, 8);
+    q_draw(&a);
+    { p_draw_idx *di = put(&a, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 2; di->count = 3; di->instances = 1; }
+    end(&a);
+    uint64_t d0 = rp_present_draw_count();
+    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_present_draw_count() - d0 == 5);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 5 && sb == 1);
+    nvn_unimpl_reset();
+    stream b = {0}; q_draw(&b); q_draw(&b); q_draw(&b);
+    op_hdr bad = {OP_DRAW, 12}; memcpy(b.b + b.n, &bad, 8); b.n += 16;   // 长度不是 8 的倍数：坏记录出口
+    q_draw(&b); end(&b);
+    d0 = rp_present_draw_count();
+    submit1(&b); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_unimpl_count("rec", "bad_record") == 1);
+    CHECK(rp_present_draw_count() - d0 == 3);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 3);
+    stream e = {0}; end(&e); d0 = rp_present_draw_count(); submit1(&e); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_present_draw_count() == d0);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 0);
+}
+
+// 计算写之后的读扫描（rp_draw.c，按 read_mask 位图只走「有读访问位或常量缓冲」的布局项）：
+//   同一提交里计算派发写一段存储缓冲，紧接着图形绘制读这段：读它的项要发现写后读、补一道计算→图形屏障；不读的项（无读访问位、不是常量缓冲）不补。
+//   两档必须读数相同：手工程序（read_mask_ready = 0，扫描时现铺位图）与注册过的程序（rp_prog_read_mask_update 算好的位图）。
+//   读项放在第 70 项（第二个 64 位字），前面 69 项是不读的存储缓冲项：位图跨字、跳过不读项都要走到。期望值按用例构造手算。
+// 通道外操作按资源落地挂起清除（rp_pass_flush_for，开关 nvk_park_byres）。期望按构造手写，不跑被测实现：
+//   A：16×16 RGBA8，放在 g_pmem 第 3 页（池 pk_pool 盖住 g_pmem，与缓冲同一地址空间），清成 (0.25,0,0,0) 挂起；之后一条通道外操作，再在 A 上画一笔。
+//   操作不碰 A → A 不单独落地：整段 1 个通道（A，load = CLEAR 0.25），操作到达时已开 0 个；通道外落地 0 组、放过 1 组次。
+//   操作碰 A  → 先落地：2 个通道（A 纯清除 CLEAR 0.25，A 画一笔 LOAD），操作到达时已开 1 个；通道外落地 1 组、放过 0。
+//   ① 派发只写存储缓冲第 1 页（与 A 不相交）→ 放过；② 同 ①、开关关 → 落地（旧行为）；③ 存储缓冲绑 A 所在的第 3 页 → 落地（缓冲一侧内存相交）；
+//   ④ 存储图像 = A → 落地；⑤ 存储图像 = X（第 5 页）→ 放过；⑥ 有一项指针取来的缓冲（UBOA，身份列不全）→ 落地；
+//   ⑦ 计算写存储缓冲第 1 页、这一笔画在 A 上并读那段缓冲 → 计算读屏障：屏障到达时已开 0 个通道、整段 1 个通道（A 的清除折进画的那个通道）；
+//   ⑧ 同 ⑦、开关关 → 屏障前先落地 A：屏障到达时已开 1 个、2 个通道。
+//   ⑨ 派发先写第 1 页（GPU 写未落地），再挂起 A，OP_CLEAR_BUF 填第 1 页 → 走 GPU 顺序填充、区间与 A 不相交 → 放过：填充时已开 0 个、1 个通道；
+//   ⑩ 同 ⑨ 但派发写、填充都在 A 所在的第 3 页 → 填充前先落地 A：填充时已开 1 个、2 个通道。
+//   ⑪–⑭ 同 ⑨ 但 A 在虚拟池里（虚拟第 0 页映射到 g_pmem 第 3 页）：⑪ 填充第 1 页 → 放过；⑫ 填充第 3 页（A 背后的物理页）→ 落地；
+//   ⑬ 页表段太多（判不出）→ 落地；⑭ 池没登记成虚拟池（判不出）→ 落地。
+//   ⑮–⑰ 同 ① 但派发的存储缓冲地址在虚拟池缓冲别名里：⑮ 别名背后是 A 的物理页 → 落地；⑯ 缓冲跨出别名段（判不出）→ 落地；⑰ 别名背后是别的页 → 放过。
+static pool_t g_pk_pool;
+// 虚拟池替身（⑪–⑭）：g_pk_vpool 登记为虚拟池，[g_pk_vmem, +PG) 映射到 g_pmem 第 g_pk_vpage 页；g_pk_vruns_fail = 段太多（返回 -1）
+static pool_t g_pk_vpool; static uint8_t g_pk_vmem[2 * PG]; static int g_pk_vpage = 3, g_pk_vruns_fail, g_pk_vreg = 1;
+int nvn_sparse_pool(const void *pool) { return g_pk_vreg && pool == &g_pk_vpool; }
+int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) {
+    if (pool != &g_pk_vpool || g_pk_vruns_fail || max < 1) return -1;
+    if (a + n <= (uint64_t)(uintptr_t)g_pk_vmem || a >= (uint64_t)(uintptr_t)g_pk_vmem + PG) return 0;
+    out[0][0] = (uint64_t)(uintptr_t)(g_pmem + (size_t)g_pk_vpage * PG); out[0][1] = PG; return 1;
+}
+static void pk_setup(void) {
+    ubop_fresh(); rp_draw_reset(); g_flag_clear_park = 1; g_flag_rt_cont = 1; g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; g_disp_npd = g_cr_npd = -1;
+    memset(&g_pk_pool, 0, sizeof g_pk_pool); g_pk_pool.mem = g_pmem; g_pk_pool.size = sizeof g_pmem;
+}
+static tex_t pk_tex(uint64_t serial, int page, int flags) {
+    tex_t t = mk_tex(serial, 0, NVN_FORMAT_RGBA8, 16, 16, 1, flags); t.pool = &g_pk_pool; t.off = (int64_t)page * PG; t.mem = g_pmem + (size_t)page * PG; return t;
+}
+static void pk_head(stream *s, const tex_t *a) {
+    q_env(s); put_set_rt(s, a, NULL);
+    p_clear_color *cc = put(s, OP_CLEAR_COLOR, sizeof *cc); cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.25f;
+}
+static void pk_run(stream *s, uint64_t p[RP_PERF_N]) { uint64_t p0[RP_PERF_N]; rp_perf_take(p0); submit1(s); fake_complete(NVN_GPU_DONE_OK); rp_perf_take(p); }
+static int pk_spared(const uint64_t *p) { return g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f && p[RP_PERF_P_LAND_OUT] == 0 && p[RP_PERF_P_LAND_SPARED] == 1; }
+static int pk_landed(const uint64_t *p) { return g_npd == 2 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f &&
+                                                 g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD && p[RP_PERF_P_LAND_OUT] == 1 && p[RP_PERF_P_LAND_SPARED] == 0; }
+static void t_park_byres(void) {
+    static const char *const kn[] = {"① 缓冲不相交", "② 开关关", "③ 缓冲盖住 A", "④ 图像 = A", "⑤ 图像 = X", "⑥ 指针取来的缓冲"};
+    for (int k = 0; k < 6; k++) {
+        pk_setup(); g_flag_park_byres = k != 1;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        tex_t a = pk_tex(9601, 3, NVN_TEXTURE_FLAGS_IMAGE), x = pk_tex(9602, 5, NVN_TEXTURE_FLAGS_IMAGE);
+        CHECK(a.L.size > 0 && a.L.size <= PG);   // 构造前提：A 只占第 3 页
+        stream s = {0}; pk_head(&s, &a);
+        g_cprog.nent[0] = 1;
+        if (k <= 2) { ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW); put_bind(&s, OP_BIND_SSBO, 5, 2, base + (k == 2 ? 3 : 1) * PG, 256); }
+        else if (k <= 4) {
+            nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(3, k == 3 ? &a : &x, NULL); rp_S.img[5][2] = 3;
+            g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_IMAGE, .src_kind = NVN_RB_IMG, .src_reg = 2, .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_RW};
+            g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_2D + 1;
+        } else {   // 指针取来的缓冲（UBOA：用户 UBO 槽 0 内偏移 8 的 guest 指针 → 第 1 页 + 64，只读）：派发照常，但区间按池余量、不进认得的几类 → 身份列不全
+            static uint8_t mirror[sizeof g_pmem]; memcpy(mirror, g_pmem, sizeof mirror);
+            const uint64_t ptr = base + PG + 64 - 0x1000;   // nvn_ga2ca 替身 +0x1000
+            memcpy(g_pmem + 2 * PG + 8, &ptr, 8); memcpy(mirror + 2 * PG + 8, &ptr, 8); g_buf_cpu_fake = mirror;
+            g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_UBOA, .src_reg = 0, .src_off = 8, .count = 1, .access = NVN_GPU_ACC_R};
+            put_bind(&s, OP_BIND_UBO, 5, 0, base + 2 * PG, 32);
+        }
+        put_dispatch1(&s); q_draw(&s); end(&s);
+        const int d0 = g_ndisp;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int disp = g_ndisp - d0;
+        printf("park byres %s：派发 %d、派发时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", kn[k], disp, g_disp_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        CHECK(g_gdraws == 1);
+        if (k == 5) {   // 身份列不全 → 全部落地，A 的清除排在派发前
+            const int byres_unknown_lands_all = 1;
+            CHECK(byres_unknown_lands_all && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+            g_buf_cpu_fake = NULL;
+        } else if (k == 0 || k == 4) {
+            CHECK(disp == 1 && pk_spared(p) && g_disp_npd == 0);
+        } else if (k == 1) {
+            const int byres_flag_off_lands = 1;
+            CHECK(byres_flag_off_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        } else if (k == 2) {
+            const int byres_buffer_touch_lands = 1;
+            CHECK(byres_buffer_touch_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        } else {
+            const int byres_image_touch_lands = 1;
+            CHECK(byres_image_touch_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        }
+        if (k == 3 || k == 4) { rp_S.img[5][2] = 0; nvn_be_unreg_tex_range(0, 8); nvn_be_set_tex_pool_n(0); }
+        nvn_be_pool_del(g_pmem);
+    }
+    for (int k = 0; k < 2; k++) {   // ⑦ / ⑧ 计算读屏障
+        pk_setup(); g_flag_park_byres = k == 0;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        tex_t a = pk_tex(9603, 3, 0);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, base + PG, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        g_fprog.nent[0] = 1;
+        g_fprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .src_reg = 2, .count = 1, .access = NVN_GPU_ACC_R};
+        put_bind(&s, OP_BIND_SSBO, 0, 2, base + PG, 256);
+        q_draw(&s); end(&s);
+        const int b0 = g_compute_read_barriers;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int bars = g_compute_read_barriers - b0;
+        printf("park byres 计算读屏障 开关 %d：屏障 %d、屏障时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", g_flag_park_byres, bars, g_cr_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_barrier_spares = 1; CHECK(byres_barrier_spares && bars == 1 && g_cr_npd == 0 && g_gdraws == 1 && pk_spared(p)); }
+        else { const int byres_barrier_flag_off_lands = 1; CHECK(byres_barrier_flag_off_lands && bars == 1 && g_cr_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_fprog.nent[0] = 0; memset(&g_fprog.ent[0][0], 0, sizeof g_fprog.ent[0][0]);
+        nvn_be_pool_del(g_pmem);
+    }
+    for (int k = 0; k < 2; k++) {   // ⑨ / ⑩ GPU 顺序的缓冲填充
+        pk_setup(); g_flag_park_byres = 1; g_gx_rec = 1; g_ngx = 0; g_fill_npd = -1;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at = base + (k ? 3 : 1) * PG;
+        tex_t a = pk_tex(9604, 3, 0);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, at, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        p_clear_buf *cb = put(&s, OP_CLEAR_BUF, sizeof *cb); cb->addr = at; cb->size = 64; cb->value = 0x5a5a5a5a;
+        q_draw(&s); end(&s);
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        printf("park byres 缓冲填充 %s：GPU 填充 %d、填充时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", k ? "盖住 A" : "不相交", g_ngx, g_fill_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (!k) CHECK(g_ngx == 1 && g_fill_npd == 0 && g_gdraws == 1 && pk_spared(p));
+        else { const int byres_buffer_op_touch_lands = 1; CHECK(byres_buffer_op_touch_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_gx_rec = 0; nvn_be_pool_del(g_pmem);
+    }
+    static const char *const vn[] = {"⑪ 虚拟池目标、填充不碰它的物理页", "⑫ 虚拟池目标、填充盖住它背后的物理页", "⑬ 虚拟池目标、页表段太多", "⑭ 虚拟池没登记"};
+    for (int k = 0; k < 4; k++) {   // ⑪–⑭ 目标在虚拟池里：按页表把背后的物理页段比；判不出一律落地
+        pk_setup(); g_flag_park_byres = 1; g_gx_rec = 1; g_ngx = 0; g_fill_npd = -1;
+        memset(&g_pk_vpool, 0, sizeof g_pk_vpool); g_pk_vpool.mem = g_pk_vmem; g_pk_vpool.size = sizeof g_pk_vmem; g_pk_vpool.flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL;
+        g_pk_vpage = 3; g_pk_vruns_fail = k == 2; g_pk_vreg = k != 3;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at = base + (k == 0 ? 1 : 3) * PG;
+        tex_t a = mk_tex(9605 + (uint64_t)k, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0); a.pool = &g_pk_vpool; a.off = 0; a.mem = g_pk_vmem;
+        CHECK(a.L.size > 0 && a.L.size <= PG);   // 构造前提：A 只占虚拟池第 0 页（背后是 g_pmem 第 3 页）
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, at, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        p_clear_buf *cb = put(&s, OP_CLEAR_BUF, sizeof *cb); cb->addr = at; cb->size = 64; cb->value = 0x5a5a5a5a;
+        q_draw(&s); end(&s);
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        printf("park byres %s：GPU 填充 %d、填充时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", vn[k], g_ngx, g_fill_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_virtual_disjoint_spares = 1; CHECK(byres_virtual_disjoint_spares && g_ngx == 1 && g_fill_npd == 0 && g_gdraws == 1 && pk_spared(p)); }
+        else if (k == 1) { const int byres_virtual_phys_touch_lands = 1; CHECK(byres_virtual_phys_touch_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        else { const int byres_virtual_unknown_lands = 1; CHECK(byres_virtual_unknown_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_gx_rec = 0; g_pk_vruns_fail = 0; g_pk_vreg = 1; nvn_be_pool_del(g_pmem); nvn_be_pool_del(g_pk_vmem);
+    }
+    static const char *const an[] = {"⑮ 派发缓冲在别名里、背后是 A 的物理页", "⑯ 派发缓冲跨出别名段", "⑰ 派发缓冲在别名里、背后不是 A"};
+    for (int k = 0; k < 3; k++) {   // ⑮–⑰ 派发的存储缓冲地址落在虚拟池缓冲别名里：按别名表换成物理地址再比；跨段判不出一律落地
+        extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+        pk_setup(); g_flag_park_byres = 1;
+        const uint64_t V = (uint64_t)(uintptr_t)g_pk_vmem, base = (uint64_t)(uintptr_t)g_pmem;
+        nvn_be_pool_add(g_pk_vmem, sizeof g_pk_vmem);
+        CHECK(rp_buf_alias_set(V, PG, base + (k == 2 ? 1 : 3) * PG) == 1);   // 虚拟第 0 页 → g_pmem 第 3 页（A）/ 第 1 页
+        tex_t a = pk_tex(9610 + (uint64_t)k, 3, NVN_TEXTURE_FLAGS_IMAGE);
+        stream s = {0}; pk_head(&s, &a);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        put_bind(&s, OP_BIND_SSBO, 5, 2, k == 1 ? V + PG - 128 : V + 64, 256);
+        put_dispatch1(&s); q_draw(&s); end(&s);
+        const int d0 = g_ndisp;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int disp = g_ndisp - d0;
+        printf("park byres %s：派发 %d、派发时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", an[k], disp, g_disp_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_alias_phys_touch_lands = 1; CHECK(byres_alias_phys_touch_lands && disp == 1 && g_disp_npd == 1 && pk_landed(p)); }
+        else if (k == 1) { const int byres_alias_partial_lands = 1; CHECK(byres_alias_partial_lands && disp == 1 && g_disp_npd == 1 && pk_landed(p)); }
+        else CHECK(disp == 1 && g_disp_npd == 0 && pk_spared(p));
+        CHECK(rp_buf_alias_set(V, PG, 0) == 1);
+        nvn_be_pool_del(g_pmem); nvn_be_pool_del(g_pk_vmem);
+    }
+    g_flag_park_byres = 1; memset(&g_cprog, 0, sizeof g_cprog); pass_fresh();
+}
+
+static void t_compute_read_scan(void) {
+    static const char *const kn[] = {"存储缓冲读项", "常量缓冲项", "不读的项"};
+    for (int ready = 0; ready < 2; ready++)
+        for (int kase = 0; kase < 3; kase++) {
+            ubop_fresh(); rp_draw_reset();
+            const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+            g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);   // 计算阶段：写存储缓冲槽 2
+            stream s = {0};
+            put_bind(&s, OP_BIND_SSBO, 5, 2, base + PG, 256);
+            put_dispatch1(&s);
+            q_env(&s);
+            const unsigned at = 69;
+            for (unsigned i = 0; i < at; i++) {   // 不读的填充项：同一段存储缓冲、没有访问位
+                nvn_gpu_layout_ent *f = &g_fprog.ent[0][i];
+                f->cls = NVN_GPU_RES_SSBO; f->src_kind = NVN_RB_SBUFP; f->src_reg = 3; f->access = 0;
+            }
+            nvn_gpu_layout_ent *e = &g_fprog.ent[0][at];
+            if (kase == 1) { e->cls = NVN_GPU_RES_UBO; e->src_kind = NVN_RB_CBUF; e->src_reg = 2; put_bind(&s, OP_BIND_UBO, 0, 2, base + PG, 256); }
+            else { e->cls = NVN_GPU_RES_SSBO; e->src_kind = NVN_RB_SBUFP; e->src_reg = 2; e->access = kase == 0 ? NVN_GPU_ACC_R : 0; put_bind(&s, OP_BIND_SSBO, 0, 2, base + PG, 256); }
+            put_bind(&s, OP_BIND_SSBO, 0, 3, base + PG, 256);
+            g_fprog.nent[0] = at + 1;
+            if (ready) rp_prog_read_mask_update(&g_fprog);
+            q_draw(&s); end(&s);
+            const int disp0 = g_ndisp, draws0 = g_gdraws, bar0 = g_compute_read_barriers;
+            submit1(&s);
+            const int got = g_compute_read_barriers - bar0, disp = g_ndisp - disp0, drew = g_gdraws - draws0;
+            fake_complete(NVN_GPU_DONE_OK); nvn_be_pool_del(g_pmem);
+            const int want = kase != 2;
+            if (got != want || disp != 1 || drew != 1)
+                printf("计算写后读扫描 %s ready=%d：屏障 %d（期望 %d）、派发 %d（期望 1）、绘制 %d（期望 1）\n", kn[kase], ready, got, want, disp, drew);
+            CHECK(got == want && disp == 1 && drew == 1);
+        }
+    g_fprog.read_mask_ready = 0; pass_fresh();
+}
+
 // 会话收尾那一行走真实收尾路径（nvn_be_shutdown_session），不直接调 rp_pool_stats_end：收尾里漏接这一调用时本例必红。
 // 收尾会把回放核心整份复位，所以放在 main 的最后、所有别的用例之后。
 static void t_pool_stats_shutdown(void) {
@@ -11695,6 +14284,222 @@ static void t_graphics_cbuf_prep_before_pass(void) {
     g_snap_prog = NULL; pass_fresh();
 }
 
+
+#ifdef S2A_TEST_TREG_SCRUB
+extern uint64_t rp_gwp_seq_hits;
+extern void rp_gwp_seq_test_reset(void);
+extern int rp_draw_same_force;
+extern void rp_draw_same_stats(uint64_t took[5], uint64_t same[5], uint64_t *draws);
+extern void rp_buf_pool_gone(const void *mem);
+extern uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size);
+static uint64_t cbuf_probe_addr, cbuf_probe_key, cbuf_probe_id, cbuf_probe_hits;
+static int cbuf_probe_draw, cbuf_probe_case;
+static const uint8_t *cbuf_probe_overlay;
+static uint64_t cbuf_probe_queries[3];
+static int cbuf_probe_stage[3];
+enum { CBUF_PROBE_CLEAR, CBUF_PROBE_LAND, CBUF_PROBE_WRITE, CBUF_PROBE_POOL, CBUF_PROBE_SAME,
+       CBUF_PROBE_UNPREPARED, CBUF_PROBE_ALIAS, CBUF_PROBE_ALIAS_PUB, CBUF_PROBE_ALIAS_SAME };
+
+#ifdef S2A_TEST_CBUF_PQ
+extern int rp_test_cbuf_is_staged(nvn_gpu_cmd, int, unsigned, int, const p_bind_buf *);
+extern int rp_test_cbuf_prepared_clear(void);
+static int cbuf_probe_pub_seen;
+static void cbuf_probe_alias_published(void) {
+    cbuf_probe_pub_seen++;
+    CHECK(rp_buf_alias_seq() & 1);
+    CHECK(rp_alias_test_resolve(cbuf_probe_addr, 64) == cbuf_probe_addr);
+    const int stale = rp_test_cbuf_prepared_clear();
+    CHECK(!stale);
+    if (stale) puts("RED CBUF-alias-publishing");
+}
+#endif
+
+static void cbuf_probe_drop_alias(void) {
+    const uint64_t ep = rp_buf_epoch();
+    const uint64_t pool = rp_pool_mirror_epoch(NULL, 0);
+    const uint64_t seq = rp_buf_alias_seq();
+    // 只撤映射。物理池未建镜像，池登记也没改，两种旧代号都不动。
+    rp_buf_pool_gone(g_pmem + 3 * PG);
+    CHECK(rp_buf_epoch() == ep && rp_pool_mirror_epoch(NULL, 0) == pool);
+    CHECK(rp_buf_alias_seq() == seq + 2);
+}
+
+static void cbuf_probe_pass(void) {
+    g_cbuf_observe_pass_begin = NULL;
+    if (cbuf_probe_case == CBUF_PROBE_LAND) {
+        const uint8_t data[64] = {0x6a};
+        rp_buf_gpu_write_land_from(cbuf_probe_key, cbuf_probe_id, 1, data);
+        cbuf_probe_id = 0;
+    } else if (cbuf_probe_case == CBUF_PROBE_WRITE) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_POOL) {
+        const uint64_t epoch = rp_buf_epoch();
+        const uint64_t alias_seq = rp_buf_alias_seq();
+        nvn_be_pool_del(cbuf_probe_overlay);
+        CHECK(rp_buf_epoch() == epoch);   // 只有池表代号变，仍必须拒绝旧的否定结果。
+        CHECK(rp_buf_alias_seq() == alias_seq);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_PUB) {
+#ifdef S2A_TEST_CBUF_PQ
+        cbuf_probe_pub_seen = 0;
+        rp_alias_pub_hook = cbuf_probe_alias_published;
+#endif
+        cbuf_probe_drop_alias();
+#ifdef S2A_TEST_CBUF_PQ
+        rp_alias_pub_hook = NULL;
+        CHECK(cbuf_probe_pub_seen == 1);
+#endif
+    }
+#ifdef S2A_TEST_CBUF_PQ
+    else if (cbuf_probe_case == CBUF_PROBE_UNPREPARED) {
+        const p_bind_buf ub = {.addr = cbuf_probe_addr, .size = 64};
+        const uint64_t initial = rp_gwp_seq_hits;
+        uint64_t before = initial;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 1, 1, &ub));   // 这一格是 SUPPORT，准备表为 0
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-unknown");
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 5, 0, 0, &ub));
+        CHECK(rp_gwp_seq_hits == before + 1);
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 0, 0, &ub));   // 旧图形结论存在，非图形调用仍现查
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-without-graphics-prepare");
+        cbuf_probe_hits += rp_gwp_seq_hits - initial;
+    }
+#endif
+}
+
+static void cbuf_probe_after_draw(void) {
+    const int i = cbuf_probe_draw++;
+    CHECK(i < 3 && g_nfb[1] != 0);
+    if (i >= 3 || !g_nfb[1]) return;
+    cbuf_probe_queries[i] = rp_gwp_seq_hits - cbuf_probe_hits;
+    cbuf_probe_hits = rp_gwp_seq_hits;
+    cbuf_probe_stage[i] = g_fb[1][0].u.b.buf == &g_arena_buf;
+    if (cbuf_probe_case == CBUF_PROBE_SAME && i == 1) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_SAME && i == 0) {
+        cbuf_probe_drop_alias();
+    }
+}
+
+static void t_cbuf_pending_reuse(void) {
+    const int saved_same = rp_draw_same_force;
+    const int saved_split = g_ubo_split_flag, saved_tracked = g_pg_tracked;
+    g_ubo_split_flag = 0;
+    for (int arm = CBUF_PROBE_CLEAR; arm <= CBUF_PROBE_ALIAS_SAME; arm++) {
+        pass_fresh();
+        memset(g_pmem, 0, sizeof g_pmem);
+        g_pg_tracked = 1;
+        nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        cbuf_probe_addr = base + PG;
+        g_cbuf_gwp_flag = 1; rp_gwp_seq_test_reset();
+        // 有一段无关的 GPU 写，保证 rp_buf_gpu_pending 的入口每次都进实际查询并记次。
+        uint64_t dummy_key = 0;
+        const uint64_t dummy = rp_buf_gpu_write_note(base, 64, &dummy_key);
+        CHECK(dummy != 0);
+        cbuf_probe_case = arm; cbuf_probe_draw = 0; cbuf_probe_id = 0;
+        if (arm == CBUF_PROBE_LAND) {
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+        } else if (arm == CBUF_PROBE_POOL) {
+            nvn_be_pool_add(g_pmem + PG, PG);
+            cbuf_probe_addr += 256;
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+            cbuf_probe_overlay = g_pmem + PG + 128;
+            nvn_be_pool_add(cbuf_probe_overlay, 512);
+            CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
+        }
+        if (arm == CBUF_PROBE_SAME)
+            for (int i = 0; i < 100; i++) CHECK(rp_buf_alias_set(base + 4 * PG + 128 * (uint64_t)i, 64, base + 2 * PG));
+        if (arm >= CBUF_PROBE_ALIAS) {
+            nvn_be_pool_add(g_pmem + 3 * PG, PG);
+            if (arm != CBUF_PROBE_ALIAS) {
+                cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+                CHECK(cbuf_probe_id != 0);   // 登记在未换算的地址。撤别名才看得到。
+            }
+            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, base + 3 * PG));
+            // 发布钩子检查被撤映射时，仍有另一段对应的快照可查。
+            CHECK(rp_buf_alias_set(base + 4 * PG, 64, base + 2 * PG));
+        }
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1;
+        g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .count = 1,
+            .src_kind = NVN_RB_CBUF, .access = NVN_GPU_ACC_R};
+        put_bind(&s, OP_BIND_UBO, 1, 0, cbuf_probe_addr, 64);
+        const int n = arm == CBUF_PROBE_SAME ? 3 : arm == CBUF_PROBE_ALIAS_SAME ? 2 : 1;
+#ifdef S2A_TEST_CBUF_PQ
+        if (arm == CBUF_PROBE_UNPREPARED) {
+            g_fprog.nent[1] = 2;   // SUPPORT 留下真正未查询的项。
+            g_fprog.ent[1][1] = (nvn_gpu_layout_ent){.binding = 1, .cls = NVN_GPU_RES_UBO,
+                .count = 1, .src_kind = NVN_RB_SUPPORT, .access = NVN_GPU_ACC_R};
+        }
+#endif
+        for (int i = 0; i < n; i++) {
+            // 切换布局未消费的槽，迫使 CBUF 真走发绑定，SM_UB 输入仍完全相同。
+            if (i > 0) put_bind(&s, OP_BIND_UBO, 1, 15, i == 1 ? base + PG + 128 : 0, i == 1 ? 64 : 0);
+            q_draw(&s);
+        }
+        end(&s);
+        rp_draw_same_force = arm == CBUF_PROBE_SAME || arm == CBUF_PROBE_ALIAS_SAME;
+        uint64_t same_before[5], same_after[5];
+        rp_draw_same_stats(same_before, (uint64_t[5]){0}, &(uint64_t){0});
+        cbuf_probe_hits = rp_gwp_seq_hits;
+        g_cbuf_observe_pass_begin = cbuf_probe_pass;
+        g_prebind_observe_draw = cbuf_probe_after_draw;
+        submit1(&s);
+        g_prebind_observe_draw = NULL;
+        g_cbuf_observe_pass_begin = NULL;
+        rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
+        CHECK(cbuf_probe_draw == n);
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL || arm == CBUF_PROBE_ALIAS_PUB;
+        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed ? 2 : 1;
+        printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
+               (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
+        CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
+        if (arm == CBUF_PROBE_CLEAR && cbuf_probe_queries[0] != 1) puts("RED CBUF-clear-repeat");
+        if (arm == CBUF_PROBE_ALIAS && cbuf_probe_queries[0] != 1) puts("RED CBUF-alias-steady");
+        if (arm == CBUF_PROBE_LAND) {
+            if (cbuf_probe_queries[0] != 2 || cbuf_probe_stage[0] != 1) puts("RED CBUF-land");
+            const nvn_gpu_binding *b = &g_fb[1][0];
+            CHECK(b->u.b.buf == &g_arena_buf && b->u.b.off < sizeof g_arena && g_arena[b->u.b.off] == 0x6a);
+        }
+        const int missed = nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared");
+        CHECK(missed == expect_missed);
+        if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
+        if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
+        if (arm == CBUF_PROBE_ALIAS_PUB && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-alias-after-prepare");
+        if (arm == CBUF_PROBE_SAME) {
+            printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]),
+                   (unsigned long long)cbuf_probe_queries[0], (unsigned long long)cbuf_probe_queries[1],
+                   (unsigned long long)cbuf_probe_queries[2], cbuf_probe_stage[0], cbuf_probe_stage[1], cbuf_probe_stage[2]);
+            CHECK(same_after[2] - same_before[2] == 1);
+            CHECK(cbuf_probe_queries[1] == 0 && cbuf_probe_stage[1]);
+            CHECK(cbuf_probe_queries[2] == 2 && !cbuf_probe_stage[2]);
+            if (cbuf_probe_queries[2] != 2 || cbuf_probe_stage[2]) puts("RED CBUF-same-write");
+        } else if (arm == CBUF_PROBE_ALIAS_SAME) {
+            printf("CBUF alias changed between draws: reused=%llu queries=%llu/%llu staged=%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]), (unsigned long long)cbuf_probe_queries[0],
+                   (unsigned long long)cbuf_probe_queries[1], cbuf_probe_stage[0], cbuf_probe_stage[1]);
+            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 2 || cbuf_probe_stage[1];
+            CHECK(!stale);
+            if (stale) puts("RED CBUF-alias-same-list");
+        }
+        if (cbuf_probe_id) rp_buf_gpu_write_land(cbuf_probe_key, cbuf_probe_id, 0);
+        rp_buf_gpu_write_land(dummy_key, dummy, 0);
+        fake_complete(NVN_GPU_DONE_OK);
+        g_cbuf_gwp_flag = 0; rp_gwp_seq_test_reset();
+    }
+    rp_draw_same_force = saved_same;
+    g_ubo_split_flag = saved_split; g_pg_tracked = saved_tracked;
+    pass_fresh();
+}
+#endif
 
 #ifdef S2A_TEST_TREG_SCRUB
 static void prebind_bind(stream *s, uint64_t handle) {
@@ -12227,13 +15032,279 @@ static void t_frec_img_diff(void) {
     CHECK(rp_frec_img_diff(px, rec, 4, 2, out, &bad, &sumd, box) == 0 && bad == 0 && sumd == 0 && box[2] == 0 && box[3] == 0);
 }
 
+#ifdef S2A_TEST_REPLAY_PERF
+static void t_perf_gate(void) {
+    uint64_t pf[RP_PERF_N], fr[RP_FR_N];
+    struct { int diag, hitch; uint64_t total, frame; } cases[] = {
+        {0, 0, 0, 0}, {1, 0, 7, 0}, {1, 1, 7, 7}, {0, 1, 0, 7}, {0, 0, 0, 0}, {5, 0, 7, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        g_perf_diag_flag = cases[i].diag;
+        g_perf_hitch_flag = cases[i].hitch;
+        nvn_be_sub_begin();
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        atomic_store_explicit(&g_perf_writes, 0, memory_order_relaxed);
+        rp_perf_add(RP_PERF_D_DRAW, 7);
+        rp_perf_take(pf);
+        rp_fr_perf_take(fr);
+        const unsigned writes = atomic_load_explicit(&g_perf_writes, memory_order_relaxed);
+        printf("perf gate[%zu]: diag=%d hitch=%d total=%llu frame=%llu window writes=%u\n", i,
+               cases[i].diag, cases[i].hitch, (unsigned long long)pf[RP_PERF_D_DRAW], (unsigned long long)fr[RP_FR_DRAW], writes);
+        CHECK(pf[RP_PERF_D_DRAW] == cases[i].total);
+        CHECK(fr[RP_FR_DRAW] == cases[i].frame);
+        CHECK(writes == (cases[i].diag != 0));
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    // 帧回放独立于诊断属性，下一次边界读属性也不能撤掉它的采集许可。
+    g_perf_diag_flag = 0;
+    CHECK(!rp_perf_refresh());
+    rp_perf_take(pf);
+    rp_perf_replay(1);
+    CHECK(!rp_perf_refresh());
+    rp_perf_add(RP_PERF_D_DRAW, 11);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 11);
+    rp_perf_replay(0);
+    rp_perf_add(RP_PERF_D_DRAW, 13);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_D_DRAW] == 0);
+    g_perf_diag_flag = 1;
+}
+static void t_perf_draw_flags(void) {
+    int rp_test_draw_flag(int drv_memo);
+    g_perf_bind_flag = 1; g_perf_drv_flag = 0;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 1 && rp_test_draw_flag(1) == 0);
+    g_perf_bind_flag = 0; g_perf_drv_flag = 1;
+    for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
+    CHECK(rp_test_draw_flag(0) == 0 && rp_test_draw_flag(1) == 1);
+    g_perf_bind_flag = g_perf_drv_flag = -1;
+}
+#endif
+
+#ifdef S2A_GPU_LAND_TEST
+extern int rp_test_c1_slab_max;
+extern int rp_test_c1_buf(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl);
+extern int rp_test_c1_slabs(void);
+extern uint64_t rp_test_c1_slab_creates(void), rp_test_c1_slab_tries(void);
+extern int rp_test_c1_state(const struct rp_prog *, int);
+extern uint64_t rp_test_c1_epoch(void);
+// 零表：5,000 / 20,000 个程序只读自身落位；无 4096 表、无锁。第二轮不再建 slab。
+static void t_c1_zero_table_n(int n) {
+    enum { LEN = 64 };
+    struct rp_prog *progs = calloc((size_t)n, sizeof *progs);
+    uint8_t *data = malloc((size_t)n * LEN);
+    CHECK(progs && data);
+    if (!progs || !data) { free(progs); free(data); return; }
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < LEN; j++) data[(size_t)i * LEN + j] = (uint8_t)(i * 13 + j * 7);
+        progs[i].c1[1] = data + (size_t)i * LEN; progs[i].c1_len[1] = LEN; progs[i].c1_ok = 2;
+    }
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    const uint64_t c0 = rp_test_c1_slab_creates();
+    for (int i = 0; i < n; i++) {
+        nvn_gpu_slice sl = {0};
+        CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1);
+        CHECK(rp_test_c1_state(&progs[i], 1) == 1);
+        CHECK(sl.buf && sl.buf->cpu && sl.off + LEN <= sl.buf->bytes && !memcmp(sl.buf->cpu + sl.off, data + (size_t)i * LEN, LEN));
+    }
+    const uint64_t c1 = rp_test_c1_slab_creates();
+    CHECK(c1 - c0 == (uint64_t)((n * 256 + (1 << 20) - 1) >> 20));   // 每程序 256B 对齐，1 MiB/块
+    for (int i = 0; i < n; i++) { nvn_gpu_slice sl = {0}; CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1); }
+    CHECK(rp_test_c1_slab_creates() == c1);          // 第二轮零分配
+    CHECK(rp_test_c1_slabs() <= 8);
+    pass_fresh(); g_buf_cpu_auto = 0;
+    free(progs); free(data);
+}
+static void t_c1_zero_table(void) { t_c1_zero_table_n(5000); t_c1_zero_table_n(20000); }
+// slab 帽压到 1：第 4,096 个之后的程序转 state=2，永久回退；再访问不再分配。
+static void t_c1_slab_cap_one(void) {
+    enum { N = 5000, LEN = 64 };
+    struct rp_prog *progs = calloc(N, sizeof *progs);
+    uint8_t *data = malloc((size_t)N * LEN);
+    CHECK(progs && data);
+    if (!progs || !data) { free(progs); free(data); return; }
+    for (int i = 0; i < N; i++) {
+        for (int j = 0; j < LEN; j++) data[(size_t)i * LEN + j] = (uint8_t)(i + j);
+        progs[i].c1[1] = data + (size_t)i * LEN; progs[i].c1_len[1] = LEN; progs[i].c1_ok = 2;
+    }
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 1;
+    const uint64_t c0 = rp_test_c1_slab_creates();
+    for (int i = 0; i < N; i++) {
+        nvn_gpu_slice sl = {0};
+        CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1);
+        CHECK(rp_test_c1_state(&progs[i], 1) == (i < 4096 ? 1 : 2));
+    }
+    CHECK(rp_test_c1_slab_creates() - c0 == 1);
+    const uint64_t t0 = rp_test_c1_slab_tries();
+    for (int i = 0; i < N; i++) { nvn_gpu_slice sl = {0}; CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1); }
+    CHECK(rp_test_c1_slab_creates() - c0 == 1);       // 永久回退后不再尝试分配
+    CHECK(rp_test_c1_slab_tries() == t0);
+    pass_fresh(); g_buf_cpu_auto = 0;
+    free(progs); free(data);
+}
+// 结构体拷贝后换另一块 c1：长度、首尾 8 字节都相同，仅中间不同，必须按 src 指针失配重落位。
+static void t_c1_src_identity(void) {
+    enum { LEN = 64 };
+    static _Alignas(16) uint8_t a[LEN], b[LEN];
+    for (int i = 0; i < LEN; i++) a[i] = b[i] = (uint8_t)(0x20 + i);
+    a[0] = b[0] = 0x20; a[LEN - 1] = b[LEN - 1] = 0x20 + LEN - 1;
+    b[32] ^= 0x7f;                                   // 只改中间：首尾签名、长度不变
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p); p.c1[1] = a; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice s0 = {0}, s1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &s0) == 1);
+    struct rp_prog q = p; q.c1[1] = b;               // 同一缓存字段、换了源指针
+    CHECK(rp_test_c1_buf(NULL, &q, 1, &s1) == 1);
+    CHECK(s1.buf && s1.buf->cpu && !memcmp(s1.buf->cpu + s1.off, b, LEN));
+    CHECK(memcmp(a + 32, b + 32, 1) != 0 && s1.buf);  // 内容确实来自 b，不是旧 a 片
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
+// 结构体拷贝 + 会话收尾：拷贝带着旧 epoch，reset 后必须重新落位，不能读旧 slab。
+static void t_c1_epoch_copy(void) {
+    enum { LEN = 64 };
+    static _Alignas(16) uint8_t c1[LEN]; for (int i = 0; i < LEN; i++) c1[i] = (uint8_t)(0x30 + i);
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p); p.c1[1] = c1; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice s0 = {0}; CHECK(rp_test_c1_buf(NULL, &p, 1, &s0) == 1 && s0.buf);
+    struct rp_prog q = p;                              // 结构体拷贝：同一 epoch / slab 句柄
+    nvn_gpu_slice sq = {0}; CHECK(rp_test_c1_buf(NULL, &q, 1, &sq) == 1 && sq.buf == s0.buf);
+    pass_fresh();                                      // 会话收尾：release slab，epoch++
+    nvn_gpu_slice s1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &q, 1, &s1) == 1);
+    if (q.c1_epoch != rp_test_c1_epoch()) CHECK(0);    // 旧 epoch 不得信任；先判再解引用，ASan 下不碰已释放 slab
+    else CHECK(s1.buf && s1.buf->cpu && !memcmp(s1.buf->cpu + s1.off, c1, LEN) && rp_test_c1_state(&q, 1) == 1);
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
+static void t_c1_slab_no_leak(void) {
+    enum { NP = 1024, LEN = 64, ROUNDS = 5 };
+    struct rp_prog *progs = calloc(NP, sizeof *progs);
+    uint8_t *data = malloc((size_t)NP * LEN);
+    CHECK(progs && data);
+    if (!progs || !data) { free(progs); free(data); return; }
+    for (int i = 0; i < NP; i++) {
+        for (int j = 0; j < LEN; j++) data[(size_t)i * LEN + j] = (uint8_t)(i * 7 + j * 3);
+        progs[i].c1[1] = data + (size_t)i * LEN; progs[i].c1_len[1] = LEN; progs[i].c1_ok = 2;
+    }
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    const int b0 = g_buf_creates;
+    for (int r = 0; r < ROUNDS; r++) for (int i = 0; i < NP; i++) {
+        nvn_gpu_slice sl = {0};
+        CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1);
+        CHECK(sl.buf && sl.buf->cpu && sl.off + LEN <= sl.buf->bytes);
+        if (sl.buf && sl.buf->cpu) CHECK(!memcmp(sl.buf->cpu + sl.off, data + (size_t)i * LEN, LEN));
+    }
+    for (int i = 0; i < NP; i++) CHECK(rp_test_c1_state(&progs[i], 1) == 1);
+    CHECK(rp_test_c1_slabs() == 1);
+    CHECK(g_buf_creates == b0 + 1);
+    const int r0 = g_buf_releases;
+    pass_fresh();
+    CHECK(g_buf_releases == r0 + 1);
+    g_buf_cpu_auto = 0;
+    free(progs); free(data);
+}
+// slab 建不出来 / 硬帽压到 0：无缝回退 slc_get_x（stable 片），画面内容一致，不 skip。
+static void t_c1_slab_fallback(void) {
+    static _Alignas(16) uint8_t c1[2304]; for (int i = 0; i < 2304; i++) c1[i] = (uint8_t)(i * 11 + 5);
+    const int auto0 = g_buf_cpu_auto; g_buf_cpu_auto = 1;
+    for (int mode = 0; mode < 2; mode++) {
+        pass_fresh(); g_gdraws = 0;
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_C1;
+        g_fprog.c1[1] = c1; g_fprog.c1_len[1] = 2304; g_fprog.c1_ok = 2;
+        if (mode == 0) g_buf_fail_bytes = 1 << 20; else rp_test_c1_slab_max = 0;
+        q_draw(&s); end(&s);
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        submit1(&s); rp_perf_take(pf); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 1 && g_fb[1][0].u.b.buf == &g_arena_buf);
+        CHECK(pf[RP_PERF_UBO_STAGED_B] == 2304);     // 回退走原 stable 切片
+        CHECK(!memcmp(g_arena + g_fb[1][0].u.b.off, c1, 2304));
+        CHECK(nvn_unimpl_kinds() == 0);
+        g_buf_fail_bytes = 0; rp_test_c1_slab_max = 8;
+    }
+    g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0;
+    g_buf_cpu_auto = auto0; pass_fresh();
+}
+// 同指针同长度、只改内容（首字节）：签名变 → 必须重拷，不得沿用旧 slab 内容。
+static void t_c1_sig_content(void) {
+    enum { LEN = 64 };
+    static _Alignas(16) uint8_t c1[LEN]; for (int i = 0; i < LEN; i++) c1[i] = (uint8_t)(0x50 + i);
+    static struct rp_prog p; memset(&p, 0, sizeof p); p.c1[1] = c1; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice sc0 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sc0) == 1 && sc0.buf && sc0.buf->cpu && !memcmp(sc0.buf->cpu + sc0.off, c1, LEN));
+    c1[0] ^= 0xC3;                                     // 内容变、指针与长度都不变
+    nvn_gpu_slice sc1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sc1) == 1);
+    CHECK(sc1.buf && sc1.buf->cpu && !memcmp(sc1.buf->cpu + sc1.off, c1, LEN));
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
+// 同长度、首尾 8 字节相同、只有中间不同、来源指针换了一处：签名含指针 → 必须重拷（旧槽表按 src 判，同样要重拷）。
+static void t_c1_sig_ptr(void) {
+    enum { LEN = 256 };
+    static _Alignas(16) uint8_t pa[LEN], pb[LEN];
+    for (int i = 0; i < LEN; i++) pa[i] = pb[i] = (uint8_t)(i * 5 + 1);
+    pb[LEN / 2] ^= 0x7E;                               // 只改中间：首尾 8 字节与长度都不变
+    static struct rp_prog p; memset(&p, 0, sizeof p); p.c1[1] = pa; p.c1_len[1] = LEN; p.c1_ok = 2;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice sa = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sa) == 1 && sa.buf && sa.buf->cpu && !memcmp(sa.buf->cpu + sa.off, pa, LEN));
+    p.c1[1] = pb;                                      // 同一程序对象换段
+    nvn_gpu_slice sb = {0};
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &sb) == 1);
+    CHECK(sb.buf && sb.buf->cpu && !memcmp(sb.buf->cpu + sb.off, pb, LEN));
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
+#endif  // C1 零表用例只在 S2A_GPU_LAND_TEST 编译（t_nvn_res / draw_same 也带这份 fixture）
 int main(int argc, char **argv) {
+    rp_perf_refresh();
+    if (argc == 2 && !strcmp(argv[1], "--pass-store-order")) {
+#ifdef S2A_TEST_STORE_ORDER
+        t_pass_store_facts();
+        t_pass_store_batch();
+#endif
+        t_pass_store_vertex_ranges();
+        printf("pass store order: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
+    if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
+        t_alias_pool_index();
+        printf("alias pool index: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--split-idle") || !strcmp(argv[1], "--split-draws"))) {
         const int idle = !strcmp(argv[1], "--split-idle");
         t_split_limits(idle);
         printf("split %s: %d checks, %d failures\n", idle ? "idle" : "draws", g_checks, g_fail);
         return g_fail != 0;
     }
+#ifdef S2A_TEST_REPLAY_PERF
+    if (argc == 2 && !strcmp(argv[1], "--perf-gates")) {
+        t_perf_gate();
+        extern int rp_draw_same_force;
+        // 只量 draw_same 的环境读：索引缓冲同环境复用（nvk_misc_fast，main 已缺省开）自己也取一次环境，是它的正当开销，这里关掉它
+        const int misc_fast0 = g_flag_misc_fast; g_flag_misc_fast = 0;
+        rp_draw_same_force = 0;
+        g_same_env_reads = 0;
+        t_draw();
+        printf("draw_same=0: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads == 0);
+        rp_draw_same_force = 2;
+        t_draw();
+        printf("draw_same=2: %u environment reads\n", g_same_env_reads);
+        CHECK(g_same_env_reads > 0);
+        rp_draw_same_force = -1;
+        g_flag_misc_fast = misc_fast0;
+        t_perf_draw_flags();
+        printf("perf gates: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
 #ifdef S2A_GPU_LAND_TEST
     if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
         for (int i = 0; i < 2; i++) for (int split = 0; split < 2; split++) t_missing_mixed_write(i, split);
@@ -12244,6 +15315,13 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--compute-access-bloom")) {
+        t_compute_access_bloom();
+        t_compute_access_classes(0);
+        t_compute_access_classes(1);
+        printf("compute access: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
@@ -12282,26 +15360,84 @@ int main(int argc, char **argv) {
         printf("program snapshot: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--dirty-log-serial-skip")) {
+        t_dirty_log_serial_skip();
+        printf("dirty-log serial skip: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
+    if (argc > 1 && !strcmp(argv[1], "--pipe-memo")) { g_flag_pipe_memo = 1; t_pipe_memo(); printf("pipe memo: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_GPU_LAND_TEST
+    if (argc > 1 && !strcmp(argv[1], "--mirror-on-demand")) {
+        t_mirror_on_demand();
+        t_mirror_no_switch();
+        t_mirror_cap();
+        printf("mirror on demand: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--land-noresync")) { t_mirror_selected(); t_land_noresync(); printf("land noresync: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-count")) { t_gpu_land_count_cleanup(); printf("gpu land count: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-destroy")) { t_gpu_land_destroy(); printf("gpu land destroy: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land")) { t_gpu_land_concurrent(); printf("gpu land: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-merge")) { t_gpu_land_merge(); printf("gpu land merge: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
+#ifdef S2A_TEST_PFAIL_BLOOM
+    if (argc == 2 && (!strcmp(argv[1], "--pfail-bloom") || !strcmp(argv[1], "--pfail-baseline"))) {
+        t_pfail_bloom_draws(!strcmp(argv[1], "--pfail-baseline"));
+#ifndef S2A_TEST_PFAIL_BASELINE
+        t_pfail_mask_stages();
+        t_pfail_bloom_retry();
+        t_pfail_bloom_peek();
+#endif
+        printf("PFAIL Bloom: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
+#ifdef S2A_TEST_SHADOW_IC
+    if (argc == 2 && (!strcmp(argv[1], "--shadow-ic") || !strcmp(argv[1], "--shadow-baseline"))) {
+        t_shadow_ic_count(!strcmp(argv[1], "--shadow-baseline"));
+#ifndef S2A_TEST_SHADOW_BASELINE
+        t_shadow_ic_lifetime();
+        if (!g_fail) t_shadow_ic_pool_stack();
+        if (!g_fail) t_shadow_ic_failed();
+        if (!g_fail) t_shadow_ic_threads();
+#endif
+        printf("shadow IC: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--pass-plan-bench")) { bench_pass_plan(); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pin-tmp-owner")) { t_pin_tmp_owner(); printf("pin tmp owner: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--view-memo-tmp")) { t_view_memo_tmp(); printf("view memo tmp: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_TEST_TREG_SCRUB
+    if (argc == 2 && !strcmp(argv[1], "--samp-memo-narrow")) {
+        t_samp_memo_narrow();
+        printf("采样器窄作废：%d 项检查，%d 项红\n", g_checks, g_fail);
+        return !g_checks ? 2 : g_fail != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--cbuf-pending-reuse")) {
+        t_cbuf_pending_reuse();
+        printf("CBUF pending reuse: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--hist-gate")) { t_hist_gate(); printf("hist gate: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--report-ts-no-flush")) { t_report_ts_no_flush(); printf("report ts no flush: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--clear-skip-zero")) { t_clear_skip_zero(); printf("clear skip zero: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_TEST_LRW   // 只有带 -DS2A_TEST_LRW 的那份构建（runtime/tests/mk/nvn_replay.mk）有 rp_test_lrw_wait_n 等读数
+    if (argc > 1 && !strcmp(argv[1], "--lrw-readwait")) { t_lrw_readwait(); printf("lrw readwait: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc == 2 && !strcmp(argv[1], "--split-pass-occl")) {
+        t_split_pass_occl();
+        printf("split pass occl: %d checks, %d failures\n", g_checks, g_fail);
+        return !g_checks ? 2 : g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
         t_pass_superset();
         g_flag_plan_full = 1;
@@ -12321,6 +15457,7 @@ int main(int argc, char **argv) {
     t_bad_record();
     t_dirty_bits();
     t_tex1_fast();
+    t_state_apply_bindings();
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();
@@ -12330,18 +15467,27 @@ int main(int argc, char **argv) {
     t_pools();
     t_pool_many();
     t_pool_memo();
+#ifdef S2A_GPU_LAND_TEST
+    t_sb_len_memo();
+    t_sb_len_memo_noepoch();
+#endif
+    t_prog_read_mask();
+    t_pool_l2_memo();
+    t_pool_l2_bounds();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
+    t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();
     t_tex_gpu_land_sync();
     t_treg_changed_during_resolve();
     t_alias_take_over();
     t_alias_take_over_batch();
+    t_alias_pool_index();
     t_read_texels_guest();
     t_read_texels_gpu_owned();
     t_read_texels_gpu();
@@ -12365,6 +15511,8 @@ int main(int argc, char **argv) {
     t_registry();
     t_alias_builder_swizzle();
     t_pool_table();
+    t_pool_wake_targeted();
+    t_pool_wake_clears_patched();
 #ifdef S2A_TEST_TREG_SCRUB
     t_view_snap_grow();
 #endif
@@ -12405,9 +15553,14 @@ int main(int argc, char **argv) {
     t_pass_bc_shadow_3d();
     t_autoflush();
     t_split_pass();
+    t_split_pass_occl();
     t_split_long_pass();
     t_pass_fresh_zero();
+    t_clear_skip_zero();
     t_frame_overlap();
+    t_mirror_on_demand();
+    t_mirror_no_switch();
+    t_mirror_cap();
     t_tex_fact_gens();
     t_pass_target_persists();
     t_pass_switch_and_partial();
@@ -12416,6 +15569,7 @@ int main(int argc, char **argv) {
     t_hot_flags();
     t_sel_memo();
     t_pass_superset();
+    t_pass_plan_follow();
     t_pass_state_keep();
     t_pass_clear_park();
     t_pass_clear_park_tail();
@@ -12431,7 +15585,8 @@ int main(int argc, char **argv) {
     t_clear_rect();
     t_pipeline_ds_dirty_inpass();
     t_report_counter();
-    t_report_position();
+    t_report_position(); t_calibrated_order();
+    t_report_ts_no_flush();
     t_depth_ro_to_write();
     t_occlusion();
     t_occl_report_without_reset();
@@ -12441,6 +15596,7 @@ int main(int argc, char **argv) {
     t_render_cond();
     t_dispatch();
     t_vertex_store_split();
+    t_vac_keeps_target();
     t_dispatch_barrier();
     t_dispatch_indirect_gpu();
     t_dispatch_ubop_rw(); t_bufops_gpu_order();
@@ -12460,9 +15616,15 @@ int main(int argc, char **argv) {
     t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 0, 1, 1);
     t_view_memo_probe();
     t_view_reuse();
+#ifdef S2A_TEST_TREG_SCRUB
+    t_samp_memo_narrow();
+#endif
     t_view_ways();
     t_graphics_image();
     t_compute_tex_from_image();
+    t_compute_access_bloom();
+    t_compute_access_classes(0);
+    t_compute_access_classes(1);
     t_drv2_table();
     t_compute_query_sampler();
     t_compute_pool();
@@ -12482,10 +15644,11 @@ int main(int argc, char **argv) {
     t_state_reserved_bits();
     t_pipe_fail_table();
     t_gs_dirty_and_topology();
-    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
+    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_gmem_lookup(); t_sbuf_window(); t_sbuf_past_pool_end();
     t_graphics_high_slots();
     t_graphics_pool();
     t_tbuf_replay();
+    t_tbufu_replay();
     t_image_tbuf_replay();
     t_decl_sampling();
     t_separate_sampler();
@@ -12520,6 +15683,9 @@ int main(int argc, char **argv) {
     t_fps_target_segments();
     t_pool_stats();
     t_frame_take_delta();
+    t_frame_draws_merge();
+    t_compute_read_scan();
+    t_park_byres();
     t_misc_fast();
 #ifdef S2A_TEST_TREG_SCRUB
     t_hist_gate();
@@ -12528,6 +15694,16 @@ int main(int argc, char **argv) {
     if (argc > 1 && t_table(argv[1])) g_fail++;
     t_tex_bl_dirty_rects();
     t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
+#ifdef S2A_GPU_LAND_TEST
+    t_c1_zero_table();
+    t_c1_slab_cap_one();
+    t_c1_epoch_copy();
+    t_c1_src_identity();
+    t_c1_slab_no_leak();
+    t_c1_slab_fallback();
+    t_c1_sig_content();
+    t_c1_sig_ptr();
+#endif
     t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
     CHECK(g_dirtylog_dflt != 0 ? g_alog_events > 0 && g_alog_reads > 0 : g_alog_events == 0 && g_alog_reads == 0);   // 两档各走各的路：开那一档受跟踪的池真读了日志，关那一档一次也没开过
     printf("t_nvn_replay 脏页日志档：%s，自动日志读 %llu 次、事件 %llu 条\n", g_dirtylog_dflt != 0 ? "缺省（开）" : "关", (unsigned long long)g_alog_reads, (unsigned long long)g_alog_events);

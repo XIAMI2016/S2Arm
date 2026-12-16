@@ -5,15 +5,17 @@
 /* GS path decision for the direct Vulkan backend (#1482).
  *
  * hw_geometry_shader is the device's feature bit
- * (VkPhysicalDeviceFeatures.geometryShader). Returns 1 when the
- * hardware GS path should be taken (enable geometryShader on the
- * device), 0 for the proven compute-translation fallback. *reason
- * receives a static short string naming the deciding factor.
+ * (VkPhysicalDeviceFeatures.geometryShader). Returns 1 when geometry
+ * shaders and occlusion queries are safe together (the capprobe
+ * verdict, #1456: Mali-G710 r32p1 loses the device on that pair),
+ * 0 otherwise. Since #3033 geometryShader itself is enabled whenever
+ * the device has it; this verdict only decides whether the backend
+ * ends an active occlusion query before a draw with a geometry stage
+ * (that query then reads as visible). *reason receives a static short
+ * string naming the deciding factor.
  *
  * One positive log line is emitted per call —
- * "graphics GS path: hardware|compute reason=<why>" — because the
- * 9400 A/B readings grep the session log for the selected path, not
- * only for a fallback warning.
+ * "graphics GS+occlusion: safe|unsafe reason=<why>".
  *
  * debug.s2a.gs_path={compute|hardware} forces the leg, behind both
  * debug gates (native/debug_gate.h: Debug build's

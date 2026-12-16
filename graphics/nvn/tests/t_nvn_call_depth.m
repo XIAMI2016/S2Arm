@@ -5,7 +5,7 @@
 //   ③ 两段成环 A → B → A（#1728 旷野之息 Mac：隔离区旧内容 t 调 Y、Y 又调回 t）：在 B 调回 A 那一层跳过（深度 3、再计 1 次）；B 自己的「R 填 0x77」执行了，
 //     A 里 CALL 之后的「S 填 0x88」照常执行。负对照：去掉调用栈查环，②③ 计数都是 0（停在深度上限）
 //   负对照（11-13）：换回递归版 nvn_be_exec，② 在 256 KB 栈上 SIGBUS（退出码 138，同旷野之息现场）；① 递归版也能过（这条路径每层帧小），① 只证明返回顺序对
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <pthread.h>
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

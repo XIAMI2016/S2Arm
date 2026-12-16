@@ -523,6 +523,19 @@ def _prune_empty_dirs(top):
             os.rmdir(d)
 
 
+def temporary_pack(root, out, stage, env):
+    # 只给本单私有工作根。烘焙还要从工作根读 RomFS，旧布局也要让 img.orig_romfs 先核原版。
+    scratch = root.parent
+    if (os.name == 'nt' and os.environ.get('S2A_ANDROID_SCRATCH') == str(scratch)
+            and scratch.parent == out and scratch.name.startswith('.android-roots-') and root.name == 'product'
+            and not env.get('S2A_VULKAN_PROFILE') and not env.get('S2A_CONSUME')
+            and (root / 'romfs.std').is_file() and not (root / 'romfs').is_dir()
+            and not (root / 'ui_overlay.tsv').exists() and not os.path.lexists(scratch / 'pack')):
+        env.update(S2A_ANDROID_SCRATCH=str(scratch), S2A_PACK_PLAT='android')
+        return scratch / 'pack'
+    return stage / 'pack'
+
+
 def package(root, out, engine=None, img_dir=None, consume=False):
     """engine：预编引擎目录（android/tools/engine_template.py 产出，随启动器发版提供），只取里面的 identity.json（通用 App 里直连编译器的构建身份，
     直连描述符绑它）；没给就导出已提交源码现算（开发树）。产出 <out>/android-delivery/：program/（改写模块，手机上落到版本目录 modules/）+
@@ -553,7 +566,8 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 export_sources(build_source, env)
                 tool = build_source / 'android/tools'
             stage = Path(output_tmp)
-            pack = stage / 'pack'
+            make_env = dict(env, PYTHONUNBUFFERED='1')
+            pack = stage / 'pack' if consume else temporary_pack(root, out, stage, make_env)
             steps = announce(root)
             # 一遍出包（12-05）：make_pack 只跑一遍（改写一遍、原始资源拷一遍、摘要算一遍），describe 从这份包算描述符
             #   （刚出好的包不再整读重算摘要），再由 make_pack --attach-graphics 挂上。描述符在 shaders/ 下、不进 gameContentRoot，
@@ -570,7 +584,7 @@ def package(root, out, engine=None, img_dir=None, consume=False):
             # make_pack 输出不缓冲（同 python -u）：android.log 逐行实时到达，看得出改写各轮、拷贝、摘要的先后与时刻（原先块缓冲，改写到出包十几行在结束时一起到）。
             #   用环境变量不加 -u：参数表不变（调用方与单测按参数位置认 make_pack 与包目录）
             subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(root), *vulkan_flag, *packed_flags],
-                           env=dict(env, PYTHONUNBUFFERED='1'), check=True)
+                           env=make_env, check=True)
             steps.step()
             if engine:
                 identity = engine / 'identity.json'   # 与通用 App 里的编译器同源（engine_template.py 同一次构建写出）
@@ -624,6 +638,8 @@ def package(root, out, engine=None, img_dir=None, consume=False):
             if image:
                 image.parent.mkdir(parents=True, exist_ok=True)
             image_pack(load_img(), root, pack, modules, out=image, consume=consume, work=out)
+            if pack != stage / 'pack':
+                rename_dir(pack, stage / 'pack')   # IMG 已写完，交付目录布局不变
             steps.step()
             old = out / f'.{DELIVERY}.old'
             shutil.rmtree(old, ignore_errors=True)

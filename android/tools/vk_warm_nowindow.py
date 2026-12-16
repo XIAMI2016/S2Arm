@@ -59,7 +59,8 @@ def manifests(folder):
     program = path.read_bytes()
     records = {}
     seed.prog_check(program, records)
-    pipes = seed.pipe_check((folder / seed.PIPE_NAME).read_bytes())
+    pipe_name = next((name for name in seed.PIPE_NAMES if (folder / name).is_file()), seed.PIPE_NAME)
+    pipes = seed.pipe_check((folder / pipe_name).read_bytes())
     return name, program, records, [e for e in pipes if e[:32] in records]
 
 
@@ -80,14 +81,18 @@ def stage_companion(source, destination, name, original, original_pipes):
         raise ValueError('非窗口补件与原种子不配对')
     _, ids = seed.prog_check(original)
     files = receipt['files']
-    if not isinstance(files, dict) or seed.PIPE_NAME not in files or len(files) < 2:
+    if not isinstance(files, dict) or len(files) < 2:
         raise ValueError('非窗口补件缺程序或管线')
+    pipe_names = [name for name in seed.PIPE_NAMES if name in files]
+    if len(pipe_names) != 1:
+        raise ValueError('非窗口补件须有一份管线清单')
+    pipe_name, = pipe_names
     if set(os.listdir(root)) != set(files) | {'index.json'}:
         raise ValueError('非窗口补件文件集不完整')
     # Verify a whole bundle before publishing any of it. The receipt stays with
     # the host source; the player only needs recipes and immutable programs.
     for filename, expected in files.items():
-        if filename != seed.PIPE_NAME and not re.fullmatch('[0-9a-f]{64}\\.program', filename):
+        if filename != pipe_name and not re.fullmatch('[0-9a-f]{64}\\.program', filename):
             raise ValueError('补件文件名不合法')
         path = root / filename
         if path.is_symlink() or not path.is_file():
@@ -95,7 +100,7 @@ def stage_companion(source, destination, name, original, original_pipes):
         raw = path.read_bytes()
         if digest(raw).hex() != expected:
             raise ValueError(f'{filename}: 补件摘要不符')
-        if filename != seed.PIPE_NAME:
+        if filename != pipe_name:
             if bytes.fromhex(path.stem) not in ids:
                 raise ValueError('补件程序不在原种子')
             payload, _ = library.decode_container(raw, path.stem, filename)
@@ -105,7 +110,7 @@ def stage_companion(source, destination, name, original, original_pipes):
                     or digest(ident['translatorClosure'].encode())[:8] != original[52:60]
                     or ident['profileHash'] != receipt['profileHash']):
                 raise ValueError(f'{filename}: 结果与种子档不符')
-    pipes = seed.pipe_check((root / seed.PIPE_NAME).read_bytes())
+    pipes = seed.pipe_check((root / pipe_name).read_bytes())
     pipe_ids = {e[:32].hex() for e in pipes}
     if not pipe_ids <= {i.hex() for i in ids} or not {p[:-8] for p in files if p.endswith('.program')} <= pipe_ids:
         raise ValueError('补件管线与程序身份不配对')

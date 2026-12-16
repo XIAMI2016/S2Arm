@@ -166,7 +166,7 @@ static void rs_copy_up(const tex_t *src, const tex_t *dst) {
 // cpu（可空）：同时给出这份支持缓冲的 CPU 字节（ABI2 尺寸表 size_abi_begin 以它为底，内部分辨率下片元倍率不丢）
 static uint64_t rs_support_cpu(const NvShader *fs, const uint8_t **cpu) {
     uint64_t wd = g_wd > 0 && g_wd_rs_gpu ? g_wd_rs_gpu : 0;
-    float f0 = wd ? g_wd_fsc : 1.0f, fy0 = wd ? g_wd_fsyc : 1.0f, f = (float)(f0 * g_pass.rs), fy = (float)(fy0 * g_pass.rs);
+    float f0 = wd ? g_wd_fsc : 1.0f, fy0 = wd ? g_wd_fsyc : 1.0f, f = (float)(f0 * g_pass.rs.x), fy = (float)(fy0 * g_pass.rs.y);
     uint8_t ix[72]; float v[72], vy[72]; int n = fs && fs->exact == 1 && !fs->ts_lost ? wd_tex_scales_locked(fs, f, ix, v, fy, vy) : 0;
     int any = f != f0 || fy != fy0; for (int i = 0; i < n; i++) any |= v[i] != 1.0f || vy[i] != 1.0f;
     if (!any) { if (cpu) *cpu = wd ? g_wd_rs_data : support_buf().contents; return wd ? wd : support_gpu(); }

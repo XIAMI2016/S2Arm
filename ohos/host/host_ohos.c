@@ -30,7 +30,7 @@ static struct s2a_wsi_api g_wsi;
 static struct s2a_android_runtime_request g_request;
 static char g_modules[16][16];
 static const char *g_module_ptrs[16];
-static char *g_game, *g_state, *g_module_dir;
+static char *g_game, *g_state, *g_module_dir, *g_files;
 static void *g_owner;
 static void *g_current_window;
 static uint64_t g_session = 1;
@@ -614,6 +614,18 @@ static void load_debug_env(const char *state) {
         fprintf(stderr, "[OHOS input probe] start rc=%d\n", error);
     }
 }
+static int files_from_state(const char *state, char **out) {
+    char *files = strdup(state);
+    if (!files) return ENOMEM;
+    char *title = strrchr(files, '/');
+    if (!title) { free(files); return EINVAL; }
+    *title = 0;
+    char *states = strrchr(files, '/');
+    if (!states || strcmp(states, "/states")) { free(files); return EINVAL; }
+    *states = 0;
+    *out = files;
+    return 0;
+}
 int s2a_ohos_shell_run(const char *game, const char *state, const char *modules, const char *names, uint64_t program_id) {
     if (!g_owner || !game || !state || !modules || !names || g_game) return EINVAL;
     // Names come from the locally frozen pack manifest; paths and list outlive every guest thread.
@@ -630,18 +642,11 @@ int s2a_ohos_shell_run(const char *game, const char *state, const char *modules,
     if (!g_game || !g_state || !g_module_dir) return ENOMEM;
     export_presentation_aspect(g_game);
     load_debug_env(g_state);
+    // The shell owns the layout: <files>/states/<title id>. <files> is also the device-profile root (s2a_app_files_dir).
+    const int files_error = files_from_state(g_state, &g_files);
     if (nvn_ohos_set_dirs) {
-        // The shell owns the layout: <files>/states/<title id>.
-        char *files = strdup(g_state);
-        if (!files) return ENOMEM;
-        char *title = strrchr(files, '/');
-        if (!title) { free(files); return EINVAL; }
-        *title = 0;
-        char *states = strrchr(files, '/');
-        if (!states || strcmp(states, "/states")) { free(files); return EINVAL; }
-        *states = 0;
-        int error = nvn_ohos_set_dirs(g_state, files);
-        free(files);
+        if (files_error) return files_error;
+        int error = nvn_ohos_set_dirs(g_state, g_files);
         if (error) return EIO;
         if (!nvn_ohos_set_safepoint) return ENOSYS;
         nvn_ohos_set_safepoint(s2a_android_guest_host_safepoint);
@@ -687,6 +692,7 @@ int s2a_ohos_shell_run(const char *game, const char *state, const char *modules,
 }
 void *s2a_ohos_library_handle(void) { return g_owner; }
 const char *s2a_ohos_state_directory(void) { return g_state; }
+const char *s2a_app_files_dir(void) { return g_files; }
 const char *s2a_ohos_game_directory(void) { return g_game; }
 const char *s2a_ohos_module_directory(void) { return g_module_dir; }
 int s2a_ohos_shell_status(struct s2a_android_runtime_status *status) {

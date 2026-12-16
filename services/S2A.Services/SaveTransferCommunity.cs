@@ -152,7 +152,7 @@ public static partial class SaveTransfer
             Space(c.Work, checked(2 * bytes + (64 << 20)));
             // 恢复前副本：当前有存档就先拍一份（同我方备份的恢复，存档管理页「上一份」与回到上一份都认它）
             string prior = "";
-            if (Scan(c.Root).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
+            if (Scan(c.Root, ScanMode.Saves).Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)))
             {
                 string previous = Path.Combine(c.Backups, Guid.NewGuid().ToString("N"));
                 DurableDirectory(previous);

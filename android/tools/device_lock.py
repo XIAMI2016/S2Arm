@@ -173,9 +173,12 @@ def acquire(root, serial, holder, pid, wait=0, note=""):
 def daemons(root, serial):
     """本机所有盯着这把锁文件的持锁小进程 pid。"""
     _, lock_file, _, _ = paths(root, serial)
-    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    # 按字节读、按字节比：ps 按列宽截断 args 时可能把多字节字符从中间切断（本机别的进程命令行里有中文路径），
+    #   整段按 UTF-8 解码会抛 UnicodeDecodeError；pid 列是 ASCII，锁文件路径按文件系统编码比，用不着解码
+    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True).stdout
+    lock = os.fsencode(lock_file)
     return [int(ln.split(None, 1)[0]) for ln in out.splitlines()
-            if str(lock_file) in ln and "flock_hold" in ln and "hold" in ln]
+            if lock in ln and b"flock_hold" in ln and b"hold" in ln]
 
 
 def release(root, serial, token=None):

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+//
+// 张量核超分网络顶替的换域核（回放 rp_tensor.inc，后端 nvn_gpu_tensor_domain）：源区域逐像素换到网络出口层的输出域，写进 RGBA16F 临时图左上角。
+// 公式以 graphics/nvn/gfx/nvn/tensor_rules.h 的 s2a_tensor_sq_ref / s2a_tensor_srgb_ref 为准（颜色分量；a 原样）：
+//   dom 1 带符号平方 x·|x|；dom 2 sRGB 解码 x ≤ 0.04045 → x / 12.92，否则 ((max(x, 0.04045) + 0.055) / 1.055)^2.4（门限比较在前，负值走线性段）
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dstImg;
+
+layout(push_constant) uniform DomPc {
+    ivec2 srcOrigin;   // 源区域起点（源视图起始级的纹素）
+    uvec2 size;        // 区域宽高
+    uint dom;          // 1 = 带符号平方，2 = sRGB 解码
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    vec4 v = texelFetch(srcTex, pc.srcOrigin + ivec2(p), 0);
+    vec3 c;
+    if (pc.dom == 1u) c = v.rgb * abs(v.rgb);
+    else c = mix(pow((max(v.rgb, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4)), v.rgb / 12.92, lessThanEqual(v.rgb, vec3(0.04045)));
+    imageStore(dstImg, ivec2(p), vec4(c, v.a));
+}

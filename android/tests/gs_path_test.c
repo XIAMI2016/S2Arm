@@ -83,8 +83,8 @@ static void expect(const char *tag, int hw, int want_path,
     }
     char want_log[160];
     snprintf(want_log, sizeof want_log,
-             "graphics GS path: %s reason=%s",
-             want_path ? "hardware" : "compute", want_reason);
+             "graphics GS+occlusion: %s reason=%s",
+             want_path ? "safe" : "unsafe", want_reason);
     if (!strstr(g_log, want_log)) {
         printf("FAIL %s: log \"%s\" missing \"%s\"\n", tag, g_log, want_log);
         fails++;

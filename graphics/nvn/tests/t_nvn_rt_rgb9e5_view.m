@@ -8,7 +8,7 @@
 //   ② 挂 R32UI 视图：附件是 R32Uint 视图，不退回 RGB9E5
 //   ③ 经该附件写 uint 0x7e020080，基底 RGB9E5 贴图读回原字 0x7e020080（逐位相同）
 // 反证：tex_desc 去掉 RGB9E5 那一行（= 改前）→ ① ② 红，③ 没有 R32Uint 附件可写、记红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

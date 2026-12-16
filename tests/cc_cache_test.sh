@@ -11,6 +11,11 @@
 #   ⑤ S2A_CCACHE=0 → 不改 PATH、不设 S2A_CCACHE_BIN
 #   ⑨ Linux（S2A_CCACHE_LINUX=1，GitHub 安卓 Vulkan 契约用）：一步编链能跑、第一次 0/2、再编 2/2 命中；编译出错 / 链接出错退出码非 0、报错原样打出；
 #      不放 xcrun；不设开关 = PATH 不变、不开缓存。Linux 上只验 ⑨
+#   ⑩ 同名头文件遮挡（12-12：夹具把改坏的同名文件拷进排在前面的 -I 目录打变异，ccache 直接模式只核上次记下的头文件、看不出被遮住，
+#      命中原版目标文件、变异没编进去）：-I i1 -I i2，先只有 i2/k.h（K=5）编两次、第二次命中、跑出 5；再放 i1/k.h（K=6）→ 不命中、跑出 6。Mac / Linux 两档都验
+#   ⑪ 跨次命中（12-13：android-vk 每次运行都换新检出，缓存取回来却一次不命中）：照工作流 + sim_tiers 的顺序先在源检出开、再在随机名的独立检出开，
+#      绝对路径、带 -g 一步编链；两轮各用新检出，入口文件的修改时间也不同：第一轮 0/2、第二轮 2/2，跑出 7。
+#      旧入口两条原因各自都会让第二轮 0/2：另一个入口目录被当成真编译器（它的修改时间进键）；ccache 4.12.2–4.13.1 把当前目录的绝对路径放进键。只在 Linux 档验
 #   没装 ccache 的机器：只验 ④⑤（入口照样能编能链），①②③ 记「没装 ccache，跳过」
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
@@ -33,6 +38,18 @@ if [ "$(uname -s)" != Darwin ]; then
   ck "⑨ 链接出错：退出 ${r}（非 0）、报未定义" '[ $r != 0 ] && grep -q "undefined reference" <<< "$o"'
   o=$( (lon; cc -c src/b.c -o b.o && cc src/a.c b.o -o t5 && ./t5) 2>&1)
   ck "⑨ 源 + 现成 .o 编链（${o}）" '[ "$o" = 7 ]'
+  mkdir -p "$T/r/i1" "$T/r/i2"; echo '#define K 5' > "$T/r/i2/k.h"; printf '#include "k.h"\nint main(void) { return K; }\n' > "$T/r/src/k.c"
+  for n in 1 2; do : > "$T/l.log"; (lon; cc -Ii1 -Ii2 -c src/k.c -o k.o && cc k.o -o k) > /dev/null 2>&1; done; (cd "$T/r" && ./k); r=$?
+  ck "⑩ 遮挡前：第二次 $(s2a_ccache_sum "$T/l.log")、跑出 ${r}" '[ $r = 5 ] && [ "$(s2a_ccache_sum "$T/l.log")" = "命中 1 / 共 1" ]'
+  echo '#define K 6' > "$T/r/i1/k.h"; : > "$T/l.log"; (lon; cc -Ii1 -Ii2 -c src/k.c -o k.o && cc k.o -o k) > /dev/null 2>&1; (cd "$T/r" && ./k); r=$?
+  ck "⑩ 放进同名 i1/k.h 遮住 i2/k.h：$(s2a_ccache_sum "$T/l.log")、跑出 ${r}（变异编进去了）" '[ $r = 6 ] && [ "$(s2a_ccache_sum "$T/l.log")" = "命中 0 / 共 1" ]'
+  for n in 1 2; do
+    t=$(mktemp -d "$T/run$n.XXXXXX"); : > "$T/l.log"
+    for d in "$t/src" "$t/tree"; do mkdir -p "$d/tools/ccshim" "$d/c"; cp "$H/tools/cc_cache.sh" "$d/tools/"; cp "$H/tools/ccshim/shim" "$d/tools/ccshim/"; touch -t "20260${n}010000" "$d/tools/ccshim/shim"; cp "$T/r/src/a.c" "$T/r/src/b.c" "$d/c/"; done
+    o=$( (export S2A_CCACHE_LINUX=1 S2A_CCACHE_DIR=$T/cache11 S2A_CCACHE_LOG=$T/l.log; cd "$t/src"; s2a_ccache_on "$t/src"; s2a_ccache_on "$t/tree"; cd "$t/tree"; cc -g -O1 "$t/tree/c/a.c" "$t/tree/c/b.c" -o t && ./t) 2>&1)
+    [ $n = 1 ] && w='命中 0 / 共 2' || w='命中 2 / 共 2'
+    ck "⑪ 先后开两次入口、第 ${n} 轮新检出：$(s2a_ccache_sum "$T/l.log")（期望 ${w}）、跑出 ${o}" '[ "$o" = 7 ] && [ "$(s2a_ccache_sum "$T/l.log")" = "$w" ]'
+  done
   ck "⑨ 入口目录里没有 xcrun" '[ ! -e "$T/r/build/ccshim/xcrun" ] && [ -e "$T/r/build/ccshim/cc" ]'
   [ $bad = 0 ] && echo "cc_cache 单测（Linux 档）全过"; exit $bad
 fi
@@ -56,6 +73,11 @@ if [ -n "$HAVE" ]; then
   ck "⑧ 随机子目录里编：两份 .o 逐字节相同、不含随机目录名" 'cmp -s "$T/a/x8.o" "$T/b/x8.o" && ! strings -a "$T/b/x8.o" | grep -q "lib.o."'
   echo '#define K 4' > "$T/b/src/h.h"; : > "$T/b.log"; cc1 b x2.o > /dev/null
   ck "② 改头文件内容 → 不命中（$(s2a_ccache_sum "$T/b.log")）" '[ "$(s2a_ccache_sum "$T/b.log")" = "命中 0 / 共 1" ]'
+  mkdir -p "$T/b/i1" "$T/b/i2"; echo '#define K 5' > "$T/b/i2/k.h"; printf '#include "k.h"\nint main(void) { return K; }\n' > "$T/b/src/k.c"
+  for n in 1 2; do : > "$T/b.log"; (on b; cd "$T/b" && clang -Ii1 -Ii2 -c src/k.c -o k.o && clang k.o -o k) > /dev/null 2>&1; done; (cd "$T/b" && ./k); r=$?
+  ck "⑩ 遮挡前：第二次 $(s2a_ccache_sum "$T/b.log")、跑出 ${r}" '[ $r = 5 ] && [ "$(s2a_ccache_sum "$T/b.log")" = "命中 1 / 共 1" ]'
+  echo '#define K 6' > "$T/b/i1/k.h"; : > "$T/b.log"; (on b; cd "$T/b" && clang -Ii1 -Ii2 -c src/k.c -o k.o && clang k.o -o k) > /dev/null 2>&1; (cd "$T/b" && ./k); r=$?
+  ck "⑩ 放进同名 i1/k.h 遮住 i2/k.h：$(s2a_ccache_sum "$T/b.log")、跑出 ${r}（变异编进去了）" '[ $r = 6 ] && [ "$(s2a_ccache_sum "$T/b.log")" = "命中 0 / 共 1" ]'
   IS=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2> /dev/null)
   if [ -d "$IS" ]; then : > "$T/a.log"; (on a; cd "$T/a" && SDKROOT=$IS clang -target arm64-apple-ios17.0 -O1 -g -c src/x.c -o xi.o; SDKROOT=$(/usr/bin/xcrun --sdk macosx --show-sdk-path) clang -target arm64-apple-ios17.0 -O1 -g -c src/x.c -o xm.o) > /dev/null 2>&1
     ck "③ 只换 SDKROOT → 两次都不命中（$(s2a_ccache_sum "$T/a.log")）" '[ "$(s2a_ccache_sum "$T/a.log")" = "命中 0 / 共 2" ]'

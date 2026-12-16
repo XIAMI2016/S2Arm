@@ -948,7 +948,6 @@ class GameImgResume(Base):
     """v0.3.0 单一 IMG（game.img）断点续传：机上开头一页与本地相同且资源包号不空 → 从机上长度按 16 KB 向下取整处接着写；否则整份重写"""
     def setUp(self):
         super().setUp()
-        z = mock.patch.dict(os.environ, {"S2A_PUSH_ZSTD": "0"}); z.start(); self.addCleanup(z.stop)   # 本组核直写 / 续传原样路；压缩推见 GameImgZstd
         self.local = img()
         self.data = {"game.img": self.local, "b": b"BB"}
         for k, v in self.data.items(): (self.pk / k).write_bytes(v)
@@ -970,6 +969,40 @@ class GameImgResume(Base):
     def push_it(self, dev):
         self.dev = dev
         push.plan(dev, self.pk, self.w, full=True, say=self.log.append); push.send(dev, self.pk, self.w, say=self.log.append)
+
+    def mac_large_image_error(self, error):
+        dev = self.device()
+        mac = push.Devicectl("phone", "app", self.w, "U", "devpush", env={"S2A_DC_FALLBACK_MAX": "1024"})
+        mac.say = self.log.append
+        mac.dp.call = mock.Mock(return_value=(1, error))
+        mac.put = mock.Mock()
+        dev.put_big = mac.put_big
+        with mock.patch.object(push, "avail_mem", return_value=8192), mock.patch.object(time, "sleep"):
+            with self.assertRaises(push.Fail) as cm:
+                self.push_it(dev)
+        mac.put.assert_not_called()
+        self.assertEqual(mac.dp.call.call_count, 4)   # 两轮直写，每轮流式重试一次
+        return str(cm.exception)
+
+    def test_mac_large_image_missing_usb_needs_cable_to_resume(self):
+        m = self.mac_large_image_error("找不到设备 U: device not found")
+        self.assertIn("USB 看不到手机", m)
+        self.assertIn("game.img", m)
+        self.assertIn("无法无线传输", m)
+        self.assertIn("用数据线", m)
+        self.assertIn("解锁", m)
+        self.assertIn("重新装到 iPhone", m)
+        self.assertIn("核对一致后会续传", m)
+        self.assertTrue(localized(m), m)
+
+    def test_wireless_hint_requires_both_missing_usb_and_size_limit(self):
+        self.assertNotIn("无法无线传输", self.mac_large_image_error("device socket io failed"))
+        dev = self.device()
+        dev.put_big = mock.Mock(side_effect=push.Fail("找不到设备 U: device not found"))
+        with self.assertRaises(push.Fail) as cm:
+            self.push_it(dev)
+        self.assertNotIn("无法无线传输", str(cm.exception))
+        self.assertIn("续传", str(cm.exception))
 
     def test_v3_img_manifest_plans(self):   # v0.3.0 单一 IMG 的清单是 v3（pack/img.py convert）：照推，game.img 直写（原先只认 v2，启动器 / dev_run 推 IMG 报「资源包不是 v2」）
         (self.pk / "manifest.json").write_text('{"version": 3, "format": "img", "imgFile": "game.img", "index_sha256": "x"}')
@@ -1362,171 +1395,29 @@ print(op + " 8 字节 → " + sys.argv[3])
         self.assertIsNone(dev.dp.progress)
 
 
-class GameImgZstd(Base):
-    """v0.5.0 压缩传输：game.img 按块（单测把块改成 4 页 = 64 KB）各压成一个 zstd 帧推进 .incoming，机上旧镜像截空；按款省不到 15% 原样直写。
-    期望按块切分手算，块内容用标准库 zstd 独立解开核对，不用被测实现"""
-    Z = 4 * P
-
+class GameImgRaw(Base):
+    """12-09 起不压缩传输：压得动的 game.img 也原样直写到资源包根下的最终路径，.incoming 里没有压缩块，资源包目录旁不写压缩率量数，
+    传输清单列 game.img 原始长度。期望手写（镜像 = 1 页头 + 3 页同一字节 + 100 字节，zstd 能压掉九成以上，改前走分块压缩推）"""
     def setUp(self):
         super().setUp()
-        if push.zstd_compressor() is None: self.skipTest("本机 Python 没有 zstd 模块（compression.zstd / zstandard）")
-        m = mock.patch.object(push, "ZCHUNK", self.Z); m.start(); self.addCleanup(m.stop)
-        e = mock.patch.dict(os.environ); e.start(); self.addCleanup(e.stop); os.environ.pop("S2A_PUSH_ZSTD", None)
-        self.set_img(img(body=b"D"))   # 1 页头 + 3 页 + 100 字节 = 4 页 + 100 字节 → 2 块（64 KB + 100 字节）
-
-    def set_img(self, b):
-        self.local = b; self.data = {"game.img": b, "b": b"BB"}
+        self.local = img(body=b"D"); self.data = {"game.img": self.local, "b": b"BB"}
         for k, v in self.data.items(): (self.pk / k).write_bytes(v)
         (self.pk / "index.tsv").write_text("".join(self.row(k) for k in self.data))
         (self.pk / "manifest.json").write_text('{"version": 3, "format": "img", "imgFile": "game.img", "index_sha256": "x"}')
 
-    def device(self, files=None):
-        dev = Fake(files or {}); dev.big, dev.rms = [], []
+    def test_compressible_image_goes_direct(self):
+        dev = Fake({f"{RP}/game.img": b"old image bytes"}); dev.big = []
         def put_big(src, rel): dev.big.append(rel); dev.files[rel] = Path(src).read_bytes()
         def head(rel, n):
             v = dev.files.get(rel); return (-1, b"") if v is None else (len(v), v[:n])
-        def rm(rel): dev.rms.append(rel); dev.files.pop(rel, None); return True, ""
-        dev.put_big, dev.head, dev.rm = put_big, head, rm
-        return dev
-
-    def push_it(self, dev, **kw):
-        self.dev = dev
-        push.plan(dev, self.pk, self.w, full=True, say=self.log.append); return push.send(dev, self.pk, self.w, say=self.log.append, **kw)
-
-    def chunks(self):
-        s16 = sha(self.local)[:16]
-        return [f"{INC}/game.img.{s16}.{k:04d}.zst" for k in range(2)]
-
-    def test_compressible_pushes_chunks_that_decode_to_image(self):
-        try: from compression.zstd import decompress
-        except ImportError: from zstandard import decompress
-        dev = self.device({f"{RP}/game.img": b"old image bytes"}); self.push_it(dev)
-        self.assertEqual(dev.big, self.chunks())
-        self.assertEqual(dev.files[f"{RP}/game.img"], b"")   # 机上旧镜像截空（App 按块重写）
-        parts = [decompress(dev.files[c]) for c in self.chunks()]
-        self.assertEqual([len(x) for x in parts], [self.Z, 100])
-        self.assertEqual(b"".join(parts), self.local)
-        self.assertTrue(all(dev.files[c][:4] == b"\x28\xb5\x2f\xfd" for c in self.chunks()))   # 每块一个独立 zstd 帧（帧魔数）
-        tr = json.loads(dev.files[f"{RP}/.transfer"])
-        self.assertEqual([f[0] for f in tr["files"]][:2], [c[len(RP) + 1:] for c in self.chunks()])
-        self.assertEqual(tr["total"], sum(f[1] for f in tr["files"]))
-        self.assertIn(f"game.img\t{sha(self.local)}", dev.files[f"{RP}/.pushed"].decode())
-
-    def test_incompressible_goes_direct(self):
-        self.set_img(os.urandom(4 * P + 100))   # 随机字节压不动
-        dev = self.device(); self.push_it(dev)
+        dev.put_big, dev.head = put_big, head
+        push.plan(dev, self.pk, self.w, full=True, say=self.log.append); push.send(dev, self.pk, self.w, say=self.log.append)
         self.assertEqual(dev.big, [f"{RP}/game.img"]); self.assertEqual(dev.files[f"{RP}/game.img"], self.local)
         self.assertFalse([k for k in dev.files if k.endswith(".zst")])
-        self.assertTrue(any("省不到 15%" in l for l in self.log), self.log)
-
-    def test_opt_out_env_goes_direct(self):
-        os.environ["S2A_PUSH_ZSTD"] = "0"
-        dev = self.device(); self.push_it(dev)
-        self.assertEqual(dev.big, [f"{RP}/game.img"])
-
-    def test_threshold_is_15_percent(self):   # 假压缩器按比例出字节：省 16% → 压；省 14% → 不压
-        row = ["game.img", str(len(self.local)), sha(self.local)]
-        def clen(path, k): return max(0, min(push.ZCHUNK, Path(path).stat().st_size - k * push.ZCHUNK))
-        def fake(r): return lambda path, k, out=None: round(clen(path, k) * r)   # 新接口：(路径, 块号, out) → 压缩后字节数
-        # 两块 65536 + 100 字节：0.84 → 55050 + 84 = 55134，省 1 − 55134/65636 = 16.0%；0.86 → 56361 + 86 = 56447，省 14.0%
-        self.assertEqual(push.zstd_plan(self.pk, row, say=self.log.append, comp=fake(0.84)), [55050, 84])
-        (self.pk.parent / "pack.zstd.json").unlink()
-        self.assertIsNone(push.zstd_plan(self.pk, row, say=self.log.append, comp=fake(0.86)))
-
-    def test_measured_once_per_image(self):   # 同一份 game.img 只量一次（记在资源包目录旁）；镜像变了重量
-        row = ["game.img", str(len(self.local)), sha(self.local)]; calls = []
-        def comp(path, k, out=None): calls.append(max(0, min(push.ZCHUNK, Path(path).stat().st_size - k * push.ZCHUNK))); return 10
-        push.zstd_plan(self.pk, row, say=self.log.append, comp=comp); push.zstd_plan(self.pk, row, say=self.log.append, comp=comp)
-        self.assertEqual(calls, [self.Z, 100])
-        self.assertEqual(json.loads((self.pk.parent / "pack.zstd.json").read_text())["z"], [10, 10])
-        self.assertFalse((self.pk / "pack.zstd.json").exists())   # 不进资源包目录
-        push.zstd_plan(self.pk, ["game.img", row[1], "0" * 64], say=self.log.append, comp=comp)
-        self.assertEqual(len(calls), 4)
-
-    def test_measure_reports_progress_by_bytes(self):   # #1942：测压缩率块内按读进的字节报进度，不只在每块开头报一次
-        row = ["game.img", str(len(self.local)), sha(self.local)]; seen = []
-        m = mock.patch.object(push, "ZREAD", 4096); m.start(); self.addCleanup(m.stop)
-        push.zstd_plan(self.pk, row, say=self.log.append, stage=lambda name, done, total: seen.append((name, done, total)))
-        total = len(self.local)   # 期望手算：两块 65536 + 100 字节，按 4096 一段读：第 0 块开头 0、16 段各报 4096 的倍数；第 1 块开头 65536、读完报 65636
-        want = [0] + [4096 * i for i in range(1, 17)] + [65536, 65636]
-        self.assertEqual(seen, [(push.STAGE_ZSTD, d, total) for d in want])
-
-    def test_stream_frames_decode_and_reads_bounded(self):   # D-DVFJ：每块仍一个 zstd 帧、解开即原样；按 ZREAD 分段读，不整块读进内存；写出的字节数 = 返回值
-        try: from compression.zstd import decompress
-        except ImportError: from zstandard import decompress
-        import builtins, io
-        m = mock.patch.object(push, "ZREAD", 4096); m.start(); self.addCleanup(m.stop)
-        src = self.pk / "game.img"; reads = []; real_open = builtins.open
-        class Spy(io.BufferedReader):
-            def read(self, n=-1): reads.append(n); return super().read(n)
-        def spy_open(f, mode="r", *a, **k):
-            return Spy(real_open(f, "rb", buffering=0)) if Path(f) == src and mode == "rb" else real_open(f, mode, *a, **k)
-        comp = push.zstd_compressor()
-        with mock.patch("builtins.open", spy_open):
-            outs = [io.BytesIO() for _ in range(2)]; ns = [comp(src, k, outs[k]) for k in range(2)]
-        self.assertEqual(ns, [len(o.getvalue()) for o in outs])
-        self.assertEqual(b"".join(decompress(o.getvalue()) for o in outs), self.local)
-        self.assertTrue(all(o.getvalue()[:4] == b"\x28\xb5\x2f\xfd" for o in outs))
-        self.assertTrue(reads and max(reads) <= 4096, reads)   # 64 KB 的块分 16 段读，100 字节的末块 1 段
-
-    def test_workers_fixed_whatever_memory(self):   # #1942：线程数固定 2，与可用内存、核数无关（帧随线程数变，量数和推送要一样长）
-        for avail, ncpu in (("200", "16"), ("4096", "16"), ("4096", "1")):
-            with mock.patch.dict(os.environ, {"S2A_MEM_AVAIL_MB": avail, "S2A_NCPU": ncpu}):
-                self.assertEqual(push.zstd_workers(), 2, (avail, ncpu))
-
-    def test_resume_skips_complete_chunks_and_drops_stale(self):
-        first = self.device(); self.push_it(first)
-        c0, c1 = self.chunks(); stale = f"{INC}/game.img.{'e' * 16}.0000.zst"
-        dev = self.device({c0: first.files[c0], c1: first.files[c1][:-1], stale: b"old"})   # 第 0 块完整、第 1 块短一个字节、另一个版本的块
-        self.log.clear(); self.push_it(dev)
-        self.assertEqual(dev.big, [c1]); self.assertEqual(dev.rms, [stale]); self.assertNotIn(stale, dev.files)
-        self.assertEqual(dev.files[c1], first.files[c1])
-        self.assertTrue(any("机上已有 1/2 个压缩块" in l for l in self.log), self.log)
-        n1 = len(first.files[c1])   # 机上第 2 块短一个字节：记一行哪块、机上长度、量数长度、重推（期望按构造手写）
-        self.assertTrue(any(f"第 2/2 块机上 {n1 - 1} 字节，量数记的是 {n1} 字节，对不上，这块重推" in l for l in self.log), self.log)
-        self.assertFalse(any("第 1/2 块机上" in l for l in self.log), "长度对的块不记")
-
-    def test_progress_counts_raw_bytes(self):
-        calls = []; dev = self.device(); self.push_it(dev, progress=lambda *a: calls.append(a))
-        self.assertEqual(calls[-1][:2], (len(self.local) + 2, len(self.local) + 2))   # 计数口径仍是原始字节（game.img + b 两字节）
-
-    def devicectl_like(self, short):   # 只走 devicectl 的设备（Apple TV）：没有流式通道、能读机上文件长度；short = 第几次推哪块时只写进一半（devicectl 报成功、机上短）
-        dev = self.device(); n = {"k": 0}
-        def put_big(src, rel):
-            dev.big.append(rel); n["k"] += 1; b = Path(src).read_bytes()
-            dev.files[rel] = b[: len(b) // 2] if n["k"] in short else b
-        def size(rel):
-            v = dev.files.get(rel); return (-1, b"") if v is None else (len(v), b"")
-        dev.put_big, dev.size = put_big, size; dev.head = lambda rel, k: size(rel) if k == 0 else None
-        return dev
-
-    def test_devicectl_short_chunk_is_repushed(self):   # D-GZHR：推完逐块核长度，第 2 块第一次只到一半 → 原地重推，最终两块都完整
-        first = self.device(); self.push_it(first)
-        c0, c1 = self.chunks()
-        dev = self.devicectl_like(short={2}); self.log.clear(); self.push_it(dev)
-        self.assertEqual(dev.big, [c0, c1, c1])
-        self.assertEqual((dev.files[c0], dev.files[c1]), (first.files[c0], first.files[c1]))
-        self.assertTrue(any("推完核对" in l and "第 2/2 块" in l for l in self.log), self.log)
-
-    def test_devicectl_chunk_short_three_times_stops(self):   # 同一块三次都短 → 停（已推完的块下次续传）
-        dev = self.devicectl_like(short={2, 3, 4})
-        with self.assertRaises(push.Fail): self.push_it(dev)
-        self.assertEqual(dev.big, [self.chunks()[0]] + [self.chunks()[1]] * 3)
-
-    def test_chunk_failure_says_resume(self):
-        dev = self.device()
-        def broken(src, rel): raise push.Fail("找不到设备 x")
-        dev.put_big = broken
-        with self.assertRaises(push.Fail) as e: self.push_it(dev)
-        self.assertIn("game.img 没传完，重新装到 iPhone 会接着已传的部分续传", str(e.exception))
-        self.assertFalse(list(self.w.glob("zchunk_*")))   # 本机临时压缩块不留
-
-
-class ZstdContract(unittest.TestCase):
-    def test_chunk_size_and_name_match_phone(self):   # 块大小与块名是两端契约：手机端 runtime/src/pack_apply.c S2A_ZCHUNK（1 GiB）、块名定长 34 字符
-        src = (Path(__file__).resolve().parents[1] / "runtime/src/pack_apply.c").read_text(encoding="utf-8")
-        self.assertIn("#define S2A_ZCHUNK (1ULL << 30)", src); self.assertEqual(push.ZCHUNK, 1 << 30)
-        self.assertEqual(len(push.zname("0123456789abcdef" * 4, 7)), 34); self.assertEqual(push.zname("0123456789abcdef" * 4, 7), "game.img.0123456789abcdef.0007.zst")
+        self.assertFalse(list(self.pk.parent.glob("*.zstd.json")))
+        tr = json.loads(dev.files[f"{RP}/.transfer"])
+        self.assertEqual(tr["files"][0], ["game.img", len(self.local)])
+        self.assertIn(f"game.img\t{sha(self.local)}", dev.files[f"{RP}/.pushed"].decode())
 
 
 class SendFail(Base):
@@ -1631,7 +1522,7 @@ class AppDirs(unittest.TestCase):
             dev.put(str(src), f"{self.G}/资源包/a"); dev.put(str(src), f"{self.G}/资源包/b")
         self.assertEqual(dev.dp.calls, [("mkdir", f"{self.G}/资源包")])
 
-    def test_devicectl_size_from_listing(self):   # devicectl 读机上文件长度（Apple TV 压缩块续传 / 推完核对用）：列父目录一层，按文件名取 metadata.size
+    def test_devicectl_size_from_listing(self):   # devicectl 读机上文件长度（Apple TV 推完核对用）：列父目录一层，按文件名取 metadata.size
         dev = push.Devicectl("D", "B", tempfile.mkdtemp())
         listing = {"result": {"files": [dict(relativePath="game.img.ab.0000.zst", metadata=dict(size=5)), dict(relativePath="sub", resources=dict(isDirectory=True))]}}
         seen = []
@@ -1769,7 +1660,7 @@ class VirtualImgPush(unittest.TestCase):
 
     def test_virtual_game_img_streams_identical_bytes_without_big_file(self):
         self.assertFalse((self.pk / "game.img").exists())
-        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append, env={"S2A_PUSH_ZSTD": "0"})
+        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append)
         self.assertEqual(self.big, [])
         self.assertEqual(self.fed, [(0, len(self.want))])
         self.assertEqual(self.dev.files[f"{RP}/game.img"], self.want)
@@ -1777,7 +1668,7 @@ class VirtualImgPush(unittest.TestCase):
     def test_virtual_game_img_resumes_from_phone_pages(self):
         n = 2 * push.IMG_PAGE + 777
         self.dev.files[f"{RP}/game.img"] = self.want[:n]
-        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append, env={"S2A_PUSH_ZSTD": "0"})
+        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append)
         self.assertEqual(self.fed, [(2 * push.IMG_PAGE, len(self.want) - 2 * push.IMG_PAGE)])
         self.assertEqual(self.dev.files[f"{RP}/game.img"], self.want)
         self.assertEqual(self.big, [])
@@ -1785,7 +1676,7 @@ class VirtualImgPush(unittest.TestCase):
     def test_no_stream_falls_back_to_temp_file_then_deletes(self):
         def put_stream(feed, rel, off=0): raise push.NoStream("没有流式工具")
         self.dev.put_stream = put_stream; self.LIMIT = 1 << 62   # 退路本来就落一次盘：这条只核字节对、推完删
-        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append, env={"S2A_PUSH_ZSTD": "0"})
+        push.run(self.dev, self.pk, self.w, full=True, say=self.log.append)
         self.assertEqual(self.dev.files[f"{RP}/game.img"], self.want)
         self.assertEqual([p.name for p in self.pk.rglob("*.part")], [])
 

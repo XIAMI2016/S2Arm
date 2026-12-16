@@ -139,6 +139,19 @@ __attribute__((constructor(100))) static void logfd_init(void) {
 }
 
 #if defined(__ANDROID__) || defined(__OHOS__)
+// 出包版本 / 运行版本两行（12-15 宿主身份进宿主日志）：Java 起局前经 JNI（NativeBridge.configureRunVersion）交进来，
+//   会话日志一绑好就紧跟首行写进去。原先这两行只进 logcat（有的机型整局吞掉应用日志），诊断包里的宿主日志没有包身份，
+//   报告的 package.version / package.commit 只能空着。iOS 由 app.m 起局时直接 LOG 同样两行（launchctx.c s2a_version_lines）
+static char g_s2a_ver_lines[2][400];
+__attribute__((visibility("hidden"))) void s2a_android_version_lines_set(const char *packed, const char *run) {
+    const char *in[2] = {packed, run};
+    for (int i = 0; i < 2; i++) {
+        size_t n = 0;
+        for (const char *p = in[i] ? in[i] : ""; *p && n + 1 < sizeof g_s2a_ver_lines[i]; p++)
+            g_s2a_ver_lines[i][n++] = (*p == '\n' || *p == '\r') ? ' ' : *p;   // 一行一项：换行改空格，不让外来串拆成假行
+        g_s2a_ver_lines[i][n] = 0;
+    }
+}
 // Android 私有启动接缝：runtime 单次准入后、loader / NativeAOT 服务启动前调用。
 // constructor 尚不知道 app 私有目录；此处不替换 LOG，也不在信号处理里调用 Android logger。
 __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const char *state_dir, uint64_t session) {
@@ -171,6 +184,8 @@ __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const ch
         strcpy(uuid, "-");
     if (dprintf(fd, "[s2a] Android 会话日志：session=%llu pid=%d uuid=%s file=%s\n",
         (unsigned long long)session, (int)getpid(), uuid, path) < 0) { error = errno; goto done; }
+    for (int i = 0; i < 2; i++)
+        if (g_s2a_ver_lines[i][0] && dprintf(fd, "[s2a] %s\n", g_s2a_ver_lines[i]) < 0) { error = errno; goto done; }
     // stdout 收 Ryujinx ConsoleLogTarget；stderr 收 Console.Error；native fd 保留原始行。
     for (size_t i = 0; i < sizeof targets / sizeof targets[0]; i++) {
         if (dup2(fd, targets[i]) < 0) { error = errno; goto done; }

@@ -128,18 +128,18 @@ for stage in sysdata aoc caps romfsidx; do
   ck "⑪ Android ${stage} 失败即红" '[ $r = 1 ] && [[ "$o" == *"刷新停在 $stage 阶段"* ]]'
 done
 o=$(S2A_PACK_PLAT=android FAKE_FAIL=direct_profile R); r=$?
-ck "⑪ Android 配置推导出错 → 打黄、不跑抽取 / 直连库、照常出包（rc=${r}）" '[ $r = 0 ] && [[ "$o" == *"安卓直连库没出（direct_profile rc=1"* ]] && [ "$(grep -c "^extract 起" $T/log)" = 0 ] && [ "$(grep -c "^direct 起" $T/log)" = 0 ]'
+ck "⑪ Android 配置推导出错 → 红、不跑抽取 / 直连库、不出包（12-10：缺直连库出包报红，同 iOS 直连单轨；rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct_profile 阶段"* ]] && [ "$(grep -c "^extract 起" $T/log)" = 0 ] && [ "$(grep -c "^direct 起" $T/log)" = 0 ]'
 ar() { grep '^🟢 acnh Android 共享资源已刷新：' <<< "$o" | tail -1; }
 o=$(S2A_PACK_PLAT=android R); r=$?
 ck "⑪ Android 直连库出成 → 那行不带黄项（rc=${r}）" '[ $r = 0 ] && [ -n "$(ar)" ] && [[ "$(ar)" != *🟡* ]]'
 rm -f $T/roots/.failed/acnh_android_direct.out; o=$(S2A_PACK_PLAT=android FAKE_FAIL=direct R); r=$?
-ck "⑪ Android 直连库工具出错（退 1）→ 打黄、照常出包、那行带黄项与原因、输出副本进 .failed/（rc=${r}；$(ar | sed 's/^.*；//' | cut -c1-70)）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：安卓直连库没出（direct rc=1：🔴 direct 桩失败；运行时现编）" ]] && [ -s $T/roots/.failed/acnh_android_direct.out ] && [[ "$o" != *【红】* ]]'
+ck "⑪ Android 直连库工具出错（退 1）→ 红、不出包（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct 阶段"* ]] && [[ "$o" == *"🔴 direct 桩失败"* ]]'
 o=$(S2A_PACK_PLAT=android FAKE_GAP=direct R); r=$?
-ck "⑪ Android 直连库内容缺口（退 3）→ 打黄、照常出包、那行带缺口原文（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：安卓直连库没出（direct rc=3：acnh 直连缺口：桩缺口 3 支；运行时现编）" ]]'
+ck "⑪ Android 直连库内容缺口（退 3）→ 红、不出包，带缺口原文（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct 阶段"* ]] && [[ "$o" == *"直连缺口：桩缺口 3 支"* ]]'
 rm -f $T/roots/.failed/acnh_android_extract.out; o=$(S2A_PACK_PLAT=android FAKE_FAIL=extract R); r=$?
-ck "⑪ Android 抽取出错（退 1）→ 打黄、不跑直连库、照常出包、副本进 .failed/（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：安卓直连库没出（extract rc=1：🔴 extract 桩失败；运行时现编）" ]] && ! grep -q "^direct 起" $T/log && [ -s $T/roots/.failed/acnh_android_extract.out ]'
+ck "⑪ Android 抽取出错（退 1）→ 红、不跑直连库、不出包（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 extract 阶段"* ]] && ! grep -q "^direct 起" $T/log'
 o=$(S2A_PACK_PLAT=android FAKE_DFAIL=extract R); r=$?
-ck "⑪ Android 抽取只坏直连那两份（退 3）→ 打黄带原因、不跑直连库（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：安卓直连库没出（extract rc=3：acnh 直连库失败：直连抽取失败（桩：Unity 无类型树）；运行时现编）" ]] && ! grep -q "^direct 起" $T/log'
+ck "⑪ Android 抽取只坏直连那两份（退 3）→ 红带原因、不跑直连库（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 extract 阶段"* ]] && [[ "$o" == *"Unity 无类型树"* ]] && ! grep -q "^direct 起" $T/log'
 # ⑪b 安卓不要 Xcode（12-04 走查 P2）：工具链解析换成必红的桩（打「🔴 打 iPhone 包的 Xcode 不能用」、返回 1，等于本机没装 Xcode）→
 #   安卓刷新照常退 0、各段照跑、阶段看不到 DEVELOPER_DIR；苹果路线照旧退 2。负对照：把 refresh.sh 的条件改回旧写法（Mac 上安卓也解析）→ 安卓退 2
 cp $T/repo/tools/toolchain.sh $T/toolchain.real; printf '#!/bin/bash\necho "🔴 打 iPhone 包的 Xcode 不能用：桩" >&2; return 1\n' > $T/repo/tools/toolchain.sh

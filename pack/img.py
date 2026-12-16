@@ -507,6 +507,11 @@ def free_clones(root, keep, pack_dir, work=None):
             for ident in romfs_list.listdir(os.path.join(store, g)):
                 d = os.path.join(store, g, ident)
                 if os.path.isdir(d) and other(d): drop_tree(d)
+    trash = os.path.join(roots_dir, '.s2a-trash')   # prune 挪进回收站、还没删完的旧版本 / RomFS 身份（pack/orch/roots.py drain_trash，#3081）：同样占着克隆块
+    if os.path.isdir(trash):
+        for v in romfs_list.listdir(trash):
+            d = os.path.join(trash, v)
+            if os.path.isdir(d) and not os.path.islink(d) and not _is_junction(d) and other(d): drop_tree(d)
     sf = os.path.join(root, 'seed.txt')
     src = next((l[4:].strip() for l in open(sf, encoding='utf-8') if l.startswith('src=')), '') if os.path.isfile(sf) else ''
     if src:
@@ -666,6 +671,8 @@ def export(pack_dir, out_path):
     src = os.path.join(pack_dir, 'game.img'); h = header(src)
     old = entries(src); have = {p for p, _, _ in old}
     extras = sorted((rel, os.path.join(pack_dir, rel)) for rel, _ in pack_rows(pack_dir) if rel.startswith(KEEP))
+    if not any(r.startswith('shaders/') for r in have) and not any(r.startswith('shaders/') for r, _ in extras):   # 12-10：不带着色器库的单文件 IMG 导进手机全靠现编（卡）：不导出
+        raise Red(f'资源包里没有着色器库（{pack_dir} 的清单和 game.img 目录表里都没有 shaders/）：重新出包后再导出')
     for rel, p in extras:
         if rel in have: raise Red(f'{rel} 已在 game.img 目录表里')
         if not os.path.isfile(p): raise Red(f'资源包清单里的 {rel} 不在 {pack_dir}')

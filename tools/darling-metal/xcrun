@@ -119,7 +119,7 @@ def _darling_env() -> dict[str, str]:
     else:
         Path(home).mkdir(parents=True, exist_ok=True)
         (Path(home) / "tmp").mkdir(exist_ok=True)
-        guest_home = SYSTEM_ROOT + home
+        guest_home = _map_path(home)
     env["HOME"] = guest_home
     env["TMPDIR"] = guest_home + "/tmp"
     return env
@@ -130,9 +130,11 @@ def _darling_command(tool: str, args: list[str]) -> list[str]:
 
 
 def _map_path(value: str) -> str:
+    """宿主绝对路径 → 客体路径。先解开软链：客体按自己的根解绝对目标的软链，/tmp/s2a-t… 短入口（oneclick_win.posix_short_temp）
+    和放在软链后面的游戏库在客体里都找不到"""
     if not value.startswith("/") or value.startswith(SYSTEM_ROOT):
         return value
-    return SYSTEM_ROOT + value
+    return SYSTEM_ROOT + os.path.realpath(value)
 
 
 def _map_arg(arg: str, next_arg: bool = False) -> str:

@@ -190,12 +190,11 @@ neg 'BC 原生采样位不查' vk_device.c \
   'if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)' 'if (0)' adreno-8xx-qcom 'bc_native_mask'
 neg '裁剪距离不看支持就开' vk_device.c \
   'enabled_features.shaderClipDistance = features.shaderClipDistance;' 'enabled_features.shaderClipDistance = VK_TRUE;' 'mali-g710-r32p1 minimal-1.1' 'shaderClipDistance'
-neg '几何着色器只看判定不看能力' gs_path.c 'const char *why = "hw-missing";
-    if (hw_geometry_shader) {' 'const char *why = "hw-missing";
-    if (1) {' minimal-1.1 'geometryShader'
+# #3033 起几何着色器按设备支持启用（vk_device.c hw_gs），gs_path.c 只判「几何 + 遮挡查询」组合：变异点跟着挪到 vk_device.c
+neg '几何着色器不看设备支持就开' vk_device.c '    enabled_features.geometryShader = hw_gs;' '    enabled_features.geometryShader = VK_TRUE;' minimal-1.1 'geometryShader'
 neg '数组层夹取缺省对谁都开' array_query_default.inc \
   'return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);' 'return 1;' 'adreno-8xx-qcom mali-g710-r32p1 minimal-1.1' 'array_query_default'
-neg '查询链不看扩展就挂 index_type_uint8' vk_device.c 'if (has_u8) { *tail = &index_u8;' 'if (has_u8 || 1) { *tail = &index_u8;' minimal-1.1 'index_type_uint8 特性结构'
+neg '查询链不看扩展就挂 index_type_uint8' vk_device.c 'if (u8_ext) { *tail = &index_u8;' 'if (u8_ext || 1) { *tail = &index_u8;' minimal-1.1 'index_type_uint8 特性结构'
 neg '摘要改回读 scaling_max_freq' dev_facts.c 'cpufreq/cpuinfo_max_freq", sysfs_root(), i);' 'cpufreq/scaling_max_freq", sysfs_root(), i);' adreno-8xx-qcom 'scaling_max_freq 一变摘要就变'
 neg '只留 1 代' dev_facts.c '        closedir(d);
         for (int i = 0; i < n_doomed; i++) {' '        closedir(d);
@@ -228,3 +227,25 @@ neg_profile '漏记时间线信号量特性' 'if ((f->have_timeline = listed(f, 
 neg_profile '漏查 BC7 格式' 'if (k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) continue;' \
   'if ((k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) || k_formats[i].f == VK_FORMAT_BC7_UNORM_BLOCK) continue;' mali-g710-r32p1 'VK_FORMAT_BC7_UNORM_BLOCK'
 echo "PASS: 设备事实负对照 2 种改法全部按预期变红"
+
+# 诊断开关读法（direct/debug_prop.h）：鸿蒙宏下读 DEBUG_S2A_*、宿主读同名环境变量；负对照：头里去掉 __OHOS__ → 鸿蒙例必须红
+dp_build() {   # $1 输出名 $2 debug_prop.h 所在目录 $3.. 额外编译参数
+  local o="$1" d="$2"; shift 2
+  "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror "$@" -I "$d" "$here/t_debug_prop.c" -o "$out/$o"
+}
+dp_build dp_host "$repo/android/native/direct"
+dp_build dp_ohos "$repo/android/native/direct" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+"$out/dp_host" | tee "$out/dp_host.log"; grep -qx 'debug-prop host: ok (2 checks)' "$out/dp_host.log" || { echo '【红】诊断开关读法：宿主例'; exit 1; }
+"$out/dp_ohos" | tee "$out/dp_ohos.log"; grep -qx 'debug-prop ohos: ok (4 checks)' "$out/dp_ohos.log" || { echo '【红】诊断开关读法：鸿蒙例'; exit 1; }
+mkdir -p "$out/dp_mut.h"
+"${PY:-python3}" - "$repo/android/native/direct/debug_prop.h" "$out/dp_mut.h/debug_prop.h" <<'PY'
+import sys
+s = open(sys.argv[1], encoding='utf-8').read()
+a = '#if defined(__ANDROID__) || defined(__OHOS__)'
+assert s.count(a) == 2, s.count(a)
+open(sys.argv[2], 'w', encoding='utf-8').write(s.replace(a, '#if defined(__ANDROID__)'))
+PY
+dp_build dp_mut "$out/dp_mut.h" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+if "$out/dp_mut" > "$out/dp_mut.log"; then echo '【红】诊断开关读法负对照漏抓：头里只认 __ANDROID__ 时鸿蒙例仍绿'; cat "$out/dp_mut.log"; exit 1; fi
+grep -q 'DEBUG_S2A_T_ZERO=0：期望 0，读到 7' "$out/dp_mut.log" || { echo '【红】诊断开关读法负对照红错了地方'; cat "$out/dp_mut.log"; exit 1; }
+echo "PASS: 诊断开关读法 宿主 2 项 + 鸿蒙 4 项；负对照（只认 __ANDROID__）鸿蒙例按预期变红"

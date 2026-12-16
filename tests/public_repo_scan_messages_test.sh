@@ -18,7 +18,8 @@ json.dump({"version": 1, "content_rules": [
     {"id": "internal_line_name", "category": "internal_name", "regex": w4}]}, open(p, "w", encoding="utf-8"), ensure_ascii=False)
 PYX
 g() { git -C "$T/r" -c user.name=t -c user.email=t@t "$@"; }
-git init -q -b main "$T/r"; echo a > "$T/r/a"; g add a; g commit -qm "old: ${W1} 之前的历史不管"; base=$(g rev-parse HEAD)
+# 12-10：扫描器从被扫提交里读规则表（不读脚本旁边那份），合成仓头一个提交就带上现行规则表，同真实仓库
+git init -q -b main "$T/r"; echo a > "$T/r/a"; mkdir -p "$T/r/tools"; cp "$H/tools/public_repo_scan_rules.json" "$T/r/tools/"; g add a tools; g commit -qm "old: ${W1} 之前的历史不管"; base=$(g rev-parse HEAD)
 echo b > "$T/r/b"; g add b; g commit -qm "fix: Windows 实机验证通过"; clean=$(g rev-parse HEAD)
 echo c > "$T/r/c"; g add c; g commit -qm "fix: 修复出包" -m "${W1} Windows 实跑：绿" -m "${W2}2 上复现"
 S() { python3 "$H/tools/public_repo_scan.py" --repo "$T/r" --ref "$1" --path . --messages "$2"; }

@@ -12,6 +12,13 @@ import android.os.Bundle;
  *   游戏不在 → 照常进库页。本 activity 永远立即 finish，不进任何返回栈/最近任务。
  */
 public final class IconEntryActivity extends Activity {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         // 探活只看 :game 进程：GameResume 收条要到会话 READY 才发布，等收条会把

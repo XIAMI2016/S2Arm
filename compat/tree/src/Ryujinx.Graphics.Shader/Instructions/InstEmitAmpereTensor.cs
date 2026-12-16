@@ -143,7 +143,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (size == 1 && !f32 && defs.Stage == ShaderStage.Compute)
             {
                 int threads = defs.ComputeLocalSizeX * defs.ComputeLocalSizeY * defs.ComputeLocalSizeZ;
-                int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32));
+                bool vectorRows = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.OrderedHmma);
+                int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32), vectorRows);
 
                 Operand tidX = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0));
                 Operand tidY = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(1));

@@ -102,6 +102,7 @@ if r.get('paths')==['wait']:
     assert Path(r['privateRoot'],'cancel-called').read_text()==r['jobId']
     print(json.dumps(dict(schema=1,jobId=r['jobId'],seq=1,type='result',operation=r['operation'],state='cancelled',message='cancelled',result={})))
     sys.exit(130)
+if r.get('paths')==['silent-always']: os._exit(5)   # #3081：启动后被外部结束的样子——没有任何输出、退出码 5
 assert r.get('paths')==['C:/Synthetic/中文 & %NAME% !.nsp'], 'original paths reach job request'
 print(json.dumps(dict(schema=1,jobId=r['jobId'],taskId=r['jobId'],seq=1,type='result',operation=r['operation'],state='succeeded',message='合成操作完成',result={'accepted':r['operation']}),ensure_ascii=False))
 print('request-file='+a.request,file=sys.stderr)
@@ -116,6 +117,17 @@ print('request-file='+a.request,file=sys.stderr)
                 var requestPath = job.Output.StandardError.Split('\n').Single(x => x.StartsWith("request-file="))[13..].Trim();
                 check(!File.Exists(requestPath), "job temporary request cleaned for " + operation);
             }
+            // #3081 子进程没有任何输出就退 5（启动后被外部结束的样子）：期望手写——报错说清作业名、退出码 5、「没有任何输出」，logs/job-stderr.log 记下这一次（不自动重试）。
+            //   负对照：去掉 JobSilentExit，报的是「EOF without a terminal result」、logs 下没有 job-stderr.log
+            try
+            {
+                await LibraryJobClient.RunAsync(paths, privateRoot, Path.Combine(root, "Output"), "opaque-id", "catalog", ["silent-always"], CancellationToken.None);
+                check(false, "silent exit 5 must fail");
+            }
+            catch (LibraryProtocolException error)
+            { check(error.Message.StartsWith("catalog：") && error.Message.Contains("退出码 5") && error.Message.Contains("没有任何输出") && error.Message.Contains("不是 S2Arm 自己退出的"), "silent exit 5: names job, exit code and no output (" + error.Message.Split('\n')[0] + ")"); }
+            var stderrLog = Path.Combine(privateRoot, "logs", "job-stderr.log");
+            check(File.Exists(stderrLog) && File.ReadAllText(stderrLog).Contains("catalog（") && File.ReadAllText(stderrLog).Contains("退出码 5"), "silent exit 5 recorded in logs/job-stderr.log");
             using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
             var timer = Stopwatch.StartNew();
             try
@@ -127,7 +139,7 @@ print('request-file='+a.request,file=sys.stderr)
             { check(File.Exists(Path.Combine(privateRoot, "cancel-called")) && timer.Elapsed < TimeSpan.FromSeconds(7),
                 "library cancellation uses main.py cancel before owned process fallback"); }
             check(!Directory.GetFiles(privateRoot, "request-*.json").Any(), "cancelled job request removed after process exits");
-            Console.WriteLine("Windows library cases: 23 assertions passed (13 ACL + 8 invocation + 2 cancellation; no device/game/key probe)");
+            Console.WriteLine("Windows library cases: 25 assertions passed (13 ACL + 8 invocation + 2 silent exit + 2 cancellation; no device/game/key probe)");
         }
         finally
         {

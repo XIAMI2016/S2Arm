@@ -46,7 +46,7 @@ import TestPixels
     }
 
     func testPushFailureReasonKeys() {
-        for r in ["unauthorized", "offline", "storage", "app_missing", "other"] {
+        for r in ["unauthorized", "offline", "storage", "app_missing", "stalled", "other"] {
             XCTAssertEqual(AndroidResult.reasonKey(r), "fail.android.reason." + r)
         }
         for gone in ["rejected", "signature", "bogus"] {   // adb install 才有的两种已删：落 other

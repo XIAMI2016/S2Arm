@@ -38,7 +38,7 @@ ids = {m for m, *_ in ms.MILESTONES}
 for k, plan in ms.PLANS.items():
     if not set(plan) <= ids: bad.append(f'进度计划 {k} 有不存在的步骤：{set(plan) - ids}')
 # 安卓出包（pack/jobs/android_export.py）三种：出两件套 / 出完推手机 / 只推手机（12-05 接上整单进度）
-if set(ms.PLANS) != {'ipa_dual', 'build_dual', 'ipa_downstream', 'android_dual', 'android_push', 'android_repush'}: bad.append(f'进度计划应只有直连两种、下游方案一种（ipa_downstream，pack/jobs/downstream.py）、安卓三种，实有 {sorted(ms.PLANS)}')
+if set(ms.PLANS) != {'ipa_dual', 'build_dual', 'ipa_downstream', 'android_dual', 'android_push', 'android_repush', 'android_downstream', 'android_downstream_push'}: bad.append(f'进度计划应为直连两种、下游方案两种（ipa_downstream / android_downstream(+_push)，pack/jobs/downstream.py）、安卓三种，实有 {sorted(ms.PLANS)}')
 for b in bad: print('不通', b)
 print(f'pack_entry：扫 {len(files)} 个脚本，{len(bad)} 处不符' if bad else f'pack_entry 单测全过（扫 {len(files)} 个脚本，4 个入口经 refresh.sh，计划 {len(ms.PLANS)} 份）')
 sys.exit(1 if bad else 0)

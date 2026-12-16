@@ -56,9 +56,8 @@ def deliver(c, gid, game, out, program, pack, image=None):
     cat = catalogue(c, gid, game, program, pack)
     files = [('program/' + p.relative_to(program).as_posix(), p) for p in sorted(Path(program).rglob('*')) if p.is_file()]
     manifest = json.loads((Path(pack) / 'manifest.json').read_text(encoding='utf-8'))
-    data = install.s2arm_bytes(gid, cat, files + install.pack_files(pack), source_sha=cat['image_sha256'],
-                               pack_id=manifest['index_sha256'], signer=None)
-    s2arm = install.put_s2arm(Path(out) / install.s2arm_name(c, gid), data)
+    s2arm = install.write_s2arm(Path(out) / install.s2arm_name(c, gid), gid, cat, files + install.pack_files(pack), source_sha=cat['image_sha256'],
+                                pack_id=manifest['index_sha256'], signer=None)
     img = s2arm.with_suffix('.img')
     os.replace(Path(image) if image else Path(pack) / 'game.img', img)
     shutil.rmtree(Path(program).parent, ignore_errors=True)
@@ -116,13 +115,28 @@ def build(c, extra_env=None, on_line=None):
                 env['S2A_NX_UNPACK'] = str(reader(c))
             env.update({k: v for k, v in (extra_env or {}).items() if k in ('S2A_ANDROID_ENGINE', 'S2A_ANDROID_BANNER')})
             log = c.private / 'logs' / (c.task + '-android.log')
-            if os.name == 'nt' or sys.platform.startswith('linux'):   # Windows / Linux：原生 Python 编排（pack/orch/oneclick_win.py --target android，同 iPhone 的 win_oneclick），从引擎根按包起
-                env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
-                c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
-                       '--events', events], log, env=env, cwd=c.engine, on_line=on_line)
-            else:
-                c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
-                       '--out', out, '--events', events], log, env=env, on_line=on_line)
+            try:
+                if os.name == 'nt' or sys.platform.startswith('linux'):   # Windows / Linux：原生 Python 编排（pack/orch/oneclick_win.py --target android，同 iPhone 的 win_oneclick），从引擎根按包起
+                    env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
+                    c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
+                           '--events', events], log, env=env, cwd=c.engine, on_line=on_line)
+                else:
+                    c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
+                           '--out', out, '--events', events], log, env=env, on_line=on_line)
+            except Failure as error:
+                # 一键出包各步日志（seed.log / light.log …，pack/orch/oneclick_win.py Run.sh）和阶段失败留的 roots/.failed/ 都写在 out（游戏库下），
+                #   诊断包只收私有日志目录：不拷过去，玩家报的只有「编排中止：[WinError 1]」一句、看不到出错的调用栈（D-H965）
+                from library import copy_stage_logs
+                try:
+                    copy_stage_logs([out, out / 'roots' / '.failed'], c.private / 'logs' / (c.task + '-stages'))
+                except OSError:
+                    pass   # 诊断附带：拷不成不顶掉本来的失败原因
+                # D-N69N：一键出包非 0 退出原先原样抛 tool_exit（「打安卓包失败（退出码 1）」），红行里写满盘等确凿原因玩家看不到；
+                #   与打 iPhone 包同一判法（ipa.oneclick_failure：日志确凿根因 → 阶段映射），超时 / 取消等别的码不动
+                if error.code != 'tool_exit':
+                    raise
+                from ipa import oneclick_failure
+                raise oneclick_failure(events, None, log) from error
             result = oneclick_result(events) or {}
             if not result.get('ok'):
                 raise Failure('安卓出包没有报告本轮交付物。')

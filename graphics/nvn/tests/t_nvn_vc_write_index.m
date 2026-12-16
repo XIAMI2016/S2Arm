@@ -3,7 +3,7 @@
 // 顶点按需转换记下的索引范围（ix_range）在排进 GPU 写入时失效（vc_gpu_write）：按 1 MB 区域的反向索引只看写入碰到的区域里的范围，不随表大小整表扫（#2004）。
 //   期望手写：① 精确判重叠——与范围相交的写入标失效，同一 1 MB 区域里不相交的不标；② 跨 3 个 1 MB 区域的范围，写到任一区域里与它相交处都标；
 //   ③ 表里另有 30000 条范围、都在别的区域：一次写入看过的范围数只等于它所在区域那几条（2），不是 30000；④ 整表清空后桶也空，再写不碰已释放的条目
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define CHECK(x, ...) do { checks++; int ok = !!(x); failures += !ok; printf("%s ", ok ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 static ir_ent *put(uint64_t ibuf, int32_t count, uint64_t n) {

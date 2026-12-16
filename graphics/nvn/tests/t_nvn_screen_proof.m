@@ -13,7 +13,7 @@ static NvProg *g_tp; static NvShader *g_tvs;
 static void base_state(void) {   // 正例：左上角原点、视口不 swizzle、视口 = 0,0,1280,720 = 目标、顶点 locn6 是屏幕坐标、宽屏关、无几何 / 曲面 / 图层
     atomic_store(&g_origin_ll, 0); memset(S.vp_sw, 0, sizeof S.vp_sw);
     S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 1280; S.vp[0][3] = 720;
-    g_pass.tw = 1280; g_pass.th = 720; g_pass.cw = 1280; g_pass.ch = 720; g_pass.rs = 1.0; g_wd = 0;   // 开遍时三者一起定（rp_begin_ex_）：画布 = 存储 / 比例，没缩时画布就是存储
+    g_pass.tw = 1280; g_pass.th = 720; g_pass.cw = 1280; g_pass.ch = 720; g_pass.rs = RS_XY_ONE; g_wd = 0;   // 开遍时三者一起定（rp_begin_ex_）：画布 = 存储 / 比例，没缩时画布就是存储
     g_tvs->rf.scr_uv = 1u << 6; g_tvs->rf.scr_pos = 0; g_tvs->layer_out = 0; g_tvs->push = 0;
     for (int st = 0; st < 6; st++) g_tp->sh[st] = nil;
     g_tp->sh[0] = g_tvs;
@@ -51,7 +51,7 @@ int main(void) {
             WD_STATE(); g_wd = 0; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "满屏没在加宽（g_wd 0）→ 不证");
             WD_STATE(); S.vp[0][3] = 899; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "视口比附件游戏尺寸少一行 → 不证");
             WD_STATE(); S.vp[0][1] = 225; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "视口原点不在 0,0 → 不证");
-            WD_STATE(); g_pass.rs = 0.5; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "内部分辨率缩放中（画布单位另算）→ 不证");
+            WD_STATE(); g_pass.rs = (rs_xy_t){0.5, 0.5}; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "内部分辨率缩放中（画布单位另算）→ 不证");
             WD_STATE(); g_pass.ch = 900; S.vp[0][3] = 900; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 1, "画布没加宽、视口盖满画布 → 照原规则可证");
             WD_STATE(); atomic_store(&g_origin_ll, 1); CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "满屏视口但左下角原点 → 不证");
             #undef WD_STATE

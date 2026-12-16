@@ -57,9 +57,11 @@ const char *s2a_cheats_dir(void);      // 金手指目录 <文档根>/cheats；�
 
 // ---------- §4.2 句柄表 ----------
 enum { S2A_OBJ_NONE, S2A_OBJ_THREAD, S2A_OBJ_EVENT_R, S2A_OBJ_EVENT_W, S2A_OBJ_SESSION,
-       S2A_OBJ_SHMEM, S2A_OBJ_TMEM, S2A_OBJ_PORT, S2A_OBJ_CS_OTHER, S2A_OBJ_PROCESS };   // PROCESS：只由 s2a_handle_get(0xFFFF8001) 回，表里不存
+       S2A_OBJ_SHMEM, S2A_OBJ_TMEM, S2A_OBJ_PORT, S2A_OBJ_CS_OTHER, S2A_OBJ_PROCESS };   // PROCESS：客体自身，cookie 为客体进程号
 #define S2A_H_CUR_THREAD  0xFFFF8000u
 #define S2A_H_CUR_PROCESS 0xFFFF8001u
+uint32_t s2a_process_handle_new(void);  // 建可关闭的当前客体进程句柄
+int      s2a_process_handle_is(uint32_t h);  // 认当前客体进程的真句柄和伪句柄
 
 // 返回值约定（全表）：返回句柄 / 事件号的，0 = 失败；返回 int 的「查 / 关」类，1 = 成功、0 = 无此对象；例外：s2a_register_cs 0 = 成功、s2a_mem_query 恒回 0（结果在出参）
 uint32_t s2a_handle_new(uint32_t kind, uint64_t cookie);              // 只许 C# 种类：SESSION / PORT / CS_OTHER

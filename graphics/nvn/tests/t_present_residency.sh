@@ -5,6 +5,8 @@
 # 缺生产 Widen 或本树默认库已过期时退出 2（未完成 / 红），不跳过测试。准备命令见 README_present_residency.md。
 # PRESENT_SHADER_VALIDATION=1 可另跑着色器验证；缺省关闭，避免掩盖驻留缺页反例。
 set -euo pipefail
+# 上屏类测试不抢前台（12-12）：生产前端不激活本 App，焦点事件在测试进程内投递（graphics/nvn/tests/test_window_top.h）；手调时可设 0 退回旧行为
+export S2A_FRONT_NO_ACTIVATE=${S2A_FRONT_NO_ACTIVATE:-1}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 source "$root/tools/toolchain.sh"
@@ -63,6 +65,9 @@ done
 #   10-25 main 给前端加了 ios/dprompt_reason.m（7457c41a），手抄的三行没跟上，本测试链接报 _s2a_dprompt_reason_body 未定义
 front_srcs=$(printf '%s\n' 'present-residency-front:;@echo $(HOST_SRCS)' | make -s -f "$root/launchers/macos/build.mk" -f - present-residency-front S2A_MAC_FRONTEND=1)
 read -r -a front_srcs <<< "$front_srcs"
+# Mac 前端要的系统框架同样从 launchers/macos/build.mk 的 HOST_LIBS 读、不手抄（12-12：#2833 前端加 ios/web_page.m 与 -framework WebKit，手抄的框架表没跟上，链接报 _OBJC_CLASS_$_WKWebView 未定义）
+front_libs=$(printf '%s\n' 'present-residency-front-libs:;@echo $(HOST_LIBS)' | make -s -f "$root/launchers/macos/build.mk" -f - present-residency-front-libs S2A_MAC_FRONTEND=1)
+read -r -a front_libs <<< "$front_libs"
 [[ ${#front_srcs[@]} -gt 0 ]] || { echo 'launchers/macos/build.mk 读不出 Mac 前端源文件（HOST_SRCS）' >&2; exit 2; }
 front_objects=()
 for rel in "${front_srcs[@]}"; do
@@ -82,7 +87,7 @@ xcrun --sdk macosx clang "${common[@]}" -std=gnu11 -fobjc-arc \
     -I"$root/graphics/nvn/gfx/nvn" -I"$root/graphics/nvn/gfx/nvn/include" -I"$root/graphics/nvn/host" \
     "$root/graphics/nvn/tests/t_present_residency.m" "${objects[@]}" "${front_objects[@]}" \
     "$nvn" "$gal" "$dsx" "$widen" -o "$out/t_present_residency" \
-    -Wl,-dead_strip -Wl,-export_dynamic -Wl,-u,_s2a_mac_front_layer -Wl,-u,_nxgal_gpu_hold "${weak_flags[@]}" \
+    -Wl,-dead_strip -Wl,-export_dynamic -Wl,-u,_s2a_mac_front_layer -Wl,-u,_nxgal_gpu_hold "${weak_flags[@]}" "${front_libs[@]}" \
     -Wl,-rpath,"$(dirname "$widen")" \
     -framework AppKit -framework GameController -framework CoreHaptics -framework CoreBluetooth -framework IOKit -framework Metal -framework Foundation \
     -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++

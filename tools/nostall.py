@@ -84,7 +84,8 @@ def tree(root):   # → {pid: (CPU 秒, 命令名)}，root 和它的全部子孙
         return out
     if os.path.isfile('/proc/self/stat'):   # Linux：ps 的 TIME 列只到整秒（procps），0.2 秒 CPU 读成 0；直接读 /proc/<pid>/stat 的 utime + stime（时钟滴答）
         return proc_tree(root)
-    r = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,time=,comm='], capture_output=True, text=True)
+    # errors='replace'：这里列的是全机进程，别的程序的中文名会被截在一个字的中间，严格解码会让看门狗自己崩、连带正在跑的命令判失败（12-13）
+    r = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,time=,comm='], capture_output=True, encoding='utf-8', errors='replace')
     kids, info = {}, {}
     for ln in r.stdout.splitlines():
         f = ln.split(None, 3)
@@ -104,7 +105,7 @@ def proc_tree(root):   # Linux 版 tree()：/proc/<pid>/stat 第 4 列 ppid、�
     for d in os.listdir('/proc'):
         if not d.isdigit(): continue
         try:
-            with open(f'/proc/{d}/stat') as f: st = f.read()
+            with open(f'/proc/{d}/stat', encoding='utf-8', errors='replace') as f: st = f.read()   # 进程名内核只留 15 字节，中文名会被截断，同 tree()
         except OSError: continue
         a, b = st.find('('), st.rfind(')')
         rest = st[b + 2:].split()
@@ -222,6 +223,15 @@ def linux_stacks(t, dest):
         return dest
     except OSError: return None
 
+def keep_dir():
+    d = os.environ.get('S2A_NOSTALL_STACKS_DIR')
+    if not d: return None
+    try:
+        os.makedirs(d, exist_ok=True)
+        old = sorted((f for f in os.listdir(d) if f.startswith('nostall_stacks.') and f.endswith('.log')), key=lambda f: os.path.getmtime(os.path.join(d, f)))
+        for f in old[:max(0, len(old) - 19)]: os.unlink(os.path.join(d, f))
+    except OSError: return None
+    return d
 def main():
     a, watch = sys.argv[1:], []
     while len(a) >= 2 and a[0] == '--watch': watch.append(a[1]); a = a[2:]
@@ -270,7 +280,9 @@ def main():
             print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} {limit * OUT_X:.0f} 秒产出没有前进——被盯的输出 / 日志 / 出包进度（{len(watch)} 处）一次新写入都没有，'
                   f'进程却还在忙（CPU {c:.1f} 秒、编译子进程 {", ".join(comp) or "无"}），判卡死、停掉', file=sys.stderr, flush=True)
         else: continue
-        d = next((w for w in watch if os.path.isdir(w)), None)
+        # 没有被盯目录（门禁步级 tools/gate.sh 只盯日志文件）就写进 S2A_NOSTALL_STACKS_DIR（12-15：原先没目录就不抓，步级挂死连栈都没有）；该目录只留最近 20 份
+        d = next((w for w in watch if os.path.isdir(w)), None) or keep_dir()
+        print('  停的时候还在的进程：' + '、'.join(f'{n or "?"}（{x}，CPU {s:.1f} 秒）' for x, (s, n) in sorted(t.items())), file=sys.stderr, flush=True)   # Windows 没有调用栈可抓，至少知道卡在哪个工具
         got = d and stacks(t, os.path.join(d, f'nostall_stacks.{p.pid}.log'))
         if got: print(f'  停之前各进程的调用栈（{len(t)} 个进程）：{got}', file=sys.stderr, flush=True)
         fwd(signal.SIGTERM, None)

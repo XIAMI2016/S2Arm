@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 门禁输入：pack/*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 """tools/stage_deps.py + tools/stage_deps_hook/sitecustomize.py 单测（10-30 改写阶段缓存键漏输入的根修）。
 临时「仓库」里放一个生成器 gen.py：函数里才导入 helper（延迟导入，同 fps_generic 导 ue_cvar_loc）、helper 读表 table.tsv、列目录 data/、
 写一个输出文件再读回来。在钩子下跑两遍（第二遍走 .pyc，导入不打开 .py），期望（按规则手写，不用被测函数算）：

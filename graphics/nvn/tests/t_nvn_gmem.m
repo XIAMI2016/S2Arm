@@ -22,7 +22,7 @@
 //   ⑦ 开不开：不设 / 设 1 / 设空 → 开（iOS 与 Mac 一样），设 0 → 关；关时表 0 项、不为表加常驻
 //   ⑥ 存储缓冲字节数表里表 = 8192 × 32 = 262144、写记录 = 8192 / 8 = 1024
 // 修前（main 的整池常驻）：② 「B 没被碰过不在常驻集合」红、③ B 读到值（没跳过）、⑦ iOS 缺省关。负对照见 docs/坑记录.md 本条
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);

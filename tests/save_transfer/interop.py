@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix="s2arm-public-save-interop-") as tempora
 
     compare(rewrite("wrong-game", lambda m: m["game"].update(id="0100000000000001")), "save_wrong_game")
     compare_warn(rewrite("wrong-version", lambda m: m["game"].update(version=2)), "save_version")
-    compare_warn(rewrite("wrong-content", lambda m: m["game"].update(contentIdentity="0" * 64)), "save_version")
+    compare_warn(rewrite("wrong-content", lambda m: m["game"].update(contentIdentity="0" * 64, contents=[["0" * 16, "dlc", 0]])), "save_version")
     compare(rewrite("path-traversal", extra="payload/../escape"))
     compare(rewrite("duplicate-path", duplicate=True))
     print("PASS both implementations reject wrong game, traversal and duplicate paths with identical reason codes; version/content mismatch warns (sync rejects alike)")

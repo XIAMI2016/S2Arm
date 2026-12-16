@@ -14,7 +14,6 @@ import android.util.Log;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.util.List;
 
 /**
@@ -83,7 +82,7 @@ final class GameLanguageSettings {
         BootContract.Game game = BootContract.open(gameRoot);
         if (!titleId.equals(game.titleId)) throw new IOException("the selected game identity changed");
         File nacp = new File(game.contentDir(gameRoot), "ctl/control.nacp");
-        if (!Files.isRegularFile(nacp.toPath(), LinkOption.NOFOLLOW_LINKS)) return GameLanguages.supported(null);
+        if (!Files.isRegularFile(nacp.toPath())) return GameLanguages.supported(null);
         return GameLanguages.supported(Files.readAllBytes(nacp.toPath()));
     }
 

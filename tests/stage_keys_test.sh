@@ -63,6 +63,10 @@ ck "② 「入」文件 nxsh_extract.py 改一行 → 抽取键变（${e0} → $
 printf 'X = 1\n' > $T/r/graphics/tools/direct/stage_keys_newdep.py; printf 'import stage_keys_newdep  # noqa\n' >> $T/r/graphics/tools/direct/se_want.py
 ( cd $T/r && git add -A && git -c user.email=t@t -c user.name=t commit -qm dep ); m=$(miss $T/r direct)
 ck "③ se_want.py 新 import 表外模块 → 闭包核对报出 graphics/tools/direct/stage_keys_newdep.py（${m}）" '[ "$m" = graphics/tools/direct/stage_keys_newdep.py ]'
+# ③b 工程文件按通配编进去的源码（12-14：#3192 加 pull/WideLine.cs 没登记；当时 main 上 MeshStage / Outline / Taint / Tensor / MetalBackend / gamedec/Glslc 也都漏着，只改它们时键不变、沿用旧产物）
+printf 'namespace S2A.Dsh { }\n' > $T/r/graphics/tools/direct/dsh/pull/StageKeysNew.cs; ( cd $T/r && git add -A && git -c user.email=t@t -c user.name=t commit -qm cs ); m=$(miss $T/r direct)
+ck "③b 拉取版工程目录新加 .cs 没登记 → 闭包核对报出它（$(tr '\n' ' ' <<< "$m")）" 'grep -qx graphics/tools/direct/dsh/pull/StageKeysNew.cs <<< "$m" && [ "$(grep -c . <<< "$m")" = 2 ]'
+( cd $T/r && git rm -q graphics/tools/direct/dsh/pull/StageKeysNew.cs && git -c user.email=t@t -c user.name=t commit -qm nocs )
 # ⑤ libnxgal 导出连到实现（审计 #1565 P1-115）：表里删掉 gal_tessxc.c → 闭包核对报出它（SpvCross.cs 经 DllImport 调 nxgal_dmsh_xc_tess）；
 #    放回后只改 gal_tessxc.c 一行注释 → 直连库键变（修前这一改键不变、出库打「现行已是直连库」跳过）
 grep -v '^入	graphics/dsx/gal_tessxc.c	' $T/r/pack/stage_inputs/direct.tsv > $T/dt && cp $T/dt $T/r/pack/stage_inputs/direct.tsv

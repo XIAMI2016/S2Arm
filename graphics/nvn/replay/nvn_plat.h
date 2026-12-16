@@ -47,12 +47,12 @@ int nvn_plat_flag(const char *name, int dflt);
 //   缓存建时不设 EXTERNALLY_SYNCHRONIZED（plc_open），按规范由驱动内部同步，同一缓存可多线程同时建（图形管线早就这么并发建）。
 #define NVK_WARM_COMPUTE_PAR_DEFAULT 0
 #define NVK_WARM_GATE_MS_DEFAULT 60000
-// 取贴图视图备忘（nvk_view_memo，rp_res.c）的缺省值：鸿蒙开（#190：Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧），其余平台没有同口径读数，缺省关。
-#if defined(__OHOS__)
+// 取贴图视图备忘（nvk_view_memo，rp_res.c）与它的窄作废（nvk_view_reuse）的缺省值：两端（安卓、鸿蒙）都开，以这里为唯一来源。
+//   nvk_view_memo：鸿蒙 #190 Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧；当初其它平台关只因「没有同口径读数」，没有红。
+//   nvk_view_reuse：1 = 备忘只按相关的号 / 序号 / 存储 / 采样器槽代号作废，命中直接沿用（产品档）；
+//     2 = 沿用之后再按原路取一次逐项比对，不一致打【红】（验证档，每次多一次原路取用，只给真机验收 / 单测用）；0 = 任何登记变动清空整表。
 #define NVK_VIEW_MEMO_DEFAULT 1
-#else
-#define NVK_VIEW_MEMO_DEFAULT 0
-#endif
+#define NVK_VIEW_REUSE_DEFAULT 1
 
 // 管线里 UBO 超过设备动态上限时挑几个做动态（nvk_dyn_ubo_part，backend_vulkan.c）的缺省值：鸿蒙开，其余平台没有读数，缺省关。
 #if defined(__OHOS__)
@@ -61,7 +61,9 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_DYN_UBO_PART_DEFAULT 0
 #endif
 
-// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开、其余关。
+// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开，其余（含安卓）关。
+//   安卓 12-13 先关（= 0.8.3 的取值）：#3177 报贴图类沿用了旧句柄，修法合入、比对档剩下的不符定因之前不开；debug.s2a.nvk_draw_same=1 仍可打开。
+//   12-12 安卓随 #3038 跟开时的依据：判定在共用回放层、与后端无关，三档逐笔相同 + 回放核整套比对档由 tests/rp_draw_same_test.sh 守；安卓真机见 integ17 的 vivo 局。
 //   12-03：鸿蒙按 1 档编回放核整套（-D__OHOS__）有 14 项红，#293 已修（回放核心四档 0 红）。
 //   真机帧回放 f2c-archA-same1 / same2（f6600 走动重场景 2886 笔）：比对档没有新增红、开与比对出图逐遍相同；主回放循环开 28.05 / 28.04 对关 28.10 / 28.53 ms（约 1%）。
 #if defined(__OHOS__)
@@ -100,11 +102,23 @@ int nvn_plat_flag(const char *name, int dflt);
 #endif
 #define NVK_SPLIT_IDLE_DEFAULT 0
 
-// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：鸿蒙 64（S2Harmony 原值）；安卓缺省关，待安卓真机证据再开
+// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：
+//   鸿蒙 64；安卓 128（放开活动遮挡跨段续计，单次提交最多 8 次上限不变；调试包可用 debug.s2a.nvk_split_idle_pass=0 回退）；其余平台缺省关。
 #if defined(__OHOS__)
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64
+#elif defined(__ANDROID__)
+#define NVK_SPLIT_IDLE_PASS_DEFAULT 128
 #else
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 0
+#endif
+
+// 跨局首用贴图双指纹验证预算预上传（nvk_tex_pre，rp_tex_pre.inc）：安卓缺省 1（录制+预上传）；
+//   0 = 全关（零指纹/零录制/零写盘，供纯净 ABBA 对照且保留既有 tex_pre.tsv）；2 = 仅录制不预上传。
+//   非安卓平台缺省 0，不干扰 iOS/macOS/鸿蒙。
+#if defined(__ANDROID__)
+#define NVK_TEX_PRE_DEFAULT 1
+#else
+#define NVK_TEX_PRE_DEFAULT 0
 #endif
 
 enum { NVN_PLAT_DIR_CACHE = 0, NVN_PLAT_DIR_DIAG = 1 };
@@ -118,6 +132,10 @@ void nvn_plat_safepoint(void);
 // 同上，另带「停驻前收尾」：真要停驻时平台先调 quiesce（回放把交给录制线程、还在读游戏内存的拷贝收回），再停驻。
 //   没有事务时不调 quiesce。可选：回放核心按弱符号调，平台没实现时退回 nvn_plat_safepoint。
 void nvn_plat_safepoint_quiesce(void (*quiesce)(void));
+#ifndef __cplusplus
+// 可选的进程常驻 epoch。0 表示当前不需进安全点；非零仍走带收尾的安全点。NULL 时逐条进安全点。
+const _Atomic unsigned *nvn_plat_safepoint_epoch_ptr(void);
+#endif
 // 宿主阻塞段：回放线程接下来一段只在驱动 / 宿主里（同步建管线、等后台建管线），不读写游戏内存。平台若有上面那种事务，
 //   这一段按已停下计、不等它回来（驱动编一条管线可以超过事务的等待预算）；end 时若事务还没结束，停到结束再返回。
 //   begin 之前调用方先把交给别的线程、还在读游戏内存的活收尾（同 quiesce）；两者之间不持回放核心以外的锁。

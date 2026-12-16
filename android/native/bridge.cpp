@@ -833,6 +833,14 @@ Java_org_s2arm_android_NativeBridge_configureProfileFreeze(JNIEnv *, jclass, jbo
 #endif
 }
 
+// 出包版本 / 运行版本两行（12-15）：起局前交给 os.c，会话日志绑好后紧跟首行写进宿主日志（原先只进 logcat）
+extern "C" void s2a_android_version_lines_set(const char *packed, const char *run);
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_configureRunVersion(JNIEnv *env, jclass, jstring packed, jstring run) {
+    std::string p = jstring_or(env, packed, ""), r = jstring_or(env, run, "");
+    s2a_android_version_lines_set(p.c_str(), r.c_str());
+}
+
 // red.log 的目录由 Java 侧按当前应用传入（外部私有目录优先，不可用时 Java 再传内部私有目录）；
 // 这里只拼文件名，并预打开文件，把真正不可写的目录报回去（#1357）。
 extern "C" JNIEXPORT jint JNICALL
@@ -973,6 +981,8 @@ Java_org_s2arm_android_NativeBridge_configureFrameLogDir(JNIEnv *env, jclass, js
 // 第三个读者：设备档案（direct/dev_facts.c，#1749 M0）写 files/devprofile/。
 static std::string g_gpu_driver_files_dir, g_gpu_driver_external_dir;
 extern "C" const char *s2a_android_gpu_driver_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
+// 设备档案（direct/dev_facts.c）的落盘根，平台无关名：鸿蒙由 ohos/host/host_ohos.c 提供
+extern "C" const char *s2a_app_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
 extern "C" const char *s2a_android_gpu_driver_external_dir(void) { return g_gpu_driver_external_dir.c_str(); }
 // 隔离探针（direct_session.c）：诊断 / 非 game 构建里没有这个符号。
 extern "C" int s2a_android_vk_probe_driver(void) __attribute__((weak));
@@ -1630,9 +1640,54 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setStopStall(JNIEnv *, jclass, jlong handle, jint ms) {
     if (handle) get(handle)->window.set_stop_stall(ms);
 }
+// 闲时省电（idle_pace.c）：手柄 / 虚拟键算输入
+extern "C" void s2a_idle_note_input(uint32_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) __attribute__((weak));
+extern "C" void s2a_nvk_hud_configure(int enabled, const float *uv4, int count, int tile_px, int stride_frames) __attribute__((weak));
+extern "C" uint64_t s2a_nvk_hud_poll(uint64_t last_seq, uint8_t *dst_rgba, size_t dst_cap) __attribute__((weak));
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_input(JNIEnv *, jclass, jint buttons, jint lx, jint ly, jint rx, jint ry) {
+    if (s2a_idle_note_input) s2a_idle_note_input(static_cast<uint32_t>(buttons), lx, ly, rx, ry);
     const int32_t sticks[] = {lx, ly, rx, ry}; s2a_android_input_set(static_cast<uint32_t>(buttons), sticks);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_inputPad(JNIEnv *, jclass, jint slot, jint buttons, jint lx, jint ly, jint rx, jint ry) {
+    if (s2a_idle_note_input) s2a_idle_note_input(static_cast<uint32_t>(buttons), lx, ly, rx, ry);
+    const int32_t sticks[] = {lx, ly, rx, ry}; s2a_android_input_set_pad(slot, static_cast<uint32_t>(buttons), sticks);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_inputPads(JNIEnv *, jclass, jint connected) {
+    s2a_android_input_connected(static_cast<uint32_t>(connected));
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_configureHudCapture(JNIEnv *env, jclass, jboolean enabled, jfloatArray uvRects4,
+                                                        jint count, jint tilePx, jint strideFrames) {
+    if (!s2a_nvk_hud_configure) return;
+    if (!enabled || !uvRects4 || count <= 0) {
+        s2a_nvk_hud_configure(0, nullptr, 0, tilePx, strideFrames);
+        return;
+    }
+    int n = count > 10 ? 10 : count;
+    const jsize len = env->GetArrayLength(uvRects4);
+    if (len < n * 4) n = len / 4;
+    if (n <= 0) {
+        s2a_nvk_hud_configure(0, nullptr, 0, tilePx, strideFrames);
+        return;
+    }
+    float buf[40];
+    env->GetFloatArrayRegion(uvRects4, 0, n * 4, buf);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    s2a_nvk_hud_configure(1, buf, n, tilePx, strideFrames);
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_s2arm_android_NativeBridge_pollHudIcons(JNIEnv *env, jclass, jlong lastSeq, jobject dstRgba) {
+    if (!s2a_nvk_hud_poll || !dstRgba) return lastSeq;
+    void *ptr = env->GetDirectBufferAddress(dstRgba);
+    const jlong cap = env->GetDirectBufferCapacity(dstRgba);
+    if (!ptr || cap <= 0) return lastSeq;
+    return static_cast<jlong>(s2a_nvk_hud_poll(static_cast<uint64_t>(lastSeq),
+                                               static_cast<uint8_t *>(ptr),
+                                               static_cast<size_t>(cap)));
 }
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_destroy(JNIEnv *env, jclass cls, jlong handle) {

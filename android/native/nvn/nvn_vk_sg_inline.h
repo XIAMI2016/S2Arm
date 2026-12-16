@@ -58,7 +58,7 @@ static uint32_t *nvn_vk_sg_inline(const uint32_t *w, uint32_t n, uint32_t *out_w
     uint32_t *entries = calloc(64, sizeof *entries);
     uint8_t *owned = calloc(bound, 1);            // id -> 1 + index of the candidate defining it (0: not in a candidate)
     uint32_t *map = calloc(bound, sizeof *map);   // per call site: candidate-defined id -> id in the caller
-    uint32_t *out = NULL;
+    uint32_t *out = NULL, *site_var0 = NULL;      // site_var0: per call site of one caller, the first id of its hoisted variables
     uint32_t nfn = 0, nentry = 0, first_fn = 0, ncand = 0, nsite = 0, extra = 0;
     int ok = fn && entries && owned && map;
     // Pass 1: functions, entry points, shape of each function that holds a subgroup operation.
@@ -128,8 +128,10 @@ static uint32_t *nvn_vk_sg_inline(const uint32_t *w, uint32_t n, uint32_t *out_w
         }
     }
     if (!nsite) { *status = NVK_SGI_UNCHANGED; ok = 0; goto done; }   // helpers nobody calls: leave the module as it is
+    // Sized by the module's own call count: a fixed bound left shaders with more sites un-inlined, and those still crashed.
+    site_var0 = malloc((size_t)nsite * sizeof *site_var0);
     out = malloc(((size_t)n + extra) * sizeof *out);
-    if (!out) { ok = 0; goto done; }
+    if (!out || !site_var0) { ok = 0; goto done; }
     uint32_t o = 0, next = bound;
     memcpy(out, w, 5 * sizeof *w); o = 5;
     // Module section: drop OpName / OpMemberName of candidate ids.
@@ -142,10 +144,9 @@ static uint32_t *nvn_vk_sg_inline(const uint32_t *w, uint32_t n, uint32_t *out_w
         if (fn[f].cand) continue;
         // Call sites in this function, in order: their callee variables are declared at the top of the first block.
         int in_vars = 0, vars_done = 0;
-        uint32_t site_var0[64]; uint32_t nsf = 0;
+        uint32_t nsf = 0;
         for (uint32_t i = fn[f].beg; i <= fn[f].end; i += w[i] >> 16)
             if ((w[i] & 0xffff) == 57 && (w[i] >> 16) >= 4 && w[i + 3] < bound && owned[w[i + 3]]) {
-                if (nsf == 64) { ok = 0; goto done; }
                 const struct nvk_sgi_fn *c = NULL;
                 for (uint32_t g = 0; g < nfn; g++) if (fn[g].cand && fn[g].id == w[i + 3]) c = &fn[g];
                 site_var0[nsf++] = next; next += c->nvar;
@@ -212,6 +213,6 @@ static uint32_t *nvn_vk_sg_inline(const uint32_t *w, uint32_t n, uint32_t *out_w
     *out_words = o; *sites = nsite; *status = NVK_SGI_INLINED;
 done:
     if (!ok) { free(out); out = NULL; }
-    free(fn); free(entries); free(owned); free(map);
+    free(fn); free(entries); free(owned); free(map); free(site_var0);
     return out;
 }

@@ -1,8 +1,8 @@
-// 拉取式顶点输入变体（<键>_bp）：照上游参考实现（MIT）dmsh_pull（dmsh_pull.py variant 与 dmsh_pull.metal），宽线入口（_wl）不做。
+// 拉取式顶点输入变体（<键>_bp）：照上游参考实现（MIT）dmsh_pull（dmsh_pull.py variant 与 dmsh_pull.metal），宽线入口见 WideLine.cs。
 // 顶点着色器去掉 [[stage_in]]，入口开头按每笔绘制的布局块（Prelude 里的 dm_vlayout，绑在顶点缓冲槽 16）自己从游戏的顶点流读输入：dm_fetch 在运行时按 NVN 属性格式解码成
 //   Maxwell 顶点抓取给着色器的 32 位寄存器字，与 Metal 顶点描述抓取逐位相同（tests/t_vs_pull.py 在 GPU 上逐格式核），输入用 as_type 接走，本体不改。
 //   用它建的管线没有顶点描述，同一对着色器配游戏绑的任何顶点布局都能用：宿主在按本笔布局建的管线编好之前先用它画，不在绘制上等 Metal 编译器。
-// 只出一个入口 main0_d：从带 GL 深度变换的 main0（Dsh.cs VsDepth 在每个 return out; 前插 z = fma(z, 0.5, w * 0.5)）改出，那一句换成按布局块的深度位选
+// 普通拉取入口 main0_d：从带 GL 深度变换的 main0（Dsh.cs VsDepth 在每个 return out; 前插 z = fma(z, 0.5, w * 0.5)）改出，那一句换成按布局块的深度位选
 //   （depth_zero 非 0：z 原样 = main0_z；0：GL 变换 = main0），深度模式由宿主每笔写进布局块，一份拉取库与一份随包基础管线两种深度模式的游戏共用；
 //   变换反馈、几何抓取、层入口等不进拉取版，它们的管线照旧带顶点描述。出包另编成 <键>_bp 库，与 <键>_b 同编译参数（-fpreserve-invariance：
 //   位置是 [[invariant]]，同一笔的两种管线算出同一个位置，tests/t_vs_pull.py ⑥ 在 GPU 上逐位核）。设备现编不出这个变体（同 _bv / _bf，见 DshCApi.cs 文件头）。
@@ -18,7 +18,7 @@ using static S2A.Dsh.Py;
 
 namespace S2A.Dsh
 {
-    public static class DshPull
+    public static partial class DshPull
     {
         public const int SLOT = 16;   // 布局块的缓冲槽：顶点缓冲的第一个槽（nvn_mtl.m VB_SLOT），没有顶点描述的管线用不到它
 
@@ -185,7 +185,10 @@ static inline uint4 dm_fetch(constant dm_vlayout &L, uint a, uint vid, uint iid,
                 string fb = body[(hdr.Index + hdr.Length)..end];
                 int nd = Count(fb, GlDepth), nr = Count(fb, "return out;");
                 if (nd == 0 || nd != nr) return (null, $"main0's depth rewrite not before every return ({nd} rewrites, {nr} returns)");
-                body = body[..hdr.Index] + "\nvertex main0_out main0_d(" + string.Join(", ", ps) + ")\n{\n" + pro + fb.Replace(GlDepth, RtDepth) + body[end..];
+                // 只给简单线段加展开入口。位置和可选属性各一组，最多一组插值输出。
+                // 多输入网格在实际出包里占大多数，不能为它们全部复制三次顶点程序。
+                string wide = members.Count <= 2 && Count(msl, "[[user(") <= 1 ? WideEntry(ps, vn, pro.ToString(), fb) : "";
+                body = body[..hdr.Index] + "\nvertex main0_out main0_d(" + string.Join(", ", ps) + ")\n{\n" + pro + fb.Replace(GlDepth, RtDepth) + body[end..] + wide;
             }
             int ui = Find(head, "using namespace metal;");
             if (ui < 0) return (null, "no \"using namespace metal;\"");

@@ -47,17 +47,36 @@ PROJ=("${PROJ_C[@]}" "${PROJ_X[@]}")
 sln() { echo '<Solution>'; for p in "$@"; do echo "  <Project Path=\"$p\" />"; done; echo '</Solution>'; }
 sln "${PROJ_C[@]}" > "$T/vulkan_backend_cached.slnx"; sln "${PROJ_X[@]}" > "$T/vulkan_backend_exec.slnx"
 built=1
-o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 bash "$H/tools/cs_cache.sh" "$ART/artifacts" "${PROJ_C[@]}" -- "$DN" build "$T/vulkan_backend_cached.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) \
-  && o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 "$DN" build "$T/vulkan_backend_exec.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) || {
+o=$(MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=600 bash "$H/tools/cs_cache.sh" "$ART/artifacts" "${PROJ_C[@]}" -- "$DN" build "$T/vulkan_backend_cached.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) \
+  && o=$(MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=600 "$DN" build "$T/vulkan_backend_exec.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) || {
   echo "不通 13 个工程合编（rc=$?）：$(grep -E ' error ' <<< "$o" | sort -u | head -3 | tr '\n' ' ' | cut -c1-400)"; bad=1; built=; }
 # 合编过了就直接用 dotnet 起编好的程序（与 dotnet run --no-build 起的是同一个程序、同样的工作目录与参数；省掉每个工程再起一次 MSBuild 评估，一个约 2–3 秒）
 exe() { local d c; d=$ART/artifacts/bin/$(basename "$1" .csproj)/release; c=("$d"/*.runtimeconfig.json)
   [ ${#c[@]} = 1 ] && [ -f "${c[0]}" ] && echo "${c[0]%.runtimeconfig.json}.dll"; }
 say() { if [ "$2" = 0 ]; then echo "通 ${1#$H/}：$(tail -1 <<< "$3" | cut -c1-120)"; else echo "不通 ${1#$H/}（rc=${2}）：$(tail -3 <<< "$3" | tr '\n' ' ' | cut -c1-300)"; bad=1; fi; }
+# 各工程自己的收尾行（12-15 门禁洞：原先只看退出码，程序在 Main 之前退出 0 / 0 用例也判通）；工程不在表里 = 写错，当场红
+want() { case $(basename "$1" .csproj) in
+  RendererProfile.Tests) echo '^RENDERER_PROFILE checks=[1-9][0-9]* ' ;;
+  CacheAdmission.Tests)  echo 'expected safety assertions failed: 0$' ;;
+  Fence.Results.Tests)   echo '^Fence result dispatch: [1-9][0-9]* checks, 0 failures' ;;
+  DeviceFeatures.Tests)  echo '^Device feature snapshot: [1-9][0-9]* assertions passed' ;;
+  GeometryOutput.Tests)  echo '^geometry output: 0 failures$' ;;
+  CounterLifetime)       echo '^PASS counters: ' ;;
+  QuerySemantics)        echo '^PASS query-semantics: ' ;;
+  Host)                  echo '^checks=[1-9][0-9]*, failedCases=0;' ;;
+  Varying.Tests)         echo '^PASS restoring actual SPIRV selection restores identity$' ;;   # 缺省模式最后一例（结果文件写在程序自删的临时目录里）
+  CodecTests)            echo '^RESULT host_checks=[1-9][0-9]* ' ;;
+  Runtime.Tests)         echo '^PASS: [1-9][0-9]* production maintenance feature checks' ;;
+  WsiTests)              echo '^PASS: [1-9][0-9]* assertions;' ;;
+  Control.Tests)         echo '^PASS: [1-9][0-9]* threaded-renderer assertions' ;;   # 合编不过时 ctl 退回 run 整跑一进程
+  *)                     echo '^（未登记收尾行：在 tests/vulkan_backend_test.sh 的 want 表里加一行）$' ;;
+esac; }
 run() { n=$((n + 1)); local o r d
   if [ -z "$built" ]; then o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 "$DN" run -p:BuildInParallel=false --project "$1" "${P[@]}" 2>&1 < /dev/null); r=$?
   elif d=$(exe "$1"); then o=$(timeout 600 "$DN" "$d" 2>&1 < /dev/null); r=$?
   else o="合编报通过，却找不到 $(basename "$1" .csproj) 编出的程序（$ART/artifacts/bin/<工程>/release 下 runtimeconfig 不是恰好一个）"; r=1; fi
+  if [ "$r" = 0 ] && ! grep -Eq -- "$(want "$1")" <<< "$o"; then o="$o
+【红】退出 0 但没有收尾行（要匹配：$(want "$1")）——用例没跑到或提前退出"; r=1; fi
   say "$1" "$r" "$o"; }
 # Control.Tests 两路同时跑（11-14 门禁提速）：整跑一个进程约 96 秒，九成是在真实时钟上等生产时限、CPU 几乎闲着；等得最久的两个用例
 #   （PublicationClockOrigin 约 35 秒：30 秒总预算 + 31.5 秒积压；NonGpuWaitsBounded 约 12 秒：五种等待各 2 秒判卡死，判据余量 ≥ 1 秒）单独一个进程

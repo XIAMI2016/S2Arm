@@ -44,7 +44,10 @@ for a in "${args[@]}"; do
     esac
     if [[ $a != *.c ]] || [ ! -f "$a" ]; then link+=("$a"); continue; fi
     k=$((k + 1)); o=$tmpo/$k.o; link+=("$o")
-    ccache "$real" "${comp[@]}" -c "$a" -o "$o" &
+    # 预处理模式（CCACHE_NODIRECT=1）：键按预处理后的完整内容算。直接模式只核上次记下的那些头文件有没有变，看不出构建目录里后来拷进的同名文件
+    #   已把原 include 遮住（ccache 文档写明的局限）：bc1-astc-scratch 先编原版、再把改坏的 .inc 拷进同一目录重编，直接模式命中原版目标文件，
+    #   改坏项从没编进去，负对照在原生 Linux 上恒「未命中」（12-12 main 6757930ae 起 android_vk_test 连红）
+    CCACHE_NODIRECT=1 ccache "$real" "${comp[@]}" -c "$a" -o "$o" &
     pids+=($!)
     while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do sleep 0.05; done
 done

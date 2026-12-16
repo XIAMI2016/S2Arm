@@ -107,6 +107,37 @@ class Affected(unittest.TestCase):
         (self.root / "engine" / xa.LIST).write_text(LIST, encoding="utf-8")
         self.assertEqual(self.count([K3], dict(old, xlateFp="X2")), 0, "反证：没有 * 步时照旧取交集")
 
+    def test_platform_column(self):
+        """第四列标平台：期望手写——只安卓的键苹果不算、安卓算；只苹果的反过来；没标的两端都算；认不出的平台名报错。
+        反证：去掉 parse 里的平台过滤，前两条红"""
+        (self.root / "engine" / xa.LIST).write_text(f"release\t0.6.10\tX0\nstep\tX0\tX1\t3\t分平台\nkey\tX1\t{K1}\tandroid\nkey\tX1\t{K2}\tapple\nkey\tX1\t{K3}\n", encoding="utf-8")
+        old = dict(builtBy=dict(version="0.6.10")); eng = self.root / "engine"
+        self.assertEqual(self.count([K1], old), 0, "只安卓变了的键：iPhone 不提示")
+        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 1, "同一个包按安卓判：提示")
+        self.assertEqual(self.count([K2], old), 1, "只苹果变了的键：iPhone 提示")
+        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 0, "按安卓判：不提示")
+        self.assertEqual(self.count([K3], old), 1, "没标平台：iPhone 提示")
+        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 1, "没标平台：安卓也提示")
+        with self.assertRaises(ValueError):
+            xa.parse(f"key\tX1\t{K1}\tiphone\n")
+
+    def test_title_row(self):
+        """title 行按款点名：期望手写——点名的款、这一版及更早（或版本认不出）的包提示；更新的包、别的款、别的平台不提示；不影响指纹链的最后一行；写错报错。
+        反证：title_affected 去掉款号比较，「别的款」红；去掉版本比较，「新一版」红"""
+        g, other = "01000000000000a0", "01000000000000B0"
+        text = LIST + f"title\t0.6.11\t{g}\tapple\n"; eng = self.root / "engine"
+        (eng / xa.LIST).write_text(text, encoding="utf-8"); (self.direct / "keys.tsv").write_text(K3 + "\n", encoding="utf-8")
+        hit = lambda ver, gid=g.upper(), plat="apple": xa.affected(eng, dict(builtBy=dict(version=ver), xlateFp="X3"), self.direct, plat, gid)
+        self.assertEqual([hit("0.6.10"), hit("0.6.11")], [1, 1], "点名的款，0.6.11 和更早出的 → 提示（款号大小写不分）")
+        self.assertEqual(hit("0.6.12"), 0, "新一版出的 → 不提示")
+        self.assertEqual(hit("0.6.10", other), 0, "别的款 → 不提示")
+        self.assertEqual(hit("0.6.10", plat="android"), 0, "只标了苹果：按安卓判不提示")
+        self.assertEqual(xa.affected(eng, dict(xlateFp="X3"), self.direct, gid=g), 1, "出包版本没记 → 按点名算")
+        self.assertEqual(xa.parse(text), xa.parse(LIST), "title 行不进指纹链，也不进键表")
+        for bad in (f"title\tmain\t{g}", "title\t0.6.11\t0100", f"title\t0.6.11\t{g}\tiphone"):
+            with self.assertRaises(ValueError):
+                xa.parse(bad + "\n")
+
     def test_no_list_in_engine(self):
         (self.root / "engine" / xa.LIST).unlink()
         self.assertEqual(self.count([K1], dict(builtBy=dict(version="0.6.10"))), 0, "引擎没带清单（之前的版本）→ 不标")
@@ -133,7 +164,7 @@ class UpdateHintReason(unittest.TestCase):
         self.c.catalog = lambda: {"games": [{"id": g, "name": g} for g in (self.A, self.B)]}
         rows = xa.parse(LIST)
         with patch.object(rewrite_refresh, "rewriter_id", lambda c: "RIDNOW"), patch.object(host_update, "engine_compat", lambda c: self.NOW), \
-                patch.object(host_update, "built_older", lambda c, b: False), patch.object(xa, "load", lambda engine: rows):
+                patch.object(host_update, "built_older", lambda c, b: False), patch.object(xa, "load", lambda engine, platform=None: rows):
             got = host_update.update_hints(self.c)
         self.assertEqual(got, dict(games=[dict(gameId=self.A, reasons=["xlateFix"])]), "A 包里有 k1 → 标；B 只有清单外的键 → 不标")
 

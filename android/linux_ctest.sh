@@ -32,7 +32,9 @@ case "$(uname -s)" in
     command -v colima > /dev/null || { echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 本机没有 colima（brew install colima），跑不了 → 红"; exit 1; }
     case "$root" in "$HOME"/*) : ;; *) echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 仓库 $root 不在家目录下，colima 挂载不到 → 红"; exit 1 ;; esac
     colima_up
-    colima ssh -- bash -c "cd $(printf %q "$root") && $run_ctest"; rc=$? ;;
+    colima ssh -- bash -c "cd $(printf %q "$root") && $run_ctest"; rc=$?
+    # 跑到一半虚拟机被停（colima ssh 自己失败，不是 CTest 的结论）：按环境未就绪退 75，不记成红（列车会据此把无关的支判成「弄红的」退回）
+    [ $rc != 0 ] && ! colima status > /dev/null 2>&1 && nr "跑到一半 colima 虚拟机不在了（rc=${rc}）" ;;
   *) echo "安卓 Linux CTest：本系统 $(uname -s) 不支持 → 红"; exit 1 ;;
 esac
 [ $rc = 0 ] && { echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 通过"; exit 0; }

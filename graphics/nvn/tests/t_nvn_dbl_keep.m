@@ -3,7 +3,7 @@
 //   ① 负对照（旧做法：只 newTexture、不进驻留集）：不在驻留集；丢掉本地引用后对象当场释放（弱引用为空）——这正是 GPU 执行时读到已释放资源的形态
 //   ② dbl_keep + dbl_retire（新做法）：纹理、缓冲进了驻留集；丢掉本地引用、keep 被 dbl_retire 清空后仍活着（提交回调块持有）、仍在驻留集；
 //      跑提交回调（= GPU 做完）后出驻留集；再放掉回调块、驻留集 commit 后对象释放
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
 
 static int bad;

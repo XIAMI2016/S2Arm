@@ -80,6 +80,7 @@ def srcs(w, sub=False):
     if nonempty(f'{w}/romfs.s2aidx'): out.append(('romfs.s2aidx', f'{w}/romfs.s2aidx'))   # RomFS 预建索引（pack/stage_romfsidx.sh），起局直接读
     if os.path.isfile(f'{w}/ctl/control.nacp'): out.append(('ctl/control.nacp', f'{w}/ctl/control.nacp'))
     if not sub and os.path.isdir(f'{w}/systemdata'): out.append(('systemdata', f'{w}/systemdata'))   # 共享字体、时区、0802 / 0823 等系统数据
+    if not sub and os.path.isdir(f'{w}/html'): out.append(('html', f'{w}/html'))   # 离线网页（HtmlDocument，nx_unpack 解出）：游戏开离线网页小程序时宿主显示（services WebPage.cs）
     if not sub and nonempty(f'{w}/patch.tsv'): out.append(('patch.tsv', f'{w}/patch.tsv'))   # 真机验过的补丁随包（宿主 runtime/src/patch.c 在 Documents 没有时读这份）
     if not sub and nonempty(f'{w}/aoc.tsv'):   # 追加内容（pack/stage_aoc.sh）：清单 + 各 DLC 数据分区
         out.append(('aoc.tsv', f'{w}/aoc.tsv'))

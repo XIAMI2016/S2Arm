@@ -37,6 +37,8 @@ FALLBACK = "可以先导出诊断包，手动发给我们。"
 TOTAL_S = 90   # 打包 + 上传的总时限（11-13 玩家卡在「正在上传…」一直不动）：urlopen 的 timeout 只管两次收发之间多久没动静，网慢 / 代理半通时可以一直挂着，
 #   失败还会再试一次，没有总上限；打包这步也没有。到点按失败处理（diag_upload_failed，界面退回导出），说清是超时
 
+PACK_S = 45   # 其中留给打包收文件的：到点剩下的跳过、写进 manifest 的 timeSkipped，已收的照常上传（Windows 上整理日志常超过 90 秒，整包作废、一份都收不到）
+
 
 def _within(seconds, what, why, fn, *args):
     """在 seconds 秒内跑完 fn，跑不完按失败处理（why = 这一步超时的真实原因，原样写给玩家：打包是本机整理日志，和网络无关）。fn 在守护线程里跑：超时后作业照常以失败收尾、进程退出时线程随之结束（作业是独立进程）"""
@@ -156,6 +158,7 @@ def upload(c):
         path = tmp / "S2Arm-diagnostics.zip"
         c.r["path"] = str(path)
         deadline = time.monotonic() + TOTAL_S
+        c.diag_deadline = time.monotonic() + PACK_S
         _within(deadline - time.monotonic(), "打包诊断", "本机整理日志太慢，和网络无关", library.diagnostics, c)
         add_summary(c, path)
         url = endpoint()

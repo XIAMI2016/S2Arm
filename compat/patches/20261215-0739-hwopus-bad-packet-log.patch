@@ -1,0 +1,89 @@
+diff --git a/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs b/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
+index 988e08e7255a1ea3a69dee4e5192ac7d17ce5724..784fb353b22a935faeca5668473ee4c91e38582f 100644
+--- a/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
++++ b/src/Ryujinx.Horizon/Sdk/Codec/Detail/HardwareOpusDecoder.cs
+@@ -52,6 +52,7 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+ 
+             public int SampleRate { get; }
+             public int ChannelsCount { get; }
++            public string Layout { get; }   // 诊断用：单流 / 多流 流数+双声道流数
+ 
+             public NativeDecoder(int sampleRate, int channelsCount, int streams, int coupledStreams, byte[] mapping)
+             {
+@@ -69,6 +70,7 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+ 
+                 SampleRate = sampleRate;
+                 ChannelsCount = channelsCount;
++                Layout = mapping == null ? "单流" : $"多流 {streams} 流（双声道 {coupledStreams}）";
+             }
+ 
+             // 返回每声道解出的样本数，或 libopus 负错误码
+@@ -152,7 +154,13 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+         internal Result DecodeForAudioCodec(ReadOnlySpan<byte> input, Span<byte> output, bool reset, out int outSamples)
+         {
+             outSamples = 0;
+-            Result result = GetPacketNumSamples(_decoder, out _, input.Slice(8, (int)BinaryPrimitives.ReadUInt32BigEndian(input)));
++            ReadOnlySpan<byte> packet = input.Slice(8, (int)BinaryPrimitives.ReadUInt32BigEndian(input));
++            Result result = GetPacketNumSamples(_decoder, out int numSamples, packet);
++
++            if (result.IsFailure)
++            {
++                LogBadPacket(_decoder, result, packet, input.Length, numSamples, "hwacod 坏包 2111-0036");
++            }
+ 
+             return result.IsFailure ? result : DecodeInterleavedInternal(out _, out outSamples, out _, output, input, reset, withPerf: false);
+         }
+@@ -309,6 +317,24 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+             return Result.Success;
+         }
+ 
++        // S2Arm：解码失败回给游戏的结果多半让游戏当场中止（D-RF77 / D-4NKD：0100A00019DE0000 1.0.141667 开局 2111-0133），
++        //   手边没有那一版、复现不了时只能靠玩家诊断里这一行：包长、TOC 字节、前 32 字节、解码器参数。每进程只记前 4 次
++        private static int s_badPacketLogs;
++
++        private static void LogBadPacket(NativeDecoder decoder, Result result, ReadOnlySpan<byte> packet, int streamSize, int detail, string toGame)
++        {
++            if (Interlocked.Increment(ref s_badPacketLogs) > 4)
++            {
++                return;
++            }
++
++            string head = Convert.ToHexString(packet[..Math.Min(packet.Length, 32)]);
++            string toc = packet.Length > 0 ? $"0x{packet[0]:X2}" : "无";
++
++            Logger.Warning?.Print(LogClass.ServiceAudio, $"[S2A hwopus] 坏包 {2000 + result.Module}-{result.Description:D4}（libopus {detail}，回游戏 {toGame}）：包长 {packet.Length}、调用给的输入 {streamSize} 字节、TOC {toc}、" +
++                $"解码器 {decoder.SampleRate} Hz {decoder.ChannelsCount} 声道 {decoder.Layout}、前 {Math.Min(packet.Length, 32)} 字节 {head}");
++        }
++
+         private static Result DecodeInterleaved(
+             NativeDecoder decoder,
+             bool reset,
+@@ -341,6 +367,11 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+ 
+             Result result = GetPacketNumSamples(decoder, out int numSamples, opusData);
+ 
++            if (result.IsFailure)
++            {
++                LogBadPacket(decoder, result, opusData, streamSize, numSamples, "成功、0 样本（上游原样）");
++            }
++
+             if (result.IsSuccess)
+             {
+                 if ((uint)numSamples * (uint)decoder.ChannelsCount * sizeof(short) > outputSize)
+@@ -356,6 +387,16 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
+                 int decoded = decoder.Decode(opusData, outPcmData, numSamples);
+ 
+                 // 错误码对应同上游（Concentus 抛 OpusException 时的分支）
++                if (decoded < 0)
++                {
++                    LogBadPacket(decoder, decoded switch
++                    {
++                        OpusBadArg => CodecResult.OpusBadArg,
++                        OpusInvalidPacket => CodecResult.OpusInvalidPacket,
++                        _ => CodecResult.InvalidLength,
++                    }, opusData, streamSize, decoded, "这个结果");
++                }
++
+                 switch (decoded)
+                 {
+                     case OpusBufferTooSmall:

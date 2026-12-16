@@ -9,7 +9,7 @@
 //   ③ CPU 往第 40 MB + 5 字节写非 0：那个 GOB 变回最新，其余仍陈旧
 //   ④ CPU 往另一页写 0（碰过、内容仍是记账时的 0）：那个 GOB 仍陈旧
 //   ⑤ 记账前就写过内容的页照读：之后改其中一个字节，那个 GOB 变回最新
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <mach/mach.h>
 
 static unsigned checks, failures;

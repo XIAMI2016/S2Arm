@@ -95,11 +95,32 @@ struct fd_binding {
     uint8_t storage_writable;
 };
 
+/* 顶点存储拆分（直连编译器在宿主没有 vertexPipelineStoresAndAtomics、顶点段写存储时出的 content.vertexCompute）：
+ *   stages 里的 vs 是去写版；写存储的那部分是这份计算版（Ryujinx 顶点转计算），回放在这笔绘制之前派发。
+ *   保留位（Ryujinx ResourceReservations(vertexAsCompute)）：常量缓冲 set 0 / info_binding = vb_info（Ryujinx VertexInfoBuffer，FD_VC_INFO_BYTES 字节），
+ *   存储缓冲 set 1 / output_binding = vertex_output（顶点数 × 实例数 × output_bytes），缓冲贴图 set 2 / index_binding = 索引（u32 读）。
+ *   绑定表只有一个阶段（"vs"，状态取顶点阶段的槽）加 support，上限 = 1 + 18 + 16 + 64 + 16（同 FD_MAX_BINDINGS 的推导，单阶段）。 */
+#define FD_VC_MAX_BINDINGS (1 + FD_STAGE_MAX_UNIFORMS + FD_STAGE_MAX_STORAGE + FD_STAGE_MAX_TEXTURES + FD_STAGE_MAX_IMAGES)
+#define FD_VC_INFO_BYTES 1056u   // VertexInfoBuffer：vertex_counts、geometry_counts 两个 uvec4 + vertex_strides、vertex_offsets 各 32 个 uvec4（std140 步长 16）
+#define FD_VC_MAX_OUTPUT_BYTES 1024u   // 每顶点输出上限：Ryujinx FillIoOffsetMap 至多 位置 4 + 点大小 1 + 裁剪距离 8 + 层 / 视口号 / 视口掩码 + 32 个通用属性 × 4 < 256 个 32 位字
+struct fd_vertex_compute {
+    int present;
+    struct fd_stage stage;            // 计算版 SPIR-V（GLCompute）
+    uint32_t local_size[3];           // SPIR-V 的 LocalSize（工作组数按它算）
+    uint32_t info_binding, output_binding, index_binding, output_bytes;
+    int has_vb;                       // 编译器给了 vertexBufferTextureBinding（属性缓冲纹理起始号，set 2）；旧编译器没给，声明了属性缓冲的计算版照旧拒收
+    uint32_t vb_binding, vb_mask;     // vb_mask 位 i = SPIR-V 声明了 set 2 binding vb_binding + i（计算版读属性位置 i）
+    int has_atomic;                   // SPIR-V 里有原子（OpAtomic*）：计算版恰好每个顶点跑一次才等价，带索引的绘制不放行（见 rp_draw.c vac_dispatch）
+    struct fd_binding bindings[FD_VC_MAX_BINDINGS];
+    int binding_count;
+};
+
 struct fd_program {
     struct fd_stage stage[FD_MAX_STAGES];
     struct fd_binding bindings[FD_MAX_BINDINGS];
     int binding_count;
     uint32_t support_bytes;
+    struct fd_vertex_compute vc;      // vc.present = 0：没有顶点存储拆分
 };
 
 #ifdef __cplusplus
@@ -110,9 +131,11 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
 // 同上，allow_vs_only = 1 时也接受只有顶点阶段的程序（只写深度的绘制；新回放层用）。
 int nvn_vk_program_parse_graphics_stages(const uint8_t *bytes, size_t length, struct fd_program *out, int allow_vs_only, char *why, size_t why_size);
 void nvn_vk_program_free(struct fd_program *program);
+// 仍按“未知”放行运行时链接，但不能据此签发预热完成收据。
+enum { NVK_LINK_NOMEM = 2 };
 /* 两段着色器接口对不对得上（出包预编库按阶段分别取、拼成一份程序，拼时不过链接）：
  *   上一段（顶点，或几何）带 Location 的 Output 位置集合，必须包含片元带 Location 的 Input 位置集合。
- *   返回 1 = 对得上，或认不全不下结论（有不带 Location 的用户接口变量、位置 ≥ 64、数组 / 矩阵 / 结构体接口、读不了 SPIR-V）；
+ *   返回 NVK_LINK_NOMEM = 临时分配失败；1 = 对得上，或认不全不下结论（有不带 Location 的用户接口变量、位置 ≥ 64、数组 / 矩阵 / 结构体接口、读不了 SPIR-V）；
  *   0 = 片元确定读了上一段没写的位置，*missing 回填这些位置（位 i = Location i）。驱动按规范拒建这种管线（Adreno：input v_locN not declared）。 */
 int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const uint8_t *fragment, size_t fragment_bytes, uint64_t *missing);
 #ifdef __cplusplus
@@ -120,7 +143,7 @@ int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const u
 #endif
 
 /* Compute keeps its own stage layout; graphics stage indices remain unchanged. */
-enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]） */
+enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH, NVK_STORAGE_GMEM };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]） */
 struct nvn_vk_compute_storage {
     uint32_t cb_slot, cb_offset; /* source constant buffer and byte offset */
     int writable; /* proven BufferUsageFlags.Write */

@@ -30,7 +30,7 @@ static inline uint32_t rp_vac_primitives(uint32_t prim, uint32_t count) {
 
 // vb_info：vertex_counts = (顶点 / 索引数, 实例数, 首顶点, 首实例)，geometry_counts = (图元数, 0, 0, 索引缓冲纹理里的起始元素)。
 //   首顶点：不带索引的 first、带索引的 base vertex（同 Ryujinx DrawManager 传给 DrawAsCompute 的 firstVertex）。
-//   vertex_strides / vertex_offsets 只给读顶点属性的着色器用（属性缓冲贴图 vb_data）；解析器拒收声明了属性缓冲的计算版，这里留 0
+//   vertex_strides / vertex_offsets 只给读顶点属性的着色器用（属性缓冲贴图 vb_data），这里清 0，由 rp_vac_info_attr 按位置填
 static inline void rp_vac_info_fill(uint8_t *dst, uint32_t count, uint32_t instances, int32_t first_vertex, uint32_t first_instance,
                                     uint32_t primitives, uint32_t ib_offset) {
     const uint32_t vc[4] = { count, instances, (uint32_t)first_vertex, first_instance };
@@ -48,6 +48,27 @@ static inline int rp_vac_groups(uint32_t count, uint32_t instances, const uint32
     if (gx > RP_VAC_MAX_GROUPS || gy > RP_VAC_MAX_GROUPS) return -1;
     out[0] = (uint32_t)gx; out[1] = (uint32_t)gy; out[2] = 1;
     return 0;
+}
+
+// 顶点属性缓冲纹理（计算版按位置 loc 读 vb_data[loc]）：保留位 src_reg 0 vb_info / 1 vertex_output / 2 索引缓冲纹理，3 + loc 是属性位置 loc 的缓冲纹理
+enum { RP_VAC_MAX_ATTR = 32, RP_VAC_NRES = 3 + RP_VAC_MAX_ATTR };
+
+// NVN 顶点属性格式（先经 nvn_vattr_fmt_canon）→ 单分量格式 + 分量数 + 分量字节（照 Ryujinx FormatTable.TryGetSingleComponentAttribFormat）。
+//   0x01..0x30 按 R / RG / RGB / RGBA 各 12 种排：8 位 unorm、snorm、ui、i，16 位 f、unorm、snorm、ui、i，32 位 f、ui、i；单分量格式 = 同类型的 R 格式。
+//   0 = 成；-1 = 拆不成单分量（打包 / 压缩格式）：调用方具名跳过，不按 Ryujinx 那样猜成 R32 读错数据
+static inline int rp_vac_attr_format(uint32_t fmt, uint32_t *single, uint32_t *comps, uint32_t *csize) {
+    if (fmt < 0x01 || fmt > 0x30) return -1;
+    const uint32_t i = fmt - 1, t = i % 12;
+    *single = 1 + t; *comps = i / 12 + 1; *csize = t < 4 ? 1 : t < 9 ? 2 : 4;
+    return 0;
+}
+
+// vb_info 里属性位置 loc 的两格（照 Ryujinx VertexInfoBufferUpdater）：vertex_strides[loc] = (步长 ÷ 分量字节, 分量数 > 1, > 2, > 3)，
+//   vertex_offsets[loc] = (起点对齐余数 ÷ 分量字节, 实例除数（不按实例取为 0）, 0, 0)
+static inline void rp_vac_info_attr(uint8_t *dst, uint32_t loc, uint32_t stride_elems, uint32_t comps, uint32_t offset_elems, uint32_t divisor) {
+    const uint32_t s[4] = { stride_elems, comps > 1, comps > 2, comps > 3 }, o[4] = { offset_elems, divisor, 0, 0 };
+    memcpy(dst + 32 + 16 * loc, s, sizeof s);
+    memcpy(dst + 32 + 32 * 16 + 16 * loc, o, sizeof o);
 }
 
 // 不带索引的绘制：索引缓冲纹理放 0..count-1（Ryujinx SetSequentialIndexBufferTexture；着色器无条件读 ib_data[geometry_counts.w + 线程号]，

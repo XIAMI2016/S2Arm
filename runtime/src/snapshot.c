@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/mount.h>   // fstatfs：盘快满时不提前放开（见 snap_wq.h snap_thaw_space_ok）
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -273,6 +274,7 @@ static uint64_t blob_resolve(const char *id) {
     blob_res k; snprintf(k.id, sizeof k.id, "%s", id); const blob_res *r = bsearch(&k, g_blres, g_nblres, sizeof *g_blres, blres_cmp);
     return r ? r->p : 0;
 }
+#include "snap_hofix.h"   // 恢复时换算宿主指针不误改游戏数据（成片函数桩要邻字是指针才换、没用过的宿主数据段不存）
 #define HO_MAGIC 0x33304F48u   // "HO03"：值 + 身份；段 = 名字 + 起点 + 长度
 int s2a_snap_hostslot_at(size_t i, uint64_t *where, uint64_t *v);   // loader.c
 // 弱链接[host,ios,touchtest]：gl_snap_handout_now（GL 出图层 egl.m 提供：映射着的缓冲指针在存档这一刻登记；不链图形库的宿主构建没有）
@@ -285,8 +287,10 @@ static int handout_save(FILE *f) {
       for (int i = 0; i < 4; i++) s2a_snap_handout_id(s2a_snap_ro_resolve(ro[i]), ro[i]); }   // v = 0：已作废（补绑到 NRO）
     pthread_mutex_lock(&g_ho_mu); uint32_t mg = HO_MAGIC; uint64_t n = g_nho; int e = fwrite(&mg, 4, 1, f) != 1 || fwrite(&n, 8, 1, f) != 1;
     for (size_t i = 0; i < g_capho && !e; i++) if (g_ho[i].v) e |= fwrite(&g_ho[i], sizeof g_ho[i], 1, f) != 1;
-    e |= fwrite(&g_nhor, sizeof g_nhor, 1, f) != 1 || fwrite(g_hor, sizeof g_hor[0], (size_t)g_nhor, f) != (size_t)g_nhor;
-    pthread_mutex_unlock(&g_ho_mu); LOG("即时存档：交给游戏的宿主指针 %llu 个、宿主数据段 %d 段", (unsigned long long)n, g_nhor); return e ? -1 : 0;
+    const int hoall = !snap_hofix_on();   // S2A_SNAP_HOFIX=0（对照用）= 改动前：整表写
+    int nhu = 0; for (int i = 0; i < g_nhor; i++) nhu += hoall || snap_hofix_range_used(g_hor[i].lo, g_hor[i].n);   // 内容全零的段 = 这一局没用过，不存（snap_hofix.h ②）
+    e |= fwrite(&nhu, sizeof nhu, 1, f) != 1; for (int i = 0; i < g_nhor && !e; i++) if (hoall || snap_hofix_range_used(g_hor[i].lo, g_hor[i].n)) e |= fwrite(&g_hor[i], sizeof g_hor[0], 1, f) != 1;
+    pthread_mutex_unlock(&g_ho_mu); LOG("即时存档：交给游戏的宿主指针 %llu 个、宿主数据段 %d 段（登记 %d 段，内容全零没用过的不存）", (unsigned long long)n, nhu, g_nhor); return e ? -1 : 0;
 }
 // 恢复：身份 → 本进程的值（0 = 解析不了）
 uint64_t s2a_snap_hostslot_value(uint64_t where);   // loader.c
@@ -326,12 +330,62 @@ int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
 #include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
 #include "snapfile.h"   // 后备文件里「已写回、不在内存里」的页按实际分配的块找（snap_file_mark），单测与宿主自检同一份
+#include "snapregions.h"   // 映射对账（D-CC27）：存档时记地址窗口的可访问块，恢复收尾逐块对账、恢复局崩溃时说出快照时那里是什么；单测 runtime/tests/t_snap_regions.c
+#include "snap_dw.h"   // 写 mem2.bin 直写（snap_dw_*）、扫描前多核先取回（snap_pretouch_seg / snap_win_want），单测 runtime/tests/t_snap_dw.c
+#include "snap_wq.h"   // 写 mem2.bin 的写盘队列：压好的段交写盘线程按序写，压缩不等写盘，单测 runtime/tests/t_snap_wq.c
+// 读完就放开游戏：g_dm_read_done 非空时，dump_mem 在游戏内存全部读出、压好那一刻调它（snap_take_ 设成 snap_read_done：核对阻塞请求、放开游戏），
+//   之后只写自己缓冲里的数据、不再读游戏内存；回非零 = 这次存档作废（剩下的不写）
+static int (*g_dm_read_done)(void);
+uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c（下面看门狗一节也声明了一次）
+static struct { double comp, wait, rest; uint64_t cap, peak, left, free_b; int free_known, tight; } g_dm_wq;   // 写盘队列的账（进日志）：压缩、压缩途中等写盘、读完后写完剩下的（秒）；队列上限、峰值、读完那一刻还没写的（字节）；
+//   读完那一刻存档所在盘的物理空闲（字节）、查没查到、是否因为盘快满没提前放开
+static useconds_t g_dm_slow_us; static void dm_test_slow(size_t n) { (void)n; usleep(g_dm_slow_us); }   // 实测用，见 S2A_SNAP_TEST_WQ_SLOW_MS
 static void snap_progress_tick(void) { s2a_snap_progress(NULL); }
 // 宿主自检（S2A_SNAP_EXTENT_SELFTEST=1，真机验证用）：起局时在临时目录跑一遍 s2a_snap_extent_selftest，结果进日志
 __attribute__((constructor)) static void snap_extent_selftest_ctor(void) {
     const char *e = getenv("S2A_SNAP_EXTENT_SELFTEST"); if (!e || *e != '1') return;
     char msg[512]; int rc = s2a_snap_extent_selftest(getenv("TMPDIR"), 0, msg, sizeof msg);
     LOG("%s即时存档自检（后备文件按块查）：%s；%s", rc ? "【红】" : "", rc ? "不通" : "通过", msg);
+}
+// 映射对账（snapregions.h，D-CC27）：regions.bin = "SRG1" + 块数 u32 + 块表（snap_region 原样）。写不成只报黄、不拦存档（恢复时这份快照就不对账、不重开）
+enum { SNAP_REGIONS_MAGIC = 0x31475253u };   // "SRG1"
+static int close_sync(FILE *f);   // 下文（写完刷盘再关）
+static snap_region *g_snap_rg; static int g_snap_nrg = -1;   // 恢复局读进来的快照时块表（崩溃现场查）；-1 = 没有（不是恢复局 / 旧快照没这个文件）
+static void snap_regions_save(const char *dir) {
+    double t0 = now_s(); uint64_t b, s; s2a_window_get(&b, &s); snap_region *rg = NULL; int n = snap_regions_scan(b, s, &rg); double t1 = now_s();   // 计时：冻结中这一步占多少（存档停顿里能单独看出来）
+    char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = n >= 0 ? fopen(p, "wb") : NULL; uint32_t mg = SNAP_REGIONS_MAGIC, nn = (uint32_t)(n > 0 ? n : 0);
+    int bad = !f || fwrite(&mg, 4, 1, f) != 1 || fwrite(&nn, 4, 1, f) != 1 || (nn && fwrite(rg, sizeof *rg, nn, f) != nn);
+    if (f) bad |= close_sync(f);
+    double t2 = now_s(); uint64_t rd = 0; for (int i = 0; i < n; i++) if (rg[i].prot & VM_PROT_READ) rd += rg[i].hi - rg[i].lo;
+    if (bad) LOG("【黄】即时存档：窗口可访问块表没写成（映射对账诊断缺这份，不影响存档）");
+    else LOG("即时存档：窗口可访问块 %d 段（可读合计 %llu MB），记进 regions.bin 供恢复对账（冻结中用时：查映射 %.1f ms、写盘 %.1f ms）", n, (unsigned long long)(rd >> 20), (t1 - t0) * 1e3, (t2 - t1) * 1e3);
+    free(rg);
+}
+// 恢复收尾：读快照时的块表（留着给崩溃现场查），逐块对账，报「快照时可读、现在不可读」的段，并按表重开（D-CC27 根修：快照只存非零页，
+//   快照时可读、全零、又不在内存账（堆 / 物理映射 / 映射表 / TLR / 确定性 arena）里的块恢复后一直是保留的 ---，游戏一读就 SIGBUS）。
+//   写跟踪管着的页单独一类、照原样不动（graphics/track/track.c 状态非 0 的页；直连局本模块不保护任何页）
+uint64_t s2a_track_page_info(uint64_t addr) __attribute__((weak));   // graphics/track/track.c
+static int snap_tracked_page(uint64_t p) { uint64_t i = s2a_track_page_info ? s2a_track_page_info(p) : UINT64_MAX; return i != UINT64_MAX && (i & 0xff) != 0; }
+static void snap_regions_check(const char *dir) {
+    char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = fopen(p, "rb"); uint32_t mg = 0, nn = 0;
+    if (!f) { LOG("即时存档恢复：这份快照没有窗口可访问块表（旧版存的），不对账"); return; }
+    snap_region *rg = NULL;
+    if (fread(&mg, 4, 1, f) != 1 || mg != SNAP_REGIONS_MAGIC || fread(&nn, 4, 1, f) != 1 || nn > (1u << 24) || !(rg = malloc(sizeof *rg * (nn ? nn : 1))) || (nn && fread(rg, sizeof *rg, nn, f) != nn)) {
+        fclose(f); free(rg); LOG("【黄】即时存档恢复：窗口可访问块表读不了，不对账"); return; }
+    fclose(f); free(g_snap_rg); g_snap_rg = rg; g_snap_nrg = (int)nn;
+    snap_region m[8]; uint64_t bytes = 0; int k = snap_regions_diff(rg, (int)nn, m, 8, &bytes);
+    if (!k) { LOG("即时存档恢复：映射对账 快照时可读的 %u 段现在都可读", nn); return; }
+    LOG("即时存档恢复：映射对账 快照时可读、现在不可读 %d 段 %llu KB（前 %d 段如下），按快照时的权限重开", k, (unsigned long long)(bytes >> 10), k < 8 ? k : 8);
+    for (int i = 0; i < k && i < 8; i++) { char a[4], c[4]; snap_prot_str(m[i].prot, a); snap_prot_str(m[i].max, c);
+        LOG("  [%#llx, %#llx) %llu KB：快照时 %s，现在 %s", (unsigned long long)m[i].lo, (unsigned long long)m[i].hi, (unsigned long long)((m[i].hi - m[i].lo) >> 10), a, c); }
+    uint64_t sk = 0, fl = 0, n = snap_regions_reopen(rg, (int)nn, (uint64_t)getpagesize(), snap_tracked_page, &sk, &fl);
+    LOG("%s即时存档恢复：映射对账 重开 %llu 页（零页），写跟踪管着的 %llu 页照原样，打不开 %llu 页", fl ? "【红】" : "", (unsigned long long)n, (unsigned long long)sk, (unsigned long long)fl);
+}
+// 崩溃现场查（crash.c fault_region_note，弱引用）：-1 = 本局没有快照时块表；0 = 不在快照时可访问的块里；1 = 在，回块起止与快照时权限。不分配、不加锁
+int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) {
+    if (g_snap_nrg < 0 || !g_snap_rg) return -1;
+    const snap_region *r = snap_regions_find(g_snap_rg, g_snap_nrg, a); if (!r) return 0;
+    *lo = r->lo; *hi = r->hi; *prot = r->prot; return 1;
 }
 static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     uint64_t base, size; s2a_window_get(&base, &size); const uint64_t pg = 0x4000, CH = 8ull << 20;
@@ -343,6 +397,8 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     g_ext_n = g_ext_b = g_ext_old_nz = g_ext_new_nz = g_ext_miss = 0; g_ext_fallback = 0; { const char *e = getenv("S2A_SNAP_EXTENT_CHECK"); g_ext_check = e && *e == '1'; }
     g_dump_noread = 0; g_dump_noread_b = 0; g_dump_released = 0; g_ndup = 0;
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
+    static char pre_wv[SNAP_PRE_WIN]; size_t pre_pages = 0; double pre_s = 0, t_scan0 = now_s();   // 多核先取回：当前窗口要看的页（snap_win_want）、取回页数、用时
+    static uint8_t ps_cls[SNAP_PRE_WIN]; static uint64_t ps_h[SNAP_PRE_WIN]; size_t ps_i0 = 0, ps_n = 0, ps_pages = 0; double ps_s = 0;   // 多核先判零：当前窗口第 ps_i0 + k 页的判零 / 哈希（ps_n = 0：这个窗口没先算）
     // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零
     for (vm_address_t a = base; a < base + size; ) {   // vm_region_*_64：iOS SDK 不给 mach_vm.h（同 vawin.c / far.c）
         vm_address_t r = a; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
@@ -389,15 +445,29 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             // 看门狗：一段里逐页判零每 4096 页（64 MB）报一次时刻。文件后备下一段可达几十 GB、页要从文件读回，整段扫完超过 10 秒，
             //   原先只在段与段之间报，被当成卡住放弃（Mac 强制文件后备一款游戏 62 GB 窗口，卡在 dump_mem 本身）
             if (!(i & 4095)) { s2a_snap_progress(NULL); if (atomic_load(&g_snap_abandoned)) break; }
+            // 多核先取回（snap_dw.h）：每到一个 64 MB 窗口的开头（刚报过看门狗进度），先定出这个窗口里逐页循环真会看的页，
+            //   再并行把其中被系统压缩 / 换出的页读回来；不可读段经只读别名读。文件后备开着也做
+            if (!(i % SNAP_PRE_WIN)) {
+                double tp = now_s(); size_t wn = (i + SNAP_PRE_WIN < np ? i + SNAP_PRE_WIN : np) - i, tried = 0;
+                size_t wcand = snap_win_want(pre_wv, vec, i, i + wn, lo, pg, noread, s2a_snap_page_released, sb, sn, ns);
+                snap_pretouch_seg(lo + i * pg, pg, pre_wv, 0, wn, noread, &g_snap_abandoned, &tried);
+                pre_pages += tried; pre_s += now_s() - tp; if (atomic_load(&g_snap_abandoned)) break;
+                // 多核先判零、先算哈希（snap_dw.h snap_prescan）：整个窗口建成滑动别名块（下面 snap_alias_at 直接命中它），多核把要看的页先算好；
+                //   逐页循环查表、顺序不变。别名建不出：这个窗口照旧逐页算（下面 snap_alias_at 再建小块，还建不出才放弃）
+                tp = now_s(); ps_i0 = i; ps_n = 0;
+                if (wcand >= SNAP_PRE_MIN) { snap_alias_unmap(&blk); const uint8_t *wq = snap_alias_map(&blk, lo + i * pg, (uint64_t)wn * pg);
+                    if (wq && snap_prescan(wq, pg, pre_wv, 0, wn, hk && hv, page_zero, page_hash, ps_cls, ps_h, &g_snap_abandoned)) { ps_n = wn; ps_pages += wcand; } }
+                ps_s += now_s() - tp; if (atomic_load(&g_snap_abandoned)) break; }
+            uint8_t pc = i - ps_i0 < ps_n ? ps_cls[i - ps_i0] : 0;   // 这一页先算好的结果：0 没算 / 1 全零 / 2 非零（哈希在 ps_h）
             if (!(vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) continue;
             // 游戏已释放、宿主还没清零的页（文件后备懒清零：设成不可访问、内容是作废的旧数据，再放出来时才清零）：语义上是零页，不存——
             //   原先它们按「不可读但有用」临时加读整段存进快照（iPhone 缺省开文件后备，小游戏释放过的堆全进了快照）
             if (noread && s2a_snap_page_released && s2a_snap_page_released(pa)) { g_dump_released++; continue; }
             if (in_ranges(pa, sb, sn, ns)) continue;
             const uint8_t *pp = snap_alias_at(&blk, pa, pg, lo, hi, CH); if (!pp) { afail = 1; break; }   // 经别名读（见 snapalias.h）
-            if (page_zero(pp)) continue;
+            if (pc == 1 || (!pc && page_zero(pp))) continue;
             if (hk && hv) {   // 按内容去重（见 page_hash）
-                double th = now_s(); uint64_t h = page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
+                double th = now_s(); uint64_t h = pc == 2 ? ps_h[i - ps_i0] : page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
                 while (hk[j]) {
                     if (hk[j] == h) {   // 比对的那一页同样经别名读：在当前块里直接取，否则临时映一页
                         int same = 0; uint64_t q = hv[j];
@@ -422,10 +492,20 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         if (afail) break;
     }
     if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
-    // 2) 并行压缩、按序写出（每批 64 段）
+    double t_scan = now_s() - t_scan0, t_wr0 = now_s();
+    // 写 mem2.bin 直写、不经文件缓存（snap_dw.h；开不了自动退回 fwrite，写出的字节相同）。已放弃 / 别名建不出的这次不分缓冲
+    snap_dw dw; snap_dw_begin(&dw, f, !atomic_load(&g_snap_abandoned) && !afail);
+    // 写盘队列（snap_wq.h）：队列里最多等着「离单进程内存上限的四分之一」、封顶 1 GB，超过了下一批压缩先等写盘。不设下限：
+    //   内存紧的机器上限小，退化成写完一批再压下一批（同原先；一批自己最多 512 MB 的缓冲原先就有）
+    memset(&g_dm_wq, 0, sizeof g_dm_wq);
+    snap_wq wq; { uint64_t qcap = s2a_host_mem_avail() / 4; if (qcap > (1024ull << 20)) qcap = 1024ull << 20;
+                  snap_wq_start(&wq, &dw, (size_t)qcap, &g_snap_abandoned); g_dm_wq.cap = qcap; }
+    { const char *sl = getenv("S2A_SNAP_TEST_WQ_SLOW_MS"); g_dm_slow_us = sl ? (useconds_t)atoi(sl) * 1000 : 0; if (g_dm_slow_us) wq.delay = dm_test_slow; }   // 实测用：写盘线程每段写之前停这么多毫秒（模拟盘慢，看放开后游戏受不受影响）
+    // 2) 并行压缩、按序交写盘队列（每批 64 段）
     uint64_t raw = 0, comp = 0; int e = afail;
     for (int b0 = 0; b0 < nsp && !e; b0 += 64) {
         if (atomic_load(&g_snap_abandoned)) { e = 1; break; }   // 放弃后游戏在跑、不可读段已收回权限：再读会崩（原先接着压下一批，崩在 lz4 编码里）
+        { double w0 = now_s(); if (snap_wq_wait_below(&wq, wq.cap, snap_progress_tick)) { e = 1; break; } g_dm_wq.wait += now_s() - w0; }   // 队列满了等写盘（写盘每前进一段报一次看门狗）
         int bn = nsp - b0 < 64 ? nsp - b0 : 64; uint8_t **out = calloc(64, sizeof *out); size_t *ol = calloc(64, sizeof *ol); uint8_t *bad = calloc(64, 1);
         s2a_snap_progress(NULL);   // 看门狗：层内每批报一次时刻
         dispatch_apply((size_t)bn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
@@ -434,19 +514,43 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             if (!out[k]) { bad[k] = 1; snap_alias_unmap(&al); return; }
             ol[k] = compression_encode_buffer(out[k], s.n, src, s.n, NULL, COMPRESSION_LZ4);
             if (!ol[k]) memcpy(out[k], src, s.n);   // 压不了：原样存（照旧按 cl = 段长写），数据先从别名拷出来，写盘时别名已放
+            // 压好的段把缓冲缩到实际长度：要在写盘队列里排着，按段长占着的话队列里 1 GB 数据要占近 2 GB 地址空间
+            if (ol[k] && ol[k] < s.n) { uint8_t *sh = realloc(out[k], ol[k]); if (sh) out[k] = sh; }
             snap_alias_unmap(&al);
         });
         for (int k = 0; k < bn && !e; k++) if (bad[k]) { e = 1; LOG("【红】即时存档：游戏内存段 %#llx +%llu 建只读别名或分配缓冲失败，放弃这次存档（游戏照常跑）", (unsigned long long)sp[b0 + k].a, (unsigned long long)sp[b0 + k].n); }
         for (int k = 0; k < bn && !e; k++) {
             span_t s = sp[b0 + k]; uint64_t cl = ol[k] ? ol[k] : s.n;
-            e |= fwrite(&s.a, 8, 1, f) != 1 || fwrite(&s.n, 8, 1, f) != 1 || fwrite(&cl, 8, 1, f) != 1;
-            e |= fwrite(out[k], 1, cl, f) != cl;
+            if (atomic_load(&g_snap_abandoned)) { e = 1; break; }   // 放弃了这份就作废，不再交
+            // 记录头（地址、原长、存的长度）+ 数据交写盘队列，写出的字节同逐段 snap_dw_put。out[k] 归队列，写完它放
+            e |= snap_wq_put(&wq, s.a, s.n, cl, out[k]); out[k] = NULL;
             raw += s.n; comp += cl;
         }
-        for (int k = 0; k < bn; k++) free(out[k]);
+        for (int k = 0; k < bn; k++) free(out[k]);   // 没交出去的（出错 / 放弃）在这里放
         free(out); free(ol); free(bad);
     }
-    uint64_t z = 0; e |= fwrite(&z, 8, 1, f) != 1;
+    g_dm_wq.comp = now_s() - t_wr0 - g_dm_wq.wait;
+    // 游戏内存到这里全部读出、压好了（后面只写队列里自己的缓冲）：可以放开游戏。出错 / 放弃的这次不调（照旧走收尾）
+    if (!e && !atomic_load(&g_snap_abandoned) && g_dm_read_done) { g_dm_wq.left = snap_wq_queued(&wq);
+        // 盘快满（写完剩下的以后物理空闲不到 2 GB）时不放开：这时写盘会被系统现腾空间拖到十几秒，放开了游戏是画面冻住、逻辑照跑（snap_wq.h snap_thaw_space_ok）
+        struct statfs sf; int known = !fstatfs(fileno(f), &sf); g_dm_wq.free_b = known ? (uint64_t)sf.f_bavail * (uint64_t)sf.f_bsize : 0; g_dm_wq.free_known = known;
+        g_dm_wq.tight = !snap_thaw_space_ok(getenv("S2A_SNAP_THAW_LATE"), known, g_dm_wq.free_b, g_dm_wq.left);
+        if (!g_dm_wq.tight && g_dm_read_done()) e = 1; }
+    if (e) snap_wq_cancel(&wq);   // 出错 / 放弃：队列里剩的只放不写
+    if (snap_wq_wait_below(&wq, 0, snap_progress_tick)) e = 1;
+    g_dm_wq.peak = wq.peak; if (snap_wq_finish(&wq)) e = 1;   // 等写盘线程写完、收掉；之后 dw 归本线程
+    // 诊断：写盘线程这次怎么过的（iPad 上放开游戏后偶尔拖到十几秒：分清是 write 本身慢、放缓冲慢，还是写盘线程空等）
+    if (dw.direct) LOG("即时存档拆账（写盘线程）：直写 %u 次、合计 %.2f 秒、最长一次 %.0f ms、超过 100 ms 的 %u 次；放缓冲合计 %.2f 秒、最长一次 %.0f ms；空等来货 %.2f 秒",
+                       dw.w_n, dw.w_ns / 1e9, dw.w_max / 1e6, dw.w_slow, wq.free_ns / 1e9, wq.free_max / 1e6, wq.idle_ns / 1e9);
+    if (e) snap_dw_cancel(&dw);   // 出错 / 放弃：缓冲里剩的不写
+    int direct = dw.direct; uint64_t z = 0; e |= snap_dw_put(&dw, &z, 8); e |= snap_dw_end(&dw); g_dm_wq.rest = now_s() - t_wr0 - g_dm_wq.comp - g_dm_wq.wait;
+    LOG("即时存档：游戏内存扫描 %.2f s（其中多核先取回 %.0f MB 用 %.2f s、多核先判零 %.0f MB 用 %.2f s）、压缩 %.2f s（途中等写盘 %.2f s）、读完后写完剩下的 %.2f s（%s）；"
+        "写盘队列上限 %llu MB、峰值 %llu MB、读完那一刻还没写的 %llu MB", t_scan, pre_pages * (double)pg / 1048576.0, pre_s, ps_pages * (double)pg / 1048576.0, ps_s,
+        g_dm_wq.comp, g_dm_wq.wait, g_dm_wq.rest, direct ? "直写，不经文件缓存" : "经文件缓存",
+        (unsigned long long)(g_dm_wq.cap >> 20), (unsigned long long)(g_dm_wq.peak >> 20), (unsigned long long)(g_dm_wq.left >> 20));
+    if (g_dm_wq.tight) LOG("【黄】即时存档：存储空间紧（读完那一刻存档所在盘物理空闲 %llu MB、还要写 %llu MB，写完剩不到 %llu MB），这次没提前放开游戏、停到写完；腾出空间后恢复读完就放开",
+                           (unsigned long long)(g_dm_wq.free_b >> 20), (unsigned long long)(g_dm_wq.left >> 20), (unsigned long long)(SNAP_THAW_SPACE_MARGIN >> 20));
+    else if (g_dm_wq.free_known) LOG("即时存档拆账（空间）：读完那一刻存档所在盘物理空闲 %llu MB、还要写 %llu MB", (unsigned long long)(g_dm_wq.free_b >> 20), (unsigned long long)(g_dm_wq.left >> 20));
     if (gfd >= 0) LOG("即时存档：客体内存文件后备 已写回文件、不在内存里的页 %llu 个按文件数据区补存（%.1f MB）；按块查：有数据 %llu 段 %.1f MB，兜底 %d 次", (unsigned long long)nfile, nfile * (double)pg / 1048576.0,
                       (unsigned long long)g_ext_n, g_ext_b / 1048576.0, g_ext_fallback);
     if (gfd >= 0 && g_ext_check) LOG("%s即时存档对照：旧方法（整段读回判零）非零页 %llu 个、新方法（按块查）标到其中 %llu 个、漏 %llu 个", g_ext_miss ? "【红】" : "",
@@ -460,6 +564,13 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
 
 // ---------- 存 ----------
 static FILE *open_in(const char *dir, const char *name, const char *mode) { char p[2048]; snprintf(p, sizeof p, "%s/%s", dir, name); return fopen(p, mode); }
+// 清单「完整」标记（12-11）：0.8.0 起快照贴图改 LZ4，0.7.x 只解得开 LZFSE，读新快照不崩但贴图缺块、读档后画面花 / 黑且不提示。
+//   新快照把完整标记写成新键 SNAP_DONE_KEY：0.7.x 只认旧键「完整」（判快照可用、恢复前核清单都看它），看不到新键 = 这款没有可用快照，不读、不花；
+//   本版读时新旧两键都认（旧版存的快照照常可用）。发版说明：0.8.0 起存的即时存档旧版本看不到，回到旧版本请用游戏内存档
+#define SNAP_DONE_KEY "完整2"
+static void man_done(FILE *f, int ok) { fprintf(f, SNAP_DONE_KEY "\t%d\n", ok); }   // 清单最后一行：写完才落盘
+static int man_get(const char *dir, const char *key, char *out, size_t n);
+static int snap_complete(const char *dir) { char v[16]; return (!man_get(dir, SNAP_DONE_KEY, v, sizeof v) && !strcmp(v, "1")) || (!man_get(dir, "完整", v, sizeof v) && !strcmp(v, "1")); }
 static int close_sync(FILE *f) { int e = fflush(f) || fsync(fileno(f)); return fclose(f) || e ? -1 : 0; }
 #include <fts.h>
 void s2a_snap_rmtree(const char *path);   // snapdel.c：删整棵目录（快照的临时 / 旧目录）；不存在不算错
@@ -483,6 +594,7 @@ void s2a_snap_thaw(void);   // thread.c
 static _Atomic(const char *) g_snap_layer;
 static _Atomic uint64_t g_snap_tick;
 static _Atomic int g_snap_done_once, g_snap_abandoned, g_snap_dog_on;
+static _Atomic uint64_t g_snap_early_ns;   // 诊断：这次存档读完就放开游戏的时刻（CLOCK_UPTIME_RAW 纳秒；0 = 没放开 / 已收尾），看门狗据此抓「放开后迟迟写不完」的线程现场
 // 逐层实占（存档途中被系统按内存收掉的诊断，玩家包也开）：每层一行「进入时实占 / 层内峰值 / 层内离上限最少」，层内长循环的进度报点顺手采样。
 //   一次存档约 20 行。离上限 = s2a_host_mem_avail（iPhone：os_proc_available_memory；Mac：系统随时能收回给本进程的部分）。只在存档 / 恢复线程上调（两者不同时跑）
 uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c
@@ -512,7 +624,7 @@ static void snap_finish(int ok, const char *dir, int exit_after);
 // 这次存档只收尾一次：看门狗放弃了的，存档线程后来走到收尾时只放开「正在存」
 static void snap_finish_once(int ok, const char *dir, int exit_after) {
     snap_fp_flush();   // 最后一层的实占行
-    atomic_store(&g_snap_dog_on, 0);
+    atomic_store(&g_snap_dog_on, 0); atomic_store(&g_snap_early_ns, 0);
     if (atomic_exchange(&g_snap_done_once, 1)) { atomic_store(&g_snap_busy, 0); LOG("即时存档：看门狗放弃过的那次存档线程现在才走完（结果作废），之后可以再存"); return; }
     snap_finish(ok, dir, exit_after);
 }
@@ -555,6 +667,10 @@ static void *snap_dog(void *arg) {
         // 先取存档线程报的时刻、再取现在：反过来的话存档线程恰在两次读之间报一次（层内长循环报得很密），报的时刻晚于「现在」，
         //   无符号相减下溢成约 1.8e10 秒，好好的存档被当成卡住放弃（玩家诊断包 7 次「存档卡在「游戏内存」18446744073.7 秒」）。饱和减兜底
         uint64_t tick = atomic_load(&g_snap_tick), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = now > tick ? now - tick : 0;
+        {   // 诊断：放开游戏后 2.5 秒还没写完 = 不正常（平时不到 1 秒）。抓各线程现场，隔 3 秒再抓一次，一次存档最多两次；不放弃存档
+            static _Thread_local int nd; static _Thread_local uint64_t last; uint64_t en = atomic_load(&g_snap_early_ns);
+            if (en && atomic_load(&g_snap_dog_on) && now > en + 2500000000ull && nd < 2 && now > last + 3000000000ull) { nd++; last = now;
+                LOG("【黄】即时存档诊断：放开游戏后 %.1f 秒还没写完（第 %d 次抓），下面是各线程现场", (now - en) / 1e9, nd); snap_dump_threads(); } }
         if (!atomic_load(&g_snap_dog_on) || idle < SNAP_DOG_NS) continue;
         const char *ly = atomic_load(&g_snap_layer);
         LOG("【红】即时存档：存档卡在「%s」%.1f 秒没前进，放弃这次存档、游戏照常跑；下面是各线程现场（报修用）", ly ? ly : "?", idle / 1e9);
@@ -585,6 +701,19 @@ static void snap_finish(int ok, const char *dir, int exit_after) {
     if (g_snap_done_cb) g_snap_done_cb(ok, dir);
 }
 static void snap_take_(const char *final_dir, int exit_after);
+// 读完就放开游戏：dump_mem 把游戏内存全部读出、压好后调（见 g_dm_read_done）。这时快照要的游戏状态都已取完——
+//   存档树已克隆，服务层共享内存 / 内核账 / 句柄 / 图形层 / 请求日志 / 音频都已写，清单里随游戏变的项（模块落点、命令记录区、线程停法、布局指纹）已写进清单前半，
+//   游戏内存在我们自己的缓冲里。先照原样核对阻塞请求（s2a_snap_cs_moved 要在放开前问：放开后请求照常完成，再问就都算「完成了」），再放开游戏；
+//   之后写盘、memdup.bin、清单后半、换上新快照都在游戏跑着的时候做。回非零 = 有进了请求日志的阻塞请求在存档途中完成，这次作废（剩下的不写）。
+//   盘快满的这次不放开（写完剩下的以后物理空闲不到 2 GB：写盘会拖到十几秒、放开了是画面冻住而游戏照跑，见 snap_wq.h snap_thaw_space_ok，dump_mem 里读完那一刻判）；
+//   S2A_SNAP_THAW_LATE=1：一律全部写完才放开（排查用），=0：一律读完就放开（不看空间，对照用）；存完退出进程的测试模式（exit_after）也照旧不提前放开
+static int g_early_done, g_early_mv; static double g_early_t;
+static int snap_read_done(void) {
+    int s2a_snap_cs_moved(void);
+    g_early_mv = s2a_snap_cs_moved(); g_early_done = 1;
+    s2a_snap_thaw(); g_early_t = now_s(); atomic_store(&g_snap_early_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // 诊断：见 g_snap_early_ns
+    return g_early_mv != 0;
+}
 static void snap_take(const char *final_dir) { const char *x = getenv("S2A_SNAP_EXIT"); snap_take_(final_dir, x && *x == '1'); }   // 测试定时器：缺省同产品（存完接着玩），S2A_SNAP_EXIT=1 存完退出
 static void snap_take_(const char *final_dir, int exit_after) {
     double t0 = now_s();
@@ -592,7 +721,7 @@ static void snap_take_(const char *final_dir, int exit_after) {
     static char tmpd[2048]; snprintf(tmpd, sizeof tmpd, "%s.new", final_dir); rmtree(tmpd);
     const char *dir = tmpd;
     if (mkdir(dir, 0755)) { LOG("【红】即时存档：建不了快照临时目录 %s（errno %d），不存", dir, errno); snap_finish_once(0, final_dir, 0); return; }
-    snap_dog_start(final_dir, exit_after);
+    atomic_store(&g_snap_early_ns, 0); snap_dog_start(final_dir, exit_after);
     s2a_snap_progress("存档目录哈希"); snap_id id; current_id(&id);   // 冻结前算存档目录哈希（冻结后游戏不再写）
     s2a_snap_progress("验证截图");
     {   // 存档时刻的画面：整帧 a_last.png（验证用）+ 320×180 缩略图 thumb.png（游戏库卡片 / 提示 / 启动器 / 备份清单读它）
@@ -608,7 +737,7 @@ static void snap_take_(const char *final_dir, int exit_after) {
     // 冻结后再算一次存档目录哈希：两次不一致 = 冻结前一刻游戏在写存档，这份快照不可信（拒绝写出）
     s2a_snap_progress("存档目录复核"); char save2[80]; int n2; save_dir_hash(save2, &n2);
     if (strcmp(save2, id.save)) { LOG("【黄】即时存档：冻结前后存档目录哈希不同（游戏正在写存档），这次不存；游戏照常跑，旧快照（如有）原样保留"); rmtree(dir); snap_finish_once(0, final_dir, exit_after); return; }
-    int e = 0; uint64_t raw = 0, comp = 0; int nreg = 0;
+    int e = 0; uint64_t raw = 0, comp = 0; int nreg = 0; FILE *fman = NULL;   // fman：清单文件，前半冻结中写、后半存完写（见下面「清单」）
     char sfull[80]; int sfn = 0; save_full_hash(sfull, &sfn);
     { char root[2048], dst[2048]; save_root(root, sizeof root); snprintf(dst, sizeof dst, "%s/save_tree", dir);
       struct stat rs; if (lstat(root, &rs) && errno == ENOENT) { if (mkdir(dst, 0755)) { LOG("【红】即时存档：建空存档树失败（errno %d）", errno); e = 1; } }   // 还没有存档目录：存一棵空树
@@ -633,17 +762,8 @@ static void snap_take_(const char *final_dir, int exit_after) {
     { char p[2048]; snprintf(p, sizeof p, "%s/audio.bin", dir); e |= !S2A_SnapAudioSave || S2A_SnapAudioSave(p) != 0; }
     double t3 = now_s();
     if (atomic_load(&g_snap_abandoned)) goto abandoned;
-    // 游戏内存写 mem2.bin（记录格式同旧 mem.bin），按内容去重的页另记 memdup.bin。换文件名：旧版宿主不认 memdup.bin，读到 mem.bin 会把重复页留成零；
-    //   换名后旧版找不到 mem.bin、恢复直接失败照常开局。读（load_mem）先找 mem2.bin、没有再读 mem.bin（之前的快照照常能恢复）
-    s2a_snap_progress("游戏内存"); f = open_in(dir, "mem2.bin", "wb"); e |= !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f);
-    if (!e) { FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;   // "1DUP"
-        e |= !fd || fwrite(&mg, 4, 1, fd) != 1 || fwrite(&nd, 8, 1, fd) != 1 || (nd && fwrite(g_dup, sizeof *g_dup, (size_t)nd, fd) != (size_t)nd);
-        if (fd) e |= close_sync(fd); }
-    free(g_dup); g_dup = NULL; g_cdup = 0;
-    double t4 = now_s();
-    { int s2a_snap_cs_moved(void); int mv = s2a_snap_cs_moved();   // 在服务请求里阻塞、按入口记、进了请求日志的线程：存档途中它的请求完成了，可能已建句柄、改了正在写的内核账——这次不算（不进日志的照存，见 thread.c）
-      if (mv) { LOG("【黄】即时存档：%d 条进了请求日志的阻塞请求在存档途中等到了回复，这次不存（游戏照常跑；换个时机再存）", mv); e = 1; } }
-    if (atomic_load(&g_snap_abandoned)) goto abandoned;
+    // 清单前半在读游戏内存之前、冻结中写：游戏内存读完就放开游戏（snap_read_done），清单里随游戏变的项（模块落点、命令记录区、线程停法、宿主结构布局指纹）
+    //   要取冻结那一刻的。各行的顺序、内容同原先；文件开着留给后半（fman）
     s2a_snap_progress("清单"); f = open_in(dir, "manifest.tsv", "w");
     if (f) {
         fprintf(f, "版本\t1\n构建号\t%s\n宿主二进制\t%s\n程序号\t%s\n窗口\t%s\n布局\t%s\n存档目录\t%s\n存档文件数\t%d\n", id.build, id.exe, id.prog, id.win, id.layout, id.save, id.save_n);
@@ -662,10 +782,32 @@ static void snap_take_(const char *final_dir, int exit_after) {
         { void s2a_snap_arena_get(uint64_t *, uint64_t *, uint64_t *); uint64_t s2a_snap_arena_len(void); uint64_t cb = 0, cu = 0, vu = 0; s2a_snap_arena_get(&cb, &cu, &vu);
           fprintf(f, "命令记录区\t%llu\t%llu\n", (unsigned long long)cb, (unsigned long long)s2a_snap_arena_len()); }
         fprintf(f, "线程\t%d\n停法\t入口 %d 出口 %d 等待 %d 睡眠 %d 已退出 %d 未启动 %d\n冻结到齐_us\t%d\n", nthr, nst[1], nst[2], nst[3], nst[4], nst[5], nst[6], us);
-        fprintf(f, "内存段\t%d\n内存原始_MB\t%.1f\n内存压缩后_MB\t%.1f\n", nreg, raw / 1048576.0, comp / 1048576.0);
-        fprintf(f, "耗时_哈希_s\t%.3f\n耗时_冻结_s\t%.3f\n耗时_内存账内核账_s\t%.3f\n耗时_内存_s\t%.3f\n完整\t%d\n", t1 - t0, t2 - t1, t3 - t2, t4 - t3, !e);
-        e |= close_sync(f);
+        fman = f;
     } else e = 1;
+    if (atomic_load(&g_snap_abandoned)) goto abandoned;
+    // 游戏内存写 mem2.bin（记录格式同旧 mem.bin），按内容去重的页另记 memdup.bin。换文件名：旧版宿主不认 memdup.bin，读到 mem.bin 会把重复页留成零；
+    //   换名后旧版找不到 mem.bin、恢复直接失败照常开局。读（load_mem）先找 mem2.bin、没有再读 mem.bin（之前的快照照常能恢复）
+    g_early_done = 0; { const char *tl = getenv("S2A_SNAP_THAW_LATE"); g_dm_read_done = exit_after || (tl && *tl == '1') ? NULL : snap_read_done; }   // 读完就放开（见 snap_read_done）
+    snap_regions_save(dir);   // 冻结中、读游戏内存之前（读完就放开时游戏线程会接着改映射）
+    s2a_snap_progress("游戏内存"); f = open_in(dir, "mem2.bin", "wb"); e |= !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f);
+    g_dm_read_done = NULL;
+    if (!e) { FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;   // "1DUP"
+        e |= !fd || fwrite(&mg, 4, 1, fd) != 1 || fwrite(&nd, 8, 1, fd) != 1 || (nd && fwrite(g_dup, sizeof *g_dup, (size_t)nd, fd) != (size_t)nd);
+        if (fd) e |= close_sync(fd); }
+    free(g_dup); g_dup = NULL; g_cdup = 0;
+    double t4 = now_s();
+    { int s2a_snap_cs_moved(void); int mv = g_early_done ? g_early_mv : s2a_snap_cs_moved();   // 读完就放开的这次，放开前已问过（snap_read_done）
+      // 在服务请求里阻塞、按入口记、进了请求日志的线程：存档途中它的请求完成了，可能已建句柄、改了正在写的内核账——这次不算（不进日志的照存，见 thread.c）
+      if (mv) { LOG("【黄】即时存档：%d 条进了请求日志的阻塞请求在存档途中等到了回复，这次不存（游戏照常跑；换个时机再存）", mv); e = 1; } }
+    if (atomic_load(&g_snap_abandoned)) goto abandoned;
+    // 清单后半（内存统计、耗时、「完整」）：前半在游戏内存之前、冻结中已写，文件一直开着。「完整」仍是最后一行、写完才落盘
+    s2a_snap_progress("清单收尾");
+    if (fman) {
+        fprintf(fman, "内存段\t%d\n内存原始_MB\t%.1f\n内存压缩后_MB\t%.1f\n", nreg, raw / 1048576.0, comp / 1048576.0);
+        fprintf(fman, "耗时_哈希_s\t%.3f\n耗时_冻结_s\t%.3f\n耗时_内存账内核账_s\t%.3f\n耗时_内存_s\t%.3f\n", t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+        man_done(fman, !e);
+        e |= close_sync(fman); fman = NULL;
+    }
     LOG("%s即时存档：写到 %s；冻结 %d us（线程 %d：入口 %d 出口 %d 等待 %d 睡眠 %d 已退出 %d 未启动 %d）；内存 %.0f MB → %.0f MB；哈希 %.2f s、冻结 %.2f s、账 %.2f s、内存 %.2f s；存档目录 %d 个文件 %.12s…",
         e ? "【红】" : "", dir, us, nthr, nst[1], nst[2], nst[3], nst[4], nst[5], nst[6], raw / 1048576.0, comp / 1048576.0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, id.save_n, id.save);
     if (!e && atomic_load(&g_snap_abandoned)) { e = 1; LOG("【红】即时存档：看门狗已放弃这次存档，写完的不换上"); }
@@ -674,9 +816,13 @@ static void snap_take_(const char *final_dir, int exit_after) {
         if (s2a_snap_swap_in(dir, final_dir)) { LOG("【红】即时存档：新快照换不上（errno %d），旧快照原样保留", errno); rmtree(dir); e = 1; }
         else LOG("即时存档：新快照已换上 %s", final_dir);
     } else { rmtree(dir); LOG("【红】即时存档：这次没存成，临时目录已删，旧快照（如有）原样保留"); }
+    { double te = now_s();   // 游戏停了多久：从发起冻结到放开（全部写完才放开的这次，放开在紧接着的收尾里）
+      LOG("即时存档：%s，游戏停了 %.2f 秒；放开后后台又用了 %.2f 秒（写完剩下的、清单、换上）", g_early_done ? "读完游戏内存就放开" : "全部写完才放开",
+          (g_early_done ? g_early_t : te) - t1, g_early_done ? te - g_early_t : 0.0); }
     snap_finish_once(!e, final_dir, exit_after);
     return;
 abandoned:   // 看门狗放弃了：游戏已解冻，后面各层（服务层、图形、游戏内存）都在跟游戏同时改，不再碰；删临时目录、不换快照
+    if (fman) fclose(fman);   // 清单前半已开着的文件
     rmtree(dir); LOG("【红】即时存档：看门狗已放弃这次存档，存档线程停下（不再读游戏状态），临时目录已删");
     snap_finish_once(0, final_dir, exit_after);
 }
@@ -718,8 +864,8 @@ int s2a_snap_save_changed(const char *dir) {
     // 游戏库里（这一款还没起局、服务层没起）：存档在哪按快照清单记的数据根算（同恢复前核对的做法）
     if (!g_root_hint[0] && !man_get(dir, "数据根", g_root_hint_v, sizeof g_root_hint_v) && g_root_hint_v[0]) root_expand(g_root_hint_v, g_root_hint, sizeof g_root_hint);
     save_dir_hash(cur, &n); return strcmp(want, cur) != 0; }
-// 这一款有没有能用的快照：清单在、且「完整 1」
-int s2a_snap_exists(const char *dir) { char v[16]; if (dir && *dir && s2a_snap_recover(dir)) LOG("即时存档：上次换上没走完，旧快照已从 %s.old 恢复", dir); return dir && *dir && !man_get(dir, "完整", v, sizeof v) && !strcmp(v, "1"); }
+// 这一款有没有能用的快照：清单在、且完整（snap_complete：新键或旧键为 1）
+int s2a_snap_exists(const char *dir) { if (dir && *dir && s2a_snap_recover(dir)) LOG("即时存档：上次换上没走完，旧快照已从 %s.old 恢复", dir); return dir && *dir && snap_complete(dir); }
 static void *snap_req_main(void *a) { snap_take_((const char *)a, 0); free(a); return NULL; }
 int s2a_snap_request_save(const char *dir) {
     int g = s2a_snap_save_gate(); if (g) return g;   // -3 = 这一局请求日志超限、已放弃即时存档（snapsw.c），界面给专门提示
@@ -914,7 +1060,7 @@ int s2a_snap_restore_check(const char *dir) {
     snap_id id; current_id(&id);
     struct { const char *key, *cur; } it[] = { {"构建号", id.build}, {"宿主二进制", id.exe}, {"程序号", id.prog}, {"窗口", id.win}, {"布局", id.layout}, {"存档目录", id.save} };
     char v[256]; int bad = 0;
-    if (man_get(dir, "完整", v, sizeof v) || strcmp(v, "1")) { LOG("【红】即时存档恢复：%s 没有完整清单（存档中途失败或不是快照目录），拒绝恢复", dir); return -1; }
+    if (!snap_complete(dir)) { LOG("【红】即时存档恢复：%s 没有完整清单（存档中途失败或不是快照目录），拒绝恢复", dir); return -1; }
     for (size_t i = 0; i < sizeof it / sizeof it[0]; i++) {
         if (man_get(dir, it[i].key, v, sizeof v)) { LOG("【红】即时存档恢复：清单缺「%s」，拒绝恢复", it[i].key); bad++; continue; }
         if (strcmp(v, it[i].cur)) {
@@ -1003,15 +1149,17 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
     int hobad = 0;   // 交出指针 / 数据段换算失败（与解压失败分开计）
     g_blob_dir = dir;
     uint64_t nm = 0, nunres = 0, nsame = 0, *from = NULL, *to = NULL, *rg = calloc(128, 8), *rgto = calloc(64, 8), *hk = NULL, *hv = NULL; int nr2 = 0; size_t hcap = 1;
+    uint8_t *fden = NULL, *hd = NULL;   // 各项是不是成片函数桩（snap_hofix.h ①）：from[] 同下标 / hk[] 同槽
     { FILE *hf = open_in(dir, "handout.bin", "rb"); uint32_t mg = 0;
       if (!hf || fread(&mg, 4, 1, hf) != 1 || mg != HO_MAGIC || fread(&nm, 8, 1, hf) != 1) { LOG("【红】即时存档恢复：快照缺交出指针表（或是旧格式）"); hobad++; nm = 0; }
-      from = malloc(8 * (nm ? nm : 1)); to = malloc(8 * (nm ? nm : 1)); size_t k2 = 0;
+      from = malloc(8 * (nm ? nm : 1)); to = malloc(8 * (nm ? nm : 1)); size_t k2 = 0; fden = calloc(nm ? nm : 1, 1);
       for (uint64_t i = 0; i < nm; i++) { ho_ent he; if (fread(&he, sizeof he, 1, hf) != 1) { hobad++; break; } he.id[sizeof he.id - 1] = 0;
           uint64_t nv = handout_resolve(he.id);
           if (!nv) { if (nunres++ < 4) LOG("【红】即时存档恢复：交出的宿主指针 %#llx（%s）在本版解析不了", (unsigned long long)he.v, he.id); continue; }
           s2a_snap_handout_id(nv, he.id);   // 本进程的值按原身份登记：恢复局里再存时这些指针照样能换算
           if (nv == he.v) { nsame++; continue; }
-          from[k2] = he.v; to[k2++] = nv; }
+          from[k2] = he.v; if (fden) fden[k2] = (uint8_t)snap_hofix_class_dense(he.id);
+          to[k2++] = nv; }
       nm = k2;
       // 段：按名字找本进程的同名段；长度不同 = 布局变了，段内指针不能换算
       int na = 0; struct { uint64_t lo, n; char name[32]; } ar[64];
@@ -1025,20 +1173,19 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
       } else if (mg == HO_MAGIC) { LOG("【红】即时存档恢复：交出的宿主数据段表读不了"); hobad++; }
       if (hf) fclose(hf);
       if (nunres) hobad++;
-      while (hcap < nm * 4 + 4) hcap <<= 1; hk = calloc(hcap, 8); hv = calloc(hcap, 8);
-      for (size_t i = 0; i < nm; i++) { size_t j = (from[i] * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1); while (hk[j]) j = (j + 1) & (hcap - 1); hk[j] = from[i]; hv[j] = to[i]; } }
+      while (hcap < nm * 4 + 4) hcap <<= 1; hk = calloc(hcap, 8); hv = calloc(hcap, 8); hd = calloc(hcap, 1);
+      for (size_t i = 0; i < nm; i++) { size_t j = (from[i] * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1); while (hk[j]) j = (j + 1) & (hcap - 1); hk[j] = from[i]; hv[j] = to[i]; if (hd && fden) hd[j] = fden[i]; } }
     uint64_t lo = ~0ull, hi = 0; for (size_t i = 0; i < nm; i++) { if (from[i] < lo) lo = from[i]; if (from[i] > hi) hi = from[i]; }
     if (!nm) { lo = 1; hi = 0; }
     const int fix = nm || nr2;
     // 一段内存里的宿主指针按对照表换算，回替换了几处（经文件写的段在缓冲里换算、原地写的段在目标地址换算，结果相同）
-    uint64_t (^ptrfix)(uint64_t *, size_t) = ^uint64_t(uint64_t *p, size_t nw) {
-        uint64_t k = 0;
-        for (size_t w = 0; w < nw; w++) { uint64_t x = p[w];
-            for (int q = 0; q < nr2; q++) if (x >= rg[2 * q] && x < rg[2 * q] + rg[2 * q + 1]) { p[w] = rgto[q] + (x - rg[2 * q]); k++; x = 0; break; }
-            if (!x || x < lo || x > hi) continue; size_t j = (x * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1);
-            while (hk[j]) { if (hk[j] == x) { p[w] = hv[j]; k++; break; } j = (j + 1) & (hcap - 1); } }
-        return k;
-    };
+    //   换算本身在 snap_hofix.h（snap_hofix_words：成片函数桩要同一 4 KB 块里的邻字也是指针才换，其余同原先——先看段、再查表）；ga = 这段内容的游戏地址
+    uint64_t glo = ~0ull, ghi = 0; for (int i = 0; i < nr; i++) { if (rv[i].a < glo) glo = rv[i].a; if (rv[i].a + rv[i].n > ghi) ghi = rv[i].a + rv[i].n; }
+    { uint64_t wb = 0, ws = 0; s2a_window_get(&wb, &ws); const s2a_layout *ly = s2a_layout_get();   // 游戏地址范围 = 存下的内容 ∪ 整个窗口 ∪ 别名区（代码段、全零页、别名区不在存下的内容里，指向它们的也是指针）
+      if (ws) { if (wb < glo) glo = wb; if (wb + ws > ghi) ghi = wb + ws; }
+      if (ly && ly->alias_size) { if (ly->alias_base < glo) glo = ly->alias_base; if (ly->alias_base + ly->alias_size > ghi) ghi = ly->alias_base + ly->alias_size; } }
+    const snap_hofix hofix = {hk, hv, snap_hofix_on() ? hd : NULL, hcap, rg, rgto, nr2, lo, hi, glo, ghi}; snap_hofix_skip *hoskip = calloc(1, sizeof *hoskip);
+    uint64_t (^ptrfix)(uint64_t *, size_t, uint64_t) = ^uint64_t(uint64_t *p, size_t nw, uint64_t ga) { return snap_hofix_words(&hofix, p, nw, ga, hoskip); };
     // 写回：固定几个工作线程按序领记录，每个线程一块缓冲（记录最长 8 MB，见 dump_mem 的 CH）
     __block int bad = 0, wbad = 0, rbad = 0; __block uint64_t nrep = 0; __block int next = 0;
     size_t nwk = (size_t)sysconf(_SC_NPROCESSORS_ONLN); if (nwk < 1) nwk = 1; if (nwk > 16) nwk = 16;
@@ -1052,7 +1199,7 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
                 else {
                     if ((!cb && !(cb = malloc(maxcl))) || s2a_memfile_read(fd, cb, rv[i].cl, rv[i].o)) { __atomic_add_fetch(&rbad, 1, __ATOMIC_RELAXED); continue; }
                     if (compression_decode_buffer((uint8_t *)rv[i].a, rv[i].n, cb, rv[i].cl, NULL, COMPRESSION_LZ4) != rv[i].n) { __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED); continue; } }
-                if (fix) k += ptrfix((uint64_t *)rv[i].a, rv[i].n / 8);
+                if (fix) k += ptrfix((uint64_t *)rv[i].a, rv[i].n / 8, rv[i].a);
                 continue; }
             if (!buf && !(buf = malloc(bufn))) { __atomic_add_fetch(&wbad, 1, __ATOMIC_RELAXED); continue; }
             const uint8_t *src = buf;
@@ -1060,7 +1207,7 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
             else {
                 if ((!cb && !(cb = malloc(maxcl))) || s2a_memfile_read(fd, cb, rv[i].cl, rv[i].o)) { __atomic_add_fetch(&rbad, 1, __ATOMIC_RELAXED); continue; }
                 if (compression_decode_buffer(buf, rv[i].n, cb, rv[i].cl, NULL, COMPRESSION_LZ4) != rv[i].n) { __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED); continue; } }
-            if (fix) k += ptrfix((uint64_t *)buf, rv[i].n / 8);
+            if (fix) k += ptrfix((uint64_t *)buf, rv[i].n / 8, rv[i].a);
             off_t off = (off_t)foff[i]; uint64_t done = 0;
             while (done < rv[i].n) { ssize_t w = pwrite(gfd, src + done, (size_t)(rv[i].n - done), off + (off_t)done); if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; } done += (uint64_t)w; }
             if (done != rv[i].n) __atomic_add_fetch(&wbad, 1, __ATOMIC_RELAXED);
@@ -1071,6 +1218,11 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
     if (wbad) LOG("【红】即时存档恢复：页内容经后备文件写回失败 %d 段（errno %d）", wbad, errno);
     if (rbad) LOG("【红】即时存档恢复：页内容读取 / 缓冲分配失败 %d 段（errno %d）", rbad, errno);
     LOG("%s即时存档恢复：交出的宿主指针按身份换算 %llu 个（同址 %llu、解析不了 %llu），数据段 %d 段，游戏内存里替换 %llu 处", nunres ? "【红】" : "", (unsigned long long)nm, (unsigned long long)nsame, (unsigned long long)nunres, nr2, (unsigned long long)nrep);
+    if (hoskip && atomic_load(&hoskip->n)) {   // 见 snap_hofix.h ①
+        char ls[SNAP_HOFIX_SKIP_KEEP * 48] = ""; size_t at = 0; uint64_t hn = atomic_load(&hoskip->n);
+        for (uint64_t i = 0; i < hn && i < SNAP_HOFIX_SKIP_KEEP; i++) at += (size_t)snprintf(ls + at, sizeof ls - at, " %#llx=%#llx", (unsigned long long)hoskip->a[i], (unsigned long long)hoskip->v[i]);
+        LOG("【黄】即时存档恢复：游戏内存里 %llu 个字与交出的 NVN 桩地址同值、但前后两个字都是非零的非指针，当游戏数据没有换算（前几处 地址=值：%s）", (unsigned long long)hn, ls); }
+    free(hoskip); free(fden); free(hd);
     LOG("即时存档恢复：页内容拆账 映射核对 + 放开写 %.2f、写回 + 指针换算 %.2f（秒）；经后备文件写 %d 段 %.0f MB、经映射写 %d 段", tp0 - t_lm0, tp1 - tp0, nviaf, bviaf / 1048576.0, nr - nviaf);
     free(hk); free(hv); free(from); free(to); free(rg); free(rgto); free(viaf); free(foff); bad += wbad + rbad;
     // 按内容去重的页（memdup.bin，存时只记「这页 = 那页」）：源页已写回、宿主指针已换算，整页拷过去（换算按内容做，拷来的就是换算后的）。
@@ -1194,6 +1346,7 @@ static int restore_body(const char *dir) {
     s2a_snap_svcmem_perms();
     double t4b = now_s();
     if (!nvn_snap_restore || nvn_snap_restore(dir)) { LOG("【红】即时存档恢复：图形状态没恢复"); return -1; }
+    snap_regions_check(dir);   // 内存、权限、图形都恢复完：逐块对比快照时的可访问块，快照时可读、现在不可读的按表重开（D-CC27）
     double t4c = now_s();
     for (int i = 0; i < g_nconv; i++) if (!g_conv[i].magic || g_conv[i].nobj)   // 布局转换收账：每个要转的结构实际转了几个（0 = 这版恢复路径没碰到它）
         LOG("%s即时存档恢复：宿主结构「%s」按新布局转了 %llu 个（整数放不下 %llu 处、丢掉的旧字段有值 %llu 处）", g_conv[i].nobj ? (g_conv[i].nlossy || g_conv[i].ndrop ? "【黄】" : "") : "【黄】",

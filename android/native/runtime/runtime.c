@@ -297,8 +297,20 @@ static int run_common(const struct s2a_android_runtime_request *r,
         return failed(S2A_RUNTIME_DIRECT, S2A_DIRECT_RES_UNSUPPORTED, detail);
     }
     uint64_t stack = s2a_mem_init(npdm);
-    if (!stack || (stack & 15) || s2a_program_id() != r->program_id)
-        return failed(S2A_RUNTIME_MEMORY, 0, "native layout or program identity mismatch");
+    if (!stack || (stack & 15))
+        return failed(S2A_RUNTIME_MEMORY, 0, "native layout mismatch");
+    // 程序本体（exefs/main.npdm 的 ACI0 程序号）与起局请求（元数据 control.nacp 的应用号）对不上：拼装转包（程序与元数据来自不同区域 / 版本）
+    //   常见。真机照样跑程序本体，图形描述、存档目录、直连守卫都按请求号走，没有一处要求两号相等——只报红、照常起局（维护者口径「不许堵门」；
+    //   出包期同一核对 a62f5a9bf 已是只报红不拦）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
+    if (s2a_program_id() != r->program_id) {
+        fprintf(stderr, "[s2a] 【红】程序本体号 %016llX 与起局请求号 %016llX 不同（程序与元数据可能来自不同区域 / 版本的原件），照常起局；"
+                        "画面或存档异常时换同区域、未拼装的原件\n",
+                (unsigned long long)s2a_program_id(), (unsigned long long)r->program_id);
+#if defined(__ANDROID__) || defined(__OHOS__)
+        __android_log_print(ANDROID_LOG_WARN, "S2Arm", "[s2a] program id %016llX != launch request %016llX; launching anyway",
+            (unsigned long long)s2a_program_id(), (unsigned long long)r->program_id);
+#endif
+    }
     phase(S2A_RUNTIME_MEMORY_READY);
     // prepared 只证资源、真实dispatcher安装和VM写入通道，最终同线程信号探针仍在SDK入口执行。
     if (s2a_android_guest_writers_init() || s2a_track_runtime_prepare() || s2a_android_tracking_vm_prepare())
@@ -315,8 +327,19 @@ static int run_common(const struct s2a_android_runtime_request *r,
     // 在执行任何 SDK 指令前解析全部必需入口。DT_INIT 仍由共享 loader 按逆依赖顺序遍历。
     static const char *const sdk[] = {"_init_libc0", "nnosInitialize", "_init_libc1",
         "nninitInitializeSdkModule", "nninitStartup", "_init_libc2", "nnMain"};
-    for (size_t i = 0; i < sizeof sdk / sizeof sdk[0]; i++)
-        if (!guest_sym(sdk[i])) return failed(S2A_RUNTIME_SDK, 0, "required SDK entry missing");
+    //   缺了就点名缺哪几个；七个一个都没有＝程序不是用任天堂 SDK 编的（自制工具链移植，#2998），起局方式不同、目前不支持。
+    enum { SDK_ENTRIES = sizeof sdk / sizeof sdk[0] };
+    static char sdk_why[256];
+    size_t absent = 0, used = 0;
+    for (size_t i = 0; i < SDK_ENTRIES; i++) {
+        if (guest_sym(sdk[i])) continue;
+        int n = snprintf(sdk_why + used, sizeof sdk_why - used, "%s%s", absent++ ? ", " : "required SDK entry missing: ", sdk[i]);
+        if (n > 0) used = used + (size_t)n < sizeof sdk_why ? used + (size_t)n : sizeof sdk_why - 1;
+    }
+    if (absent == SDK_ENTRIES)
+        snprintf(sdk_why, sizeof sdk_why, "required SDK entry missing: none of the %d SDK entries exist "
+                 "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)", (int)SDK_ENTRIES);
+    if (absent) return failed(S2A_RUNTIME_SDK, 0, sdk_why);
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop before services");
     struct s2a_android_services_status services = {sizeof services, S2A_ANDROID_SERVICES_ABI, r->services.session_id, 0, 0};
     // 调用 Start 前就置 attempted（main 的时机）：一旦调用过，收局就要核验 managed 清理结果（含部分成功的 Start）。
@@ -470,6 +493,7 @@ static const char *sigframe_record_name(unsigned magic) {
     default: return "未知";
     }
 }
+_Static_assert(S2A_RUNTIME_STOP == -108, "同步 runtime/src/native.h 的 S2A_GUEST_ADMIT_STOPPING");
 int s2a_android_runtime_enter_guest_thread(void) {
     if (s2a_capacity_child) s2a_capacity_child();   // 先把继承来的窄亲和掩码放宽，再做下面的准入
     uint64_t session = s2a_android_runtime_session();

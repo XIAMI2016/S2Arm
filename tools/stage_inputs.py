@@ -65,6 +65,7 @@ def strip(f, t):   # 去注释再扫：注释里随手提到的路径不是依�
         t = re.sub(r'(?<=\s)#(?![!{]).*$', '', t, flags=re.M)          # 行尾「  # …」（不碰 ${#x}、#!）
     elif f.endswith(('.m', '.mm', '.h', '.c', '.inc', '.cs')):
         t = re.sub(r'(?s)/\*.*?\*/', '', t); t = re.sub(r'//.*$', '', t, flags=re.M)
+    elif f.endswith('.csproj'): t = re.sub(r'(?s)<!--.*?-->', '', t)
     return t
 
 
@@ -139,7 +140,18 @@ def refs(f, t):
             s = m.group(1)
             p = subst(s, f) if '$' in s else norm(os.path.join(d, s))
             if p: out.add(p)
+    if f.endswith('.csproj'): out |= compiled(f, t)
     return {p for p in out if p in TR}
+
+
+def compiled(f, t):   # 工程文件编进去的本仓源码（.NET 工程按通配收源文件，新加一个 .cs 没人会想到登记）：<Compile Include> 的通配与路径，没关缺省收集的 = 目录下全部 .cs
+    d = os.path.dirname(f); pats = [p for x in re.findall(r'<Compile\s[^>]*?Include="([^"]+)"', t) for p in x.split(';') if '$(' not in p]
+    if not re.search(r'<EnableDefaultCompileItems>\s*false', t, re.I): pats.append('**/*.cs')
+    drop = [p for x in re.findall(r'<Compile\s[^>]*?Remove="([^"]+)"', t) for p in x.split(';') if '$(' not in p]
+    def hit(p, pat):
+        q = re.escape(norm(os.path.join(d, pat.replace('\\', '/')))).replace(r'\*\*/', '(?:.*/)?').replace(r'\*\*', '.*').replace(r'\*', '[^/]*')
+        return re.fullmatch(q, p)
+    return {p for p in TR if p.endswith('.cs') and any(hit(p, x) for x in pats) and not any(hit(p, x) for x in drop)}
 
 
 def closure(entries):

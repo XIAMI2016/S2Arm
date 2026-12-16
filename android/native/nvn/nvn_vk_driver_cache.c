@@ -1,9 +1,13 @@
 // 驱动管线缓存文件层，见 nvn_vk_driver_cache.h。纯文件/SHA-256 计算，宿主与设备同一份。
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE  // macOS 宿主在 POSIX 模式下也需要 O_NOFOLLOW。
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "nvn_vk_driver_cache.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -18,6 +22,7 @@
 #define HDR_VERSION 4
 #define HDR_SIZE 8
 #define HDR_SHA 32
+#define HDR_PARTIAL (1u << 31)   // 同一 UUID 文件名，就地原子发布内容和标志
 #define HDR_BYTES (HDR_MAGIC + HDR_VERSION + HDR_SIZE + HDR_SHA)
 
 static void put_u32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -58,10 +63,11 @@ static int read_full(int fd, uint8_t *buf, size_t bytes) {
     return 0;
 }
 
-int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size,
+int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size, int *partial,
                           char *why, size_t why_size) {
     if (data) *data = NULL;
     if (size) *size = 0;
+    if (partial) *partial = 0;
     if (!data || !size || !uuid) { if (why && why_size) snprintf(why, why_size, "bad arguments"); return -1; }
     char path[512];
     if (make_path(dir, uuid, path, sizeof path)) { if (why && why_size) snprintf(why, why_size, "bad cache path"); return -1; }
@@ -88,10 +94,12 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
         if (why && why_size) snprintf(why, why_size, "short header");
         return -1;
     }
-    if (get_u32(hdr) != NVK_DRIVER_CACHE_MAGIC || get_u32(hdr + 4) != NVK_DRIVER_CACHE_VERSION) {
+    const uint32_t version = get_u32(hdr + 4);
+    const int is_partial = (version & HDR_PARTIAL) != 0;
+    if (get_u32(hdr) != NVK_DRIVER_CACHE_MAGIC || (version & ~HDR_PARTIAL) != NVK_DRIVER_CACHE_VERSION) {
         close(fd);
         if (why && why_size) snprintf(why, why_size, "magic/version mismatch (magic=%08x version=%u)",
-                                      get_u32(hdr), get_u32(hdr + 4));
+                                      get_u32(hdr), version);
         return -1;
     }
     uint64_t payload = get_u64(hdr + 8);
@@ -117,6 +125,7 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
     {
         s2a_sha256 ctx;
         s2a_sha256_init(&ctx);
+        if (is_partial) s2a_sha256_update(&ctx, hdr, HDR_MAGIC + HDR_VERSION + HDR_SIZE);
         s2a_sha256_update(&ctx, buf, (size_t)payload);
         s2a_sha256_final(&ctx, digest);
     }
@@ -127,10 +136,40 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
     }
     *data = buf;
     *size = (size_t)payload;
+    if (partial) *partial = is_partial;
     return 0;
 }
 
-int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size,
+int nvk_driver_cache_matches(const char *dir, const uint8_t uuid[16], size_t size, const uint8_t digest[32]) {
+    char path[512];
+    if (!uuid || !digest || size <= NVK_PIPELINE_CACHE_HEADER_BYTES || size > NVK_DRIVER_CACHE_MAX ||
+        make_path(dir, uuid, path, sizeof path)) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    uint8_t hdr[HDR_BYTES];
+    int match = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)(HDR_BYTES + size) &&
+                !read_full(fd, hdr, sizeof hdr) && get_u32(hdr) == NVK_DRIVER_CACHE_MAGIC &&
+                get_u32(hdr + 4) == NVK_DRIVER_CACHE_VERSION && get_u64(hdr + 8) == size &&
+                !memcmp(hdr + 16, digest, 32);
+    if (match) {
+        s2a_sha256 sha;
+        s2a_sha256_init(&sha);
+        uint8_t buf[32 * 1024], actual[32];
+        while (size) {
+            const size_t n = size < sizeof buf ? size : sizeof buf;
+            if (read_full(fd, buf, n)) { match = 0; break; }
+            s2a_sha256_update(&sha, buf, n);
+            size -= n;
+        }
+        s2a_sha256_final(&sha, actual);
+        match = match && !memcmp(actual, digest, sizeof actual);
+    }
+    close(fd);
+    return match;
+}
+
+int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                            char *why, size_t why_size) {
     if (!data || !uuid || size == 0) { if (why && why_size) snprintf(why, why_size, "empty cache"); return -1; }
     if (size > NVK_DRIVER_CACHE_MAX) { if (why && why_size) snprintf(why, why_size, "cache too large (%zu)", size); return -1; }
@@ -141,11 +180,13 @@ int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *
     if (tn <= 0 || (size_t)tn >= sizeof tmp) { if (why && why_size) snprintf(why, why_size, "temp path too long"); return -1; }
     uint8_t hdr[HDR_BYTES];
     put_u32(hdr, NVK_DRIVER_CACHE_MAGIC);
-    put_u32(hdr + 4, NVK_DRIVER_CACHE_VERSION);
+    put_u32(hdr + 4, NVK_DRIVER_CACHE_VERSION | (partial ? HDR_PARTIAL : 0u));
     put_u64(hdr + 8, (uint64_t)size);
     {
         s2a_sha256 ctx;
         s2a_sha256_init(&ctx);
+        // 包住标志和长度，防止 partial 位损坏后被读成旧格式的完整快照。
+        if (partial) s2a_sha256_update(&ctx, hdr, HDR_MAGIC + HDR_VERSION + HDR_SIZE);
         s2a_sha256_update(&ctx, data, size);
         s2a_sha256_final(&ctx, hdr + 16);
     }
@@ -177,4 +218,37 @@ int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) { (void)fsync(dfd); close(dfd); }   // 目录项也落盘；失败不回滚已成功的 rename
     return 0;
+}
+
+// 认得出的驱动缓存文件名：恰好 32 位小写十六进制 + "-v" + 1–9 位数字 + ".bin"（nvk_driver_cache_name 的形状）。
+static int is_cache_name(const char *n) {
+    for (int i = 0; i < 32; i++)
+        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return 0;
+    if (n[32] != '-' || n[33] != 'v') return 0;
+    int d = 0;
+    while (n[34 + d] >= '0' && n[34 + d] <= '9') d++;
+    return d >= 1 && d <= 9 && !strcmp(n + 34 + d, ".bin");
+}
+
+int nvk_driver_cache_prune(const char *dir, const uint8_t keep[16], uint64_t *bytes) {
+    if (bytes) *bytes = 0;
+    char keep_name[NVK_DRIVER_CACHE_NAME];
+    if (!dir || !dir[0] || nvk_driver_cache_name(keep, keep_name)) return -1;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return -1; }
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!is_cache_name(e->d_name) || !strcmp(e->d_name, keep_name)) continue;
+        struct stat st;
+        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;   // 只删普通文件
+        if (unlinkat(dfd, e->d_name, 0) == 0) {
+            removed++;
+            if (bytes) *bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);   // 连带关 dfd
+    return removed;
 }

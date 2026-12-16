@@ -8,7 +8,7 @@
 //     再按 (命名空间, 编号) 序分 Metal 槽：缓冲 → buffer(n)、图像 → texture(n)、采样器 → sampler(n)、组合采样器取 texture / sampler 两个游标的较大者、两个一起前进，数组占连续槽（spirv_msl.py）
 //   · SPIRV-Cross（App 里已有的那一份，graphics/third_party/spirv_cross）：MSL 2.3、按 Binding 装饰取槽、入口改名 gl_<键>_v / gl_<键>_f、顶点着色器 z 从 [−w, w] 映到 [0, w]（fixup_clipspace）、不翻 y
 //   · 只登记入口函数真带的资源；varying 按名字配对（[[user(locnN)]] → [[user(<变量名>)]]，GL 按名字链接、两个阶段各自翻）；fast::min / max / clamp 换成 precise::
-//   · 库表字段（gl_shaders.py 文件头）：a: 顶点输入、o: 片元输出、D 写 gl_FragDepth、b: / u: 默认 uniform 块与成员、B: 命名统一块、t: 组合采样器；接不上的（varying 数组 / 结构 / 矩阵，
+//   · 库表字段（gl_shaders.py 文件头）：a: 顶点输入、o: 片元输出、D 写 gl_FragDepth、b: / u: 默认 uniform 块与成员、B: 命名统一块、t: 组合采样器；接不上的（varying 矩阵数组 / 结构体数组 / 多维数组，
 //     其它资源种类、成员类型）整支判失败，原因写进 err
 // 单独成库 libglx（graphics/nvn/Makefile：本文件 + glslang 静态库，只链进宿主与 iOS App，graphics/build.mk）：
 //   · 不进 graphics/metal：那里的源码进通用着色器翻译键（graphics/tools/shbake/xc_key.sh 编全部 gal_*.m），加在那里全部款的通用着色器阶段冷翻；
@@ -25,7 +25,7 @@
 #include <string.h>
 #include "gl_glsl_es.c"   // 改写层（离线链同一份源码，见文件头）
 
-#define S2A_GL_XLATE_REV 4   // 翻译规则改了加 1：运行时缓存（<DM_MSL_FALLBACK>/gl/*.row）按口径串作废重翻（2：MSL 3.1，审计 #1534 P1-66；3：文件作用域多余分号剥掉，D-RWJY；4：命名统一块成员 m:，#2283）
+#define S2A_GL_XLATE_REV 5   // 翻译规则改了加 1：运行时缓存（<DM_MSL_FALLBACK>/gl/*.row）按口径串作废重翻（2：MSL 3.1，审计 #1534 P1-66；3：文件作用域多余分号剥掉，D-RWJY；4：命名统一块成员 m:，#2283；5：varying 矩阵 / 一维数组 / 结构体按名配对，D-RHP9 / D-R5PY）
 #define XSTR(x) STR(x)
 #define STR(x) #x
 
@@ -205,14 +205,17 @@ static int spv_to_msl(const uint32_t *w, size_t nw, int frag, const char *key, c
     CK(spvc_context_parse_spirv(ctx, w, nw, &ir));
     CK(spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &c));
     CK(spvc_compiler_create_shader_resources(c, &rs));
-    // 顶点输出 / 片元输入按名字配对：数组、结构、矩阵还没接（gl_shaders.py 同句）
+    // 顶点输出 / 片元输入按名字配对（gl_shaders.py 同口径）：SPIRV-Cross 把矩阵拆成按列「名字_0 / _1 …」、一维数组拆成「名字_0 / _1 …」、结构体拆成「名字_成员」，
+    //   两个阶段由同一个 GL 名字得出同一串，下面 msl_post 改成 [[user(<拆后的名字>)]] 后照样按名配上（D-RHP9 var_tng_vew_mtx、D-R5PY VS_OUT_tbn 都是矩阵）。
+    //   ES 编不出多维数组、结构体数组、带数组 / 矩阵成员的结构体（glslang 先拒）；剩下 Metal 收不了的只有矩阵数组（SPIRV-Cross「arrays-of-matrices」），这里点名拒
     const spvc_reflected_resource *in, *outp; size_t nin, nout;
     CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_STAGE_INPUT, &in, &nin));
     CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &outp, &nout));
     { const spvc_reflected_resource *vy = frag ? in : outp; size_t nv = frag ? nin : nout;
       for (size_t i = 0; i < nv; i++) {
           spvc_type t = spvc_compiler_get_type_handle(c, vy[i].type_id); char tn[64]; type_name(c, vy[i].type_id, tn, sizeof tn);
-          if (spvc_type_get_num_array_dimensions(t) || spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT || !strncmp(tn, "mat", 3)) { snprintf(err, errn, "varying %s：数组 / 接口块 / 矩阵尚未接入按名链接", vy[i].name); goto out; }
+          unsigned nd = spvc_type_get_num_array_dimensions(t);
+          if (nd > 1 || (nd && (!strncmp(tn, "mat", 3) || spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT))) { snprintf(err, errn, "varying %s：矩阵数组 / 结构体数组 / 多维数组，Metal 阶段输入输出收不了", vy[i].name); goto out; }
       } }
     { const spvc_reflected_resource *pc; size_t npc; CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_PUSH_CONSTANT, &pc, &npc)); if (npc) { snprintf(err, errn, "push constant 块：GL 运行时没有此接线"); goto out; } }
     // 命名空间 + (binding, 名字) 重排，再按序分 Metal 槽（normalize.py + spirv_msl.py）

@@ -137,6 +137,10 @@ int s2a_shell_delete_snapshot(const char *game_id);
 //     返回新链 / 改链的款数，文件夹打不开 → -1。实现在宿主 ios/app.m（pack_apply.c s2a_img_scan_source）；弱缺省 -1
 //   s2a_shell_forget_game_source：玩家移除这个来源 → 从它链来的款删掉 App 内的资源包根（外部文件不动），返回款数；弱缺省 0
 int s2a_shell_scan_game_source(const char *dir, const char *source_id, const char *skip);
+// 手机出包（0.8.0，游戏库设置「在这台 iPhone 上出包」）：实现在宿主 ios/onphone_pack_ui.m。ok = 这份 App 带不带出包组件（弱缺省 0：库里不出这一行）；
+//   s2a_shell_onphone_pack = 选原件（没有 prod.keys 先选密钥）→ 出包页，有一单在跑或上次没跑完时直接到出包页。主线程；弱缺省什么也不做
+int s2a_shell_onphone_pack_ok(void);
+void s2a_shell_onphone_pack(void);
 int s2a_shell_forget_game_source(const char *source_id);
 
 #ifdef __cplusplus

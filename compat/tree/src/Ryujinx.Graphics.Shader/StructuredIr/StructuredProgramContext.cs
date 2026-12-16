@@ -67,7 +67,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             string name,
             AggregateType returnType,
             AggregateType[] inArguments,
-            AggregateType[] outArguments)
+            AggregateType[] outArguments,
+            int? hmmaVectorScratch = null)
         {
             _loopTails = [];
 
@@ -84,7 +85,10 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             _currEndIndex = blocksCount;
             _loopEndIndex = blocksCount;
 
-            CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments);
+            CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments)
+            {
+                HmmaVectorScratch = hmmaVectorScratch,
+            };
         }
 
         public void LeaveFunction()

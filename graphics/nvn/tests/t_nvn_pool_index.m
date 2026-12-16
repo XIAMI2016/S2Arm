@@ -4,7 +4,7 @@
 //   ① 首次查找建索引后，之后每一步索引都保持有效（没有退回整表重排）
 //   ② 每一步：被占的格子查得到、且查到的池起点 = 该格地址；空格子查不到（-1）
 //   ③ 索引里恰好是当前全部池、按起点不降排列、没有重复
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 // 池注销按回放顺序（nvn_mtl.m pool_reap）：nvn_be_pool_del 只打标记，再回放完一次提交才真正下表；本用例测的是真正下表之后，这里直接走过两次提交再收割

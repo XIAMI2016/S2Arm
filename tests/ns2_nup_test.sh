@@ -14,7 +14,7 @@ printf '#!/bin/bash\nexec dotnet "%s" "$@"\n' "$NXD" > "$T/nxu"; chmod +x "$T/nx
 RIOUT=$OUT/ri
 RIB=(dotnet build "$H/services/romfs_index" -c Release -o "$RIOUT" -v quiet -nologo)
 [ -f "$H/services/romfs_index/obj/project.assets.json" ] && RIB+=(--no-restore)   # 有本地 assets 就不走 restore（门禁/本机离线时 restore 会等源）
-timeout 500 "${RIB[@]}" >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "✗ romfs_index 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 "${RIB[@]}" >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "✗ romfs_index 编译（期望编过）"; exit 1; }
 RID=$RIOUT/romfs_index.dll; [ -s "$RID" ] || { echo "✗ 没找到 romfs_index.dll"; exit 1; }
 printf '#!/bin/bash\nexec dotnet "%s" "$@"\n' "$RID" > "$T/ri"; chmod +x "$T/ri"
 # ①–⑩ 按目录形态（romfs/ 散文件）写期望：显式 S2A_ROMFS_IMAGE=0；缺省（镜像形态）见 ⑪

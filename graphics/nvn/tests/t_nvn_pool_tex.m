@@ -21,7 +21,7 @@
 // 8c522975b 的宿主（代号一变整表重走、每次新建表缓冲、不钉常驻）没有这些接口，编不过本单测；它的做法由负对照「整表重走」「不钉常驻」复现，⑥ ⑩ 红。
 // 负对照：删 pool_gpu 里的 pool_seen_scan() → ③ 51 不建（红）；pool_unwritten_target 恒 0 → ④ 60 被建（红）；pool_pin_retire 恒 0（不钉常驻）→ ⑩ 红；
 //   有改登记就整表重走（丢表重建）→ ⑥ 红；不处理改登记的编号 → ⑥ ⑨ 红；读过的编号不随存储变化重查 → ⑨b 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <malloc/malloc.h>
 
 static unsigned checks, fails;

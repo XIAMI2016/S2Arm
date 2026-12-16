@@ -19,10 +19,12 @@ int s2a_ios_inputs_hidden(void);              // 按键模式下虚拟按键因�
 void s2a_ios_keyboard_attach(void);           // 主线程，controller.m 建好输入队列后调一次
 void s2a_ios_keyboard_background(void);       // 切后台：按着的键放开，接管保留（任意线程）
 void s2a_ios_keyboard_foreground(void);       // 回前台：键盘已不在就结束接管（主线程）
+void s2a_ios_keyboard_screen_touched(void);   // 按键模式下手指碰屏幕、键盘交回屏幕按键：按着的键放开、松开前不算（任意线程，#3168）
 int s2a_ios_keyboard_connected(void);         // 现在接着外接键盘（任意线程）
 // 改键页用（主线程）
 #define S2AKeyboardMapKey @"S2AKeyboardMap"   // 按款存（s2a_ios_per_game_keys）：schema 1 JSON，同 Mac 启动器 input.json 格式
 #define S2AMouseOffKey @"S2AMouseOff"         // 按款存：改键页「使用鼠标 / 触控板」关掉（#2072，BOOL，没有 = 打开；不进 schema 1）
+#define S2AKeyboardRawKey @"S2AKeyboardRaw"   // 按款存：改键页「把键盘原样交给游戏」（#3168，BOOL，没有 = 关；不进 schema 1、不进所有游戏的默认）
 void s2a_ios_keyboard_reload(void);           // 存了新键位：当场生效
 void s2a_ios_keyboard_set_muted(int muted);   // 改键页开着：键盘不进游戏
 // 录一个键：下一次按下的键交回（Mac 键码 + 修饰键位 Shift 1 / Control 2 / Option 4），Esc 交回 code = -1；

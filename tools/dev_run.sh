@@ -20,6 +20,16 @@
 #   suspect = 局中测试设备前台失焦（系统弹框挡着 App）：不给绿也不记红，记分格按局无效（tools/score_cells.py infra）
 #   skip = 前置条件没满足、没真跑（设备不可用）：不是游戏 / 包的红，调度不打分、不进记分板、不计补位次数（10-23 两台拔电，电量闸停的局被记成能玩红、误判掉 M2）
 set -u
+# 时钟（12-11 去墙钟）：now = 当前秒、nap = 等若干秒。只在单测里设 S2A_DR_CLOCK=<文件>（虚拟秒，浮点）：now 读它、nap 把它往前拨、不真睡；
+#   假 App / 假 devicectl 读同一个时钟锁步推进（tests/fake_app.py、tests/fake_devicectl.py），时序判据不再随机器负载漂。没设 = date +%s / sleep，生产不变。
+#   只用于轮询 / 判停顿 / 采样窗口；判挂死（dcp 的 timeout）、等真实进程退出仍用真实时间
+if [ -n "${S2A_DR_CLOCK:-}" ]; then
+  now() { local v; read -r v < "$S2A_DR_CLOCK"; echo "${v%%.*}"; }
+  nap() { awk -v d="$1" '{ printf "%.3f\n", $1 + d }' "$S2A_DR_CLOCK" > "$S2A_DR_CLOCK.$$" && mv -f "$S2A_DR_CLOCK.$$" "$S2A_DR_CLOCK"; }
+else
+  now() { date +%s; }
+  nap() { sleep "$1"; }
+fi
 J=$(cd "${1:?作业目录}" && pwd -P); TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # 工作盘准入（11-06 维护者：真机局拉回截图 / 录像 / 日志落作业目录，排同一本账；单测给 S2A_DISK_HELD=1 跳过）
 . "$TOOLS/disk_admit_gate.sh"; disk_admit_gate 真机局 "$(basename "$J")" "$J" "$0" "$@"
@@ -34,7 +44,7 @@ ledger() { case $1 in done|red|suspect) ;; *) return 0;; esac; [ -n "${T_PUSH:-}
   [ -n "${S2A_TEST_ROOT:-}" ] && [ -z "${S2A_DEVICE_LEDGER:-}" ] && return 0
   [ -n "${S2A_PRIVATE_TOOLS:-}" ] || return 0   # 统一账本是维护方设施
   s=$(timeout 60 python3 "$S2A_PRIVATE_TOOLS/device_ledger.py" "$O" --ledger="${S2A_DEVICE_LEDGER:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/device_ledger/ledger.tsv}" --result="$1" --why="${2:-}" --dev="${DEVNAME:-${D:-}}" 2>> "$O/ledger.err") && t "$s" || t "【黄】统一账本没写成（见 $O/ledger.err）"; }
-fin() { disarm; ledger "$1" "${2:-}"; cost_log iphone "${GAME:-${BUNDLE:-?}}" $(( $(date +%s) - ${T_REQ:-$(date +%s)} )) "$1${2:+ $2}" "$O"; echo "RESULT=$1 out=$O${2:+ reason=$2}"; exit "${3:-1}"; }   # 每局记成本账本（线 / 为什么来自 job.env 的 COST_LINE / COST_WHY）
+fin() { disarm; ledger "$1" "${2:-}"; cost_log iphone "${GAME:-${BUNDLE:-?}}" $(( $(now) - ${T_REQ:-$(now)} )) "$1${2:+ $2}" "$O"; echo "RESULT=$1 out=$O${2:+ reason=$2}"; exit "${3:-1}"; }   # 每局记成本账本（线 / 为什么来自 job.env 的 COST_LINE / COST_WHY）
 DC=${S2A_DEVICECTL:-xcrun devicectl}   # 单测注入假 devicectl
 # devicectl 一律用它自带的 --timeout：到点由 CoreDeviceService 撤掉这次操作。外层 timeout 只在 devicectl 自己卡死时兜底（多给 S2A_DC_MARGIN 秒）。
 #   10-20 实证：从外面杀正在传文件的 devicectl（撞 300 秒硬上限杀进程树），下一局通道挂死 10/28（正常收局后 1/54），挂上后不自愈、要重启手机。超时统一返回 124
@@ -126,14 +136,14 @@ for k in sys.argv[2].split('.'): d=d[int(k)] if isinstance(d,list) else d[k]
 print(d)" "$1" "$2" 2>/dev/null; }
 
 devlock_acquire() { :; }; devlock_release() { :; }; devlock_extend() { :; }; [ -z "${S2A_PRIVATE_TOOLS:-}" ] || source "$S2A_PRIVATE_TOOLS/devlock.sh"   # 设备锁是维护方多线共用设施：贡献者单人单机不上锁
-DCAP=900; CAP=${CAP_S:-300}; case $CAP in 300|600) ;; *) CAP=300;; esac; T_REQ=$(date +%s)   # CAP_S 调度按款填（只有 010074F013262000 600，见 维护方工具），别的值一律按 300
+DCAP=900; CAP=${CAP_S:-300}; case $CAP in 300|600) ;; *) CAP=300;; esac; T_REQ=$(now)   # CAP_S 调度按款填（只有 010074F013262000 600，见 维护方工具），别的值一律按 300
 devlock_acquire "真机局 $(basename "$J")（${DEVNAME}，部署 ≤ ${DCAP} 秒 + 测试 ≤ ${CAP} 秒）" $((DCAP + CAP)) || { t "等不到设备锁"; fin lock "等不到设备锁"; }
 trap devlock_release EXIT
-T_LOCK=$(date +%s); PH=部署; CAPN=$DCAP; W0=$T_LOCK
+T_LOCK=$(now); PH=部署; CAPN=$DCAP; W0=$T_LOCK
 oncap() {
   trap - TERM; disarm
-  local why="${PH}段超 ${CAPN} 秒硬上限"; [ $(( $(date +%s) - W0 )) -lt "$CAPN" ] && why="被外部停局"
-  t "【红】${why}（取锁后 $(( $(date +%s) - T_LOCK )) 秒），杀局、放锁，不拉回"
+  local why="${PH}段超 ${CAPN} 秒硬上限"; [ $(( $(now) - W0 )) -lt "$CAPN" ] && why="被外部停局"
+  t "【红】${why}（取锁后 $(( $(now) - T_LOCK )) 秒），杀局、放锁，不拉回"
   [ -n "${PID:-}" ] && dcp 15 device process terminate --device "$D" --pid "$PID" > /dev/null 2>&1
   fin red "$why"
 }
@@ -259,15 +269,15 @@ else
   fi
   echo "$IS $(appurl)" > "$O/app.id"; cpto "$O/app.id" Documents/app.id; t "装包 $(basename "$IPA")（${IS}）"
 fi
-T_INST=$(date +%s)
+T_INST=$(now)
 
 # 资源包 v2：推包段在 tools/push_pack.sh（与本脚本共用同一份，手动装机也走它）——按 sha256 比出要推的文件（机上 index.applied.tsv + .pushed）、
 #   把上次没解完的残留批用空包盖掉、推前抽查机上实况、一批 <=1 GB 打 pax tar 推进 .incoming/（每推完一批追加进 .pushed）、最后推索引与清单
 push_budget() {   # push_pack 算出待推量后的回调 <批数> <文件数> <字节数>：部署段上限随推送量放大
 # 部署段上限随推送量放大：已用 + 300 秒 + 推送（按 15 MB/秒，USB 2 实测约 34 MB/秒）+ 机上解包（按 50 MB/秒）；不小于 900 秒
 #   （10-20 巫师3 首推 32.7 GB 在 USB 2 上必然超 900 秒、被看门狗杀在推送中途，留下截短残包，后面 4 局全报 -4）
-  DCAP2=$(( $(date +%s) - T_LOCK + 300 + $3 / 15728640 + $3 / 52428800 )); if [ "$DCAP2" -gt "$DCAP" ]; then
-    DCAP=$DCAP2; CAPN=$DCAP; disarm; arm $(( DCAP - ($(date +%s) - T_LOCK) )); devlock_extend $((DCAP + CAP))   # 锁上限跟着放大（原先只放大本段看门，取锁时的 1200 秒到点照杀）
+  DCAP2=$(( $(now) - T_LOCK + 300 + $3 / 15728640 + $3 / 52428800 )); if [ "$DCAP2" -gt "$DCAP" ]; then
+    DCAP=$DCAP2; CAPN=$DCAP; disarm; arm $(( DCAP - ($(now) - T_LOCK) )); devlock_extend $((DCAP + CAP))   # 锁上限跟着放大（原先只放大本段看门，取锁时的 1200 秒到点照杀）
     t "部署段上限按推送量放大到 ${DCAP} 秒（待推 $(( $3 >> 20 )) MB），设备锁上限放到 $((DCAP + CAP)) 秒"; fi
 }
 . "$TOOLS/push_pack.sh"   # 推包主体（push_pack）与手动装机入口同源，只此一份
@@ -282,11 +292,11 @@ gone() {   # gone <pid>：0 = 机上进程表里确实没有它；拉不到进�
 applied_line() { tail -n +$((u0 + 1)) "$O/r.unpack.log" 2>/dev/null | grep -q "解开 [0-9]* 个包 .*\.applied = ${WANT}"; }
 WANT=$(jget "$J/pack/manifest.json" index_sha256); cpfrom "Documents/资源包/.applied" "$O/r.applied"
 if [ "$(cat "$O/r.applied" 2>/dev/null)" != "$WANT" ] || [ "$PUSH_K" -gt 0 ]; then   # 推了包就一定收（账没变、只是补推丢了的文件时 .applied 本来就对得上）
-  ta=$(date +%s); cpfrom Documents/unpack.log "$O/r.unpack.log"; u0=$(wc -l < "$O/r.unpack.log" 2>/dev/null || echo 0); u0=${u0// /}
+  ta=$(now); cpfrom Documents/unpack.log "$O/r.unpack.log"; u0=$(wc -l < "$O/r.unpack.log" 2>/dev/null || echo 0); u0=${u0// /}
   dcp 90 device process launch --device "$D" --terminate-existing --environment-variables '{"S2A_PACK_APPLY_ONLY":"1"}' --json-output "$O/apply_launch.json" "$B" > "$O/apply_launch.log" 2>&1 || { t "起包收推送失败：$(tail -1 "$O/apply_launch.log" | cutc 160)"; fin push "起包收推送失败"; }
-  AW=$(( DCAP - ($(date +%s) - T_LOCK) - 60 )); AP=$(jget "$O/apply_launch.json" result.process.processIdentifier)
+  AW=$(( DCAP - ($(now) - T_LOCK) - 60 )); AP=$(jget "$O/apply_launch.json" result.process.processIdentifier)
   until cpfrom "Documents/资源包/.applied" "$O/r.applied" && [ "$(cat "$O/r.applied")" = "$WANT" ] && cpfrom Documents/unpack.log "$O/r.unpack.log" && applied_line; do
-    if [ $(( $(date +%s) - ta )) -gt $AW ]; then   # 超时当场留现场：机上 .incoming 还剩几个推送包（剩得多 = App 没在解 / 中途没了）
+    if [ $(( $(now) - ta )) -gt $AW ]; then   # 超时当场留现场：机上 .incoming 还剩几个推送包（剩得多 = App 没在解 / 中途没了）
       left=$(dcp 60 device info files --device "$D" --domain-type appDataContainer --domain-identifier "$B" --subdirectory "Documents/资源包/.incoming" --no-recurse 2>/dev/null | grep -c '\.tar ')
       t "机上收推送超 ${AW} 秒（部署段剩余预算）：.incoming 还剩 ${left:-?} / ${PUSH_NBATCH:-?} 个推送包，unpack.log 本次新增 $(( $(wc -l < "$O/r.unpack.log" 2>/dev/null || echo "$u0") - u0 )) 行"; fin push "收推送超时"
     fi
@@ -294,18 +304,18 @@ if [ "$(cat "$O/r.applied" 2>/dev/null)" != "$WANT" ] || [ "$PUSH_K" -gt 0 ]; th
     # 进程没了它写的都已落盘，再拉一次 .applied / unpack.log 判，不会误判刚解完退出的
     if gone "$AP"; then
       cpfrom "Documents/资源包/.applied" "$O/r.applied" && [ "$(cat "$O/r.applied")" = "$WANT" ] && cpfrom Documents/unpack.log "$O/r.unpack.log" && applied_line && break
-      t "App 没走到解包：收推送的 App（pid ${AP}）起来 $(( $(date +%s) - ta )) 秒后进程已退出，.applied 没对上本包、unpack.log 本次新增 $(( $(wc -l < "$O/r.unpack.log" 2>/dev/null || echo "$u0") - u0 )) 行"; DL=$(deadlog); t "$DL"; fin push "App 没走到解包；$DL"
+      t "App 没走到解包：收推送的 App（pid ${AP}）起来 $(( $(now) - ta )) 秒后进程已退出，.applied 没对上本包、unpack.log 本次新增 $(( $(wc -l < "$O/r.unpack.log" 2>/dev/null || echo "$u0") - u0 )) 行"; DL=$(deadlog); t "$DL"; fin push "App 没走到解包；$DL"
     fi
     cpfrom Documents/unpack.log "$O/r.unpack.log"; tail -n +$((u0 + 1)) "$O/r.unpack.log" 2>/dev/null | grep -q '返回 -' && { t "机上收推送失败：$(tail -1 "$O/r.unpack.log" | cutc 200)"; fin push "收推送失败"; }
-    sleep "${S2A_POLL_APPLY_S:-5}"
+    nap "${S2A_POLL_APPLY_S:-5}"
   done
   # 解开的包数 = 本次推的批数（10-25 测试设备2：推 4 批、App 记「解开 0 个包」照写 .applied，执行器只看 .applied 当成功）
   nu=$(tail -n +$((u0 + 1)) "$O/r.unpack.log" 2>/dev/null | grep -o '解开 [0-9]* 个包' | tail -1 | grep -o '[0-9]*')
   [ "${nu:-0}" -ge "$PUSH_K" ] || { t "【红】资源包：推了 ${PUSH_K} 批，机上只解开 ${nu:-?} 个包（$(tail -1 "$O/r.unpack.log" | cutc 120)）"; fin push "收推送包数不符"; }
-  t "资源包：机上解开推送包、写 .applied（$(( $(date +%s) - ta )) 秒）"
+  t "资源包：机上解开推送包、写 .applied（$(( $(now) - ta )) 秒）"
   # 收推送的 App 写完 .applied 还要收尾（冲刷日志、优雅退出），进程还在：等它真退出再盖空 / 起局，到点没退就结束它，结束不了报红。
   #   11-05 能耗线 Switch Sports 冷装局：原先不等，它与真局同时活着、比真局晚轮换 host.log，把真局日志挤成 host.prev.log，拉回的 host.log 只剩它自己的 760 字节
-  w=0; until gone "$AP" || [ "$w" -ge "${S2A_APPLY_EXIT_S:-20}" ]; do sleep 1; w=$((w + 1)); done
+  w=0; until gone "$AP" || [ "$w" -ge "${S2A_APPLY_EXIT_S:-20}" ]; do nap 1; w=$((w + 1)); done
   if gone "$AP"; then t "收推送的 App（pid ${AP}）已退出（等了 ${w} 秒）"
   else dcp 30 device process terminate --device "$D" --pid "$AP" > /dev/null 2>&1; sleep 1
     gone "$AP" || { t "【红】收推送的 App（pid ${AP}）${w} 秒没退出、结束也没结束掉：不起局（两个进程会同时写 host.log）"; fin push "收推送进程不退"; }
@@ -335,10 +345,10 @@ if [ "${SMOKE:-0}" = 1 ]; then
   # 不带 --environment-variables：真 devicectl 拒收空对象 '{}'（「Unable to decode environment variables」，10-22 线上第一单冒烟三次起包失败）
   dcp 90 device process launch --device "$D" --terminate-existing --json-output "$O/launch.json" "$B" > "$O/launch.log" 2>&1 || { t "冒烟：起包失败：$(grep -m1 -i 'error' "$O/launch.log" | cutc 160)"; smoke_fin red "冒烟起包失败"; }
   PID=$(jget "$O/launch.json" result.process.processIdentifier); [ -n "$PID" ] || { t "冒烟：起包没回 pid"; smoke_fin red "冒烟起包没回 pid"; }
-  ts=$(date +%s); SM=${S2A_SMOKE_S:-30}; t "冒烟：起 App（pid ${PID}），看 $SM 秒"
+  ts=$(now); SM=${S2A_SMOKE_S:-30}; t "冒烟：起 App（pid ${PID}），看 $SM 秒"
   while :; do
-    gone "$PID" && { te=$(( $(date +%s) - ts )); t "冒烟：App（pid ${PID}）起来 ${te} 秒后进程已退出"; PID=; DL=$(deadlog); t "$DL"; smoke_fin smoke "App 起来 ${te} 秒退出；$DL"; }
-    [ $(( $(date +%s) - ts )) -ge "$SM" ] && break; sleep "${S2A_POLL_S:-5}"
+    gone "$PID" && { te=$(( $(now) - ts )); t "冒烟：App（pid ${PID}）起来 ${te} 秒后进程已退出"; PID=; DL=$(deadlog); t "$DL"; smoke_fin smoke "App 起来 ${te} 秒退出；$DL"; }
+    [ $(( $(now) - ts )) -ge "$SM" ] && break; nap "${S2A_POLL_S:-5}"
   done
   dcp 15 device process terminate --device "$D" --pid "$PID" > /dev/null 2>&1; t "冒烟：App 起来 $SM 秒进程一直在，已结束"; smoke_fin smoke-ok "" 0
 fi
@@ -358,7 +368,7 @@ s_=$SECONDS; pw pw0.plist
 t "功率基线 $((SECONDS - s_)) 秒"; t "电池：$(timeout 20 ideviceinfo -u "$UD" -q com.apple.mobile.battery 2>/dev/null | awk '/^BatteryCurrentCapacity:/{p=$2} /^BatteryIsCharging:/{c=$2} /^ExternalConnected:/{e=$2} END{printf "电量 %s%%，充电 %s，外接电源 %s", p, c, e}')"
 
 # —— 测试段 ——
-T_PUSH=$(date +%s); disarm; PH=测试; CAPN=$CAP; W0=$T_PUSH; arm $CAP
+T_PUSH=$(now); disarm; PH=测试; CAPN=$CAP; W0=$T_PUSH; arm $CAP
 ACT_S=${ACT_S:-60}; SEC=$(( CAP - 15 ))   # 留 15 秒收局拉回
 # 真机驾驶员（11-01 维护者：iOS 上没有视觉脚本也没有密钥，真机自动玩家到不了 MARK）：App 带 S2A_VISION_REMOTE=1 把每一问写进 Documents/vision/ 信箱，
 #   Mac 侧 tools/vision_bridge.sh 经 devicectl 拉走、跑同一个 vision.sh、把答案推回。S2A_VISION_BRIDGE=auto（缺省）= Mac 上驾驶员可用才开：脚本在，且
@@ -420,7 +430,7 @@ PID=$(jget "$O/launch.json" result.process.processIdentifier); t "起局 $([ "$C
 #   护边要盖住这段滞后，不让段边界附近的功耗算进相邻段（测试出包线 10-24 审出）。每次采样记 pwalt.tsv：段号 a/b 目标秒 实际秒（相对执行器看到 MARK），
 #   迟到超过一个轮询周期 + 1 秒的不采、记「迟到」（alt_report.py 那段功耗算未测）。电池累计量约每秒刷新一次（10-24 量：60 次 / 63 秒）
 ALT_S=$(printf '%s' "${ENVJSON:-}" | sed -n 's/.*"S2A_ALT":"\([0-9]*\)".*/\1/p'); ALT_K=0; ALT_PH=a
-T0=$(date +%s); RED=; WHY=; n0=-1; tch=$T0; MK=; W_EL=; POLL=${S2A_POLL_S:-$([ "$CONS" = 1 ] && echo 2 || echo 10)}; STALL_S=${S2A_STALL_S:-10}; mkdir -p "$O/live"
+T0=$(now); RED=; WHY=; n0=-1; tch=$T0; MK=; W_EL=; POLL=${S2A_POLL_S:-$([ "$CONS" = 1 ] && echo 2 || echo 10)}; STALL_S=${S2A_STALL_S:-10}; mkdir -p "$O/live"
 if [ -n "$ALT_S" ]; then   # 同局交替：护边 = 1 秒 / 轮询周期（向上取整）+ 2 秒；段长至少 S2A_ALT_MIN_S（缺省 10）秒且长于两边护边，否则判红（零长段读数是垃圾）
   ALT_PC=${POLL%.*}; [ "$ALT_PC" != "$POLL" ] && ALT_PC=$(( ${ALT_PC:-0} + 1 )); ALT_G1=1; ALT_G2=$(( ALT_PC + 2 ))
   if [ "$ALT_S" -lt "${S2A_ALT_MIN_S:-10}" ] || [ "$ALT_S" -le $(( ALT_G1 + ALT_G2 + 1 )) ]; then t "【红】S2A_ALT=$ALT_S 秒太短（至少 ${S2A_ALT_MIN_S:-10} 秒、且长于两边护边 $(( ALT_G1 + ALT_G2 + 1 )) 秒）"; fin red "S2A_ALT 太短"; fi
@@ -461,31 +471,31 @@ frame_now() {
 #   Duo 热状态 2 下心跳块先做整窗驻留扫描，两行心跳隔了 30 秒以上；控制台流模式帧号只来自心跳）。记 HG_T；
 #   判「出图停」要求停帧之后来过新心跳（HG_T > tch），否则只记「拉取不新鲜」不判
 HB0=0; HG_T=0
-freshmark() { local h; h=$(LC_ALL=C /usr/bin/grep -ac '\[心跳\] 帧 [0-9]' "$O/live/host.log" 2> /dev/null); [ "${h:-0}" -gt "$HB0" ] && { HB0=$h; HG_T=$(date +%s); }; return 0; }
+freshmark() { local h; h=$(LC_ALL=C /usr/bin/grep -ac '\[心跳\] 帧 [0-9]' "$O/live/host.log" 2> /dev/null); [ "${h:-0}" -gt "$HB0" ] && { HB0=$h; HG_T=$(now); }; return 0; }
 # 判红前重读一次（同上）：重拉 frames.tsv + host.log 再取最新帧；帧号涨了就按新帧续命，不拿滞后快照判死。
 #   拉取超时按测试段剩余秒数截短（维护方 A3 第 6 条）：剩余 ≤ 0 不重读（返回 1），免得一次重读把局拖过 CAP 硬上限、日志全丢。
 #   S2A_FRAME_RECHECK=0 关掉（只排障 / 对照验证时用）
 reframe() {
   local rem t
-  rem=$(( SEC - ($(date +%s) - T0) ))
+  rem=$(( SEC - ($(now) - T0) ))
   [ "$rem" -gt 0 ] || return 1
   t=${S2A_LIVE_PULL_T:-30}
   [ "$rem" -lt "$t" ] && t=$rem
   if CPF_T=$t livepull > /dev/null 2>&1; then freshmark; else PFN=$(( ${PFN:-0} + 1 )); t "  判红前重读：拉文件失败（本局第 ${PFN} 次），按旧副本取帧"; fi
-  n=$(frame_now); [ "$n" != "$n0" ] && { n0=$n; tch=$(date +%s); }; stl=$(( $(date +%s) - tch ))
+  n=$(frame_now); [ "$n" != "$n0" ] && { n0=$n; tch=$(now); }; stl=$(( $(now) - tch ))
   return 0
 }
 # 加载帧单个命令缓冲 GPU 执行好几秒（10-21 原生层线：怪猎第 712 帧 7.2 秒，宿主连打「【红】GPU 慢：等栅栏 … 继续等」，第 8 秒出了下一帧）不算停帧：
 #   host.log 末尾 2 KB 有「GPU 慢」且没有「GPU 卡死」时延后判停，累计最多 S2A_GPU_SLOW_GRACE（缺省 30）秒；渲染器 20 秒判卡死会自己打红退出
 GS0=; slowgpu() { tail -c 2048 "$O/live/host.log" 2> /dev/null | LC_ALL=C /usr/bin/grep -aq 'GPU 慢' || return 1
   tail -c 2048 "$O/live/host.log" | LC_ALL=C /usr/bin/grep -aq 'GPU 卡死' && return 1
-  GS0=${GS0:-$(date +%s)}; [ $(( $(date +%s) - GS0 )) -lt "${S2A_GPU_SLOW_GRACE:-30}" ] || return 1; tch=$(date +%s); return 0; }
+  GS0=${GS0:-$(now)}; [ $(( $(now) - GS0 )) -lt "${S2A_GPU_SLOW_GRACE:-30}" ] || return 1; tch=$(now); return 0; }
 hasl() { LC_ALL=C /usr/bin/grep -aq "$1" "$O/live/host.log" 2>/dev/null; }
 while :; do
-  sleep "$POLL"
-  c0=$SECONDS; left=$(( SEC - ($(date +%s) - T0) ))
+  nap "$POLL"
+  c0=$SECONDS; left=$(( SEC - ($(now) - T0) ))
   # 先看截止：拉文件失败的轮次也要到点收局（10-20 M1：通道变慢、连续「拉文件失败」走 continue 跳过了截止判断，撞 300 秒硬上限、日志全丢）
-  if [ $left -le 0 ]; then el=$(( $(date +%s) - T0 ))
+  if [ $left -le 0 ]; then el=$(( $(now) - T0 ))
     if [ -n "$W_EL" ] && [ $(( el - W_EL )) -ge 60 ]; then t "收局：窗口截到测试段上限，采了 $(( el - W_EL )) 秒（要 ${ACT_S}；起局后 $el 秒）"; break; fi
     RED=1; WHY="窗口没采满：到测试段上限（起局后 $SEC 秒）"; t "【红】$WHY"; break; fi
   # 轮询拉文件超时 S2A_LIVE_PULL_T（缺省 30 秒，正常 2 秒内）：通道挂一次只丢一轮，不把窗口拖到截止（10-20 测试设备2：拉 host.log 挂 171 秒，窗口拖到起局后 285 秒、判超 300 秒，功率窗口混进空闲段）
@@ -495,23 +505,23 @@ while :; do
   #   正常整局 host.log 远小于此；列目录失败只跳过本项检查，照旧拉
   if [ "$CONS" != 1 ] && HLS=$(hlsize) && [ "$HLS" -gt $(( ${S2A_LIVE_LOG_MAX_KB:-65536} * 1024 )) ]; then
     RED=1; GPUHANG=1; WHY="日志暴涨即停：机上 host.log $(( HLS / 1024 )) KB，超过 ${S2A_LIVE_LOG_MAX_KB:-65536} KB（多为 GPU 挂死后刷屏；整份拉会超时、局中判定失效），不拉"
-    t "【红】出错即停：${WHY}（起局后 $(( $(date +%s) - T0 )) 秒）"; break; fi
+    t "【红】出错即停：${WHY}（起局后 $(( $(now) - T0 )) 秒）"; break; fi
   livepull || {
-    el=$(( $(date +%s) - T0 )); PFN=$(( ${PFN:-0} + 1 )); t "拉文件失败（起局后 ${el} 秒，本局第 ${PFN} 次），本轮不判"
+    el=$(( $(now) - T0 )); PFN=$(( ${PFN:-0} + 1 )); t "拉文件失败（起局后 ${el} 秒，本局第 ${PFN} 次），本轮不判"
     [ -n "$W_EL" ] && [ $el -ge $(( W_EL + ACT_S )) ] && { t "收局：窗口到点（${ACT_S} 秒；本轮拉文件失败，帧数以收局后拉回为准；起局后 $el 秒）"; break; }
     continue; }
   freshmark
   [ -z "${FIRSTPULL:-}" ] && { FIRSTPULL=$((SECONDS - c0)); [ "$FIRSTPULL" -gt 60 ] && t "【黄】起局后首次拉文件 $FIRSTPULL 秒"; }
-  el=$(( $(date +%s) - T0 ))   # 拉完再算（拉文件可能卡很久）
+  el=$(( $(now) - T0 ))   # 拉完再算（拉文件可能卡很久）
   # 心跳第一次报「前台失焦」（系统弹框挡着 App）：当场截整屏 screen/unfocus.png，收局按框里文字分类（tools/sysdialog.sh）
   [ -z "${UFSHOT:-}" ] && LC_ALL=C /usr/bin/grep -a '\[心跳\] ' "$O/live/host.log" 2> /dev/null | LC_ALL=C /usr/bin/grep -aq '前台失焦' \
     && { UFSHOT=1; scr unfocus; t "心跳报前台失焦（起局后 ${el} 秒）：整屏截图 screen/unfocus.png"; }
   hs=$(wc -c < "$O/live/host.log" 2>/dev/null || echo 0)
   n=$(frame_now)   # 帧号取 frames.tsv 行数与 host.log 心跳帧号里大的那个（见 frame_now）
-  [ $n != $n0 ] && { n0=$n; tch=$(date +%s); }
+  [ $n != $n0 ] && { n0=$n; tch=$(now); }
   # 停顿秒数每轮只取一次：两个判停分支各调 date 会跨秒（10-23 门禁偶发红：「再等」分支算出 1 秒跳过、下一分支算出 2 秒判红，slowgpu 没被问到）
-  stl=$(( $(date +%s) - tch ))
-  [ "${hs// /}" -gt 0 ] && SEEN=1; [ $n -gt 0 ] && { FSEEN=1; T_FF=${T_FF:-$(date +%s)}; }
+  stl=$(( $(now) - tch ))
+  [ "${hs// /}" -gt 0 ] && SEEN=1; [ $n -gt 0 ] && { FSEEN=1; T_FF=${T_FF:-$(now)}; }
   CEND=; [ "$CONS" = 1 ] && ! kill -0 "$CPID" 2> /dev/null && { con2log; CEND=1; }
   # GPU 卡死即停（11-07 维护者：测试设备2 hang 之后局还跑了几分钟，整机卡死要人重启）：一见签名就收局、跳过收局前截屏、立刻结束 App
   if GHL=$(s2a_gpu_hang "$O/live/host.log"); then RED=1; GPUHANG=1; WHY="GPU 卡死即停：${GHL}"
@@ -527,7 +537,7 @@ while :; do
     n_before=$n; [ "${S2A_FRAME_RECHECK:-1}" = 0 ] || reframe || t "  测试段已到截止：不再重读最新帧，直接按现有帧判停"
     [ "$n" -gt "$n_before" ] && t "出图停在第 $n_before 帧已 $stl 秒：判红前重读，设备已到第 $n 帧（live 副本滞后），继续等"
     if [ $n -gt 0 ] && [ "$stl" -ge "$STL" ] && ! slowgpu; then
-      hgs=$(( $(date +%s) - HG_T ))
+      hgs=$(( $(now) - HG_T ))
       if [ "$HG_T" -gt "$tch" ]; then RED=1; WHY="出图停在第 $n 帧已 $stl 秒"   # 停帧之后来过新心跳、帧号没涨 = 真停帧
       # 停帧之后没来过新心跳：心跳迟到（Duo 实见）、拉取不新鲜，或整个进程连主线程都停了，分不清——不判；满 3 倍判据仍没新心跳才判红，原因写明
       elif [ "$hgs" -ge $(( STL * 3 )) ]; then RED=1; WHY="出图停在第 $n 帧已 $stl 秒（拉回的 host.log 也 $hgs 秒没有新心跳：心跳停或拉取一直不更新）"
@@ -537,14 +547,14 @@ while :; do
   [ -n "$RED" ] && { t "【红】出错即停：${WHY}（起局后 $el 秒）"; break; }
   if [ -z "$MK" ]; then
     MK=$(sed -n 's/.*S2A 标记 MARK：帧 \([0-9]*\).*/\1/p' "$O/live/host.log" 2>/dev/null | head -1)
-    [ -n "$MK" ] && { T_MK=$(date +%s); W_EL=$el; W_N=$n; pw pwh.plist; [ -n "$ALT_S" ] && : > "$O/pwalt.tsv"; scr mark; t "窗口起点：起局后 $el 秒、第 $n 帧（MARK 帧 ${MK}），采 $ACT_S 秒"; }
+    [ -n "$MK" ] && { T_MK=$(now); W_EL=$el; W_N=$n; pw pwh.plist; [ -n "$ALT_S" ] && : > "$O/pwalt.tsv"; scr mark; t "窗口起点：起局后 $el 秒、第 $n 帧（MARK 帧 ${MK}），采 $ACT_S 秒"; }
   fi
   if [ -n "$W_EL" ] && [ -n "$ALT_S" ]; then   # 同局交替：段内两次采样（见上）；一次轮询跨过的采样点逐个补，迟到太多的不采
-    d=$(( $(date +%s) - T_MK ))
+    d=$(( $(now) - T_MK ))
     while :; do
       if [ "$ALT_PH" = a ]; then tg=$(( ALT_K * ALT_S + ALT_G1 )); else tg=$(( (ALT_K + 1) * ALT_S - ALT_G2 )); fi
       [ "$d" -ge "$tg" ] || break
-      if [ $(( d - tg )) -le $(( ALT_PC + 1 )) ]; then pw "pwalt_${ALT_K}${ALT_PH}.plist"; echo "$ALT_K $ALT_PH $tg $(( $(date +%s) - T_MK ))" >> "$O/pwalt.tsv"
+      if [ $(( d - tg )) -le $(( ALT_PC + 1 )) ]; then pw "pwalt_${ALT_K}${ALT_PH}.plist"; echo "$ALT_K $ALT_PH $tg $(( $(now) - T_MK ))" >> "$O/pwalt.tsv"
       else echo "$ALT_K $ALT_PH $tg 迟到 $d" >> "$O/pwalt.tsv"; fi
       if [ "$ALT_PH" = a ]; then ALT_PH=b; else ALT_PH=a; ALT_K=$(( ALT_K + 1 )); fi
     done
@@ -562,8 +572,8 @@ while :; do
     if [ -n "$W_EL" ] && [ $(( el - W_EL )) -ge 60 ]; then t "收局：窗口截到测试段上限，采了 $(( el - W_EL )) 秒（要 ${ACT_S}）、$(( n - W_N )) 帧（起局后 $el 秒）"; break; fi
     RED=1; WHY="窗口没采满：到测试段上限（起局后 $SEC 秒）"; t "【红】$WHY"; break; fi
 done
-T_END=$(date +%s)
-rem() { echo $(( W0 + CAP - ${S2A_END_MARGIN_S:-10} - $(date +%s) )); }   # 测试段还剩几秒（给看门狗留 S2A_END_MARGIN_S 秒余量）
+T_END=$(now)
+rem() { echo $(( W0 + CAP - ${S2A_END_MARGIN_S:-10} - $(now) )); }   # 测试段还剩几秒（给看门狗留 S2A_END_MARGIN_S 秒余量）
 ptry() {   # ptry <源> <目标> [最少秒数]：剩余预算够就拉一次（限时 = min(120, 剩余)），不够就跳过并记一行
   local r; r=$(rem); [ "$r" -ge "${3:-5}" ] || { t "拉回 $1 跳过：测试段只剩 ${r} 秒"; return 1; }
   [ -n "${PHUNG:-}" ] && { echo "$1" >> "$O/pending_pull.txt"; return 1; }
@@ -623,7 +633,7 @@ na=0; [ "$(rem)" -ge 30 ] && for p in $(aps); do mkdir -p "$O/shots_ap"; ptry "D
 if [ "$CONS" = 1 ] && [ ! -s "$O/host.log" ] && [ -s "$O/live/host.log" ]; then cp "$O/live/host.log" "$O/host.log"; t "【黄】host.log 没拉回：用控制台流顶上（$(wc -l < "$O/host.log" | tr -d ' ') 行；C# 侧行缺）"; fi
 [ -n "$BR" ] && { touch "$O/vision/stop"; for _ in $(seq 1 50); do kill -0 "$BR" 2> /dev/null || break; sleep 0.5; done; kill "$BR" 2> /dev/null
   t "驾驶员桥停：答了 $(grep -c ' 答（' "$O/vision/bridge.log" 2> /dev/null || echo 0) 问"; }
-disarm; trap - TERM; T_PULL=$(date +%s); devlock_release; trap - EXIT
+disarm; trap - TERM; T_PULL=$(now); devlock_release; trap - EXIT
 d_() { [ -n "$1" ] && [ -n "$2" ] && echo $(( $2 - $1 )) || echo -; }
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(d_ $T_REQ $T_LOCK)" "$(d_ $T_LOCK $T_INST)" "$(d_ $T_INST $T_PUSH)" "$(d_ $T_PUSH "${T_FF:-}")" "$(d_ "${T_FF:-}" "${T_MK:-}")" "$(d_ "${T_MK:-}" $T_END)" "$(d_ $T_END $T_PULL)" "$(d_ $T_LOCK $T_PULL)" > "$O/timing.tsv"
 t "用时（秒）：取锁等待 / 装包 / 推送 / 起局到首帧 / 首帧到 MARK / MARK 到收局 / 拉回 / 合计 = $(tr '\t' ' ' < "$O/timing.tsv")"

@@ -1,3 +1,4 @@
+#include <stdint.h>
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #ifdef __cplusplus
@@ -12,6 +13,7 @@ void s2a_capacity_check(void);
 void s2a_capacity_stop(void);
 void s2a_capacity_pin_guest_cluster(void);
 void s2a_capacity_pin_little(void);
+void s2a_capacity_note_present(uint64_t now_ns);
 #if defined(S2A_CAPACITY_TEST)
 void s2a_capacity_test_reset_mode(void);
 #endif

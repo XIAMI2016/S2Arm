@@ -21,6 +21,15 @@ public final class PerfBriefTest {
         if (!m.find()) throw new AssertionError(dir + " has no " + name);
         return m.group(1);
     }
+    private static int items(Path res, String dir, String name) throws Exception {
+        String s = new String(Files.readAllBytes(res.resolve(dir).resolve("strings.xml")), StandardCharsets.UTF_8);
+        Matcher m = Pattern.compile("<string-array name=\"" + name + "\">(.*?)</string-array>", Pattern.DOTALL).matcher(s);
+        if (!m.find()) throw new AssertionError(dir + " has no " + name);
+        Matcher it = Pattern.compile("<item>[^<]+</item>").matcher(m.group(1));
+        int n = 0;
+        while (it.find()) n++;
+        return n;
+    }
     private static String macro(String header, String name) {
         Matcher m = Pattern.compile("#define " + name + "\\s+\"((?:[^\"\\\\]|\\\\.)*)\"").matcher(header);
         if (!m.find()) throw new AssertionError("s2a_ui_text.h has no " + name);
@@ -93,6 +102,33 @@ public final class PerfBriefTest {
         eq(PerfBrief.line(zh, 59.6, 1572864), "60 帧 · 1.5 GB", "zh full line");
         eq(PerfBrief.line(en, 59.6, 1572864), "60 FPS · 1.5 GB", "en full line");
         eq(PerfBrief.line(en, Double.NaN, -1), "— FPS · —", "en line with nothing read yet");
+
+        // 第二行：电池温度与发热档（#2993）
+        eq(PerfBrief.tempText(365), "36.5℃", "battery temperature is tenths of a degree");
+        eq(PerfBrief.tempText(-52), "-5.2℃", "below zero is a reading");
+        eq(PerfBrief.tempText(0), "0.0℃", "zero is a reading");
+        eq(PerfBrief.tempText(PerfBrief.TEMP_NONE), "—", "unreadable temperature shows a dash");
+        String[] levels = {"L0", "L1", "L2", "L3", "L4", "L5", "L6"};
+        eq(PerfBrief.thermalText(levels, 0), "L0", "THERMAL_STATUS_NONE");
+        eq(PerfBrief.thermalText(levels, 6), "L6", "THERMAL_STATUS_SHUTDOWN");
+        eq(PerfBrief.thermalText(levels, -1), "—", "unreadable heat level shows a dash");
+        eq(PerfBrief.thermalText(levels, 7), "—", "unknown future level shows a dash");
+        eq(PerfBrief.thermalText(null, 2), "—", "missing level table shows a dash");
+        String[] dirs = {"values", "values-zh", "values-b+zh+Hant", "values-es", "values-fr", "values-ja"};
+        for (String dir : dirs) {
+            String f = xml(res, dir, "fps_overlay_thermal");
+            demand(f.contains("%1$s") && f.contains("%2$s"), dir + " fps_overlay_thermal has both fields");
+            eq(items(res, dir, "thermal_levels"), 7, dir + " thermal_levels covers THERMAL_STATUS_NONE..SHUTDOWN");
+            eq(items(res, dir, "fps_overlay_positions"), 5, dir + " fps_overlay_positions = top center + four corners");
+        }
+        eq(PerfBrief.thermalLine(xml(res, "values-zh", "fps_overlay_thermal"), levels, 412, 2), "电池 41.2℃ · 发热 L2", "zh second line");
+        eq(PerfBrief.thermalLine(xml(res, "values", "fps_overlay_thermal"), levels, PerfBrief.TEMP_NONE, -1), "Battery — · Heat —", "en second line unreadable");
+        // 位置偏好
+        for (int i = 0; i <= 4; i++) eq(PerfBrief.position(i), i, "stored position " + i);
+        eq(PerfBrief.position(-1), PerfBrief.POS_TOP, "negative position falls back to top center");
+        eq(PerfBrief.position(5), PerfBrief.POS_TOP, "unknown position falls back to top center");
+        demand(PerfBrief.atBottom(PerfBrief.POS_BOTTOM_START) && PerfBrief.atBottom(PerfBrief.POS_BOTTOM_END), "bottom corners");
+        demand(!PerfBrief.atBottom(PerfBrief.POS_TOP) && !PerfBrief.atBottom(PerfBrief.POS_TOP_START) && !PerfBrief.atBottom(PerfBrief.POS_TOP_END), "top positions");
 
         System.out.println("PASS PerfBriefTest: " + checks + " checks");
     }

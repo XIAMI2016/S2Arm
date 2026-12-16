@@ -16,6 +16,9 @@ import shlex
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 
 def require(condition, message):
@@ -96,7 +99,7 @@ def main():
                    "-p:BaseIntermediateOutputPath=" + str(output / "obj") + "/",
                    "-p:BaseOutputPath=" + str(output / "bin") + "/",
                    "-o", str(output / "publish")]
-        completed = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **dotnet_timeout.kw(command, 180, env))
         (output / "publish.log").write_text(completed.stdout, encoding="utf-8")
         require(completed.returncode == 0, f"Offline publish failed: {output / 'publish.log'}")
     require(binary.is_file(), f"Fixture executable is missing: {binary}")

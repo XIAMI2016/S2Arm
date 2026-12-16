@@ -34,9 +34,11 @@ exec(code)
 if redigest == '1': p['factsDigest'] = l.digest(p)
 open(dst, 'w').write(json.dumps(p, ensure_ascii=False))
 PY
-  if "$PY" "$lint" "$out/bad.json" > "$out/bad.log" 2>&1; then echo "【红】反例漏抓：$1 —— lint 照样绿"; cat "$out/bad.log"; exit 1; fi
+  # 反证按设计红的输出包进负对照标记（门禁红步摘要据此剔除）；判定与真失败的【红】打在段外
+  echo '【负对照开始】'; rc=0; "$PY" "$lint" "$out/bad.json" > "$out/bad.log" 2>&1 || rc=$?; echo '【负对照结束】'
+  if [ "$rc" -eq 0 ]; then echo "【红】反例漏抓：$1 —— lint 照样绿"; cat "$out/bad.log"; exit 1; fi
   grep -q -- "$4" "$out/bad.log" || { echo "【红】反例红错了地方：$1 —— 红因里没有「$4」"; cat "$out/bad.log"; exit 1; }
-  echo "PASS: 反例 $1 → 红（$(grep -m1 -- "$4" "$out/bad.log" | sed 's/^【红】[^ ]* //')）"
+  echo "负对照·预期：PASS: 反例 $1 → 红（$(grep -m1 -- "$4" "$out/bad.log" | sed 's/^【红】[^ ]* //')）"
   n=$((n + 1))
 }
 # 隐私负对照：白名单外的键，摘要照算（证明拦它的是白名单，不是摘要）
@@ -67,7 +69,7 @@ import json, sys; p = json.load(open(sys.argv[1])); p.update(provenance='probed'
 PY
 "$PY" "$lint" "$out/meta.json" > /dev/null || { echo "【红】改元数据（provenance / completeness / 去 sources）不该动 factsDigest，lint 却红了"; exit 1; }
 echo "PASS: 元数据不进摘要：改 provenance / completeness、去掉 sources 后不重算 factsDigest 照样过"
-echo "PASS: 反例 $n 种全部按预期变红（其中隐私负对照 6 种、元数据 7 种）"
+echo "负对照·预期：PASS: 反例 $n 种全部按预期变红（其中隐私负对照 6 种、元数据 7 种）"
 
 # 导出工具：诊断包取法
 name=$(basename "$base" .json)
@@ -99,9 +101,10 @@ cmp -s "$out/got-debug/$name.json" "$base" || { echo "【红】导出工具（ru
 echo "PASS: 导出工具（debug 包 run-as 取法，adb 替身）：取最新一代、与原文件逐字节相同"
 # 坏档案不写：手机上那份被塞了白名单外的键
 "$PY" -c "import json,sys; p=json.load(open(sys.argv[1])); p['serial']='R5CT1234567'; open(sys.argv[2],'w').write(json.dumps(p))" "$base" "$out/phone/files/devprofile/$gen.json"
-if ADB="$out/adb" "$PY" "$repo/android/tools/device_profile.py" --out "$out/got-bad" > "$out/bad-export.log" 2>&1; then
+echo '【负对照开始】'; rc=0; ADB="$out/adb" "$PY" "$repo/android/tools/device_profile.py" --out "$out/got-bad" > "$out/bad-export.log" 2>&1 || rc=$?; echo '【负对照结束】'
+if [ "$rc" -eq 0 ]; then
   echo "【红】导出工具把没过白名单的档案写出来了"; cat "$out/bad-export.log"; exit 1
 fi
 [ ! -e "$out/got-bad" ] || [ -z "$(ls -A "$out/got-bad")" ] || { echo "【红】导出工具红了却留下了文件"; exit 1; }
 grep -q '白名单外的键' "$out/bad-export.log" || { echo "【红】导出工具红因不对"; cat "$out/bad-export.log"; exit 1; }
-echo "PASS: 导出工具（负对照）：手机上的档案塞了白名单外的键 → 拒绝、不写文件"
+echo "负对照·预期：PASS: 导出工具（负对照）：手机上的档案塞了白名单外的键 → 拒绝、不写文件"

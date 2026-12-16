@@ -122,5 +122,32 @@ with tempfile.TemporaryDirectory() as t:
     got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
     ck(f'附件格式：颜色槽深度格式 / 深度槽非深度 / 模板槽非模板的 4 行不收，合法 2 行收（得 {len(got)} 行；{r.stdout.strip()[-120:]}）',
        r.returncode == 0 and got == [f'R\t{ok1}', f'M\t{ok2}\t-\t0'] and '附件格式不合法丢掉 4 行' in r.stdout and '【黄】管线种子表：附件格式不合法' in r.stdout)
+# 图层版（12-10，nvn_pso_skey.h PSO_SKEY_LAYER = vs_stage 最高位，pso_skey 第 48 字节）：电脑出包合种子这条路上，带这一位的 R 行要原样进随包清单——
+#   经别名换代也只换前 48 字节的键名、这一位不动；与同键普通版是两行（预热按它分别建普通版 / 图层版）。期望按规则手写：
+#   来源 R(O1,O2) 图层位 + R(a,b) 普通 → 别名 O1→a、O2→b → 收 R(a,b) 图层位、R(a,b) 普通 两行，第一行第 48 字节 = 0x80
+def lay(h): b = bytearray(bytes.fromhex(h)); b[48] |= 0x80; return b.hex()
+with tempfile.TemporaryDirectory() as t:
+    p = lambda *a: os.path.join(t, *a)
+    O1, O2 = (f'{i:016x}' for i in (0x1001, 0x1002))
+    open(p('keys.tsv'), 'w').write(''.join(k + '\n' for k in (A, B)))
+    open(p('shader_map.tsv'), 'w').write('# map\n')
+    open(p('key_alias.tsv'), 'w').write(f'# old\tnew\n{O1}\t{A}\n{O2}\t{B}\n')
+    open(p('lay.tsv'), 'w').write(f'R\t{lay(rkey(O1, O2))}\nR\t{rkey(A, B)}\n')
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('lay.tsv')], capture_output=True, text=True)
+    got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
+    ck(f'图层版 R 行经别名换代后图层位还在、与同键普通版各一行（得 {got}）',
+       r.returncode == 0 and got == [f'R\t{lay(rkey(A, B))}', f'R\t{rkey(A, B)}'] and bytes.fromhex(got[0].split('\t')[1])[48] == 0x80)
+# 开局标记 F 行（12-10，nvn_mtl.m warm_front_apply）：键同 R 行核格式与库键、第 3 列帧号；只留本表有同键 R 行的（R 行在它后面出现也认），同键取最小帧号，放在表末（只装库的 S 行之后）
+#   来源：F(a,b) 40（R 在后一行）、R(a,b)、F(a,b) 7（另一局）、F(d) 3（本表没有 R(d)）、F(a,x) 1（片元不在库里）、F(长度不对) 1、F(a,b) 没帧号、S d（只装库）
+#   → 期望 R(a,b) / S d / F(a,b) 7
+with tempfile.TemporaryDirectory() as t:
+    p = lambda *a: os.path.join(t, *a)
+    open(p('keys.tsv'), 'w').write(''.join(k + '\n' for k in (A, B, D))); open(p('shader_map.tsv'), 'w').write('# map\n')
+    RAB, RD, RAX = rkey(A, B), rkey(D, '', tag=7), rkey(A, X)
+    open(p('f.tsv'), 'w').write(f'F\t{RAB}\t40\nR\t{RAB}\nF\t{RAB}\t7\nF\t{RD}\t3\nF\t{RAX}\t1\nF\t{RAB}00\t1\nF\t{RAB}\nS\t{D}_b\t0\n')
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('f.tsv')], capture_output=True, text=True)
+    got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
+    ck(f'F 行：只留有同键 R 行的、同键取最小帧号、放表末（得 {got if isinstance(got, str) else len(got)} 行；{r.stdout.strip()[:90]}）',
+       r.returncode == 0 and got == [f'R\t{RAB}', f'S\t{D}_b\t0', f'F\t{RAB}\t7'] and 'F（开局标记）1' in r.stdout)
 print(f't_pso_seed：{n} 项，失败 {bad}')
 sys.exit(1 if bad else 0)

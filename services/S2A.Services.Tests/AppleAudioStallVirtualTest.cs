@@ -99,12 +99,20 @@ namespace S2A.Services.Tests
             session.Start();
 
             const ulong Bytes = 4800 * 4;   // 100 ms
-            for (int i = 0; i < 80; i++)
+            int queued = 0;
+            void Feed()
             {
-                var b = new AudioBuffer { DataPointer = 0x100000UL + (ulong)i * Bytes, DataSize = Bytes, BufferTag = (ulong)i, SampleReader = reader };
+                var b = new AudioBuffer { DataPointer = 0x100000UL + (ulong)queued * Bytes, DataSize = Bytes, BufferTag = (ulong)queued, SampleReader = reader };
+                queued++;
                 session.RegisterBuffer(b);
                 session.QueueBuffer(b);
             }
+            for (int i = 0; i < 80; i++) Feed();
+            // 全程供数（同 --apple-audio-enqueue-stuck）：原先只排 8 秒；无设备播放按采样率当作播完，满载时恢复晚，最后「照常播」那项已经没东西可播
+            //   （12-11 门禁满载红：重建成功后 10 秒 0 帧，试回设备时在途只剩 16800 帧）
+            bool feeding = true;
+            var feeder = new Thread(() => { while (Volatile.Read(ref feeding)) { while ((ulong)queued * 4800 < session.GetPlayedSampleCount() + 384000) Feed(); Thread.Sleep(50); } }) { IsBackground = true };
+            feeder.Start();
 
             bool hook = WaitLog("外部暂停输出队列", 3000);
             var sinceHook = Stopwatch.StartNew();
@@ -140,6 +148,7 @@ namespace S2A.Services.Tests
             while ((after = session.GetPlayedSampleCount() - p1) < 24000 && sw5.ElapsedMilliseconds < 10000) Thread.Sleep(20);
             Row("⑤ 回到设备后照常播", "10 秒内播完涨到 ≥ 24000 帧", $"{after} 帧（{sw5.ElapsedMilliseconds} ms）", after >= 24000);
 
+            Volatile.Write(ref feeding, false); feeder.Join(2000);
             session.Dispose(); driver.Dispose();
             Console.SetError(err);
             return bad == 0 ? 0 : 1;

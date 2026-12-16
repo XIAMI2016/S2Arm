@@ -47,6 +47,9 @@ final class RunnerTests: XCTestCase {
                 origin.withOffset(CGVector(dx: x, dy: y)).tap(); print("[xcui] \(i + 1) 点坐标 \(x),\(y)")
             case .press(let x, let y, let s):
                 origin.withOffset(CGVector(dx: x, dy: y)).press(forDuration: s); print("[xcui] \(i + 1) 按住 \(x),\(y) \(s) 秒")
+            case .drag(let x, let y, let tx, let ty, let h):
+                origin.withOffset(CGVector(dx: x, dy: y)).press(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: tx, dy: ty)), withVelocity: .default, thenHoldForDuration: h)
+                print("[xcui] \(i + 1) 从 \(x),\(y) 拖到 \(tx),\(ty) 按住 \(h) 秒")
             case .wait(let s):
                 Thread.sleep(forTimeInterval: s); print("[xcui] \(i + 1) 等 \(s) 秒")
             case .swipeLeft(let id, let timeout):

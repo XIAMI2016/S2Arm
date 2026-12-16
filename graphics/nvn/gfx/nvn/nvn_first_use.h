@@ -59,6 +59,8 @@ int      s2a_fu_rt_seen_steady(uint64_t serial, uint64_t storage_key, uint64_t f
 /* Both tables full at once is capacity evidence, not a failure: inserts stop
  * and the predicate keeps answering from what is there (conservative). */
 void     s2a_fu_rt_stats(uint32_t *fresh_n, uint32_t *seen_n, uint32_t *seen_mem_n);
+/* 同帧 RT 履历快表读数：命中 = 同帧同一 (serial, storage_key, fmt) 重复标记直接返回的次数 */
+void     s2a_fu_rt_seen_cache_stats(uint64_t *hit, uint64_t *miss);
 
 /* ---------------- per-frame wait budget ----------------
  * iOS g_pp_bud_frame/g_pp_bud_ns: real measured wait nanoseconds accumulate

@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+#include "include/nvn.h"
+#include "nvn_vk_format.h"
 #include "nvn_vk_pipe_warm.h"
 #include "rp_shader.h"
 
@@ -197,7 +199,7 @@ enum {
     K_DS_DT, K_DS_DW, K_DS_DF, K_DS_ST, K_DS_SF_F, K_DS_SF_B, K_DS_FAIL_F, K_DS_ZFAIL_F, K_DS_ZPASS_F,
     K_DS_FAIL_B, K_DS_ZFAIL_B, K_DS_ZPASS_B,
     K_POLY_CULL, K_POLY_FRONT, K_POLY_MODE, K_POLY_OFFSET_EN,
-    K_RAST_DISCARD, K_CLIP_NEG1, K_ORIGIN_LL, K_DEPTH_CLAMP
+    K_RAST_DISCARD, K_CLIP_NEG1, K_ORIGIN_LL, K_DEPTH_CLAMP, K_LATE_DEPTH
 };
 
 static void mutate(nvn_gpu_pipe_desc *d, int kind, int idx) {
@@ -252,6 +254,7 @@ static void mutate(nvn_gpu_pipe_desc *d, int kind, int idx) {
     case K_CLIP_NEG1: d->clip_neg1 ^= 1; break;
     case K_ORIGIN_LL: d->origin_ll ^= 1; break;
     case K_DEPTH_CLAMP: d->depth_clamp ^= 1; break;
+    case K_LATE_DEPTH: d->late_depth ^= 1; break;
     default: break;
     }
 }
@@ -273,7 +276,7 @@ static const struct mut k_muts[] = {
     {"poly.cull", K_POLY_CULL, 0}, {"poly.front", K_POLY_FRONT, 0}, {"poly.mode", K_POLY_MODE, 0},
     {"poly.offset_en", K_POLY_OFFSET_EN, 0},
     {"rast_discard", K_RAST_DISCARD, 0}, {"clip_neg1", K_CLIP_NEG1, 0},
-    {"origin_ll", K_ORIGIN_LL, 0}, {"depth_clamp", K_DEPTH_CLAMP, 0},
+    {"origin_ll", K_ORIGIN_LL, 0}, {"depth_clamp", K_DEPTH_CLAMP, 0}, {"late_depth", K_LATE_DEPTH, 0},
     // 数组：每个元素都扫（blend 的 11 个字段扫第 0、第 7 个元素；attr / stream 扫全部 16 个）
     {"blend0.target", K_BLEND_TARGET, 0}, {"blend0.src_rgb", K_BLEND_SRC_RGB, 0},
     {"blend0.dst_rgb", K_BLEND_DST_RGB, 0}, {"blend0.src_a", K_BLEND_SRC_A, 0},
@@ -559,7 +562,7 @@ static int mode_hardcap(void) { setenv("S2A_PW_MAX", "100000", 1); return mode_d
 static int file_path(char *out, size_t n) {
     const char *dir = getenv("S2A_PW_DIR");
     if (!dir || !*dir) return -1;
-    snprintf(out, n, "%s/pipes-v2-%d.bin", dir, NVK_PW_DESC_BYTES);
+    snprintf(out, n, "%s/pipes-v3-%d.bin", dir, NVK_PW_DESC_BYTES);
     return 0;
 }
 
@@ -781,7 +784,6 @@ static void *save_thread(void *arg) {
     long k = (long)(intptr_t)arg;
     uint8_t id[32];
     ident_fill(id, (int)(0x70 + k));
-    prog_setup((unsigned)(0x70 + k));
     for (int i = 0; i < 40; i++) {
         nvn_gpu_pipe_desc d;
         base_desc(&d);
@@ -952,7 +954,7 @@ static int read_all(const char *path, unsigned char **out, long *n) {
 // ---- 模式：重载之后旧标签必须作废 ----
 // 开局的第一次 load 会把槽里的内容整份换成文件里的那份（同一进程里先 note、后 load）：
 //   槽 0（文件里有）：槽号原样对得上，只有槽代号能认出「这已经不是当初那一份了」；
-//   槽 1（文件里没有）：载入后槽空着，槽代号没动，只有「槽还占着」这一条能拦住旧标签——
+//   槽 1（文件里没有）：载入后槽空着，旧标签必须失效——
 //     放过去的话这份配方就从清单里丢了（旧路径会把它重新记进来）。
 // 落盘的 uses 也要对：配方 0 = 3（载入）+ 1（完整路径）+ 1（标签）= 5；配方 1 = 1（重新记入）+ 1（标签）= 2。
 static int mode_tag_reload(void) {
@@ -994,6 +996,74 @@ static int mode_tag_reload(void) {
         const uint32_t uses = (uint32_t)u[0] | (uint32_t)u[1] << 8 | (uint32_t)u[2] << 16 | (uint32_t)u[3] << 24;
         CHECK(uses == (k == 0 ? 5u : 2u), "reload: persisted uses of record %d is %u, want %u", k, uses, k == 0 ? 5u : 2u);
     }
+    free(buf);
+    return g_fail;
+}
+
+// 空槽的上一个身份可能仍在内存。标签只有槽号、没有代号时，必须重新收下配方。
+static int mode_tag_invalid(void) {
+    nvn_gpu_pipe_desc a, b;
+    tag_recipe(&a, 0);
+    tag_recipe(&b, 1);
+    prog_setup(0x30);
+    const nvn_gpu_pipe np = tag_np(1);
+    CHECK(nvk_pipe_warm_note_prog(&a, &g_prog, tag_np(0)) == 1, "invalid tag: initial recipe");
+    nvk_pipe_warm_save();
+    CHECK(nvk_pipe_warm_note_prog(&b, &g_prog, np) == 1, "invalid tag: second recipe occupies a slot");
+    const uint64_t old = nvn_gpu_pipe_warm_tag(np);
+    CHECK(old >> 32 && (uint32_t)old == 2, "invalid tag: second recipe has slot 2 and a live generation");
+    CHECK(nvk_pipe_warm_load() == 1, "invalid tag: slot 2 is empty after loading only the first recipe");
+    nvn_gpu_pipe_warm_tag_set(np, (uint32_t)old);
+    CHECK(nvk_pipe_warm_note_prog(&b, &g_prog, np) == 1, "invalid tag: record the missing recipe");
+    struct nvk_pipe_warm_stats st;
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.tag_hits == 0 && st.recorded == 3,
+          "invalid tag: generation zero must miss an empty slot (hits=%llu recorded=%llu)",
+          (unsigned long long)st.tag_hits, (unsigned long long)st.recorded);
+    CHECK(nvn_gpu_pipe_warm_tag(np) >> 32, "invalid tag: the full path installs a live generation");
+    return g_fail;
+}
+
+enum { TAG_MT_THREADS = 4, TAG_MT_NOTES = 4096 };
+
+static void *tag_mt_worker(void *arg) {
+    const nvn_gpu_pipe_desc *d = arg;
+    for (int i = 0; i < TAG_MT_NOTES; i++)
+        if (!nvk_pipe_warm_note_prog(d, &g_prog, tag_np(0))) return (void *)1;
+    return NULL;
+}
+
+static int mode_tag_mt(void) {
+    nvn_gpu_pipe_desc d;
+    tag_recipe(&d, 0);
+    prog_setup(0x30);
+    CHECK(nvk_pipe_warm_note_prog(&d, &g_prog, tag_np(0)) == 1, "tag mt: seed the tag before publishing to workers");
+    pthread_t workers[TAG_MT_THREADS];
+    unsigned n = 0;
+    while (n < TAG_MT_THREADS && !pthread_create(&workers[n], NULL, tag_mt_worker, &d)) n++;
+    CHECK(n == TAG_MT_THREADS, "tag mt: all workers started");
+    for (unsigned i = 0; i < n; i++) {
+        void *ret = NULL;
+        CHECK(!pthread_join(workers[i], &ret) && !ret, "tag mt: worker %u completed", i);
+    }
+    struct nvk_pipe_warm_stats st;
+    nvk_pipe_warm_stats(&st);
+    const unsigned hits = TAG_MT_THREADS * TAG_MT_NOTES;
+    CHECK(st.recorded == 1 && st.tag_hits == hits, "tag mt: one recipe, %u tag hits", hits);
+    nvk_pipe_warm_save();
+    char path[600];
+    if (file_path(path, sizeof path)) return 1;
+    unsigned char *buf;
+    long len;
+    const long bytes = 32 + 32 + NVK_PW_DESC_BYTES;
+    if (read_all(path, &buf, &len) || len != bytes + 4) {
+        CHECK(0, "tag mt: one saved recipe");
+        free(buf);
+        return 1;
+    }
+    const unsigned char *u = buf + bytes;
+    const uint32_t uses = (uint32_t)u[0] | (uint32_t)u[1] << 8 | (uint32_t)u[2] << 16 | (uint32_t)u[3] << 24;
+    CHECK(uses == hits + 1, "tag mt: persisted uses %u, want %u", uses, hits + 1);
     free(buf);
     return g_fail;
 }
@@ -1220,9 +1290,9 @@ static int mode_diag_vary(void) {
     CHECK(d.scans == 43, "victim scans want 43, got %llu", U64(d.scans));
     CHECK(d.samples_fresh == 4 && d.samples_reins == 0, "samples want 4/0, got %llu/%llu", U64(d.samples_fresh), U64(d.samples_reins));
     CHECK_LOG("样本（此前没见过，第 1 条）：最近条目程序身份相同，配方差 1 字节：prim@53 04→07");
-    CHECK_LOG("样本（此前没见过，第 2 条）：最近条目程序身份不同，配方差 1 字节：stream[2].stride@224 00→64");
-    CHECK_LOG("样本（此前没见过，第 3 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@224 00→64");
-    CHECK_LOG("样本（此前没见过，第 4 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@224 00→65");
+    CHECK_LOG("样本（此前没见过，第 2 条）：最近条目程序身份不同，配方差 1 字节：stream[2].stride@288 00→64");
+    CHECK_LOG("样本（此前没见过，第 3 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@288 00→64");
+    CHECK_LOG("样本（此前没见过，第 4 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@288 00→65");
     // 开机行 1 + 窗口行 3（三次 flush）+ 样本行 4 = 8 条，每条出来时清单锁都得是空的
     CHECK(g_probe_n == g_nlogs && g_probe_n == 8, "lock probe must run once per diag line (probe %d, lines %d, want 8)", g_probe_n, g_nlogs);
     CHECK(g_probe_blocked == 0, "%d diag line(s) were logged while holding the list lock", g_probe_blocked);
@@ -1519,8 +1589,59 @@ static int mode_aging_epoch(void) {
     return g_fail;
 }
 
-static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
-                                "tag_reload", "tag_prog", "tag_twin",
+// 启动行为探针掩码与管线预热的强符号链接合同：
+//   - mask=0 时，8/16 位 USCALED/SSCALED 顶点格式（RGBA8_UI2F / RGBA16_I2F）整条跳过；
+//   - 仅置 RGBA8_UI2F 对应位时，nvn_vk_pipe_warm 必须经 nvn_vk_format.c 强符号放行 RGBA8_UI2F、继续跳过 RGBA16_I2F；
+//   - 即使全开 0xffff，32 位 RGBA32_I2F 依然必跳过。
+static int mode_vattr_scaled(void) {
+    prog_setup(0x61);
+    nvn_gpu_pipe_desc d8, d16, d32;
+    base_desc(&d8);  d8.attr[0].fmt  = NVN_FORMAT_RGBA8_UI2F;
+    base_desc(&d16); d16.attr[0].fmt = NVN_FORMAT_RGBA16_I2F;
+    base_desc(&d32); d32.attr[0].fmt = NVN_FORMAT_RGBA32_I2F;
+    CHECK(nvk_pipe_warm_note_prog(&d8,  &g_prog, NULL), "vattr_scaled note rgba8_ui2f");
+    CHECK(nvk_pipe_warm_note_prog(&d16, &g_prog, NULL), "vattr_scaled note rgba16_i2f");
+    CHECK(nvk_pipe_warm_note_prog(&d32, &g_prog, NULL), "vattr_scaled note rgba32_i2f");
+    nvk_pipe_warm_save();
+    CHECK(nvk_pipe_warm_load() == 3, "vattr_scaled load 3 recipes");
+    struct nvk_pipe_rec recs[3];
+    for (int i = 0; i < 3; i++) {
+        memset(&recs[i], 0, sizeof recs[i]);
+        CHECK(nvk_pipe_warm_take(&recs[i]) == 1, "vattr_scaled take %d", i);
+    }
+    nvn_vk_vattr_set_scaled_ok_mask(0u);
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++)
+        CHECK(nvk_pipe_warm_build(&recs[i]) == -1, "vattr_scaled mask=0 must skip rec %d", i);
+    CHECK(g_pipe_get_calls == 0, "vattr_scaled mask=0 must not call nvn_gpu_pipe_get (got %d)", g_pipe_get_calls);
+
+    const int idx8 = nvn_vk_vattr_scaled_index(NVN_FORMAT_RGBA8_UI2F);
+    CHECK(idx8 >= 0 && idx8 < NVN_VK_VATTR_SCALED_N, "vattr_scaled rgba8_ui2f index valid (%d)", idx8);
+    nvn_vk_vattr_set_scaled_ok_mask(1u << (unsigned)idx8);
+    int ok_single = 0;
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++) {
+        if (nvk_pipe_warm_build(&recs[i]) == 0) ok_single++;
+    }
+    CHECK(ok_single == 1 && g_pipe_get_calls == 1,
+          "vattr_scaled single-bit mask must build 1 via strong nvn_vattr_must_cpu_decode (ok=%d calls=%d)", ok_single, g_pipe_get_calls);
+
+    nvn_vk_vattr_set_scaled_ok_mask(0xffffu);
+    int ok_all = 0;
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++) {
+        if (nvk_pipe_warm_build(&recs[i]) == 0) ok_all++;
+    }
+    CHECK(ok_all == 2 && g_pipe_get_calls == 2,
+          "vattr_scaled 0xffff mask must build 2 (8/16-bit) and skip 32-bit (ok=%d calls=%d)", ok_all, g_pipe_get_calls);
+
+    nvn_vk_vattr_set_scaled_ok_mask(0u);
+    CHECK(g_borrow_n == 0, "vattr_scaled borrow returned");
+    return g_fail;
+}
+
+static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "vattr_scaled", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
+                                "tag_reload", "tag_invalid", "tag_mt", "tag_prog", "tag_twin",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
 static const char *k_bad[] = {"magic", "fmt", "descver", "entry", "count", "sum", "trunc", "payload"};
@@ -1548,7 +1669,7 @@ static int diag_equiv(const char *self, const char *base) {
     for (int i = 0; i < 2; i++) {
         snprintf(dir[i], sizeof dir[i], "%s/diag-%s", base, i ? "on" : "off");
         mkdir(dir[i], 0700);
-        snprintf(file[i], sizeof file[i], "%.500s/pipes-v2-%d.bin", dir[i], NVK_PW_DESC_BYTES);
+        snprintf(file[i], sizeof file[i], "%.500s/pipes-v3-%d.bin", dir[i], NVK_PW_DESC_BYTES);
         unlink(file[i]);
         setenv("S2A_PW_DIR", dir[i], 1);
         if (flag[i]) setenv("S2A_PW_DIAG", flag[i], 1); else unsetenv("S2A_PW_DIAG");
@@ -1580,11 +1701,12 @@ int main(int argc, char **argv) {
     if (argc >= 3 && (!strcmp(argv[1], "tag_old") || !strcmp(argv[1], "tag_new"))) return mode_tag(!strcmp(argv[1], "tag_new"), atoi(argv[2])) ? 1 : 0;
     if (argc >= 2) {
         const char *m = argv[1];
-        int (*fn)(void) = !strcmp(m, "compute") ? mode_compute : !strcmp(m, "compute_off") ? mode_compute_off : !strcmp(m, "compute_first") ? mode_compute_first : !strcmp(m, "compute_keep") ? mode_compute_keep : !strcmp(m, "fields") ? mode_fields : !strcmp(m, "dedup") ? mode_dedup :
+        int (*fn)(void) = !strcmp(m, "compute") ? mode_compute : !strcmp(m, "compute_off") ? mode_compute_off : !strcmp(m, "compute_first") ? mode_compute_first : !strcmp(m, "compute_keep") ? mode_compute_keep : !strcmp(m, "vattr_scaled") ? mode_vattr_scaled : !strcmp(m, "fields") ? mode_fields : !strcmp(m, "dedup") ? mode_dedup :
                           !strcmp(m, "collide") ? mode_collide : !strcmp(m, "cap") ? mode_cap :
                           !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "hardcap") ? mode_hardcap :
                           !strcmp(m, "frozen") ? mode_frozen : !strcmp(m, "lease") ? mode_lease :
                           !strcmp(m, "save_race") ? mode_save_race : !strcmp(m, "tag_reload") ? mode_tag_reload :
+                          !strcmp(m, "tag_invalid") ? mode_tag_invalid : !strcmp(m, "tag_mt") ? mode_tag_mt :
                           !strcmp(m, "tag_prog") ? mode_tag_prog : !strcmp(m, "tag_twin") ? mode_tag_twin :
                           !strcmp(m, "aging_thrash") ? mode_aging_thrash : !strcmp(m, "aging_touch") ? mode_aging_touch :
                           !strcmp(m, "aging_epoch") ? mode_aging_epoch :
@@ -1620,6 +1742,30 @@ int main(int argc, char **argv) {
     // 管线标签路径与完整路径：同一串换管线序列各跑一遍（各用自己的目录），清单文件必须逐字节相同
     char base[512];
     snprintf(base, sizeof base, "%s", getenv("S2A_PW_DIR"));   // 上面没给目录时是父进程自己建的临时目录（dir 还是空的）
+    {   // 升级兼容：本机只有 v2 清单时整份读回；v3 与 v2 并存时只认 v3（v2 写坏也不影响）
+        char dl[600], f3[700], f2[700];
+        snprintf(dl, sizeof dl, "%s/legacy", base);
+        (void)mkdir(dl, 0700);
+        snprintf(f3, sizeof f3, "%s/pipes-v3-%d.bin", dl, NVK_PW_DESC_BYTES);
+        snprintf(f2, sizeof f2, "%s/pipes-v2-%d.bin", dl, NVK_PW_DESC_BYTES);
+        setenv("S2A_PW_DIR", dl, 1);
+        int ok = run_child(argv[0], "save", NULL) == 0;
+        unsigned char *b = NULL; long nb = 0;
+        ok = ok && read_all(f3, &b, &nb) == 0 && nb > 32;
+        FILE *w = ok ? fopen(f2, "wb") : NULL;
+        if (w) { b[8] = 2; ok = fwrite(b, 1, (size_t)nb, w) == (size_t)nb; ok = !fclose(w) && ok; b[8] = 3; } else ok = 0;
+        ok = ok && unlink(f3) == 0;
+        const int only_v2 = ok && run_child(argv[0], "load", NULL) == 0;
+        w = fopen(f3, "wb");
+        int both = w && fwrite(b, 1, (size_t)nb, w) == (size_t)nb; if (w) both = !fclose(w) && both;
+        w = fopen(f2, "wb");
+        both = both && w && fwrite("broken", 1, 6, w) == 6; if (w) both = !fclose(w) && both;
+        both = both && run_child(argv[0], "load", NULL) == 0;
+        printf("legacy   只有 v2=%s v3 与坏 v2 并存=%s\n", only_v2 ? "ok" : "FAIL", both ? "ok" : "FAIL");
+        if (!only_v2 || !both) fail = 1;
+        free(b); unlink(f3); unlink(f2); rmdir(dl);
+        setenv("S2A_PW_DIR", base, 1);
+    }
     static const char *k_tag_name[] = {"keep", "evict", "recency"};
     for (int variant = 0; variant < 3; variant++) {
         char da[600], db[600], fa[700], fb[700], vs[8];
@@ -1634,8 +1780,8 @@ int main(int argc, char **argv) {
         int r2 = run_child(argv[0], "tag_new", vs);
         unsetenv("S2A_PW_MAX");
         setenv("S2A_PW_DIR", base, 1);
-        snprintf(fa, sizeof fa, "%s/pipes-v2-%d.bin", da, NVK_PW_DESC_BYTES);
-        snprintf(fb, sizeof fb, "%s/pipes-v2-%d.bin", db, NVK_PW_DESC_BYTES);
+        snprintf(fa, sizeof fa, "%s/pipes-v3-%d.bin", da, NVK_PW_DESC_BYTES);
+        snprintf(fb, sizeof fb, "%s/pipes-v3-%d.bin", db, NVK_PW_DESC_BYTES);
         unsigned char *ba = NULL, *bb = NULL; long na = 0, nb = 0;
         int same = read_all(fa, &ba, &na) == 0 && read_all(fb, &bb, &nb) == 0 && na > 32 && na == nb && memcmp(ba, bb, (size_t)na) == 0;
         printf("tag/%-7s 完整路径=%d 带标签=%d 清单 %ld 字节 %s\n", k_tag_name[variant], r1, r2, na, same ? "逐字节相同" : "不同");

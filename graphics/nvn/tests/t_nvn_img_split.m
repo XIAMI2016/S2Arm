@@ -6,7 +6,7 @@
 //     (A first; B first and already uploaded as a CPU-written texture), and no split is logged. A split these rules do not join (B written through WriteTexels) is logged once per pair.
 //   fit: a compute image slot the shader declares uint, holding an RG32F texture made without the format-view usage, dispatched once: the words it stores must be in the texture.
 // Expected values are the constants the kernels store, written by hand.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 extern void *h_nvnBootstrapLoader(const char *name);

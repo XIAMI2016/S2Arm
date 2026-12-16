@@ -21,9 +21,11 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ready;
 static _Atomic uint64_t g_stop_started;
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+void nvn_vk_buf_pre_stop(void) __attribute__((weak));
 void nvk_session_request_stop(void) {
     uint64_t expected = 0, now = mono_ns();
     atomic_compare_exchange_strong_explicit(&g_stop_started, &expected, now, memory_order_acq_rel, memory_order_acquire);
+    if (nvn_vk_buf_pre_stop) nvn_vk_buf_pre_stop();
     // 首用管线后台构建先收（有界 join：丢弃未开工队列、只等当前一条建完），且必须在 nvk_shader_stop 之前：
     // 该线程要借用程序、调 nvn_gpu_pipe_get，着色器准入还开着才借得到。
     nvn_vk_pipe_demand_stop();
@@ -98,6 +100,11 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    // Step 2D10-B1：与暂存池同节奏预建 C1 常驻 slab 并预触首 1 MiB（弱符号：不链回放层的宿主单测跳过）
+    {
+        extern int rp_draw_prewarm_c1(void) __attribute__((weak));
+        if (rp_draw_prewarm_c1) (void)rp_draw_prewarm_c1();
+    }
 #if NVN_LONGFRAME_DIAG
     nvn_longframe_open();
 #endif
@@ -108,9 +115,14 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     //   16 页       207 次、12 毫秒、37 毫秒，10.9 帧
     //   64 页       54 次、2 毫秒、34 毫秒，11.1 帧
     // 块越大一次缺页后要重传的字节越多，但一次缺页加两次改保护的代价抵得上拷两百多 KB。debug.s2a.nvk_chunk_pages 可改（0 = 逐页）。
-    { extern void nvn_dirty_set_chunk_pages(uint32_t); extern int nvn_dirty_log_configure(int); extern int nvn_plat_flag(const char *, int);
+    { extern void nvn_dirty_set_chunk_pages(uint32_t); extern void nvn_dirty_set_rearm_max_chunks(uint32_t); extern int nvn_dirty_log_configure(int); extern int nvn_plat_flag(const char *, int);
       int cp = nvn_plat_flag("nvk_chunk_pages", 64);
       nvn_dirty_set_chunk_pages(cp > 0 ? (uint32_t)cp : 0); __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: 写跟踪保护分块 %d 页", cp);
+      // 冷池加保护自适应前瞻窗（Step 2D8-C2，缺省 1 = 32 块即 8 MiB，0 关，>=2 按块数夹紧到 [2, 64]）
+      int rw = nvn_plat_flag("nvk_dirty_rearm_win", 1);
+      uint32_t rw_chunks = rw <= 0 ? 0u : (rw == 1 ? 32u : (rw > 64 ? 64u : (uint32_t)rw));
+      nvn_dirty_set_rearm_max_chunks(rw_chunks);
+      __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: 写跟踪冷池前瞻上限 %u 块（debug.s2a.nvk_dirty_rearm_win=%d）", rw_chunks, rw);
       // 脏页追加日志（#1501 A②，缺省开，debug.s2a.nvk_buf_dirtylog=0 关）：必须在登记任何池之前配置；回放核心按同一开关决定用不用
       if (nvn_plat_flag("nvk_buf_dirtylog", 1) && !nvn_dirty_log_configure(1))
           __android_log_print(ANDROID_LOG_WARN, TAG, "【黄】脏页追加日志未启用：已有登记池或所需原子操作非无锁，继续逐页核对"); }
@@ -129,10 +141,14 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     return 0;
 }
 
-// 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际。
+// 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际，并兜底落盘/汇总跨局贴图预上传清单。
+void rp_tex_pre_stop_flush(void) __attribute__((weak));
 void nvk_session_flush_pipe_cache(void) {
     extern void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
+    extern void nvn_gpu_vk_texsub_report_retained(void);
+    if (rp_tex_pre_stop_flush) rp_tex_pre_stop_flush();
     if (!nvk_session_ready()) return;
+    nvn_gpu_vk_texsub_report_retained();
     nvn_gpu_vk_pipe_cache_flush(nvk_session_stop_deadline());
 }
 
@@ -161,6 +177,7 @@ int nvk_session_close(void) {
         return 1;
     }
     dump_unimpl();
+    if (rp_tex_pre_stop_flush) rp_tex_pre_stop_flush();
     rp_present_set_surface(NULL, 0); g_surface = NULL;   // 还接着的面由 nvn_gpu_close 在在途段清空后收掉
     { uint64_t sh = 0, dp = 0; rp_present_stats(&sh, &dp); __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: presents shown=%llu dropped=%llu", (unsigned long long)sh, (unsigned long long)dp); }
     nvn_gpu_err err = {0};

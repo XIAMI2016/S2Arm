@@ -2,7 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // Production draw / rw-image dispatch, public CPU writes, normal texture binding,
 // then independent Metal readback. Expected colors are hand-written constants.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 extern void *h_nvnBootstrapLoader(const char *name);

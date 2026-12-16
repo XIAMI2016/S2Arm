@@ -1,6 +1,6 @@
 // 计算管线建失败只建一次（dispatch 的 g_cps 失败缓存）：直接包含生产 nvn_mtl.m，计算核是现编的真 Metal 函数，线程组内存 36880 字节（怪猎崛起同值），
 //   超过 Apple 上限 32768，库编得过、建管线失败。期望值手写：同一着色器派发 3 次，建管线计数只 +1；反证：同一单测编改前的 nvn_mtl.m，计数 +3
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

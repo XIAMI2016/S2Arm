@@ -24,20 +24,28 @@ def run(b, mode, seed):
     return r.stdout, (sum(map(int, k.groups()[6:11])) if k else 99), r.returncode, (tuple(map(int, k.groups()[:6])) if k else None)
 B = D + '/base'; link([obj(f) for f in srcs], B)
 base = {s: run(B, 0, s)[0] for s in SEEDS}
+def crashed(rc): return rc < 0 or rc >= 128
 def test(b):
-    u = subprocess.run([b, 'unit'], capture_output=True, text=True)
-    if u.returncode or ' 0 红' not in u.stdout: return '单元用例红'
+    for vr in ('1', '0'):
+        u = subprocess.run([b, 'unit'], capture_output=True, text=True, env=dict(os.environ, T_VIEW_REUSE=vr))
+        if crashed(u.returncode): return ('CRASH', u.returncode, 'unit 崩溃 (T_VIEW_REUSE=%s)' % vr)
+        if u.returncode or ' 0 红' not in u.stdout:
+            m = re.search(r'unit \d+ 项 \d+ 红', u.stdout)
+            return ('FAIL', u.returncode, '单元用例红 (T_VIEW_REUSE=%s, %s)' % (vr, m.group(0) if m else 'no-summary'))
     for s in SEEDS:
         o1, _, rc, _ = run(b, 1, s)
-        if rc or o1 != base[s]: return '种子 %d 真短路档与基准不同' % s
+        if crashed(rc): return ('CRASH', rc, '种子 %d 1档崩溃' % s)
+        if rc or o1 != base[s]: return ('FAIL', rc, '种子 %d 真短路档与基准不同' % s)
         o2, r2, rc, _ = run(b, 2, s)
-        if rc or r2 or o2 != base[s]: return '种子 %d 比对档红 %d' % (s, r2)
+        if crashed(rc): return ('CRASH', rc, '种子 %d 2档崩溃' % s)
+        if rc or r2 or o2 != base[s]: return ('FAIL', rc, '种子 %d 比对档红 %d' % (s, r2))
         r = subprocess.run([b, '1', str(s), '60', '22'], capture_output=True, text=True, errors='replace', timeout=120)   # 只开存储 / 常量 / 动态
+        if crashed(r.returncode): return ('CRASH', r.returncode, '种子 %d 按类开0x16崩溃' % s)
         k = re.search(r'真沿用 (\d+)/(\d+)/(\d+)/(\d+)/(\d+)', r.stderr)
-        if r.returncode or r.stdout != base[s] or not k or int(k[1]) or int(k[4]): return '种子 %d 按类开 0x16 不对（顶点流 / 贴图有沿用或结果不同）' % s
+        if r.returncode or r.stdout != base[s] or not k or int(k[1]) or int(k[4]): return ('FAIL', r.returncode, '种子 %d 按类开 0x16 不对（顶点流 / 贴图有沿用或结果不同）' % s)
     return None
 e = test(B)
-if e: die(e)
+if e: die('%s (rc=%s): %s' % e)
 k = [run(B, 1, s)[3] for s in SEEDS]; draws = sum(x[0] for x in k); same = [sum(x[i] for x in k) for i in range(1, 6)]
 if min(same) < draws // 20: die('短路几乎没走到：绘制 %d，每段相同 %s' % (draws, same))
 print('随机流 %d 个种子 %d 笔，三档逐笔相同、比对档 0 红；每段短路成立（顶点流 / 存储 / 常量待写回 / 贴图 / 动态）%s' % (len(SEEDS), draws, same), flush=True)
@@ -65,6 +73,10 @@ for dm, lbl in ((1, '真短路档'), (2, '比对档')):
     print('回放核整套，%s：' % lbl + L[-1], flush=True)
 # 消毒器
 subprocess.run([cc, *F, '-fsanitize=address,undefined', *srcs, *weak, '-lm', '-o', D + '/asan'], check=True)
+for vr in ('1', '0'):
+    r = subprocess.run([D + '/asan', 'unit'], capture_output=True, text=True, env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0', T_VIEW_REUSE=vr))
+    if r.returncode or ' 0 红' not in r.stdout or 'ERROR: AddressSanitizer' in r.stderr or 'runtime error' in r.stderr:
+        die('ASan / UBSan unit (T_VIEW_REUSE=%s)：' % vr + r.stdout[-400:] + r.stderr[-600:])
 for m in ('0', '1', '2'):
     for s in (1, 2, 3):
         r = subprocess.run([D + '/asan', m, str(s), '30'], capture_output=True, text=True, env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
@@ -77,7 +89,7 @@ MUT = (lambda I,S,B,R:[
 ('段：不看日志序号',I,'p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY','p->e.dirty != now.dirty ? SMW_DIRTY'),
 ('贴图：不看日志序号',R,'t->lser != vt_lser(&st_) || ',''),
 ('段：不看日志写到一半',I,'p->ok = g_sm_mode && !big && !p->e.lbusy; }','p->ok = g_sm_mode && !big; }'),
-('贴图：不看日志写到一半',R,' || (g_vt.cpu && g_vt.lbusy)) return 0;',') return 0;'),
+('贴图：不看日志写到一半',R,' || (tl->vt.cpu && tl->vt.lbusy)) return 0;',') return 0;'),
 ('段：不看提交',I,'p->e.sub != now.sub ? SMW_SUB','0 ? SMW_SUB'),
 ('段：不看解析代号',I,'p->e.ep != now.ep ? SMW_EPOCH','0 ? SMW_EPOCH'),
 ('段：不看写代号',I,'p->e.dirty != now.dirty || p->e.lser','0 || p->e.lser'),
@@ -95,34 +107,59 @@ MUT = (lambda I,S,B,R:[
 ('贴图：只看前两阶段',I,'for (int st = 0; st < RP_PROG_STAGES; st++)','for (int st = 0; st < RP_PROG_STAGES && st < 2; st++)'),
 ('贴图：不看程序',I,'g_sm.tex_pg != pg ? SMW_PROG','0 ? SMW_PROG'),
 ('贴图：不核视图代号',I,': !rp_view_track_reuse(&g_sm.track) ? SMW_STAMP : SMW_SAME',': SMW_SAME'),
-('解析代号：换镜像不立',B,'g_mirror_cur ^= 1; ep_bump();','g_mirror_cur ^= 1;'),
+('解析代号：旧策略翻转不立',B,'g_mirror_cur ^= 1; ep_bump();','g_mirror_cur ^= 1;'),
+('解析代号：按需换份不立',B,'            i = other;\n            ep_bump();','            i = other;'),
 ('解析代号：登记不立',B,'    ep_bump();\n    struct shadow *s = shadow_get(mem, size); uint64_t id = 0;','    struct shadow *s = shadow_get(mem, size); uint64_t id = 0;'),
 ('解析代号：落地不立',B,'    ep_bump();\n    for (int i = s->nlr','    for (int i = s->nlr'),
 ('解析代号：别名两处都不立','graphics/nvn/replay/rp_buf_alias.inc',[('pthread_mutex_lock(&g_bmu); ep_bump();','pthread_mutex_lock(&g_bmu);'),('    if (!m->synced) return;\n    ep_bump();','    if (!m->synced) return;')],''),
-('状态：贴图不换号',S,'ARGS(b->stage); VERL(tex[b->stage]);','ARGS(b->stage);'),
+('状态：贴图不换号',S,'        ARGS(stage); VERL(tex[stage]);\n        if (first + n','        ARGS(stage);\n        if (first + n'),
 ('状态：视口不换号',S,"if (memcmp(S->vp[b->first + i], b->v[i], 16)) VERL(dyn); ",""),
 ('状态：裁剪不换号',S,"if (!R->has_sc || memcmp(&R->sc, a, sizeof R->sc)) VERL(dyn);",""),
 ('状态：模板不换号',S,"            VERL(dyn);   // 模板三个动态量",'            ;   // 模板三个动态量'),
 ('状态：混合常量不换号',S,"if (memcmp(S->blend_color, ((const p_blend_color *)a)->rgba, 16)) VERL(dyn);",""),
 ('状态：深度范围不换号',S,"if (memcmp(&S->dr[0], &b->n, 4) || memcmp(&S->dr[1], &b->f, 4)) VERL(dyn); ",""),
 ('状态：偏移不换号',S,"if (memcmp(&S->po, a, sizeof S->po)) VERL(dyn);",""),
-('状态：深度状态不换号',S,"if (b->kind == 4 || b->kind == 5) VERL(dyn); ",""),
-('状态：视口重排不换号',S,"            if (memcmp(S->vp_sw[b->first], b->sw, 4 * (size_t)b->n)) VERL(dyn);\n",""),
+('状态：深度状态不换号',S,"if (b.kind == 4 || b.kind == 5) VERL(dyn);",""),
+('状态：视口重排不换号',S,"if (changed) VERL(dyn);\n            return 1; }\n        case OP_BLEND_COLOR:","(void)changed;\n            return 1; }\n        case OP_BLEND_COLOR:"),
 ('动态：不看深度夹取',I,' || g_sm.clamp != (rp_S.depth_clamp != 0)',''),
 ('解析代号：页作废不立',B,'    ep_bump();\n    if (len > s->size - off) len = s->size - off;','    if (len > s->size - off) len = s->size - off;'),
 
 ('全部重发不换号',S,'args_dirty_all(); VER(all); }','args_dirty_all(); }'),
 ('跟踪：CPU 内容不看写代号',R,"t->dnow != nvn_dirty_now() || ",""),
-('跟踪：不比代号',R,"if (!t->ok || rp_rs_on() || vm_stamp_now() != t->stamp) return 0;","if (!t->ok || rp_rs_on()) return 0;"),
-('跟踪：不可记的也沿用',R,"g_vt.on = 0; out->ok = 0; if (g_vt.bad) return 0;","g_vt.on = 0; out->ok = 0;"),
+('跟踪：不比代号',R,"if (vm_stamp_now(tl) != t->stamp) return 0;","(void)vm_stamp_now(tl);"),
+('跟踪：不可记的也沿用',R,"tl->vt.on = 0; out->ok = 0; if (tl->vt.bad) return 0;","tl->vt.on = 0; out->ok = 0;"),
 ('跟踪：不标本轮交出',R,"for (int i = 0; i < t->n; i++) __atomic_store_n(&g_vf_seen[t->slot[i]], (uint32_t)tok, __ATOMIC_SEQ_CST);",""),
+('跟踪：不核 begin→end 期间代号变动',R,"if (!tl->vt.stamp0 || out->stamp != tl->vt.stamp0) return 0;",""),
+('跟踪：不核 prebind 起点到 begin 期间代号变动',R,"if (tl->vt.used_prebind && tl->sample_pin_stamp != tl->vt.stamp0) return 0;",""),
+('跟踪：不核 prebind 起点到 begin 期间脏页推进',R,"tl->sample_pin_lser != tl->vt.lser || tl->sample_pin_dnow != tl->vt.dnow ||","0 ||"),
+('跟踪：reuse 不看日志写完位',R," || !st_ || t->dnow != nvn_dirty_now()"," || t->dnow != nvn_dirty_now()"),
+('跟踪：不核 begin→end 期间日志序号推进',R,"if (tl->vt.cpu && (vt_lser(&st_end) != tl->vt.lser ||","if (0 && tl->vt.cpu && (vt_lser(&st_end) != tl->vt.lser ||"),
+('备忘：CPU 贴图不看日志序号',R,"e->lser == vt_lser(&vm_st_) && vm_st_ && ",""),
+('备忘：vm_stamp 不看 sample_content 与 xfer_aborted 不推 memo',R,[("__atomic_load_n(&g_memo_gen, __ATOMIC_ACQUIRE), sample_content_load()};","__atomic_load_n(&g_memo_gen, __ATOMIC_ACQUIRE), 0};"),("    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n    atomic_fetch_add_explicit(&g_pool_backing_gen","    sample_content_bump();\n    atomic_fetch_add_explicit(&g_pool_backing_gen")],''),
+('落回唤醒：gland_wake 不作废重叠 CPU 贴图缓存',R,"        if ((uintptr_t)y->mem < e && (uintptr_t)y->mem + y->size > a) {\n            if (!y->gpu_written) {\n                tex_bytes_drop(y);\n                y->check_dirty = 1;\n                y->uploaded = 0;\n                y->rd_clean_ok = 0;\n                y->log_proven_ok = 0;\n            }\n            rev_uid(y->uid);","        if (0 && (uintptr_t)y->mem < e && (uintptr_t)y->mem + y->size > a) {"),
+('落回唤醒：gland_wake 不清 uploaded 仍走局部脏页路径',R,"                y->check_dirty = 1;\n                y->uploaded = 0;\n                y->rd_clean_ok = 0;","                y->check_dirty = 1;\n                y->rd_clean_ok = 0;"),
+('分裂发布：mark_cpu 先推全局戳后逐项失效',R,[("#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif\n    rev_ser(t->serial);","    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif\n    rev_ser(t->serial);"),("    // 全部逐项状态变更与 rev_ser/rev_uid 完成后再以 SEQ_CST 发布收尾全局戳，消除无锁跟踪窗口的分裂发布空窗。\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n    pthread_mutex_unlock(&g_rmu);","    pthread_mutex_unlock(&g_rmu);")],''),
+('分裂发布：gland_wake 先推全局戳后逐项失效',R,[("static void gland_wake(const struct gland_st *s) {\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif","static void gland_wake(const struct gland_st *s) {\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif"),("            if (g_pool_delta_on == 1 && y->g) pool_image_wake_locked(y->g);\n        }\n    }\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n}","            if (g_pool_delta_on == 1 && y->g) pool_image_wake_locked(y->g);\n        }\n    }\n}")],''),
+('比对：SM_TEX 晚到命中又要求读日志那一刻已写完',R,"g_rtls.cur_dirty_from_log = 1;","g_rtls.cur_dirty_from_log = settled;"),
+('比对：SM_TEX 晚到的写不取证明之后的序号',R,"g_rtls.cur_dirty_ev_ser = x->log_proven_ser + 1;","g_rtls.cur_dirty_ev_ser = x->log_proven_ser;"),
+('解析：CPU 贴图纪元快路不看日志序号',R,"x->check_lser_ok && lset0 && x->check_lser == lser0 && ",""),
+('解析：bc1_cold_init 不核日志发布态',R,"        x->check_lser = lser0;\n        x->check_lser_ok = (uint8_t)(lset0 && lset1 && lser1 == lser0);","        x->check_lser = lser0;\n        x->check_lser_ok = 1;"),
+('块线性脏页：upload_bl_dirty 不核 unarmed',R,"if (x->unarmed || !x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;","if (!x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;"),
+('跟踪：提前退出不清 vt.on',R,"tl->vt.on = 0;   // 提前退出","/* muted */ // 提前退出"),
 ('顶点流：新段不清已发','graphics/nvn/replay/rp_draw.c',"if (g_sm.sent_c != c || g_sm.sent_all != rp_V.all) { g_sm.sent_c = c; g_sm.sent_all = rp_V.all; g_sm.sent = 0; }","if (g_sm.sent_c != c) { g_sm.sent_c = c; g_sm.sent = 0; }"),
 ('跟踪：采样预绑定复用不报','graphics/nvn/replay/rp_draw.c',"            rp_view_track_note(slot->cpu);","            (void)slot;"),
 ('顶点流：已发不比偏移','graphics/nvn/replay/rp_draw.c',"g_sm.sent_vb[i] == vb_buf[i] && g_sm.sent_vo[i] == vb_off[i]","g_sm.sent_vb[i] == vb_buf[i]"),
 ('存储：不看地址','graphics/nvn/replay/rp_draw.c',"same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog)","same_list(SM_SB, c, (uint32_t)nb, 0, ba, bl, g_prog)"),
+('比对：SM_TEX 晚到不核全量已证明','graphics/nvn/replay/rp_draw.c',"if (g_sm.track.cpu && g_sm_tex_ls_settled && all_proven &&","if (g_sm.track.cpu &&"),
+('比对：SM_TEX 晚到连重传后没锁住也算红',R,"tl->cur_dirty_from_log && x->log_ok &&","tl->cur_dirty_from_log && x->log_ok && !x->unarmed &&"),
+('比对：SM_TEX 刚重传完不算证明过',R,"if (!x->sparse && armed && x->log_ok && x->log_span == x->span && larm_s0","if (0 && !x->sparse && armed && x->log_ok && x->log_span == x->span && larm_s0"),
+('预绑定：核对戳不看日志序号',R,".dirty = nvn_dirty_now(), .lser = lser,",".dirty = nvn_dirty_now(), .lser = 0,"),
+('预绑定：核对戳不看日志写到一半',R," || nvn_dirty_tracking_unreliable() || !settled"," || nvn_dirty_tracking_unreliable()"),
+('预绑定：认证不核贴图日志序号',R,"x->check_dirty || x->unarmed || !x->check_lser_ok || x->check_lser != now.lser ||","x->check_dirty ||"),
 ])('graphics/nvn/replay/rp_draw_same.inc','graphics/nvn/replay/rp_state.c','graphics/nvn/replay/rp_buf.c','graphics/nvn/replay/rp_res.c')
 print('【负对照开始】', flush=True)
-for name, f, a, b in MUT:
+def mutant(job):   # 各用各的目录，可并行
+    idx, (name, f, a, b) = job; W = D + '/m%d' % idx; os.makedirs(W)
     s = open(f).read(); pairs = a if isinstance(a, list) else [(a, b)]
     for x, _ in pairs:
         if s.count(x) != 1: die('负对照锚点失效：%s（%d 处）' % (name, s.count(x)))
@@ -130,14 +167,18 @@ for name, f, a, b in MUT:
     objs = {g: obj(g) for g in srcs}
     if f.endswith('.inc'):
         host = 'graphics/nvn/replay/rp_draw.c' if 'draw_same' in f else 'graphics/nvn/replay/rp_buf.c'
-        os.makedirs(D + '/inc', exist_ok=True)
-        for q in os.listdir(D + '/inc'): os.remove(D + '/inc/' + q)
-        open(D + '/inc/' + os.path.basename(f), 'w').write(s); src = D + '/inc/' + os.path.basename(host); open(src, 'w').write(open(host).read())
-        ex = ['-I' + D + '/inc', '-Igraphics/nvn/replay']
-    else: host = f; src = D + '/mut_' + os.path.basename(f); open(src, 'w').write(s); ex = ['-Igraphics/nvn/replay']
-    comp(src, D + '/m.o', ex); objs[host] = D + '/m.o'; link([objs[g] for g in srcs], D + '/mut')
-    why = test(D + '/mut')
+        open(W + '/' + os.path.basename(f), 'w').write(s); src = W + '/' + os.path.basename(host); open(src, 'w').write(open(host).read())
+        ex = ['-I' + W, '-Igraphics/nvn/replay']
+    else: host = f; src = W + '/mut_' + os.path.basename(f); open(src, 'w').write(s); ex = ['-Igraphics/nvn/replay']
+    comp(src, W + '/m.o', ex); objs[host] = W + '/m.o'; link([objs[g] for g in srcs], W + '/mut')
+    why = test(W + '/mut')
     if not why: die('负对照没变红：' + name)
-print('负对照 %d 个都红' % len(MUT)); print('【负对照结束】')
+    kind, rc, detail = why
+    if kind != 'FAIL': die('负对照发生非预期崩溃而非目标断言：%s -> %s rc=%d %s' % (name, kind, rc, detail))
+    return '  负对照 [%02d/%02d] %s -> rc=%d %s' % (idx, len(MUT), name, rc, detail)
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
+    for line in ex.map(mutant, enumerate(MUT, 1)): print(line, flush=True)
+print('负对照 %d 个都红（全部命中目标断言，0 崩溃）' % len(MUT)); print('【负对照结束】')
 PY
 echo 'rp_draw_same_test 全过'

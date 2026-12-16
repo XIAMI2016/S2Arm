@@ -1,6 +1,7 @@
 // C3：native Vulkan 设备 owner（Android 直连首版）。
 // 只按设备实际 advertise/feature 准入；所需能力缺失时明确失败，不猜别家驱动或静默降级。
 #pragma once
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
@@ -9,6 +10,28 @@
 //   有效版本 = 两者较低者；不够就只认对应扩展（Khronos：VkApplicationInfo 描述、初始化一章的 physical-device 扩展段）。
 #define S2A_VK_APP_API_VERSION VK_API_VERSION_1_1
 static inline uint32_t s2a_vk_effective_api(uint32_t device_api) { return device_api < S2A_VK_APP_API_VERSION ? device_api : S2A_VK_APP_API_VERSION; }
+
+// 与阶段独立描述符集一样只在 Turnip 上默认开。较新的高通原生驱动（SM8850，
+// 0x8034a01b / 0x8034a035）也启用了 GPL，但没有验证过动态渲染和 EDS。
+// 显式 0/1 覆盖默认值，扩展、特性位和入口仍由建设备路径核验。
+static inline int s2a_vk_gpl_dynamic_wanted(int driver_id, int fast_link, int prop) {
+    return prop == INT_MIN ? driver_id == VK_DRIVER_ID_MESA_TURNIP && fast_link : prop == 1;
+}
+
+// 设备 / 实例函数按「申请的版本」取名（#2952，ahearnlam 的 core / KHR / EXT 分档）：
+//   有效版本已含这条命令并入核心的版本（core_since）→ 取 core 名；否则只取已启用扩展的名字；扩展没启用 → NULL（没这个能力）。
+//   不按「驱动给不给地址」试：超出申请版本的核心名、没启用的扩展名，驱动照样可能给地址（vivo Adreno 830 0x80320049 对 1.1 实例
+//   给出 vkCmdDrawIndirectCount 的 core 地址，与 KHR 不同地址），按规范不能用。core_since = 0 表示从没进核心（如 calibrated timestamps）。
+static inline const char *s2a_vk_pick_entry(uint32_t effective_api, uint32_t core_since, const char *core_name,
+                                            int ext_enabled, const char *ext_name) {
+    if (core_since && core_name && effective_api >= core_since) return core_name;
+    return ext_enabled ? ext_name : NULL;
+}
+static inline PFN_vkVoidFunction s2a_vk_dev_entry(VkDevice dev, uint32_t effective_api, uint32_t core_since,
+                                                  const char *core_name, int ext_enabled, const char *ext_name) {
+    const char *name = s2a_vk_pick_entry(effective_api, core_since, core_name, ext_enabled, ext_name);
+    return name ? vkGetDeviceProcAddr(dev, name) : NULL;
+}
 
 // 等栅栏，按墙钟算时限。有的驱动在等待被信号打断时不接着等，直接返回 VK_TIMEOUT（#697：天玑 9000+ / Mali-G710 r32p1 上，
 // 一次计算解码的提交之后 vkWaitForFences(5 秒) 不到 1 毫秒就返回超时、栅栏其实稍后才触发；等待期间屏蔽本线程的异步信号后正常）。
@@ -42,10 +65,11 @@ struct s2a_vk_device {
     int timeline_semaphore_enabled;
     int index_type_uint8_enabled;
     int draw_indirect_count_enabled; // KHR extension actually enabled, both entry points present
-    // #977：VK_EXT_vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
+    // #977：KHR/EXT vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
     // max_vertex_attrib_divisor 是设备上限（未启用时为 0）。
     int vertex_divisor_enabled;
     uint32_t max_vertex_attrib_divisor;
+    int vertex_divisor_requires_zero_first_instance; // KHR 的 supportsNonZeroFirstInstance 为 false
     PFN_vkCmdDrawIndirectCountKHR draw_indirect_count;
     PFN_vkCmdDrawIndexedIndirectCountKHR draw_indexed_indirect_count;
     int shader_draw_parameters_enabled;
@@ -56,10 +80,37 @@ struct s2a_vk_device {
     // VK_EXT_host_query_reset：主机侧重置查询池，省去命令缓冲内 vkCmdResetQueryPool 与 report_ts 的 init_cb 全管线屏障。
     // 入口仅由 vkGetDeviceProcAddr("vkResetQueryPoolEXT") 取，不引入静态 Vulkan 1.2 符号。
     int host_query_reset_enabled;
+    // 图像越界访问：0 未开，1 robustImageAccess（越界写丢弃），2 robustImageAccess2（另有越界读回 0，与 Switch GPU 一致）。
+    int robust_image_access;
     PFN_vkResetQueryPoolEXT reset_query_pool;
     int pipeline_creation_feedback_enabled; // 逻辑设备已启用 EXT，或有效 Vulkan 版本已达 1.3
     int graphics_pipeline_library_enabled;
+    // VK_KHR_dynamic_rendering：仅 Turnip 且 GPL 快速链接可用时默认开启（debug.s2a.nvk_gpl_dynrender=0 可关）；
+    // 未满足探针或 Mali/!use_gpl 零扩展变更。
+    int dynamic_rendering_enabled;
+    PFN_vkCmdBeginRenderingKHR cmd_begin_rendering;
+    PFN_vkCmdEndRenderingKHR cmd_end_rendering;
+    // GPL EDS (EDS1/2/3 + rasterizationSamples + DS 6 态)：仅 Turnip 且 GPL 快速链接可用时默认开启（debug.s2a.nvk_gpl_eds=0 可关）。
+    int gpl_eds_enabled;
+    int gpl_eds_clip_neg1; // 1 = 同时启用了 extendedDynamicState3DepthClipNegativeOneToOne（需 depth_clip_control_enabled）
+    PFN_vkCmdSetCullModeEXT cmd_set_cull_mode;
+    PFN_vkCmdSetFrontFaceEXT cmd_set_front_face;
+    PFN_vkCmdSetDepthBiasEnableEXT cmd_set_depth_bias_enable;
+    PFN_vkCmdSetPrimitiveRestartEnableEXT cmd_set_primitive_restart_enable;
+    PFN_vkCmdSetPatchControlPointsEXT cmd_set_patch_control_points;
+    PFN_vkCmdSetPolygonModeEXT cmd_set_polygon_mode;
+    PFN_vkCmdSetRasterizationSamplesEXT cmd_set_rasterization_samples;
+    PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_neg1;
+    // GPL EDS (EDS1 深度/模板 6 条动态态)：与上面 EDS1 共用同一 extendedDynamicState 特性，彻底将 DS 剥离出 GPL_FS 键
+    PFN_vkCmdSetDepthTestEnableEXT cmd_set_depth_test_enable;
+    PFN_vkCmdSetDepthWriteEnableEXT cmd_set_depth_write_enable;
+    PFN_vkCmdSetDepthCompareOpEXT cmd_set_depth_compare_op;
+    PFN_vkCmdSetDepthBoundsTestEnableEXT cmd_set_depth_bounds_test_enable;
+    PFN_vkCmdSetStencilTestEnableEXT cmd_set_stencil_test_enable;
+    PFN_vkCmdSetStencilOpEXT cmd_set_stencil_op;
     int pipeline_creation_cache_control_enabled; // VK_EXT_pipeline_creation_cache_control + pipelineCreationCacheControl 已启用（非阻塞缓存命中探测）
+    int imageless_framebuffer_enabled;   // 逻辑设备实际开启 KHR 扩展及 imagelessFramebuffer 特性。
     int image_format_list_enabled;   // 启用了 VK_KHR_image_format_list（应用 apiVersion 1.1，1.2 核心的格式列表结构要靠这条扩展；保 Adreno UBWC 用）
     // VK_EXT_custom_border_color 已启用且 customBorderColors 特性开着：CLAMP_TO_BORDER 的采样器可用任意边框色（#976）。
     // custom_border_without_format：customBorderColorWithoutFormat 也开着，建采样器时可以不给视图格式。
@@ -75,7 +126,11 @@ struct s2a_vk_device {
     // GPU 时间戳换算到游戏时钟需要用它求 GPU 域与 CLOCK_MONOTONIC 的偏移。
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
+    // #3033：几何着色器只看设备支持不支持；「几何 + 遮挡查询」组合安不安全另记（capprobe 判 supported 才算安全）。
+    //   不安全时后端在带几何阶段的绘制前结束遮挡查询、该查询按可见处理（backend_vulkan.c OCC_FORCED_VISIBLE），不再整个关掉几何着色器
+    VkBool32 gs_occlusion_ok;
     uint32_t device_extension_count;
+    int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。
     int descriptor_indexing_ext_state, descriptor_indexing_enabled;

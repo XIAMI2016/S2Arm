@@ -216,8 +216,22 @@ int main(int argc, char **argv) {
         check(count_in(ctl, "s2a_pad_update(S2A_PAD_SYSTEM, 0, 0, NULL)") == 1, "controller.m：系统手柄清零仍只在 clearSystem 一处（t_pad_liveness 的约束不破）");
         check(count_in(ctl, "s2a_vpad_touch_only() == 1") >= 1, "controller.m：触屏模式下手指不结束键盘接管");
         check(count_in(kbd, "coalescedKeyboard") >= 1 && count_in(kbd, "keyChangedHandler") >= 1, "keyboard.m：采 GCKeyboard.coalescedKeyboard 的 keyChangedHandler");
-        check(count_in(kbd, "s2a_kbd_mac_hid[k]") >= 1 && count_in(kbd, "s2a_kbd_canonical(k)") >= 1 && count_in(kbd, "s2a_kbd_map(") >= 1, "keyboard.m：照 keyboard_map.h 的键码表问系统、并左右修饰键、映射");
-        check(count_in(kbd, "s2a_kbd_hid(") >= 1 && count_in(kbd, "s2a_kb_update(") >= 1, "keyboard.m：原始键态喂 HID 键盘区（同 Mac R5）");
+        check(count_in(kbd, "s2a_kbd_mac_hid[k]") >= 1 && count_in(kbd, "s2a_kbd_canonical(k)") >= 1, "keyboard.m：照 keyboard_map.h 的键码表问系统、并左右修饰键");
+        {   // #3168：手柄和键盘区二选一，只经 s2a_kbd_route 出（keyboard.m 里不另调 s2a_kbd_map / s2a_kbd_hid，不会两处同时写）
+            char *pub = body_of(kbd, "static void publish(int pressed)"), *rl = body_of(kbd, "void s2a_ios_keyboard_reload(void)"), *kc = body_of(kbd, "static void key_changed(");
+            check(pub && count_in(pub, "s2a_kbd_route(&g_map, &g_held, g_caps, g_raw, &buttons, sticks, bits, &mods)") == 1 && count_in(kbd, "s2a_kbd_map(") == 0 && count_in(kbd, "s2a_kbd_hid(") == 0,
+                  "keyboard.m：publish 只经 s2a_kbd_route 出手柄 / 键盘区，二选一（#3168）");
+            check(count_in(kbd, "s2a_kb_update(") == 1, "keyboard.m：键盘区只在 publish 一处写");
+            check(count_in(kbd, "g_raw = [game boolForKey:S2AKeyboardRawKey];") == 1 && count_in(kbd, "s2a_ios_settings_layers(&game, &app)") == 1, "keyboard.m：开关只读本款那一层");
+            check(rl && count_in(rl, "if (g_raw != was) s2a_kbd_swallow_held(&g_held, &g_swallowed);") == 1, "keyboard.m：开关变了，按着的键两边都放开（松开前不算）");
+            char *st = body_of(kbd, "void s2a_ios_keyboard_screen_touched(void)"), *tc = body_of(ctl, "- (BOOL)screenTouched {");
+            check(st && count_in(st, "s2a_kbd_swallow_held(&g_held, &g_swallowed); publish(0);") == 1 && tc && count_in(tc, "s2a_ios_keyboard_screen_touched();") == 1,
+                  "手指碰屏幕交回屏幕按键：按着的键两边都放开（两种交法一致，#3168）");
+            free(st); free(tc);
+            check(kc && count_in(kc, "g_swallowed.bits[i] &= now.bits[i];") == 1 && count_in(kc, "g_held.bits[i] = now.bits[i] & ~g_swallowed.bits[i];") == 1,
+                  "keyboard.m：吞掉的键松开前不进算数的键（切换放开靠这一条）");
+            free(pub); free(rl); free(kc);
+        }
         check(count_in(kbd, "S2A_KBD_COMMAND") >= 1, "keyboard.m：⌘ 组合不收（同 Mac）");
         check(count_in(kbd, "s2a_kbd_default(") >= 1, "keyboard.m：没存过键位时用 iPad 缺省");
         // 切后台只放开按着的键、不结束接管（同系统手柄：回前台自动接回，虚拟按键不跳出来）；回前台键盘已不在才结束接管
@@ -257,6 +271,13 @@ int main(int argc, char **argv) {
         // #2071：每行「…」菜单的清除交 s2a_kbd_clear_target（键盘、鼠标一起清），不再只置键盘那半
         check(count_in(page, "s2a_kbd_clear_target(&page->_map, target)") == 1, "行内「清除按键设置」交 s2a_kbd_clear_target");
         check(count_in(page, "_map.keyboard[target] = (s2a_input_key){-1, 0}") == 0, "行内清除不再只置键盘那半");
+        // #3168：改键页「把键盘原样交给游戏」开关：存本款那一层、当场生效；不进设为默认 / 恢复默认（那两处只交键位和鼠标开关）
+        char *raw = body_of(page, "- (void)rawChanged:(UISwitch *)toggle");
+        check(raw && count_in(raw, "s2a_kbd_store_set_raw(game, _raw)") == 1 && count_in(raw, "s2a_ios_keyboard_reload()") == 1, "改键页：开关存本款、当场生效");
+        check(count_in(page, "_raw = load_raw()") == 1 && count_in(page, "return s2a_kbd_store_raw(game) != 0;") == 1 && count_in(page, "S2AL(@\"kbd.raw\")") == 1 && count_in(page, "S2AL(@\"kbd.raw.note\")") == 1, "改键页：开关读本款、名字和说明走文案");
+        check(count_in(page, "_advancedOpen = _raw;") == 1 && count_in(page, "section == kRawSection ? (_advancedOpen ? 2 : 1)") == 1 && count_in(page, "S2AL(@\"kbd.advanced\")") == 1,
+              "改键页：开关收在页底「高级」里，默认收起，这款已打开时进页面就展开");
+        free(raw);
     }
     free(page);
 
@@ -275,6 +296,38 @@ int main(int argc, char **argv) {
         s2a_input_config edge = d;
         s2a_kbd_clear_target(&edge, -1); s2a_kbd_clear_target(&edge, S2A_INPUT_TARGET_COUNT);
         check(kbd_same(&edge, &d), "按键位号越界：什么都不改");
+    }
+
+    // ⑫ 键盘交给游戏的两种方式二选一（#3168，维护方定）：缺省只按改键配置出手柄、键盘区恒为空；「把键盘原样交给游戏」只进键盘区、手柄这一份恒为零。
+    //   期望值手推：缺省键位 E→A（位 0）、Shift→B（位 1）、A 键→左摇杆左（sticks[0] = -32767）；HID usage A=0x04、E=0x08、LeftShift=0xE1、CapsLock=0x39；
+    //   modifiers 字段 Shift=1<<1、CapsLock=1<<8。出参先填满垃圾，断言「另一处」被写成全零而不是没动
+    {
+        s2a_input_config d; s2a_kbd_default(&d);
+        s2a_kbd_keys k = {{0, 0}};
+        s2a_kbd_set(&k, 14, 1); s2a_kbd_set(&k, 0, 1); s2a_kbd_set(&k, 56, 1);   // E、A、Shift
+        uint32_t b, m; int32_t st[4]; uint64_t bits[4];
+        #define FILL() do { b = m = 0xFFFFFFFFu; for (int i_ = 0; i_ < 4; i_++) { st[i_] = 12345; bits[i_] = ~0ULL; } } while (0)
+        #define BITS_ZERO() (!bits[0] && !bits[1] && !bits[2] && !bits[3])
+        FILL(); s2a_kbd_route(&d, &k, 1, 0, &b, st, bits, &m);
+        check(b == 3u && sticks_are(st, -32767, 0, 0, 0), "⑫ 缺省：按改键配置出手柄（E→A、Shift→B、A 键→左摇杆左）");
+        check(BITS_ZERO() && m == 0, "⑫ 缺省：键盘区恒为空（连 CapsLock 锁定也不进）");
+        FILL(); s2a_kbd_route(&d, &k, 1, 1, &b, st, bits, &m);
+        check(b == 0 && sticks_are(st, 0, 0, 0, 0), "⑫ 原样交给游戏：手柄这一份恒为零（改键配置不生效）");
+        check(bits[0] == ((1ULL << 0x04) | (1ULL << 0x08) | (1ULL << 0x39)) && !bits[1] && !bits[2] && bits[3] == (1ULL << (0xE1 - 192)) && m == ((1u << 1) | (1u << 8)),
+              "⑫ 原样交给游戏：键盘区是原始键态（A、E、LeftShift、CapsLock，modifiers = Shift | CapsLock）");
+        // 切换时正按着的键：两边都放开，松开前不再算（记进「吞掉」，同 ⌘ 组合的吞键），不会从一边跳到另一边或卡在一边
+        s2a_kbd_keys held = k, swallowed = {{0, 0}};
+        s2a_kbd_swallow_held(&held, &swallowed);
+        check(!held.bits[0] && !held.bits[1] && swallowed.bits[0] == k.bits[0] && swallowed.bits[1] == k.bits[1], "⑫ 切换 / 碰屏幕：按着的键全部转成「吞掉」，算数的键清空");
+        FILL(); s2a_kbd_route(&d, &held, 0, 0, &b, st, bits, &m);
+        int off_side = b == 0 && sticks_are(st, 0, 0, 0, 0) && BITS_ZERO() && m == 0;
+        FILL(); s2a_kbd_route(&d, &held, 0, 1, &b, st, bits, &m);
+        check(off_side && b == 0 && sticks_are(st, 0, 0, 0, 0) && BITS_ZERO() && m == 0, "⑫ 切换后（切到哪一种都一样）：手柄和键盘区两边都是空的");
+        s2a_kbd_keys more = swallowed;
+        s2a_kbd_swallow_held(&held, &more);
+        check(more.bits[0] == swallowed.bits[0] && more.bits[1] == swallowed.bits[1], "⑫ 连着切两次：已吞掉的键还吞着（不会被放出来）");
+        #undef FILL
+        #undef BITS_ZERO
     }
 
     // 实体手柄改键 s2a_pad_map（#1606 ④，同 Mac map_pad_inputs）：期望值手推
@@ -317,6 +370,6 @@ int main(int argc, char **argv) {
     }
 
     if (failures) { fprintf(stderr, "✗ t_keyboard_map：%d/%d 项不通\n", failures, checks); return 1; }
-    printf("✓ t_keyboard_map：%d 项（键码表与 Mac 逐项相同、iPad 缺省、按键 / 摇杆 / 组合键同 Mac、并进手柄、键盘区、schema 1 往返、导入 / 导出、接线）\n", checks);
+    printf("✓ t_keyboard_map：%d 项（键码表与 Mac 逐项相同、iPad 缺省、按键 / 摇杆 / 组合键同 Mac、并进手柄、键盘区、schema 1 往返、导入 / 导出、键盘二选一、接线）\n", checks);
     return 0;
 }

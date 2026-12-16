@@ -42,6 +42,7 @@ STUBS = {
 'android/util/Log.java': '''package android.util; public class Log {public static int i(String a,String b){return 0;} public static int w(String a,String b,Throwable t){return 0;} }''',
 'android/R.java': '''package android; public class R {public static class string {public static final int ok=1;}}''',
 # BootContract：只留 CommunityPatchSettings.table 用到的形状；open 记下打开的目录、回测试放好的 Game
+'org/s2arm/android/GameSession.java': '''package org.s2arm.android; final class GameSession { static String statePath(java.io.File r, String t){return new java.io.File(r,"state/"+t).getPath();} }''',
 'org/s2arm/android/BootContract.java': '''package org.s2arm.android; final class BootContract {
  static final class BadGame extends Exception { BadGame(String m){super(m);} }
  static final class Module { final String image; Module(String i){image=i;} }
@@ -98,6 +99,41 @@ public class PatchProbe {
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",new BootContract.Apk("game/modules"),true,null,"revisions/r1");
   act.assets.files.put("game/modules/exefs/cpatch.tsv",mk8d);
   ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"apk modules: asset read");
+  // #3176 帧率：没选过不带；选了带 1 / 0 并设 S2A_FPS60；选了开又被停帧救场关掉的不带（原生层认标记），删了标记又带
+  SharedPreferences fr=act.getSharedPreferences("fps60",0);
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(CommunityPatchSettings.fpsChosen(act,T)==null&&!i.hasExtra(CommunityPatchSettings.EXTRA_FPS60),"fps never chosen: no extra");
+  reset(); CommunityPatchSettings.apply(i); ck(!android.system.Os.env.containsKey("S2A_FPS60"),"fps never chosen: S2A_FPS60 untouched");
+  CommunityPatchSettings.setFps(act,T,true); ck("1".equals(fr.data.get(T))&&!fr.data.containsKey(U),"fps on: stored for this game only");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_FPS60)),"fps on: carried");
+  reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_FPS60")),"fps on: S2A_FPS60=1");
+  java.io.File stall=StallOff.mark(act.getFilesDir(),T); Files.createDirectories(stall.getParentFile().toPath()); Files.writeString(stall.toPath(),"x");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_FPS60),"fps on but stall-off marked: not carried");
+  Files.delete(stall.toPath()); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_FPS60)),"mark removed: carried again");
+  CommunityPatchSettings.setFps(act,T,false); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); reset(); CommunityPatchSettings.apply(i); ck("0".equals(android.system.Os.env.get("S2A_FPS60")),"fps off: S2A_FPS60=0");
+  fr.data.remove(T);
+  // #2921 满屏：没选过不带；关 → S2A_WIDESCREEN=0；带补丁的款开 → 补丁铺满不带、族编号写进补丁选择；没补丁的款开 → 1 + S2A_WIDEN_VERIFIED=1；清单强信号判坏 → 不带
+  SharedPreferences fs=act.getSharedPreferences("fullscreen",0);
+  String wsTab="id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwsauto:f:w\tmain\t0\tw\tA\t\tw.pchtxt\t\t1\nwsauto:f:n\tmain\t1\tw\tA\t\tn.pchtxt\t\t1\n";
+  act.assets.files.put("game/modules/exefs/cpatch.tsv",wsTab);
+  CommunityPatches.Table wst=CommunityPatches.parse(wsTab);
+  prefs.data.remove(T); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)&&!i.hasExtra(CommunityPatchSettings.EXTRA),"never chosen: no full screen extra");
+  CommunityPatchSettings.setFullscreen(act,T,wst,false);
+  ck("0".equals(fs.data.get(T))&&"none".equals(prefs.data.get(T)),"off: choice 0 stored, family dropped from the patch list: "+prefs.data.get(T));
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("0".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"off: S2A_WIDESCREEN=0 carried");
+  reset(); CommunityPatchSettings.apply(i); ck("none".equals(android.system.Os.env.get("S2A_CPATCH_ON"))&&"0".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&!android.system.Os.env.containsKey("S2A_WIDEN_VERIFIED"),"off: patches none + S2A_WIDESCREEN=0 in :game");
+  CommunityPatchSettings.setFullscreen(act,T,wst,true);
+  ck("1".equals(fs.data.get(T))&&"wsauto:f".equals(prefs.data.get(T)),"on: family back in the patch list");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"on with an adaptive patch: the patch fills the screen, no widescreen extra");
+  act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwidescreen:p\tmain\t0\tw\tA\t\tp.pchtxt\t\t1\n"); prefs.data.remove(T);   // 只有普通宽屏补丁、没有 wsauto: 族（#3151）
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)&&!i.hasExtra(CommunityPatchSettings.EXTRA),"on with a plain widescreen patch: the patch fills the screen");
+  fs.data.put(T,"0"); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("none".equals(i.getStringExtra(CommunityPatchSettings.EXTRA))&&"0".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"off stored by an older version: the widescreen patch is dropped at launch");
+  fs.data.put(T,"1"); act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\ngfx:p\tmain\t0\tg\tA\t\tp.pchtxt\t\t1\n");   // 没有铺满画面的补丁
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"on without an adaptive patch: our full screen (1)");
+  reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&"1".equals(android.system.Os.env.get("S2A_WIDEN_VERIFIED"))&&!android.system.Os.env.containsKey("S2A_CPATCH_ON"),"on without a patch: S2A_WIDESCREEN=1 + S2A_WIDEN_VERIFIED=1, patches untouched");
+  Path content=tmp.resolve("games/"+T+"/revisions/r1"); Files.createDirectories(content); Files.writeString(content.resolve("s2a_caps.tsv"),"plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n");
+  ck(CommunityPatches.fullscreenBlocked(CommunityPatchSettings.caps(act,T)),"caps read from the game data root");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"strong broken signal: chosen on still not carried");
+  Files.delete(content.resolve("s2a_caps.tsv")); fs.data.remove(T); prefs.data.remove(T);
   ck(act.assets.opened.contains("game/modules/exefs/cpatch.tsv"),"asset path <assetRoot>/<module dir>/cpatch.tsv: "+act.assets.opened);
   ck(BootContract.opened.equals(new java.io.File(tmp.toFile(),"games/"+T)),"opens files/games/<title>");
   act.assets.files.clear(); ck(CommunityPatchSettings.table(act,T)==null,"apk without a table: null");
@@ -106,6 +142,11 @@ public class PatchProbe {
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",null,false,null,"revisions/r1");
   ck(CommunityPatchSettings.table(act,T)==null,"content dir without a table: null");
   Files.writeString(rev.resolve("cpatch.tsv"),mk8d); ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"content dir: file read");
+  // 真机导入后内容目录里的文件是指向 objects/ 的链接（GameInstall）：照样读得到
+  String body=Files.readString(rev.resolve("cpatch.tsv")); Path obj=Files.createDirectories(tmp.resolve("games/"+T+"/objects/5e")); Files.writeString(obj.resolve("5e42"),body); Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),rev.relativize(obj.resolve("5e42")));
+  ck(body.equals(CommunityPatchSettings.table(act,T)),"content dir: symlink into objects read");
+  Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),Path.of("gone")); ck(CommunityPatchSettings.table(act,T)==null,"content dir: dangling link = no table");
+  Files.delete(rev.resolve("cpatch.tsv")); Files.writeString(rev.resolve("cpatch.tsv"),body);
   Path inPlace=Files.createDirectories(tmp.resolve("shared/exefs")); Files.writeString(inPlace.resolve("cpatch.tsv"),"x");
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",null,false,tmp.resolve("shared").toString(),"revisions/r1");
   ck("x".equals(CommunityPatchSettings.table(act,T)),"in-place root: read there");
@@ -133,7 +174,7 @@ class CommunityPatchSettingsTest(unittest.TestCase):
         stubs = dict(STUBS)
         stubs['org/s2arm/android/R.java'] = r_stub()
         stubs['org/s2arm/android/CommunityPatchSettings.java'] = source
-        for name in ('CommunityPatches.java', 'CommunityPatchStrings.java', 'Streams.java'):
+        for name in ('CommunityPatches.java', 'CommunityPatchStrings.java', 'Streams.java', 'StallOff.java'):
             stubs['org/s2arm/android/' + name] = (JAVA / name).read_text(encoding='utf-8')
         stubs['android/os/Build.java'] = (ANDROID / 'tests/stubs/android/os/Build.java').read_text(encoding='utf-8')
         stubs['org/s2arm/android/PatchProbe.java'] = PROBE
@@ -157,10 +198,12 @@ class CommunityPatchSettingsTest(unittest.TestCase):
     def test_negative_controls(self):
         for mutation in [
             ('if (value != null) intent.putExtra(EXTRA, value);', 'intent.putExtra(EXTRA, value == null ? "none" : value);'),   # 没选过也写成全关
-            ('if (value == null) return;', 'if (value == null) value = "none";'),                                              # 没带也设
+            ('if (value != null) Os.setenv("S2A_CPATCH_ON", value, true);', 'Os.setenv("S2A_CPATCH_ON", value == null ? "none" : value, true);'),   # 没带也设
             ('if (applied) return;', ''),                                                                                       # 不止设一次
-            ('String now = CommunityPatches.set(table, saved(activity, titleId), item.ident, checked);',
-             'String now = CommunityPatches.set(table, null, item.ident, checked);'),                                           # 拨开关时不看已存的
+            ('CommunityPatches.set(table, saved(activity, titleId), item.ident, checked)',
+             'CommunityPatches.set(table, null, item.ident, checked)'),                                                         # 拨开关时不看已存的
+            ('if (fps != null && !(fps && StallOff.marked(context.getFilesDir(), titleId)))', 'if (fps != null)'),                  # 选了开就压过停帧救场
+            ('if (fps != null) Os.setenv("S2A_FPS60", fps, true);', ''),                                                        # 选了帧率没设环境
             ('game.apk.assetRoot + "/" + dir + TABLE', 'dir + TABLE'),                                                          # 资源路径少了 assetRoot
         ]:
             with self.subTest(mutation=mutation[1]):

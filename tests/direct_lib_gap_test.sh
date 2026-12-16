@@ -7,6 +7,9 @@
 #      b-v1/inputs.tsv 有 game 0100AAAA00000000、inputs runtime-only-x<11 位>；shader_map.tsv / keys.tsv 在且空；runtime_only.txt 带原因；game.tsv 拷自配置档
 #      shader_facts.tsv / shader_pairs.tsv 在、只有注释行（宿主兜底现编载表要它们，空表 = 全部按缺省答；11-06 疯狂兔子缺表「no answer table」整支失败）
 #   ② 输出目录里原有的旧库文件（b-old/old.pak）被换走（原子换进，不留旧链产物）
+#   ⑤ 12-10 桩退 4（直连用的工具自己出错）、出 iOS 库 → 同退 3：退 0、🟡 离线 0 支、出空库（11-05 维护者定 Apple 目标照出包）
+#   ⑥ 桩退 4、出安卓库（S2A_DIRECT_TARGETS=android）→ 同 Apple 退 0、出空库，留一行 🔴「直连抽取工具出错…不拦出包」（#2584：原先整单失败，Unreal + Oodle 款安卓出包全失败）；
+#      桩退 3 出安卓库 🟡 空库、没有红行（合法缺口与工具出错分得开）
 #   ③ 反证：桩退 1（基础设施错）→ 照旧退 1、🔴 抽取失败、输出目录不动（旧文件还在）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
@@ -20,12 +23,15 @@ printf 'game\t0100AAAA00000000\n' > $T/prof/game.tsv
 G=$T/root; mkdir -p $G/romfs $G/exefs; echo main > $G/exefs/main; printf 'title_id\t0100aaaa00000000\n' > $G/unpack.tsv
 dl() { printf 'print("[直连抽取] 直连库失败：直连抽取 0 支着色器（缺口：桩）")\nraise SystemExit(%s)\n' "$1" > $P/graphics/tools/direct/extract.py
   rm -rf $T/out $T/cache; mkdir -p $T/out/b-old; echo old > $T/out/b-old/old.pak
-  env S2A_PY="$(command -v python3)" S2A_DIRECT_CACHE=$T/cache S2A_DIRECT_TARGETS=ios J=1 python3 $P/graphics/tools/direct/direct_lib.py $G $T/out > $T/log 2>&1; echo $?; }
+  env S2A_PY="$(command -v python3)" S2A_DIRECT_CACHE=$T/cache S2A_DIRECT_TARGETS=${2:-ios} S2A_DIRECT_PUBLISH=${2:-ios} J=1 python3 $P/graphics/tools/direct/direct_lib.py $G $T/out > $T/log 2>&1; echo $?; }
 rc=$(dl 3); D=$T/out
 hdr=$(python3 -c 'import struct,sys; b=open(sys.argv[1],"rb").read(); print(len(b), b[:6]==b"S2ALIB", *struct.unpack_from("<III", b, 8), b[24:36].rstrip(b"\0").decode())' $D/b-v1/lib.idx 2>/dev/null)
 ck "① 退 0（真 ${rc}）、🟡 运行时首遇现编带原因、空容器头「${hdr}」、inputs / 空表 / 原因 / game.tsv 都在" \
   '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡 0100AAAA00000000 离线 0 支、运行时首遇现编（直连库失败：直连抽取 0 支着色器" && [ "$hdr" = "48 True 1 0 0 v1" ] && grep -qx "game	0100AAAA00000000" $D/b-v1/inputs.tsv && grep -qE "^inputs	runtime-only-x[0-9a-f]{11}$" $D/b-v1/inputs.tsv && [ -f $D/shader_map.tsv ] && [ ! -s $D/shader_map.tsv ] && [ -f $D/keys.tsv ] && [ ! -s $D/keys.tsv ] && grep -q "直连抽取 0 支着色器" $D/runtime_only.txt && [ -f $D/game.tsv ] && [ -f $D/shader_facts.tsv ] && [ -f $D/shader_pairs.tsv ] && ! grep -qv "^#" $D/shader_facts.tsv $D/shader_pairs.tsv'
 ck "② 旧库文件被换走" '[ ! -e $D/b-old ]'
+rc=$(dl 4); ck "⑤ 工具出错出 iOS 库 → 退 0（真 ${rc}）、🟡 空库、旧文件换走" '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡.*离线 0 支" && [ -f $D/b-v1/lib.idx ] && [ ! -e $D/b-old ]'
+rc=$(dl 4 android); ck "⑥ 工具出错出安卓库 → 包照出：退 0（真 ${rc}）、红行在（🔴 直连抽取工具出错…不拦出包）、🟡 离线 0 支、出空库" '[ "$rc" = 0 ] && grep -q "🔴.*直连抽取工具出错.*不拦出包" $T/log && tail -1 $T/log | grep -q "🟡.*直连抽取工具出错.*离线 0 支" && [ -f $D/b-v1/lib.idx ]'
+rc=$(dl 3 android); ck "⑥ 合法缺口出安卓库 → 退 0（真 ${rc}）、🟡 离线 0 支、没有红行、不带「工具出错」" '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡.*离线 0 支" && ! grep -q "🔴" $T/log && ! grep -q "工具出错" $T/log'
 rc=$(dl 1); ck "③ 反证：桩退 1 → 退 1（真 ${rc}）、🔴 抽取失败、旧文件还在" '[ "$rc" = 1 ] && grep -q "🔴 抽取失败" $T/log && [ -f $D/b-old/old.pak ]'
 # ④ 兜底不靠再起子进程（v0.3.0 Windows 8 GB 机：抽取 MemoryError 后兜底里 bash 起 rm 时 cygwin fork 失败 Win32 299，兜底一起倒）：
 #   runtime_only_lib.py 在 PATH 清空的环境里也做得完（不调任何外部命令）——清目录、出空库、换进位、拷日志；direct_lib.py 退 3 那段只起这一个 Python、不做别的文件操作

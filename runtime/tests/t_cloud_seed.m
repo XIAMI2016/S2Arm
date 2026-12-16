@@ -3,6 +3,7 @@
 //   ② 取到写进 <docs>/games/<号>/wire/<号>/pso_cloud.tsv ③ 表已在、开局（force 0）也比对：内容变了换掉、相同不改写；导入（force 1）重取
 //   ④ 不是多款容器里的款（games/<号> 不在）不取 ⑤ 解不开的包：已有的表留着 ⑥ ETag 记在表头第二行、读回原样
 //   ⑦ 压缩后 5 MB 的包照收（原先上限 4 MB，11-29 0400486024DEC000 5.1 MB 整包被拒）⑧ 本地下载站没有这款（取不到）：已有表留着
+//   ⑪ s2a_cloud_seed_wait：收尾前等不到、等到时表已换好
 #import <Foundation/Foundation.h>
 #include <zlib.h>
 #include <unistd.h>
@@ -125,7 +126,19 @@ int main(void) { @autoreleasepool {
     CHECK([wait_file(seed, @"# local\n") isEqual:want3]);
     usleep(1600000);   // 等拖着的那份收尾，免得删目录时它还在写日志
 
+    // ⑪ 等收尾（s2a_cloud_seed_wait，手机出包段 7 读种子前用）：改名后人为拖 1.5 秒再收尾 → 0.2 秒内等不到（1）；等到（0）时表必须已是新包（不再轮询文件）；
+    //   没有在取的立即 0（程序号大小写不分）；程序号不对 -1
+    NSString *body4 = @"S\t0123456789abcdef_b\t1\n", *want4 = [head stringByAppendingString:body4];
+    CHECK([gz(u8(body4)) writeToFile:site_g atomically:YES]);
+    setenv("S2A_CLOUD_SEED_TEST_LAG_MS", "1500", 1);
+    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1);
+    unsetenv("S2A_CLOUD_SEED_TEST_LAG_MS");
+    CHECK(s2a_cloud_seed_wait(G.UTF8String, 0.2) == 1);
+    CHECK(s2a_cloud_seed_wait(G.lowercaseString.UTF8String, 10) == 0);
+    CHECK([rd(seed) isEqual:want4]);
+    CHECK(s2a_cloud_seed_wait(G.UTF8String, 0) == 0 && s2a_cloud_seed_wait("0100", 1) == -1);
+
     [fm removeItemAtPath:root error:nil];
-    printf("✓ t_cloud_seed：流式解压（etag 行、补行尾、截断 / 非 gzip 不留输出）、写进各款 wire 目录、开局比对 / 导入重取、相同不改写、5 MB 包照收、单款不取、坏包不覆盖、新表可见即可再取（联网 304 / 404 由真下载站实测）\n");
+    printf("✓ t_cloud_seed：流式解压（etag 行、补行尾、截断 / 非 gzip 不留输出）、写进各款 wire 目录、开局比对 / 导入重取、相同不改写、5 MB 包照收、单款不取、坏包不覆盖、新表可见即可再取、等收尾即见新表（联网 304 / 404 由真下载站实测）\n");
     return 0;
 } }

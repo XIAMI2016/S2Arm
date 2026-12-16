@@ -1,0 +1,41 @@
+diff --git a/src/Ryujinx.Graphics.Vic/VicDevice.cs b/src/Ryujinx.Graphics.Vic/VicDevice.cs
+index 66b6cebed5bb6e565cbdaece6002b54b23d60cd7..d7a087ced191bae5d821d726d5b0a1bcb965a217 100644
+--- a/src/Ryujinx.Graphics.Vic/VicDevice.cs
++++ b/src/Ryujinx.Graphics.Vic/VicDevice.cs
+@@ -28,7 +28,12 @@ namespace Ryujinx.Graphics.Vic
+ 
+         private void Execute(int data)
+         {
++            bool s2aOn = Ryujinx.Common.S2AThreadAlloc.On;   // S2A：放视频时这条线程的分配按段记（S2A_ALLOC_TRACE=1；12-11 真机每圈 1.56 MB）
++            long s2a0 = s2aOn ? GC.GetAllocatedBytesForCurrentThread() : 0, s2aT = s2a0;
++            void S2APart(string n) { if (!s2aOn) return; long t = GC.GetAllocatedBytesForCurrentThread(); Ryujinx.Common.S2AThreadAlloc.Part(n, t - s2aT); s2aT = t; }
++
+             ConfigStruct config = ReadIndirect<ConfigStruct>(_state.State.SetConfigStructOffset);
++            S2APart("视频合成·读配置");
+ 
+             using Surface output = new(
+                 _rm.SurfacePool,
+@@ -49,7 +54,9 @@ namespace Ryujinx.Graphics.Vic
+ 
+                 Span<PlaneOffsets> offsets = setSurfacexSlotxSpan[i].AsSpan();
+ 
++                S2APart("视频合成·输出面");
+                 using Surface src = SurfaceReader.Read(_rm, ref slot.SlotConfig, ref slot.SlotSurfaceConfig, offsets);
++                S2APart($"视频合成·读帧 {slot.SlotSurfaceConfig.SlotLumaWidth + 1}x{slot.SlotSurfaceConfig.SlotLumaHeight + 1}");
+ 
+                 int x1 = config.OutputConfig.TargetRectLeft;
+                 int y1 = config.OutputConfig.TargetRectTop;
+@@ -64,9 +71,13 @@ namespace Ryujinx.Graphics.Vic
+                 Rectangle targetRect = new(targetX, targetY, targetW, targetH);
+ 
+                 Blender.BlendOne(output, src, ref slot, targetRect);
++                S2APart("视频合成·混合");
+             }
+ 
++            S2APart("视频合成·输出面");
+             SurfaceWriter.Write(_rm, output, ref config.OutputSurfaceConfig, ref _state.State.SetOutputSurface);
++            S2APart($"视频合成·写出 {config.OutputSurfaceConfig.OutPixelFormat} {output.Width}x{output.Height}");
++            if (s2aOn) Ryujinx.Common.S2AThreadAlloc.Part("视频合成·一帧", GC.GetAllocatedBytesForCurrentThread() - s2a0);
+         }
+ 
+         private T ReadIndirect<T>(uint offset) where T : unmanaged

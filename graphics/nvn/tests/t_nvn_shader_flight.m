@@ -225,7 +225,34 @@ int main(void) { @autoreleasepool {
     NvShader *gs=warm_shader(key,2), *warm_vs=warm_shader(key,0), *vs=shader_get(key,0);
     CHECK(gs && vs && gs!=warm_vs && warm_vs==vs && gs->stage==2 && vs->stage==0 && vs->fn,"stage is part of identity: warm slice geometry differs from warm/runtime vertex");
     if(vs && vs->fn) vertex_gpu(vs,0.25f,0);
+    // 预热建的图层版被放成骨架（sh_release 的结果：fn / plib 清空、skel=1），游戏用到时 shader_get_layer 先补回、按图层入口：函数名 layered、GPU 写到图层 1（期望手写）
+    { NvShader *wl=warm_shader(key,PSO_SKEY_LAYER); REQUIRE(wl && wl->fn && wl!=vs);
+      pthread_mutex_lock(&g_hyd_mu); wl->fn=nil; wl->plib=nil; wl->skel=1; pthread_mutex_unlock(&g_hyd_mu);
+      NvShader *got=shader_get_layer(vs);
+      CHECK(got==wl && got->fn && !got->skel && [got->fn.name isEqual:@"layered"],"a released layer variant is reloaded with its layer entry when the game uses it (function %s; expected layered)",got&&got->fn?got->fn.name.UTF8String:"nil");
+      if(got && got->fn) vertex_gpu(got,0.75f,1); }
+    // 12-12 预热任务持有着色器期间不放库（010013C00E930000：补查工人刚确认拉取入口在、另一线程 sh_release 清成 nil，拿 nil 建管线中止）。闭式交错，期望手写：
+    //   ① 预热任务作用域里 warm_shader 取到 h（持有 1 次）→ 另一线程 sh_release(h) 返回 0、h->fn 仍在；② 作用域结束（持有归 0）→ sh_release 返回 1、h->fn 为 nil、成骨架；
+    //   ③ 负对照：同样状态把持有强行清 0（等于没有持有计数）→ 放库线程照放，作用域里的人拿到 nil
+    { NSString *hk=@"d2d2d2d2d2d2d2d2_b"; fixture(hk,vertex_source,@"plain");
+      warm_hold_begin(); NvShader *h=warm_shader(hk,0); REQUIRE(h && h->fn);
+      pthread_mutex_lock(&g_hyd_mu); h->warm_lib=1; h->pkg_lib=1; pthread_mutex_unlock(&g_hyd_mu);   // 当成库来自库容器、只有预热用过（sh_release 能放的那种）
+      __block int r1=-1; dispatch_semaphore_t done=dispatch_semaphore_create(0);
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ pthread_mutex_lock(&g_hyd_mu); r1=sh_release(h); pthread_mutex_unlock(&g_hyd_mu); dispatch_semaphore_signal(done); });
+      REQUIRE(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC)));
+      CHECK(r1==0 && h->fn && h->holds==1,"a shader a prewarm task holds is not released (sh_release %d, fn %s, holds %d; expected 0, kept, 1)",r1,h->fn?"kept":"nil",h->holds);
+      warm_hold_end();
+      pthread_mutex_lock(&g_hyd_mu); int r2=sh_release(h); pthread_mutex_unlock(&g_hyd_mu);
+      CHECK(h->holds==0 && r2==1 && !h->fn && h->skel,"after the prewarm task ends it is released (holds %d, sh_release %d, fn %s; expected 0, 1, nil)",h->holds,r2,h->fn?"kept":"nil");
+      NvShader *h2=warm_shader(hk,0); REQUIRE(h2==h && h->fn);   // 骨架补回
+      pthread_mutex_lock(&g_hyd_mu); h->warm_lib=1; h->pkg_lib=1; h->holds=1; h->holds=0; int r3=sh_release(h); pthread_mutex_unlock(&g_hyd_mu);   // 负对照：持有清 0
+      CHECK(r3==1 && !h->fn,"negative control: without the hold count the release clears it under a user (sh_release %d, fn %s; expected 1, nil)",r3,h->fn?"kept":"nil"); }
     NvShader *layer=shader_get_layer(runtime); CHECK(layer && layer!=runtime,"layer is part of identity"); vertex_gpu(layer,0.75f,1);
+    // 12-10 图层版进种子键（nvn_pso_skey.h PSO_SKEY_LAYER）。期望按规则手写：普通版 vs_stage 0、图层版 0x80、键名相同；预热按带这一位的阶段取到的是运行时那个图层版对象（入口 layered）
+    { pso_key pk; memset(&pk,0,sizeof pk); pso_skey a,b; pso_skey_from(&pk,runtime,nil,0,NULL,&a); pso_skey_from(&pk,layer,nil,0,NULL,&b);
+      CHECK(a.vs_stage==0 && b.vs_stage==PSO_SKEY_LAYER && !memcmp(a.vs,b.vs,sizeof a.vs),"seed key: plain vs_stage=%u (expected 0), layer variant vs_stage=0x%x (expected 0x80), same key name",a.vs_stage,b.vs_stage);
+      NvShader *wl=warm_shader(@"1111111111111111_b",PSO_SKEY_LAYER);
+      CHECK(wl==layer && wl && [wl->ventry isEqual:@"layered"],"prewarm by a seed key with the layer bit takes the runtime layer variant (same object %d, entry %s; expected 1, layered)",wl==layer,wl?wl->ventry.UTF8String:"-"); }
     // New requests have distinct identities; no already-bound NvProg is rebound.
     nvn_be_set_depth_zero(1); NvShader *zero=shader_get(@"1111111111111111_b",0);
     CHECK(zero && zero!=runtime && [zero->ventry isEqual:@"zero"],"depth convention is captured in vertex identity"); vertex_gpu(zero,0.5f,0);

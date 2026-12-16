@@ -18,7 +18,7 @@ NXD=$(find "$OUT/art/bin" -name nx_unpack.dll | head -1); ZB=$(find "$OUT/artz/b
 RIOUT=$OUT/ri
 RIB=(dotnet build "$H/services/romfs_index" -c Release -o "$RIOUT" -v quiet -nologo)
 [ -f "$H/services/romfs_index/obj/project.assets.json" ] && RIB+=(--no-restore)   # 有本地 assets 就不走 restore（门禁/本机离线时 restore 会等源）
-timeout 500 "${RIB[@]}" >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 romfs_index 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 "${RIB[@]}" >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 romfs_index 编译（期望编过）"; exit 1; }
 RID=$RIOUT/romfs_index.dll; [ -s "$RID" ] || { echo "不通 没找到 romfs_index.dll"; exit 1; }
 printf '#!/bin/bash\nexec dotnet "%s" "$@"\n' "$RID" > "$T/ri"; chmod +x "$T/ri"
 printf '#!/bin/bash\nexec dotnet "%s" "$@"\n' "$NXD" > "$T/nxu"; chmod +x "$T/nxu"
@@ -217,6 +217,24 @@ chk('⑩ 缺省是镜像形态：出 romfs.std、没有 romfs/，与 =1 逐字�
 chk('⑩ 负对照 S2A_ROMFS_IMAGE=0：出 romfs/、没有 romfs.std', os.path.isdir(f'{T}/x10a全量/romfs') and not os.path.exists(f'{T}/x10a全量/romfs.std'))
 rc, out = run_env(f'{T}/Img全量', f'{T}/x10c', S2A_ROMFS_IMAGE='1')
 chk('⑩ 镜像形态没给 nx_unpack：报红、不留产物', rc != 0 and 'S2A_NX_UNPACK' in out and not os.path.exists(f'{T}/x10c'), out)
+# ⑫ #3186：下载站往 romfs 每个目录塞的快捷方式与说明文件，读取时跳过、说出个数，玩家的原文件不动。期望个数手数：
+#   目录 = 根、S、S/0 … S/9 共 12 个；外来 = 12 份 a.url + 12 份「说明.txt」= 24。留下的：10 个 v.bin
+#   负对照：同名同内容但只在 10/12 个目录里的 same.bin（不到九成）、每个目录都有但内容各不相同的 idx.bin、每个目录都有但超过 64 KB 的 big.bin 都留下
+dj = f'{T}/Junk'; mk(dj)
+import shutil
+shutil.rmtree(f'{dj}/updates'); shutil.rmtree(f'{dj}/dlc'); shutil.rmtree(f'{dj}/base/romfs')
+dirs = ['', 'S/'] + [f'S/{i}/' for i in range(10)]
+for i, q in enumerate(dirs):
+    r = f'{dj}/base/romfs/{q}'
+    w(r + 'a.url', b'[InternetShortcut]%d' % i); w(r + '说明.txt', b'visit us'); w(r + 'idx.bin', b'%04d' % i); w(r + 'big.bin', bytes(65537))
+    if i >= 2: w(r + 'v.bin', b'v%d' % i); w(r + 'same.bin', b'same')
+before = sorted(os.path.relpath(os.path.join(dp, f), dj) for dp, _, fs in os.walk(dj) for f in fs)
+rc, out = run(dj, f'{T}/xj'); kept = sorted(os.path.relpath(os.path.join(dp, f), f'{T}/xj/romfs').replace(os.sep, '/') for dp, _, fs in os.walk(f'{T}/xj/romfs') for f in fs)
+want = sorted([q + n for q in dirs for n in ('idx.bin', 'big.bin')] + [q + n for q in dirs[2:] for n in ('v.bin', 'same.bin')])
+chk('⑫ 只跳过快捷方式与每个目录都有的同一份小文件', rc == 0 and kept == want, (out, set(kept) ^ set(want)))
+chk('⑫ 说出个数', '跳过不属于游戏的文件：24\n' in out, out)
+chk('⑫ 原文件一个没动', before == sorted(os.path.relpath(os.path.join(dp, f), dj) for dp, _, fs in os.walk(dj) for f in fs))
+chk('⑫ 干净的导出目录不出这一行', '跳过不属于游戏的文件' not in run(f'{T}/Img全量', f'{T}/xj2')[1])
 # ⑪ #1522：程序文件坏了（LZ4 段解不开 / 段哈希对不上）→ 退出 1，红字点名哪个文件、哪一段，给「重新导出」的下一步，不出 Python 栈、不留产物
 plain = b'pad' * 64 + b'\0_ZN2nn2fs17MountCacheStorageEPKc\0'
 def lz4nso(build, payload, plain_for_hash):   # 第一段 LZ4 压缩、三段都核哈希（标志 0x3F 同真件）
@@ -259,6 +277,28 @@ k = sys.argv[2]; t = 1_700_000_000_000_000_000
 os.utime(f'{k}/a/base/f', ns=(t, t)); os.utime(f'{k}/b/base/f', ns=(t + 500_000_000, t + 500_000_000))
 sys.exit(0 if ns2_dump.src_key(f'{k}/a') != ns2_dump.src_key(f'{k}/b') else 1)
 PYEOF
+rm -rf $K
+# #3081 Windows：建 romfs.std 的 nx_unpack 刚启动就被结束（退出码 5、stderr 0 字节）。不自动重试（维护者 12-12：退避兜底不是根修）。期望（手写）：
+#   ① 零输出退 5 → 退出 1、调 1 次、红字说「刚启动就被结束，不是 nx_unpack 自己退出的」（原先冒号后空白）
+#   ② 自己报错（stderr 有字）退 3 → 红字带它的原话、不说「刚启动就被结束」
+K=$(mktemp -d)
+cat > $K/nxu <<'SH'
+#!/bin/bash
+n=$(cat "$K_N" 2>/dev/null || echo 0); echo $((n+1)) > "$K_N"
+case "$K_MODE" in quiet) exit 5;; said) echo "自己报的错" >&2; exit 3;; esac
+SH
+chmod +x $K/nxu
+for mode in quiet said; do
+  o=$(K_N=$K/$mode.n K_MODE=$mode S2A_NX_UNPACK=$K/nxu "$PY" - "$H/pack" "$K/$mode.std" 2>&1 <<'PYEOF'
+import sys; sys.path.insert(0, sys.argv[1]); import ns2_dump
+ns2_dump.write_image({}, sys.argv[2])
+PYEOF
+  ); rc=$?; calls=$(cat $K/$mode.n)
+  case $mode in
+    quiet) [ $rc = 1 ] && [ $calls = 1 ] && [[ "$o" == *刚启动就被结束，不是\ nx_unpack\ 自己退出的* ]] || { echo "✗ 零输出退出应照实报红、不重试（rc=$rc 调 $calls 次）：$o"; r=1; } ;;
+    said) [ $rc = 1 ] && [ $calls = 1 ] && [[ "$o" == *自己报的错* ]] && [[ "$o" != *刚启动就被结束* ]] || { echo "✗ 自己报错的退出应带原话（rc=$rc 调 $calls 次）：$o"; r=1; } ;;
+  esac
+done
 rm -rf $K
 [ $r = 0 ] && echo "✓ t_ns2_dump"
 exit $r

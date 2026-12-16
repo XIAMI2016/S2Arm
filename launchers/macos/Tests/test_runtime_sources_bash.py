@@ -3,7 +3,7 @@
 # Copyright 2026 S2Arm contributors
 """随包 bash 钉版来源（launchers/macos/runtime_sources.py，11-28）。期望按 GNU 发布规则手写，不跑编译：
   ① 补丁正好是 bash52-001 … bash52-<BASH_PATCHLEVEL>，连续、无缺号，每个 sha256 是 64 位十六进制
-  ② downloads()（出包机离线 / 冷缓存预取按它取）覆盖 python + SOURCES 全部 + 每个补丁，缓存路径互不相同，都在 CACHE/downloads 下；
+  ② downloads()（出包机离线 / 冷缓存预取按它取）覆盖 python + SOURCES 全部 + 每个补丁，缓存路径互不相同，都在 downloads_dir()（共享缓存 sources/）下；
      补丁存成原名（不加 .tar.gz），源码包加 .tar.gz
   ③ 编法不碰出包机 Homebrew：bundle_runtime.py 不再调 brew，bash 从钉版工具前缀取
   ④ 运行环境复用指纹（bundle_runtime.runtime_deps_fingerprint）跟着每项输入变：任一下载件 sha256 换了、工具链（SDK / clang）换了 → 指纹不同；
@@ -34,10 +34,10 @@ class BashPinnedSource(unittest.TestCase):
         paths = [p for _, _, p in rows]
         self.assertEqual(len(set(paths)), len(paths))
         for url, sha, path in rows:
-            self.assertEqual(path.parent, runtime_sources.CACHE / "downloads")
+            self.assertEqual(path.parent, runtime_sources.downloads_dir())
             self.assertRegex(sha, r"^[0-9a-f]{64}$")
-        self.assertIn(runtime_sources.CACHE / "downloads/bash.tar.gz", paths)
-        self.assertIn(runtime_sources.CACHE / "downloads/bash52-037", paths)
+        self.assertIn(runtime_sources.downloads_dir() / "bash.tar.gz", paths)
+        self.assertIn(runtime_sources.downloads_dir() / "bash52-037", paths)
 
     def test_bundle_runtime_does_not_copy_homebrew(self):
         text = (HERE.parent / "bundle_runtime.py").read_text(encoding="utf-8")

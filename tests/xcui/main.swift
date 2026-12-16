@@ -20,6 +20,9 @@ ck(p(#"{"bundle":"x","steps":[{"button":"lock"},{"button":"home"}]}"#)?.steps ==
 ck(p(#"{"bundle":"x","steps":[{"button":"volumeUp"}]}"#) == nil, "button 只认 home / lock")
 ck(p(#"{"bundle":"x","steps":[{"tapxy":[1]}]}"#) == nil, "坐标不是两个数拒收")
 ck(p(#"{"bundle":"x","steps":[{"press":[1,2,0]}]}"#) == nil, "按住 0 秒拒收")
+ck(p(#"{"bundle":"x","steps":[{"drag":[159,765,159,700,4.5]}]}"#)?.steps == [.drag(x: 159, y: 765, toX: 159, toY: 700, hold: 4.5)], "drag：起点拖到终点、终点按住 4.5 秒（推摇杆走一段）")
+ck(p(#"{"bundle":"x","steps":[{"drag":[1,2,3,4]}]}"#) == nil, "drag 不是 5 个数拒收")
+ck(p(#"{"bundle":"x","steps":[{"drag":[1,2,3,4,0]}]}"#) == nil, "drag 终点按住 0 秒拒收")
 ck(p(#"{"bundle":"b","steps":[{"type":"s2a.textinput.field","text":"李雷ab"},{"type":"f","text":"x","timeout":3}]}"#) == XCUIPlan(bundle: "b", steps: [.typeText(id: "s2a.textinput.field", text: "李雷ab", timeout: 10), .typeText(id: "f", text: "x", timeout: 3)]),
    "打字步解出（中文原样）、缺省等 10 秒")
 ck(p(#"{"bundle":"b","steps":[{"type":"f"}]}"#) == nil, "打字缺 text 拒收")

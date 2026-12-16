@@ -101,11 +101,21 @@ for case in CASES:
     print('candidate', case, 'PASS' if r['passed'] else 'FAIL', r['stdout'].strip(), flush=True)
 controls_ok = True
 if not a.source_root:
-    for name, rel, old, new, target in MUTANTS:
-        r = run(build(f'mutant-{name}', (rel, old, new)), target)
-        results.append(dict(label=f'mutant-{name}', **r))
-        print(f'mutant-{name}', target, 'RED' if not r['passed'] else 'NOT-RED', r['stdout'].strip(), flush=True)
-        controls_ok &= not r['passed']
+    not_red = []   # 没按预期变红的是真失败，收齐后打在负对照段外
+    print('【负对照开始】', flush=True)   # 回退按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+    try:
+        for name, rel, old, new, target in MUTANTS:
+            r = run(build(f'mutant-{name}', (rel, old, new)), target)
+            results.append(dict(label=f'mutant-{name}', **r))
+            if r['passed']:
+                not_red.append(f"mutant-{name} {target} NOT-RED {r['stdout'].strip()}")
+            else:
+                print(f"负对照·预期：mutant-{name} {target} RED {r['stdout'].strip()}", flush=True)
+            controls_ok &= not r['passed']
+    finally:
+        print('【负对照结束】', flush=True)
+    for line in not_red:
+        print(line, flush=True)
 (out / 'results.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
 candidate_ok = all(r['passed'] for r in results if r['label'] == 'candidate')
 controls = 'skipped (--source-root)' if a.source_root else 'all red' if controls_ok else 'NOT all red'

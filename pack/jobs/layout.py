@@ -705,6 +705,35 @@ def _current_mod(c):
     return _CURRENT_MOD[key]
 
 
+_SHARE_STD = {}
+
+
+def share_std(c):
+    """pack/share_std.py（产物根 romfs.std 克隆不了就软链 + 身份记录；只依赖标准库）：按文件路径载入引擎根里那份，同 _current_mod"""
+    path = Path(c.engine) / "pack/share_std.py"
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[2] / "pack/share_std.py"
+    key = str(path.resolve())
+    if key not in _SHARE_STD:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("s2a_engine_share_std", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SHARE_STD[key] = mod
+    return _SHARE_STD[key]
+
+
+def std_link_broken(c, version):
+    """产物根版本目录里的 romfs.std 是指向共用解包的软链、且已断 / 已换内容 → 原因（一句）；不是软链或好的 → None。
+    共用解包会被单独删掉（library.evict_extracts 盘紧时腾解包、玩家手动删、外置盘没接）：复用产物根之前必须核这一条"""
+    std = Path(version) / "romfs.std"
+    if not std.is_symlink():
+        return None
+    if not (Path(version) / share_std(c).REC).is_file():
+        return None if std.is_file() else f"{std} 是断了的软链（指向 {os.readlink(std)}）"  # 非玩家句
+    return share_std(c).check(str(version))
+
+
 def current_root(c, pointer):
     """产物根里的「<款>@现行」→ 现行版本目录 Path | None（没有 / 指针不合规）。老库的软链 / junction / 实目录当场迁移成指针文件
     （持该款提交锁 <产物根>/.<款>.commit.lock，与 pack/roots.sh、pack/orch/roots.py 同一把，最多等 10 分钟）"""
@@ -891,6 +920,39 @@ def _english_from_disk(c, gid):
                 if name and re.sub(r"[^A-Za-z0-9]", "", name):
                     return name
     return ""
+
+
+def heal_title_names(c):
+    """还没记各语言标题（names）的款：从这款已有产物里的 control.nacp 补上（12-15 #2560：旧库导入时只记了简中名，繁体界面也显示简体）。
+    启动器打开后第一次刷新、导入 / 出包结束时（main.HEAL_AFTER）各调一次；目录锁被占就这次不补，下次再试。补到几款返回几"""
+    cat_path = c.library / "catalog.json"
+    if not any(isinstance(g, dict) and "names" not in g for g in (read(cat_path, {}) or {}).get("games", [])):
+        return 0
+    try:
+        from library import engine_tool
+        titles = engine_tool(c, "display_name").title_names
+    except Exception:   # noqa: BLE001 —— 引擎工具载不进来：不补，界面照旧显示原名
+        return 0
+    healed = 0
+    with c.idle("catalog") as idle:
+        if not idle:
+            return 0
+        cat = read(cat_path, {}) or {}
+        for g in cat.get("games", []):
+            if not isinstance(g, dict) or "names" in g:
+                continue
+            gid = g.get("id", "").upper()
+            for p in (p for pattern in _NACP_GLOBS for p in sorted(c.library.glob(pattern.format(gid=gid)))):
+                try:
+                    names = titles(p.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                if names:
+                    g["names"] = names; healed += 1
+                    break
+        if healed:
+            atomic(cat_path, cat)
+    return healed
 
 
 def _ascii_name(name):

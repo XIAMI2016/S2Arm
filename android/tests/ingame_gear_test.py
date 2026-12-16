@@ -114,7 +114,7 @@ def problems(src):
     need('private final Runnable startHold = this::showTouchMenu;' in main, 'start hold: opens showTouchMenu')
     dispatch = body(main, 'public boolean dispatchKeyEvent(KeyEvent event)')
     need('case KeyEvent.KEYCODE_BUTTON_START: bit = 10; break;' in dispatch, 'start hold: + still reaches the game')
-    watch_at, send_at = dispatch.find('if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);'), dispatch.find('gamepad.button(bit,')
+    watch_at, send_at = dispatch.find('if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);'), dispatch.find('pad.button(bit,')
     need(-1 < watch_at < send_at and 'return' not in dispatch[watch_at:send_at], 'start hold: watched without swallowing the press')
     hold = body(main, 'private void watchStartHold(KeyEvent event)')
     need(re.search(r'event\.getAction\(\) == KeyEvent\.ACTION_DOWN && event\.getRepeatCount\(\) == 0\) \{\s*root\.removeCallbacks\(startHold\);\s*'

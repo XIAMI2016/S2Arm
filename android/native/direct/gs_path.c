@@ -64,8 +64,8 @@ int s2a_vk_gs_path(int hw_geometry_shader, const char **reason) {
     }
     /* Positive line every device creation — the 9400 A/B readings grep
      * for the selected leg, not only a fallback warning. */
-    S2A_GSLOG("graphics GS path: %s reason=%s\n",
-              path ? "hardware" : "compute", why);
+    S2A_GSLOG("graphics GS+occlusion: %s reason=%s\n",
+              path ? "safe" : "unsafe", why);
     if (reason) *reason = why;
     return path;
 }

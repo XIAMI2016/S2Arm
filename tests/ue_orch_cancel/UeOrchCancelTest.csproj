@@ -1,0 +1,20 @@
+<!-- 门禁手动：要 dotnet SDK 现编整套 ue_orch 源码（dotnet run，工程目录 tests/ue_orch_cancel），门禁机快检查不编 C# 工程 -->
+<!-- 单测：抽取编排在「前一步失败 + 后台那一路在跑」时要在后台下一次检查点内返回（12-08 手机出包，壳 75e19ac91 一款大型 3D 游戏 卡在 25%）。
+     源码就是 ue_orch 那份（与 ue_cli 同一批 .cs），这里只多一个 Program.cs。 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ue_orch_cancel</AssemblyName>
+    <RootNamespace>S2A.OnPhone.Extract</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../pack/onphone/native_extract/ue_orch/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../pack/onphone/native_extract/S2A.NxCommon.csproj" />
+  </ItemGroup>
+</Project>

@@ -41,6 +41,7 @@ build_fixture() {
 }
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export S2A_TEST_GPU_DESWIZZLE_OFF=1
 if [ -z "${VK_LAYER_SETTINGS_PATH:-}" ]; then
     export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
@@ -97,7 +98,7 @@ done
 echo 'PASS GS topology replay (2 recording modes, 0 VUID/SYNC)'
 
 log="$out/no-cap.log"
-if ! env -u S2A_CAPPROBE_RESULT timeout 60 "$out/test" "$out/shaders" --no-cap > "$log" 2>&1 ||
+if ! env -u S2A_CAPPROBE_RESULT S2A_VK_TEST_HIDE_GS=1 timeout 60 "$out/test" "$out/shaders" --no-cap > "$log" 2>&1 ||
    ! valid_log "$log" || ! grep -q '^PASS no GS capability:' "$log"; then cat "$log"; exit 1; fi
 grep '^PASS no GS capability:' "$log"
 

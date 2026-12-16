@@ -185,8 +185,8 @@ int s2a_vk_device_caps_json(const struct s2a_vk_device *d, char *out, size_t cap
         (double)l->maxSamplerAnisotropy);
 
     // geometryShaderOcclusionQuery 即通用侧 SupportsGeometryShaderOcclusionQuery 同一位：
-    // vk_device.c 建设备时已由 s2a_vk_gs_path（capprobe 判定 + debug.s2a.gs_path
-    // 双门强制开关）定 enabled_features.geometryShader，此处如实上报 enabled 事实。
+    // #3033 起与 geometryShader 分开——几何着色器按设备支持启用，组合是否安全由 vk_device.c 记在 gs_occlusion_ok
+    // （s2a_vk_gs_path：capprobe 判定 + debug.s2a.gs_path 双门强制开关），此处如实上报两件事实。
     PUT("\"features\":{\"geometryShader\":%s,\"geometryShaderOcclusionQuery\":%s,"
         "\"tessellationShader\":%s,\"imageCubeArray\":%s,"
         "\"shaderFloat64\":%s,\"shaderInt64\":%s,\"fragmentStoresAndAtomics\":%s,"
@@ -195,7 +195,7 @@ int s2a_vk_device_caps_json(const struct s2a_vk_device *d, char *out, size_t cap
         "\"independentBlend\":%s,\"depthClamp\":%s,\"multiViewport\":%s,\"samplerAnisotropy\":%s,"
         "\"shaderImageGatherExtended\":%s,\"shaderStorageImageReadWithoutFormat\":%s,\"transformFeedback\":%s},",
         js_bool(f->geometryShader),
-        js_bool(f->geometryShader),
+        js_bool(f->geometryShader && d->gs_occlusion_ok),
         js_bool(f->tessellationShader), js_bool(f->imageCubeArray),
         js_bool(f->shaderFloat64), js_bool(f->shaderInt64),
         js_bool(f->fragmentStoresAndAtomics), js_bool(f->vertexPipelineStoresAndAtomics),

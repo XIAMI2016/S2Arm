@@ -2,6 +2,7 @@
 """macOS real-loader regression tests. Outputs stay outside the checkout."""
 
 import argparse
+import re
 import os
 from pathlib import Path
 import platform
@@ -94,6 +95,10 @@ def main():
         # macOS resolves the product's bare DSO name in this isolated directory.
         # The test still uses real dlopen and NativeLibrary.Load, without a hook.
         run(command, name, cwd=output / owner)
+        # 12-15 门禁洞：场景进程退出 0 还要有自己的「PASS <场景>: N assertions」（N > 0）；Main 前退出 0 原先判过
+        log = (output / f"{name}.log").read_text()
+        if not re.search(rf"^PASS {re.escape(name)}: [1-9][0-9]* assertions", log, re.M):
+            raise SystemExit(f"【红】{name}：退出 0 但没有收尾行「PASS {name}: N assertions」——用例没跑到或提前退出")
     import json
     (output / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
     print(f"PASS {len(cases)} isolated processes; no Android/NativeAOT/game claims")

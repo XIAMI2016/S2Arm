@@ -312,7 +312,8 @@ static class SwshXlate
                 var acc = new Accessor(code, job);
                 // Job debug = false: turn off DebugMode (DebugMode skips the AST optimizer and the output is full of temporaries; semantics unchanged)
                 var flags = (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) | ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0)
-                    | ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);   // Switch 2 (NVN2): Ampere machine code, the translator's Ampere frontend
+                    | ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0)
+                    | ((bool?)job["ordered_hmma"] == true ? TranslationFlags.OrderedHmma : 0);   // Switch 2 (NVN2): Ampere machine code, the translator's Ampere frontend
                 bool geometry = job["geometry_topology"] != null, passthroughFast = false;
                 var ctx = Ctx(acc, flags, geometry);
                 ShaderProgram p = ctx.Translate(geometry);

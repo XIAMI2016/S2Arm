@@ -1,7 +1,7 @@
 // mip 层数按尺寸夹（11-05 朋友收集 c1105_ty6：128×256 渲染目标要 15 层，Metal validateWithDevice 断言、进程 abort）。生产 nvn_mtl.m 编进本 TU，真 Metal 设备。
 // 期望（按 Ryujinx TexturePool.ClampLevels 手算：层数上限 = log2(最大边) + 1；3D 计深度，1D 只看宽，数组层不计）：
 //   2D 128×256 要 15 → 9；2D 4×4 要 1 → 1（不夹）；3D 16×16×64 要 15 → 7；1D 64 要 15 → 7；2D 数组 32×32×256 层 要 15 → 6；2D 1024×1024 要 11 → 11（不多给）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; \

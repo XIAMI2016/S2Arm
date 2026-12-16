@@ -10,7 +10,7 @@
 //      记下的指纹 = 按语义从影子字节算的同一个 512 字节指纹
 //   ⑧ 池跨近区 / 远端边界（诊断#0ece63）建得出、是同一份内存；⑨ 远端那段没映射：不登记、不中止
 //   ⑥ 过期判定（gpw_stale，#357 无人引用扫描与贴图上传前都走它）同样读影子：没改的那块仍算 GPU 写的（1 段 512 字节）；经影子改了 1 字节的那块判为已改写（不再算）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

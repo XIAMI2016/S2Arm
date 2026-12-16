@@ -124,7 +124,9 @@ static void nnmain(void) {
 }
 void s2a_host_shutdown(const char *why) { assert(!strcmp(why,"nnMain 返回")); record("shutdown"); }
 void *guest_sym(const char *name) {
-    if (is("sdk-missing") && !strcmp(name,"nninitStartup")) return NULL;
+    if (is("sdk-missing") && (!strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2"))) return NULL;
+    if (is("sdk-none") && (!strcmp(name,"_init_libc0") || !strcmp(name,"nnosInitialize") || !strcmp(name,"_init_libc1") ||
+        !strcmp(name,"nninitInitializeSdkModule") || !strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2") || !strcmp(name,"nnMain"))) return NULL;
     if (!strcmp(name,"_init_libc0")) return libc0;
     if (!strcmp(name,"nnosInitialize")) return nnos;
     if (!strcmp(name,"_init_libc1")) return libc1;
@@ -375,7 +377,8 @@ int main(int argc,char **argv) {
             assert(s.last_phase==expected_phase); // Failed/StopRequested也必须保留实际进度。
             assert(s2a_android_runtime_status(session+1,&s)==S2A_RUNTIME_ARGUMENT);
             assert(s2a_android_runtime_run(&r)==S2A_RUNTIME_ALREADY_USED && stop_calls==1);
-            if (is("ready") || is("source-ready") || is("unresolved")) {   // 未解析导入不拦起局（同苹果）：照常起到 nnMain
+            // 未解析导入不拦起局（同苹果）；程序本体号与起局请求号不同也不拦（D-PTVW 拼装转包，只报红，run.py 核红行）：照常起到 nnMain
+            if (is("ready") || is("source-ready") || is("unresolved") || is("identity")) {
                 assert(rc==S2A_RUNTIME_RETURNED && service_calls==1 && guest_calls==1 && !argc_calls);
                 #ifdef S2A_ENTRY_FIXTURE
                 assert(!strcmp(trace,"window selfcheck signals crash term det load memory writers-init track-prepare vm-prepare services thread xstack ordinal acquire switch libc0 nnos libc1 sdk startup libc2 inits nnMain shutdown "));
@@ -388,8 +391,8 @@ int main(int argc,char **argv) {
                 else if (is("selfcheck")) assert(rc==S2A_RUNTIME_SELFCHECK && !service_calls && !strstr(trace,"load"));
                 else if (is("writers-init") || is("track-prepare") || is("vm-prepare")) assert(rc==S2A_RUNTIME_TRACKING && !service_calls);
                 else if (is("signals")) assert(rc==S2A_RUNTIME_SIGNALS && !service_calls && !strstr(trace,"load"));
-                else if (is("stack") || is("identity")) assert(rc==S2A_RUNTIME_MEMORY && !service_calls);
-                else if (is("sdk-missing")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
+                else if (is("stack")) assert(rc==S2A_RUNTIME_MEMORY && !service_calls);
+                else if (is("sdk-missing") || is("sdk-none")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
                 else if (is("stop-load") || is("stop-services")) assert(rc==S2A_RUNTIME_STOP && s.state==S2A_RUNTIME_STOP_REQUESTED);
                 else if (is("vk-prepare")) assert(rc==S2A_RUNTIME_SERVICES && s.state==S2A_RUNTIME_FAILED && s.services_error==EINVAL &&
                                                   !service_calls && !strstr(trace,"load"));

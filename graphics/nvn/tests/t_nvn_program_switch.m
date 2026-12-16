@@ -8,7 +8,7 @@
 //   ③ 路径没变再调 → 回 0，什么都不动（仍认 bbbb）
 //   ④ 目录里没有映射表（#786）→ 当空表：回 1、不中止，aaaa / bbbb 都不认
 // 反证：不重读（直接回 0）→ ② 仍认 aaaa、不认 bbbb、库容器仍是无（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

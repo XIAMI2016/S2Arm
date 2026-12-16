@@ -49,7 +49,7 @@ def romfs_index_cmd(t):
     if not dotnet: return None, '没有 dotnet'
     out = os.path.join(t, 'ri')
     r = subprocess.run([dotnet, 'build', str(R / 'services/romfs_index'), '-c', 'Release', '-o', out], capture_output=True, text=True)
-    if r.returncode: return None, '编 services/romfs_index 失败：' + r.stdout[-300:]
+    if r.returncode: sys.exit('【红】编 services/romfs_index 失败：' + r.stdout[-300:])   # 编不过 = 红，不是跳过（12-14：原先打「跳过」退 0，一条没跑也算绿）
     return f'{shlex.quote(dotnet)} {shlex.quote(os.path.join(out, "romfs_index.dll"))}', ''
 
 
@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix='img test ') as t:
     src = []
     for k, v in others.items(): p = T / 'o' / k.replace('/', '_'); p.write_bytes(v); src.append((k, str(p)))
     cmd, why = romfs_index_cmd(t)
+    if not cmd: print(f'跳过：{why}'); sys.exit(75)   # 75 = 环境没就绪，不当绿
     out = str(T / 'g.img')
     img.build(str(T / 'romfs') if cmd else None, src, out, '0100abcd00000000', 'abc123', cmd, say=lambda *_: None)
     h = img.header(out)
@@ -330,6 +331,14 @@ try:
     ck(rd('exefs/main') == b'MAIN' * 1000 and rd('shaders/direct/a.bin') == b'SHADER' * 500 and rd('romfs.s2aidx') == b'IDX' * 10, '⑩ 各项字节与资源包里的相同')
     m = rd('game.imgmap'); ck(m[:8] == b'S2ARIM01' and struct.unpack_from('<q', m, 8)[0] == h['total'] and m[20:] == mp[20:], '⑩ game.imgmap 头里的长度改成导出文件的、偏移不变')
     f.close(); ck((pk / 'game.img').read_bytes() == g0, '⑩ 原 game.img 字节不变')
+    # ⑩b 12-10：资源包清单和 game.img 目录表里都没有 shaders/ → 报红点名「着色器库」、不留输出（不交出导进手机会卡的包）
+    pk2 = T / 'pack2'; pk2.mkdir(); shutil.copy(pk / 'game.img', pk2 / 'game.img'); shutil.copy(pk / 'romfs.s2aidx', pk2 / 'romfs.s2aidx')
+    (pk2 / 'index.tsv').write_text(f'game.img\t{n0}\tpk10\nromfs.s2aidx\t30\th\n', encoding='utf-8')
+    out2 = str(T / 'two.img')
+    try:
+        img.export(str(pk2), out2); ck(False, '⑩b 没有着色器库照样导出了')
+    except img.Red as e:
+        ck('着色器库' in str(e) and not os.path.exists(out2) and not os.path.exists(out2 + '.part'), f'⑩b 没有着色器库：报红、不留输出（{e}）')
 finally:
     shutil.rmtree(T, ignore_errors=True)
 

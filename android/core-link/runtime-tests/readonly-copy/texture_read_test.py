@@ -8,6 +8,9 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
@@ -20,7 +23,7 @@ def run(out):
     config.write_text('<configuration><packageSources><clear/></packageSources></configuration>')
     build = [dotnet, 'build', str(HERE/'ReadonlyCopy.Tests.csproj'), '--configfile', str(config),
              '--artifacts-path', str(out/'build'), '-p:NuGetAudit=false', '-v:q']
-    result = subprocess.run(build, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+    result = subprocess.run(build, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **dotnet_timeout.kw(build, 180))
     (out/'build.log').write_text(result.stdout)
     if result.returncode:
         print(result.stdout)

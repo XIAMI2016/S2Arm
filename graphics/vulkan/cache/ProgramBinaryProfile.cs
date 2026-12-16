@@ -68,6 +68,7 @@ public static class ProgramBinaryProfile
         nameof(Capabilities.SupportsImageStoreFormatted),
         nameof(Capabilities.S2ASpirv15),
         nameof(Capabilities.S2ASpirvLayerExt), nameof(Capabilities.S2ASpirvLayerNv),
+        nameof(Capabilities.S2AMaximumComputeWorkGroupInvocations),
     ];
 
     // S2A (F1): optional trailing flags byte, written only when non-zero so profiles of hosts without the
@@ -283,6 +284,9 @@ public static class ProgramBinaryProfile
             {
                 int count = ReadRange(reader.ReadUInt16(), 0, VertexTexelFormats.All.Length,
                     "unsupported uniform texel format count");
+                // 0 个只在后面还跟计算工作组上限段时合法（写出端为保持段头一致也会落一个 0）
+                Require(count > 0 || stream.Position < stream.Length, "PROFILE",
+                    "unsupported uniform texel format list is not canonical");
                 unsupportedUniformTexel = new Format[count];
                 for (int i = 0; i < count; i++)
                 {
@@ -292,6 +296,12 @@ public static class ProgramBinaryProfile
                         "unsupported uniform texel format is not a vertex texel format");
                 }
             }
+
+            // S2A：计算工作组线程上限（只在小于 1024 时有，见 Capabilities.S2AMaximumComputeWorkGroupInvocations），没有就是 0
+            int s2aMaximumComputeWorkGroupInvocations = 0;
+            if (stream.Position < stream.Length)
+                s2aMaximumComputeWorkGroupInvocations = ReadRange(reader.ReadInt32(), 1, 32 * 32 - 1,
+                    "maximum compute workgroup invocations");
 
             Require(stream.Position == stream.Length, "PROFILE", "trailing bytes after the profile");
             Require(!s2aSpirv15 || spirvVersion >= 0x00402000u, "PROFILE",
@@ -371,7 +381,8 @@ public static class ProgramBinaryProfile
                 supportsImageStoreFormatted: storeWithoutFormat,
                 s2aSpirv15: s2aSpirv15,
                 s2aSpirvLayerExt: s2aSpirvLayerExt,
-                s2aSpirvLayerNv: s2aSpirvLayerNv);
+                s2aSpirvLayerNv: s2aSpirvLayerNv,
+                s2aMaximumComputeWorkGroupInvocations: s2aMaximumComputeWorkGroupInvocations);
 
             error = null;
             return true;
@@ -468,18 +479,29 @@ public static class ProgramBinaryProfile
 
         // 追加段只在有内容时写出：全支持 texel 的宿主字节与改前相同；段头先写 flags
         //   保证读取器总能按 flags-then-array 解析。
-        if (flags != 0 || c.UnsupportedUniformTexelBufferFormats is { Length: > 0 })
+        //   计算工作组上限段（S2A，非 0 才有）排在最后，有它时前两段即使为空也落段头（flags 0、个数 0）。
+        bool hasTexel = c.UnsupportedUniformTexelBufferFormats is { Length: > 0 };
+        bool hasInvocations = c.S2AMaximumComputeWorkGroupInvocations != 0;
+        if (flags != 0 || hasTexel || hasInvocations)
         {
             writer.Write(flags);
         }
 
-        if (c.UnsupportedUniformTexelBufferFormats is { Length: > 0 } unsupportedTexel)
+        if (hasTexel || hasInvocations)
         {
+            Format[] unsupportedTexel = c.UnsupportedUniformTexelBufferFormats ?? [];
             writer.Write((ushort)unsupportedTexel.Length);
             foreach (Format format in unsupportedTexel)
             {
                 writer.Write((int)format);
             }
+        }
+
+        if (hasInvocations)
+        {
+            Require(c.S2AMaximumComputeWorkGroupInvocations is >= 1 and < 32 * 32, "PROFILE",
+                "maximum compute workgroup invocations out of range");
+            writer.Write(c.S2AMaximumComputeWorkGroupInvocations);
         }
     }
 

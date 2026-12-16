@@ -6,7 +6,7 @@
 #   ⑤ 树外往 --watch 目录里不停新建文件 → 不杀、跑完退 0；⑥ 树外往命令的日志（标准输出重定向的文件）追加 → 不杀、退 0；
 #   ⑦ 树里有个叫 metal 的子进程活着（编译子进程）→ 不杀、退 0；
 #   ⑧ 反证：盯着目录和日志、但都没人写，树里只有 sleep（不是编译器）→ 照样停、退 124
-#   ⑧b 卡住的 sh → sleep 两层：停之前给树里两个进程都抓了调用栈，写进被盯目录 nostall_stacks.<进程号>.log、红行写明路径；sleep 那段停在 nanosleep（11-02 无主之地3 抽取卡死只剩一行红）
+#   ⑧c 没有被盯目录时栈写进 S2A_NOSTALL_STACKS_DIR（门禁步级）；⑧b 卡住的 sh → sleep 两层：停之前给树里两个进程都抓了调用栈，写进被盯目录 nostall_stacks.<进程号>.log、红行写明路径；sleep 那段停在 nanosleep（11-02 一款大型 3D 游戏 抽取卡死只剩一行红）
 #   ⑩ 11-04 巫师3 c1104_w3astc 现场（抽取工作进程整 600 秒停在 mmap 缺页读、CPU 不涨、没写输出，被误杀）：树内 CPU 不涨、没人写、无编译器，
 #     只有磁盘读字节在涨 → 不杀、退 0；⑩反：读写字节停在一个非零值不动（不是「有过读」就算）→ 照样停，发停时刻 = 最后一次涨（0.5）+ 2 = 2.5
 #     ⑩ 读数来源（真进程）：子进程用 F_NOCACHE（绕过页缓存，次次真读盘）读回 8 MB，读数之间磁盘读写字节涨 ≥ 8 MB
@@ -24,6 +24,12 @@ ck "① 卡住 → rc=${r1}、打【红】、子进程不留" '[ $r1 = 124 ] && 
 python3 "$H/tools/nostall.py" 2 -- sh -c 'exit 7'; r3=$?; ck "③ 退出码透传 rc=${r3}" '[ $r3 = 7 ]'
 python3 "$H/tools/nostall.py" 2 -- sh -c 'kill -TERM $$'; r4=$?; ck "④ 被 TERM 杀 rc=${r4}（143）" '[ $r4 = 143 ]'
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/out"; : > "$T/log"
+# ⑬ 12-13 stage_direct_test 在 main 上时红时绿：全机进程里有一个名字截在中文字中间（不是合法 UTF-8），看门狗读进程表时自己崩（退 1），命令本来是好的。
+#   期望：命令跑完、退出码原样是 7、没有 Traceback。Linux 用真进程（内核把名字截到 15 字节：a + 5 个中文字共 16 字节，正好断在字里）；Mac 用假 ps 在真输出后面补一行半个字
+if [ -f /proc/self/stat ]; then cp "$(command -v sleep)" "$T/a看门狗读进"; "$T/a看门狗读进" 20 & z=$!; P13=$PATH; n13=$(LC_ALL=C grep -c $'^.*(a看门狗读.*)' /proc/$z/stat)
+else mkdir "$T/ps"; printf '#!/bin/sh\n/bin/ps "$@"; printf "99999999 1 0:00.00 (a\\346\\n"\n' > "$T/ps/ps"; chmod +x "$T/ps/ps"; P13=$T/ps:$PATH; z=; n13=$(PATH=$P13 ps -A -o pid= | LC_ALL=C grep -c '(a'); fi
+o=$(PATH=$P13 python3 "$H/tools/nostall.py" 20 -- sh -c 'sleep 2; exit 7' 2>&1); r13=$?; [ -z "$z" ] || kill "$z"
+ck "⑬ 别的进程名不是合法 UTF-8（造出 ${n13} 个）→ 命令照常跑完 rc=${r13}（7）、看门狗不崩" '[ $r13 = 7 ] && [ "$n13" = 1 ] && ! grep -q Traceback <<< "$o"'
 # ⑧ 真进程：命令睡 120 秒，看门狗不停它就睡满退 0 → 红；不核停了几秒（停树 + 抓栈的耗时随负载变，与要证的「没人写就判挂死」无关）
 o=$(python3 "$H/tools/nostall.py" --watch "$T/out" 2 -- sh -c "sleep 120" 2>&1 >> "$T/log"); r8=$?
 ck "⑧ 反证（真进程）：盯着目录和日志但没人写、无编译器 → rc=${r8}（124）、打【红】" '[ $r8 = 124 ] && grep -q "【红】无进展看门狗" <<< "$o"'
@@ -36,6 +42,12 @@ rm -f "$T/out"/nostall_stacks.*.log; mkdir "$T/st"
 o=$(python3 "$H/tools/nostall.py" --watch "$T/st" 2 -- sh -c "sleep 30; true" 2>&1); r8b=$?   # 「; true」让 sh 不直接 exec 成 sleep：树里两个进程
 SF=$(ls "$T/st"/nostall_stacks.*.log 2> /dev/null | head -1)
 ck "⑧b 停前抓栈：rc=${r8b}、${SF:-没写}，进程段 $(grep -c '^== 进程' "${SF:-/dev/null}") 个" '[ $r8b = 124 ] && [ -n "$SF" ] && grep -qF "$SF" <<< "$o" && [ "$(grep -c "^== 进程" "$SF")" = 2 ] && grep -q "（sh，" "$SF" && grep -q "（sleep，" "$SF" && grep -q "nanosleep" "$SF"'
+# ⑧c 12-15 没有被盯目录（门禁步级只盯日志）、给了 S2A_NOSTALL_STACKS_DIR → 栈写进那个目录、红行写明路径；目录里旧的只留最近 20 份（先放 25 份假的）
+#   反证（旧实现）：没目录就不抓，目录里一份新栈都没有
+mkdir -p "$T/kd"; for i in $(seq 1 25); do : > "$T/kd/nostall_stacks.old$i.log"; done
+o=$(S2A_NOSTALL_STACKS_DIR="$T/kd" python3 "$H/tools/nostall.py" 2 -- sh -c "sleep 30; true" 2>&1); r8c=$?
+KF=$(ls "$T/kd"/nostall_stacks.*.log 2> /dev/null | grep -v '/nostall_stacks.old' | head -1); KN=$(ls "$T/kd"/nostall_stacks.*.log | wc -l | tr -d ' ')
+ck "⑧c 无被盯目录、给了栈目录：rc=${r8c}（124）、新栈 ${KF:-没写}、目录里共 ${KN} 份（20）" '[ $r8c = 124 ] && [ -n "$KF" ] && grep -qF "$KF" <<< "$o" && grep -q "（sleep" "$KF" && [ "$KN" = 20 ]'
 printf '#include <unistd.h>\nint main(int c,char**v){sleep(c>1?atoi(v[1]):6);return 0;}\n' | cc -include stdlib.h -x c - -o "$T/metal"   # 拷系统 sleep 会因签名被杀，现编一个叫 metal 的
 mkdir -p "$T/ms/b-x"; python3 -c "import os,sys; [open(os.path.join(sys.argv[1], f'k{i}_b.json'), 'w').close() for i in range(20000)]" "$T/ms/b-x"
 python3 - "$H/tools" "$T" <<'PY'

@@ -131,11 +131,18 @@ namespace Ryujinx.Graphics.Shader.Translation
         // workgroup, made the first time an HMMA needs it
         public int HmmaScratchMemoryId { get; private set; } = -1;
 
-        public int GetHmmaScratchMemoryId(int subgroups)
+        public int GetHmmaScratchMemoryId(int subgroups, bool vectorRows)
         {
             if (HmmaScratchMemoryId < 0)
             {
-                HmmaScratchMemoryId = Properties.AddSharedMemory(new MemoryDefinition("hmma_scratch", AggregateType.Array | AggregateType.U32, 256 * subgroups));
+                AggregateType type = AggregateType.Array | AggregateType.U32;
+                if (vectorRows)
+                {
+                    type |= AggregateType.Vector4;
+                }
+
+                HmmaScratchMemoryId = Properties.AddSharedMemory(
+                    new MemoryDefinition("hmma_scratch", type, (vectorRows ? 64 : 256) * subgroups));
             }
 
             return HmmaScratchMemoryId;

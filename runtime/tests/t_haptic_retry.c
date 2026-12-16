@@ -109,11 +109,19 @@ int main(int argc, char **argv) {
     check(S2A_HP_BACKOFF_MS(1) == 1000 && S2A_HP_BACKOFF_MS(2) == 4000 && S2A_HP_BACKOFF_MS(3) == 4000,
           "退避表：1000 / 4000 / 4000 ms");
 
+    // ---- 没有马达却说自己能震的手柄（#1974）：玩家答过的优先，没答过看已知型号 ----
+    check(s2a_hp_use_phone(-1, "GameSir-X5 Lite_S"), "没答过 + 已知没有马达的型号（#1974 日志原名）→ 走手机");
+    check(!s2a_hp_use_phone(-1, "Pro Controller") && !s2a_hp_use_phone(-1, "GameSir-X5s") && !s2a_hp_use_phone(-1, NULL), "没答过 + 别的型号 / 没有名字 → 照旧发手柄");
+    check(s2a_hp_use_phone(0, "Pro Controller"), "玩家说没震 → 走手机，不看型号");
+    check(!s2a_hp_use_phone(1, "GameSir-X5 Lite_S"), "玩家说震了 → 发手柄，盖过已知型号");
+
     // ---- 接线：controller.m 真的按这套决策走 ----
     check(count_in(source, "#include \"haptic_retry.h\"") == 1, "controller.m 引入 haptic_retry.h");
     check(count_in(source, "s2a_hp_should_try(") == 1, "只在 system_play_on_queue 里判一次（唯一入口）");
     check(after(source, "static void system_play_on_queue", "s2a_hp_should_try("), "退避检查在震动播放路径里");
     check(after(source, "s2a_hp_should_try(", "system_channel_on_queue(k,"), "退避检查在逐路建引擎 / 播放（system_channel_on_queue）之前（跳过时不碰 CoreHaptics）");
+    check(after(source, "static void system_select_device(GCController *device)", "g_system_supported = motor;"), "接入手柄时按 pad_has_motor 定震动走哪边");
+    check(count_in(source, "s2a_hp_use_phone(") == 1, "判定只在 pad_has_motor 一处调用");
     check(count_in(source, "s2a_hp_on_fail(") == 1, "失败只从 system_fail_on_queue 归档一次");
     check(count_in(source, "system_fail_on_queue(") == 6, "system_fail_on_queue：1 处定义 + 5 个失败点（建引擎 / 起引擎 / 建播放器 / 播放 / 更新）");
     check(count_in(source, "s2a_hp_on_ok(") == 1, "成功后清零只在播放成功那一处");

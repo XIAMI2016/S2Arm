@@ -150,3 +150,22 @@ int s2a_jv_arr_item(struct s2a_jv arr, int index, struct s2a_jv *out) {
     }
     return -1;
 }
+
+int s2a_jv_arr_begin(struct s2a_jv arr, struct s2a_jv_it *it) {
+    if (!s2a_jv_is_array(arr)) { it->p = it->end = NULL; return -1; }
+    it->p = arr.p + 1; it->end = arr.p + arr.n - 1;
+    return 0;
+}
+
+int s2a_jv_arr_next(struct s2a_jv_it *it, struct s2a_jv *out) {
+    if (!it->p) return -1;
+    const char *p = s2a_jv_ws(it->p, it->end);
+    if (p >= it->end || *p == ']') { it->p = p; return 0; }
+    const char *vend = NULL;
+    if (s2a_jv_scan(p, it->end, &vend)) { it->p = NULL; return -1; }
+    out->p = p; out->n = (size_t)(vend - p);
+    p = s2a_jv_ws(vend, it->end);
+    if (p < it->end && *p == ',') p++;
+    it->p = p;
+    return 1;
+}

@@ -222,10 +222,12 @@ def check_pack_inputs(w, g):
     d, kept = pkg_srcs.direct_src(w)   # 这次是空库、上一份资源包的库对当前链有效 → 资源包沿用上一份（D-P744，pkg_srcs.direct_src）
     if kept: print(f'🟡 {g} 这次没能更新着色器库（离线 0 支），资源包沿用手机上已有的那份（{d}）')
     runtime_only = runtime_only_lib(d)
-    if not pkg_srcs.nonempty(os.path.join(d, 'keys.tsv')) and not pkg_srcs.nonempty(os.path.join(d, 'gl', 'gl_shaders.tsv')) and not runtime_only:
+    # OpenGL / Vulkan 款离线 0 支时只有表头、没有 keys.tsv，是合法的库（同 pack/roots.sh root_has_direct、stage_direct.sh；宿主首遇现编）
+    if not pkg_srcs.nonempty(os.path.join(d, 'keys.tsv')) and not pkg_srcs.nonempty(os.path.join(d, 'vk', 'vk_shaders.tsv')) and not pkg_srcs.nonempty(os.path.join(d, 'gl', 'gl_shaders.tsv')) and not runtime_only:
         try: dl = [l for l in open(os.path.join(w, 'direct_lib.log'), encoding='utf-8', errors='replace').read().splitlines() if '直连库]' in l]
         except OSError: dl = []
-        print(f'🟡 {g} 资源包没带直连库（产物根没有 shaders/direct/keys.tsv：{dl[-1][:160] if dl else "早装件或直连库阶段未产出"}）；装上起局会报「游戏文件缺失」，要装带直连库的正式包')
+        # 12-10：原先打黄照出，出来的包装上起局缺库、全靠现编（卡）；直连库没出来就是这次出包失败，不交出会卡的包
+        raise Red(f'资源包没带直连库（产物根没有 shaders/direct/keys.tsv：{dl[-1][:160] if dl else "直连库阶段未产出"}）：这次出包失败，看直连库阶段日志后重出')
     elif runtime_only:   # 空库照常进包：宿主按直连起，没编过的着色器首遇现编（新场景第一次会卡一下）
         print(f'🟡 {g} 本款离线直连库为空（抽取缺口，见产物根 shaders/direct/runtime_only.txt）：着色器运行时现编，新场景首次遇到会卡一下')
     chains = sorted(glob.glob(os.path.join(glob.escape(d), 'b-*')))

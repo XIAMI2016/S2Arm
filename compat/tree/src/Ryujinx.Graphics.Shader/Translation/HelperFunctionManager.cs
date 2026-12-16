@@ -7,15 +7,24 @@ namespace Ryujinx.Graphics.Shader.Translation
 {
     class HelperFunctionManager
     {
+        internal const string OrderedHmmaName = "dmsh_hmma16816_f16_ordered";
+
         private readonly List<Function> _functionList;
         private readonly Dictionary<int, int> _functionIds;
         private readonly ShaderStage _stage;
+        private readonly bool _orderedHmma;
 
         public HelperFunctionManager(List<Function> functionList, ShaderStage stage)
+            : this(functionList, stage, orderedHmma: false)
+        {
+        }
+
+        public HelperFunctionManager(List<Function> functionList, ShaderStage stage, bool orderedHmma)
         {
             _functionList = functionList;
             _functionIds = new Dictionary<int, int>();
             _stage = stage;
+            _orderedHmma = orderedHmma;
         }
 
         public int AddFunction(Function function)
@@ -173,7 +182,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "ConvertFloatToDouble", false, 1, 2);
         }
 
-        private static Function GenerateFunction(HelperFunctionName functionName, int id)
+        private Function GenerateFunction(HelperFunctionName functionName, int id)
         {
             return functionName switch
             {
@@ -181,7 +190,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 HelperFunctionName.SharedAtomicMinS32 => GenerateSharedAtomicSigned(id, isMin: true),
                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
-                HelperFunctionName.Hmma16816F16 => GenerateHmma16816F16(id),
+                HelperFunctionName.Hmma16816F16 => _orderedHmma ? GenerateVectorHmma(id) : GenerateHmma16816F16(id),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
         }
@@ -205,6 +214,23 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"SharedAtomic{(isMin ? "Min" : "Max")}_{id}", true, 2, 0);
         }
 
+        private static void StoreHmmaFragments(EmitterContext context, int id, Operand bse, Operand g, Operand g8, Operand t)
+        {
+            Operand At(Operand row, int word) => context.IAdd(bse, context.IAdd(context.ShiftLeft(row, Const(3)), context.IAdd(t, Const(word))));
+
+            context.Store(StorageKind.SharedMemory, id, At(g, 0), Argument(2));
+            context.Store(StorageKind.SharedMemory, id, At(g8, 0), Argument(3));
+            context.Store(StorageKind.SharedMemory, id, At(g, 4), Argument(4));
+            context.Store(StorageKind.SharedMemory, id, At(g8, 4), Argument(5));
+            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 0)), Argument(6));
+            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 4)), Argument(7));
+
+            Operand Ct(Operand row) => context.IAdd(bse, context.IAdd(Const(192), context.IAdd(context.ShiftLeft(row, Const(2)), t)));
+
+            context.Store(StorageKind.SharedMemory, id, Ct(g), Argument(8));
+            context.Store(StorageKind.SharedMemory, id, Ct(g8), Argument(9));
+        }
+
         // Reference port: Ampere HMMA.16816 with an f16 accumulator, D (16 x 8) = A (16 x 16) * B (16 x 8) + C, for one warp (Metal SIMD-group). In: the lane, the word
         // offset of this subgroup's 256-word block of the scratch shared memory `id`, A (4 words), B (2), C (2); returns D's first word, the second through the out argument. Fragments (PTX mma.m16n8k16): lane L, g = L / 4,
         // t = L % 4; A word r: row g + 8 (r & 1), k 2t + 8 (r >> 1) and + 1; B word r: k 2t + 8 r and + 1 of column g; C / D word r: row g + 8 r, columns 2t, 2t + 1.
@@ -220,20 +246,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             Operand g = context.ShiftRightU32(lane, Const(2));
             Operand t = context.BitwiseAnd(lane, Const(3));
 
-            Operand At(Operand row, int word) => context.IAdd(bse, context.IAdd(context.ShiftLeft(row, Const(3)), context.IAdd(t, Const(word))));
             Operand g8 = context.IAdd(g, Const(8));
-
-            context.Store(StorageKind.SharedMemory, id, At(g, 0), Argument(2));
-            context.Store(StorageKind.SharedMemory, id, At(g8, 0), Argument(3));
-            context.Store(StorageKind.SharedMemory, id, At(g, 4), Argument(4));
-            context.Store(StorageKind.SharedMemory, id, At(g8, 4), Argument(5));
-            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 0)), Argument(6));
-            context.Store(StorageKind.SharedMemory, id, context.IAdd(Const(128), At(g, 4)), Argument(7));
-
-            Operand Ct(Operand row) => context.IAdd(bse, context.IAdd(Const(192), context.IAdd(context.ShiftLeft(row, Const(2)), t)));
-
-            context.Store(StorageKind.SharedMemory, id, Ct(g), Argument(8));
-            context.Store(StorageKind.SharedMemory, id, Ct(g8), Argument(9));
+            StoreHmmaFragments(context, id, bse, g, g8, t);
 
             context.SubgroupBarrier();
 
@@ -271,6 +285,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             context.Return(d[0]);
 
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_hmma16816_f16", true, 10, 1);
+        }
+
+        private static Function GenerateVectorHmma(int id)
+        {
+            // Vulkan emits this helper directly so each aligned row can be loaded as one uvec4.
+            return new Function([], OrderedHmmaName, true, 10, 1) { HmmaVectorScratch = id };
         }
 
         private static Function GenerateSharedStore8(int id)

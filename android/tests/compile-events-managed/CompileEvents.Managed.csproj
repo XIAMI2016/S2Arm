@@ -1,3 +1,4 @@
+<!-- 门禁手动：要传参数：编好的安卓原生库 s2a_native 路径与输出目录（S2ACompileEvents 的导出在原生库里） -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup><Compile Include="../../../compat/tree/src/Ryujinx.Common/S2ACompileEvents.cs" Link="S2ACompileEvents.cs" /></ItemGroup>

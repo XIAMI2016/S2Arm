@@ -77,6 +77,12 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         private const NpadStyleTag Joycon2Bits = JoyDual2 | JoyLeft2 | JoyRight2;
         public bool Joycon2 { get; private set; }
 
+        // S2A：主机（TV）模式下仍保留掌机样式。游戏只收掌机 / 单只 Joy-Con、不收 Pro / 双 Joy-Con 时
+        //   （例：开局先让玩家在掌机 / 单只 Joy-Con / 精灵球之间选一种的那些游戏），
+        //   输入泵改用掌机手柄态玩、出图仍按主机分辨率；由 InputPump 配掌机格时置位、配别的样式时清掉。
+        //   默认 false = 同真机（主机模式没有掌机手柄）
+        internal static volatile bool S2AAllowHandheldWhenDocked;
+
         // 这一格现在的样式（共享内存里的值，含 Joy-Con 2 位）
         internal NpadStyleTag StyleOf(PlayerIndex player) => _device.Hid.SharedMemory.Npads[(int)player].InternalState.StyleSet;
 
@@ -224,7 +230,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
             {
                 ControllerType npad = _configuredTypes[i];
 
-                if (npad == ControllerType.Handheld && _device.System.State.DockedMode)
+                if (npad == ControllerType.Handheld && _device.System.State.DockedMode && !S2AAllowHandheldWhenDocked)
                 {
                     continue;
                 }
@@ -314,8 +320,8 @@ namespace Ryujinx.HLE.HOS.Services.Hid
             {
                 ControllerType config = _configuredTypes[i];
 
-                // Remove Handheld config when Docked
-                if (config == ControllerType.Handheld && _device.System.State.DockedMode)
+                // Remove Handheld config when Docked（S2A：只收掌机 / 单只 Joy-Con 的游戏在主机模式下由输入泵改用掌机档时保留）
+                if (config == ControllerType.Handheld && _device.System.State.DockedMode && !S2AAllowHandheldWhenDocked)
                 {
                     config = ControllerType.None;
                 }

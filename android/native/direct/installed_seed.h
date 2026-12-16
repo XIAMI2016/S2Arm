@@ -41,7 +41,7 @@ static inline int seed_open_object(int game, int parent, const char *leaf, size_
     return seed_close_parent(shard, openat(shard, bucket + 3, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
 }
 
-static inline int seed_open_path(const char *path, int directory) {
+static inline int seed_open_path(const char *path, int directory, int require_object) {
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     if (!root || root[0] != '/' || !path) { errno = EINVAL; return -1; }
     size_t len = strlen(root);
@@ -80,7 +80,11 @@ static inline int seed_open_path(const char *path, int directory) {
             if (directory) fd = openat(parent, part, dirs);
             else {
                 fd = openat(parent, part, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-                if (fd < 0 && errno == ELOOP && game >= 0) fd = seed_open_object(game, parent, part, levels);
+                if (fd < 0 && errno == ELOOP && game >= 0) {
+                    fd = seed_open_object(game, parent, part, levels);
+                    // An installed link is proof of presence even when its object was lost.
+                    if (require_object && fd < 0 && errno == ENOENT) errno = EIO;
+                }
             }
             break;
         }
@@ -99,10 +103,15 @@ static inline int seed_open_path(const char *path, int directory) {
 }
 
 static inline int s2a_installed_seed_open(const char *path) {
-    return seed_open_path(path, 0);
+    return seed_open_path(path, 0, 0);
+}
+
+// Optional input: reserve ENOENT for an absent path, never a dangling leaf.
+static inline int s2a_installed_seed_open_optional(const char *path) {
+    return seed_open_path(path, 0, 1);
 }
 
 // Directory diagnostics use the same revision walk and never follow directory aliases.
 static inline int s2a_installed_seed_open_dir(const char *path) {
-    return seed_open_path(path, 1);
+    return seed_open_path(path, 1, 0);
 }

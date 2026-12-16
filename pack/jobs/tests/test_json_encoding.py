@@ -76,6 +76,11 @@ class JsonEncodingCase(unittest.TestCase):
         code = f"import sys, json; sys.path.insert(0, {str(JOBS)!r}); import core; print(json.dumps(core.read(sys.argv[1]), ensure_ascii=False))"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
         env.update(LC_ALL="zh_CN.GBK", LANG="zh_CN.GBK")
+        # 前提：这台机器装着 zh_CN.GBK 区域设置（macOS 自带；Linux 要另生成，没装时子进程退回 C 区域、系统编码不是 GBK）——造不出 GBK 系统编码就测不了
+        enc = subprocess.run([sys.executable, "-I", "-c", "import locale; locale.setlocale(locale.LC_ALL, ''); print(locale.getencoding())"],
+                             env=env, capture_output=True, text=True).stdout.strip()
+        if enc.replace("-", "").lower() not in ("gbk", "cp936", "gb2312", "gb18030"):
+            self.skipTest(f"这台机器没装 zh_CN.GBK 区域设置（子进程系统编码是 {enc or '读不到'}），造不出 GBK 系统编码")
         r = subprocess.run([sys.executable, "-I", "-X", "utf8", "-B", "-c", code, str(p)], env=env, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr[-500:])
         return json.loads(r.stdout)

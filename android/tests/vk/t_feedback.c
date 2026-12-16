@@ -41,7 +41,7 @@ static void begin_pass(nvn_gpu_cmd c,nvn_gpu_view view,int load,unsigned size) {
     p.w=p.h=size;p.layers=1;nvn_gpu_pass_begin(c,&p);
 }
 static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
-    observer_reset();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-isolation";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-isolation";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=%d\n",dq_mode,which);   // 校验层的报错夹在两个 begin 之间，脚本按它归到案例（白名单按案例放行）
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].access=NVN_GPU_ACC_R;ent[i].count=1;ent[i].stages=1u<<NVN_GPU_SH_FS;}
@@ -144,7 +144,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     REQUIRE(observed_early_destroy==0);
 }
 static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned format,int which) {
-    observer_reset();ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-depth";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-depth";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=%d\n",dq_mode,which);
     nvn_gpu_layout_ent ent[2]={{0}};
     ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
@@ -187,7 +187,7 @@ static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned form
 //   第 2 段 = 同一张池快照、同一个采样器，附件换成另一张图（与池里的图不重叠、不拷快照）：取回第 1 段放回的整池组，里面采样的必须是原图的视图，不能还是第 1 段已销毁的快照视图。
 // 回收读数核「第 2 段真的取回了回收组」（rec-hit = 1），免得用例空转；补丁项数 = 2 笔 × 池里 2 项 = 4。
 static void run_rec_restore(struct s2a_vk_device *device,const char *dir) {
-    observer_reset();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-rec-restore";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-rec-restore";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=20\n",dq_mode);
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].access=NVN_GPU_ACC_R;ent[i].count=1;ent[i].stages=1u<<NVN_GPU_SH_FS;}

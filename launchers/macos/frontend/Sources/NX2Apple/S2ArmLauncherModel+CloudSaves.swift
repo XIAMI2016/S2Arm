@@ -70,9 +70,9 @@ extension S2ArmLauncherModel {
                     return SaveFile(path: path, sha256: sha)
                 }
             },
-            restore: { url in
-                let preview = try await self.saveInspect(gameID, source: url, sync: true)   // 自动同步：对不上照旧拒绝，不悄悄换掉进度
-                _ = try await self.saveRestore(gameID, preview: preview, sync: true)
+            restore: { url, chosen in   // 自动同步：对不上照旧拒绝，不悄悄换掉进度；chosen = 玩家在冲突弹窗亲手选了这份（#3126）→ 按手动恢复处理
+                let preview = try await self.saveInspect(gameID, source: url, sync: !chosen)
+                _ = try await self.saveRestore(gameID, preview: preview, sync: !chosen)
             })
         let engine = SaveSyncEngine(folder: CloudSaveFolder(root: folder, gameID: gameID), device: Self.deviceID(),
                                     deviceName: Host.current().localizedName ?? "Mac", platform: "mac", work: work, ports: ports,

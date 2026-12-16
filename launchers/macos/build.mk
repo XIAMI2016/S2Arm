@@ -7,6 +7,9 @@ HOST_SRCS += macos/heartbeat_mac.c macos/front_mac.m macos/joycon_imu.m macos/hi
 HOST_SRCS += macos/ns2_controller.c $(wildcard runtime/ns2pro/*.c) runtime/ns2pro/NS2Transport.m
 # 本地联机·同一 Wi-Fi：共用 iOS 的 Bonjour 发现（只依赖 Foundation），Mac 版权限提示在 macos/lan_permission.m（原先只链 host_main.c 的空实现，Mac 与 iPhone 互相搜不到）
 HOST_SRCS += ios/ldn_lan.m macos/lan_permission.m
+# 离线网页小程序的网页视图（WKWebView）：与 iOS 共用 ios/web_page.m
+HOST_SRCS += ios/web_page.m
+HOST_LIBS += -framework WebKit
 CFLAGS += -Iruntime/ns2pro/include -DNS2_SCAN_SECONDS=60
 HOST_LIBS += -framework AppKit -framework CoreGraphics -framework GameController -framework CoreHaptics -framework CoreBluetooth -framework IOKit
 NS2_HELPER := $(BUILD)/S2ArmNS2Connection

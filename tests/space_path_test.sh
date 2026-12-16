@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.mk Makefile
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 路径带空格 / 中文时出包链里的 make 照样能走（tools/nospace.sh；10-25 启动器实测 Hades：引擎与产物根在「~/Library/Application Support」下，
 #   直连库 libnxgal 与 make ios 被 make 按空格拆成多个目标全失败）：bash tests/space_path_test.sh（约 20 秒，只做 make -n 与静态核对，不真编）
 # 期望（按规则手写）：

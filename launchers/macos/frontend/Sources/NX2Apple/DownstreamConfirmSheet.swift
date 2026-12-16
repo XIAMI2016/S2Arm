@@ -17,6 +17,8 @@ struct DownstreamConfirmSheet: View {
 
     private var game: GameSummary? { model.games.first { $0.id == gameID } }
     private var lang: String { zh ? "zh" : "en" }
+    /// 玩家这次勾的平台：确认页的要点按它拼（共用的几条 + 勾了的平台各自专属的几条）
+    private var platforms: [ExportPlatform] { model.downstreamPending?.platforms ?? model.exportTargets }
 
     var body: some View {
         VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
@@ -26,7 +28,7 @@ struct DownstreamConfirmSheet: View {
                     VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
                         Text(LauncherCopy.note(text.body)).font(LauncherTheme.TypeStyle.body).fixedSize(horizontal: false, vertical: true)
                         VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
-                            ForEach(text.points, id: \.self) { point in
+                            ForEach(text.points(for: platforms), id: \.self) { point in
                                 Label(LauncherCopy.note(point), systemImage: "checkmark.circle")
                                     .font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
                             }

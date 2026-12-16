@@ -1,4 +1,5 @@
 // 管线首用待定表（纯逻辑）。合同见 nvn_pipe_pend.h。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include "nvn_pipe_pend.h"
 
 #include <errno.h>
@@ -159,12 +160,12 @@ int nvk_pp_wait(nvk_pp *t, const void *key, int (*eq)(const void *, const void *
     const uint64_t reset_seq = t->reset_seq;
     if (e->state == NVK_PP_COMPILING && wait_ms) {
         struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
+        clock_gettime(CLOCK_MONOTONIC, &dl);
         dl.tv_sec += (time_t)(wait_ms / 1000);
         dl.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
         if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
         while (t->reset_seq == reset_seq && e->state == NVK_PP_COMPILING) {
-            if (pthread_cond_timedwait(&e->cv, &t->mu, &dl) == ETIMEDOUT) break;
+            if (s2a_cond_wait_mono(&e->cv, &t->mu, &dl) == ETIMEDOUT) break;
         }
     }
     int rc;

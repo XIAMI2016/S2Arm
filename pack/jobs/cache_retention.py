@@ -1,6 +1,9 @@
-"""Keep recent complete titles; evict cold reusable entries only under disk pressure.
+"""Keep recent complete titles; evict cold reusable entries under disk pressure or over the compiler cache budget.
 
-Logical file sizes are diagnostic only, never a trigger or a freed-space estimate.
+Disk pressure is judged by real free space (APFS clones / sparse files: never by logical sizes). The budget (12-11 维护者定：
+编译缓存 direct / air / pso / gal_dl_cache 合计封顶 20 GiB) compares the physically allocated bytes of these content-addressed entries
+(st_blocks × 512; sparse entries count what they really hold; Windows has no st_blocks and falls back to st_size) and evicts whole titles of the direct store, least recently used first; the title being built and the
+most recent ones (keep_titles, the title being built counts as one of them) are never evicted. Runs at the start / end of each build only (no resident process).
 The caller holds the library produce lock (build.produce_locks) or the exclusive execution lock: no other trim or build overlaps.
 """
 from __future__ import annotations
@@ -17,6 +20,11 @@ KEEP_TITLES = 3
 # Do not inherit the maintenance fleet's 130 GiB auto-build gate.
 MIN_FREE_BYTES = 10 * 1024**3
 HOT_SECONDS = 3600
+# 编译缓存容量预算（12-11 维护者定）：玩家机原先只在盘余量 < 10 GiB 才淘汰，平时只增不减，每出一款新游戏常驻多 0.1–4 GB
+BUDGET_BYTES = 20 * 1024**3
+# 出包收尾走「不全量扫」快路的前提：上次全量扫记下的合计 + 这么多余量仍不超预算（一单新款最多约 4 GB 直连库；接近预算就照常扫、淘汰）
+BUDGET_HEADROOM_BYTES = 5 * 1024**3
+TOTAL_MARKER = ('cache', 'compiler_cache_total.json')   # <private>/cache/compiler_cache_total.json：上次全量扫后的合计（字节）
 
 
 def retention_policy():
@@ -28,7 +36,8 @@ def retention_policy():
             raise ValueError(name + ' 必须是至少 ' + str(minimum) + ' 的整数')  # 非玩家句
         return int(value)
     return dict(keep_titles=integer('S2A_COMPILER_CACHE_KEEP_TITLES', KEEP_TITLES, 1),
-                min_free_bytes=integer('S2A_COMPILER_CACHE_MIN_FREE_BYTES', MIN_FREE_BYTES, 0))
+                min_free_bytes=integer('S2A_COMPILER_CACHE_MIN_FREE_BYTES', MIN_FREE_BYTES, 0),
+                budget_bytes=integer('S2A_COMPILER_CACHE_BUDGET_BYTES', BUDGET_BYTES, 0))   # 0 = 不设预算（只按盘余量）
 
 
 def roots(private):
@@ -76,6 +85,11 @@ def _completed(root, path, suffix):
     return len(parts) == 3 and parts[0] in ('ios', 'macos') and parts[1] in prefixes
 
 
+def _physical(st):
+    blocks = getattr(st, 'st_blocks', None)
+    return blocks * 512 if isinstance(blocks, int) else st.st_size
+
+
 def _signature(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
@@ -97,8 +111,27 @@ def _touch_title(private, gid, now, cache_roots=None):
             continue
 
 
+def _marker_total(private):
+    import json
+    try:
+        v = json.loads((Path(private).joinpath(*TOTAL_MARKER)).read_text(encoding='utf-8')).get('retainedBytes')
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _write_marker_total(private, total):
+    import json
+    p = Path(private).joinpath(*TOTAL_MARKER)
+    try:
+        p.parent.mkdir(exist_ok=True)   # <私有目录>/cache：私有目录本来就在，只建这一层（作业层不裸建多级目录，tests/jobs_mkdir_scan.py）
+        t = p.with_name(p.name + '.tmp'); t.write_text(json.dumps(dict(retainedBytes=total)), encoding='utf-8'); os.replace(t, p)
+    except OSError:
+        pass   # 记不下只是下次收尾多扫一遍
+
+
 def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
-         now=None, current_gid=None, free_bytes=None, skip_scan_when_free=False, cache_roots=None):
+         now=None, current_gid=None, free_bytes=None, skip_scan_when_free=False, cache_roots=None, budget_bytes=None):
     """Trim completed cold entries, oldest first; report observed regular-file bytes.
 
     skip_scan_when_free（出包收尾用，11-16 极速出包定因）：盘余量已不低于底线时一条都不会删，原先照样全量扫一遍
@@ -112,7 +145,8 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
     replacement/refresh noticed before unlink is protected. Do not infer Metal
     cache validity or a compilation speedup from this filesystem-only operation.
     """
-    for value, minimum in ((keep_titles, 1), (min_free_bytes, 0)):
+    budget = budget_bytes or None   # None / 0 = 不设预算
+    for value, minimum in ((keep_titles, 1), (min_free_bytes, 0), (budget_bytes or 0, 0)):
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ValueError('invalid compiler cache retention policy')
     if current_gid is not None and not re.fullmatch(r'[0-9A-F]{16}', current_gid):
@@ -127,7 +161,9 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
             free_now = free_bytes()
         except OSError:
             free_now = None
-        if isinstance(free_now, int) and not isinstance(free_now, bool) and free_now >= min_free_bytes:
+        last = _marker_total(private) if budget else None
+        within = budget is None or (last is not None and last + BUDGET_HEADROOM_BYTES <= budget)
+        if isinstance(free_now, int) and not isinstance(free_now, bool) and free_now >= min_free_bytes and within:
             if current_gid is not None:
                 _touch_title(private, current_gid, now, cache_roots)
             return dict(keepTitles=keep_titles, protectedTitles=[], minFreeBytes=min_free_bytes, freeBytes=free_now,
@@ -135,6 +171,7 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
                         removedBytes=0, removedEntries=0, changedEntries=0, unscannedRoots=0, protectedLinks=0,
                         accountingComplete=True, scanErrors=0, evictionErrors=0, errors=[], scanned=False)
     total = removed = count = skipped = unscanned = links = 0
+    phys = 0   # 预算按实际占的块算（稀疏条目只算真占的）
     errors = []
     scan_errors = eviction_errors = 0
     def record(operation, error, path):
@@ -216,6 +253,7 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
                     links += stat.S_ISLNK(st.st_mode)
                     continue
                 total += st.st_size
+                phys += _physical(st)
                 # Hash filenames are the existing AIR/PSO/DL producer contract;
                 # .tmp suffixes, logs and future formats are deliberately not GC'd.
                 used = st.st_mtime
@@ -225,7 +263,10 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
                         used = max(used, direct_used.get(tuple(relative[:2]), now))
                 protected = suffix == 'direct' and relative[0] in protected_titles
                 if not protected and _completed(root, path, suffix) and now - used >= HOT_SECONDS:
-                    candidates.append((int(used * 1e9), str(path), path, st))
+                    # 直连仓按整款排：一款的条目按这款的最近使用时刻排在一起（超预算整款淘汰）；别的缓存逐条按各自的修改时间
+                    group = 'direct:' + relative[0] if suffix == 'direct' else str(path)
+                    order = direct_used.get(tuple(relative[:2]), used) if suffix == 'direct' else used
+                    candidates.append((int(order * 1e9), group, str(path), path, st))
         unscanned += root_incomplete
     before = total
     disk_errors = 0
@@ -241,9 +282,15 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
             record('disk-free', error, private)
             return None
     free = available()
-    for _, _, path, observed in sorted(candidates):
-        if free is None or free >= min_free_bytes:
+    evicting = None   # 超预算开删的那一款：删完整款再看（整款淘汰）
+    over_budget_removed = 0
+    for _, group, _, path, observed in sorted(candidates):
+        pressure = free is not None and free < min_free_bytes
+        over = budget is not None and phys > budget
+        if not (pressure or over or group == evicting):
             break
+        if over and not pressure and group.startswith('direct:'):
+            evicting = group
         try:
             current = path.lstat()
             if _signature(current) != _signature(observed):
@@ -259,9 +306,14 @@ def trim(private, *, keep_titles=KEEP_TITLES, min_free_bytes=MIN_FREE_BYTES,
             continue
         removed += observed.st_size
         total -= observed.st_size
+        phys -= _physical(observed)
         count += 1
+        over_budget_removed += 0 if pressure else _physical(observed)
         free = available()  # APFS clones/sparse files: never add logical removed bytes.
+    if not unscanned:
+        _write_marker_total(private, phys)
     return dict(scanned=True, keepTitles=keep_titles, protectedTitles=sorted(protected_titles),
+                budgetBytes=budget, physicalBytes=phys, overBudget=None if budget is None else phys > budget, budgetRemovedBytes=over_budget_removed,
                 minFreeBytes=min_free_bytes, freeBytes=free,
                 pressureRemaining=None if free is None else free < min_free_bytes,
                 diskErrors=disk_errors, observedBytes=before, retainedBytes=total,

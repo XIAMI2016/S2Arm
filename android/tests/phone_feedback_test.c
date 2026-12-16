@@ -4,10 +4,12 @@
 #include "phone_axes.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 static int near(float a, float b) { return fabsf(a - b) < 1e-3f; }
+#define STD 1.0f   // 「标准」档倍率：原有用例照旧按不乘倍率核
 
 // 安卓原始读数（加速度 m/s² 支撑反力、角速度 rad/s，传感器坐标对齐自然方向）→ NS2 原始坐标
 static void convert(int rotation, const float acc[3], const float gyr[3], float a[3], float g[3]) {
@@ -52,12 +54,12 @@ static void axes(void) {
 
 static void level(void) {
     s2a_pad_vibration v[2] = {{0}};
-    CHECK(s2a_android_rumble_level(v) == 0);
-    v[1].high_amp = 0.005f; CHECK(s2a_android_rumble_level(v) == 0);         // ≤ 0.01 当停（同 iOS）
-    v[1].high_amp = 0.5f; v[0].low_amp = 0.2f; CHECK(s2a_android_rumble_level(v) == 128);   // 四路取最大：0.5 × 255 四舍五入
-    v[0].low_amp = 3; CHECK(s2a_android_rumble_level(v) == 255);              // 超过 1 封顶
-    v[0].low_amp = NAN; v[1].high_amp = 0; CHECK(s2a_android_rumble_level(v) == 0);   // NaN 不震
-    v[0].low_amp = 0.011f; CHECK(s2a_android_rumble_level(v) == 3);
+    CHECK(s2a_android_rumble_level(v, STD) == 0);
+    v[1].high_amp = 0.005f; CHECK(s2a_android_rumble_level(v, STD) == 0);         // ≤ 0.01 当停（同 iOS）
+    v[1].high_amp = 0.5f; v[0].low_amp = 0.2f; CHECK(s2a_android_rumble_level(v, STD) == 128);   // 四路取最大：0.5 × 255 四舍五入
+    v[0].low_amp = 3; CHECK(s2a_android_rumble_level(v, STD) == 255);              // 超过 1 封顶
+    v[0].low_amp = NAN; v[1].high_amp = 0; CHECK(s2a_android_rumble_level(v, STD) == 0);   // NaN 不震
+    v[0].low_amp = 0.011f; CHECK(s2a_android_rumble_level(v, STD) == 3);
 }
 
 static void step(void) {
@@ -115,15 +117,15 @@ static void pad_axes(void) {
 
 static void pad_rumble(void) {
     s2a_pad_vibration v[2] = {{0}};
-    CHECK(s2a_android_pad_rumble_key(v) == 0);
+    CHECK(s2a_android_pad_rumble_key(v, STD) == 0);
     v[0].low_amp = 0.5f; v[0].high_amp = 0.2f;                       // 左侧两路取大
-    CHECK(s2a_android_side_level(&v[0]) == 128 && s2a_android_side_level(&v[1]) == 0);
-    CHECK(s2a_android_pad_rumble_key(v) == 128 << 8);               // 只左马达
+    CHECK(s2a_android_side_level(&v[0], STD) == 128 && s2a_android_side_level(&v[1], STD) == 0);
+    CHECK(s2a_android_pad_rumble_key(v, STD) == 128 << 8);               // 只左马达
     v[1].high_amp = 2;                                               // 右侧封顶
-    CHECK(s2a_android_pad_rumble_key(v) == (128 << 8 | 255));
+    CHECK(s2a_android_pad_rumble_key(v, STD) == (128 << 8 | 255));
     v[0].low_amp = NAN; v[0].high_amp = 0;                           // NaN 不震
-    CHECK(s2a_android_pad_rumble_key(v) == 255);
-    v[1].high_amp = 0.01f; CHECK(s2a_android_pad_rumble_key(v) == 0);   // ≤ 0.01 当停
+    CHECK(s2a_android_pad_rumble_key(v, STD) == 255);
+    v[1].high_amp = 0.01f; CHECK(s2a_android_pad_rumble_key(v, STD) == 0);   // ≤ 0.01 当停
     // 只变一侧也算振幅变了：节流后照发，不会卡在旧的左右比例上
     const uint64_t ms = 1000000;
     s2a_android_rumble_state s = {0};
@@ -153,12 +155,92 @@ static void route(void) {
     p = s2a_android_motion_step(&r, 0, 0, 1, 60000 * ms); CHECK(p.src == S2A_MOTION_PHONE && !p.yield_phone);
 }
 
+// 震动强度档位（同 iOS S2ARumbleLevel）：倍率表逐档、超范围截两头；先乘倍率后判停、乘后封顶；手柄两路各自乘。
+//   期望值手算：基准振幅 0.2（避开 x.5 的取整边界）× 倍率 × 255 四舍五入。倍率表本身对共用定义表与 iOS 的核对在 rumble_level_reference_test.py
+static void rumble_levels(void) {
+    CHECK(s2a_android_rumble_gain(S2A_ANDROID_RUMBLE_LEVEL_DEFAULT) == 1.0f);   // 缺省「标准」= 1：没调过档位时振幅不变
+    CHECK(s2a_android_rumble_gain(-1) == s2a_android_rumble_gain(0) && s2a_android_rumble_gain(0) == 0.35f);   // 超范围截到 0 / 5（同 iOS）
+    CHECK(s2a_android_rumble_gain(9) == s2a_android_rumble_gain(5) && s2a_android_rumble_gain(5) == 5.0f);
+    static const int want[S2A_ANDROID_RUMBLE_LEVELS] = {18, 36, 51, 71, 92, 255};   // 0.07 / 0.14 / 0.2 / 0.28 / 0.36 / 1.0（0.2 × 5 封顶）
+    s2a_pad_vibration v[2] = {{0}};
+    v[1].high_amp = 0.2f;
+    for (int lv = 0; lv < S2A_ANDROID_RUMBLE_LEVELS; lv++) {
+        CHECK(s2a_android_rumble_level(v, s2a_android_rumble_gain(lv)) == want[lv]);
+        CHECK(s2a_android_pad_rumble_key(v, s2a_android_rumble_gain(lv)) == want[lv]);   // 手柄右马达同一档
+    }
+    // 先乘后判停（同 iOS：提交时乘，马达那一层才看 ≤ 0.01）：0.02 在「弱」档是 0.007 → 停；「标准」照震
+    v[1].high_amp = 0.02f;
+    CHECK(s2a_android_rumble_level(v, s2a_android_rumble_gain(0)) == 0);
+    CHECK(s2a_android_rumble_level(v, STD) == 5);
+    // 乘后封顶：0.6 × 1.8 → 255；超过 1 的原振幅先截到 1 再乘（「弱」档 3 → 0.35 → 89）
+    v[1].high_amp = 0.6f; CHECK(s2a_android_rumble_level(v, s2a_android_rumble_gain(4)) == 255);
+    v[1].high_amp = 3;    CHECK(s2a_android_rumble_level(v, s2a_android_rumble_gain(0)) == 89);
+    // 手柄两路各自乘：左 0.2、右 0.5，「较强」档 → 左 71、右 179（0.7 × 255 = 178.5 → 179）
+    v[0].low_amp = 0.2f; v[1].high_amp = 0.5f;
+    CHECK(s2a_android_pad_rumble_key(v, s2a_android_rumble_gain(3)) == (71 << 8 | 179));
+    // 换档试震（previewRumble）：基准 0.5 在六档下发 45 / 89 / 128 / 179 / 230 / 255，手柄两路同样——几档之间摸得出差别
+    { static const int pv[S2A_ANDROID_RUMBLE_LEVELS] = {45, 89, 128, 179, 230, 255};
+      const float a = S2A_ANDROID_RUMBLE_PREVIEW_AMP;
+      s2a_pad_vibration p[2] = {{a, 160, a, 320}, {a, 160, a, 320}};
+      for (int lv = 0; lv < S2A_ANDROID_RUMBLE_LEVELS; lv++) {
+          CHECK(s2a_android_rumble_level(p, s2a_android_rumble_gain(lv)) == pv[lv]);
+          CHECK(s2a_android_pad_rumble_key(p, s2a_android_rumble_gain(lv)) == (pv[lv] << 8 | pv[lv]));
+      } }
+    // 「标准」档与改动前的换算逐个相同（改动前：≤ 0.01 当停、> 1 封顶、× 255 四舍五入、至少 1）
+    for (int i = -5; i <= 1200; i++) {
+        float amp = i / 1000.0f;
+        int old = !(amp > 0.01f) ? 0 : (int)((amp > 1 ? 1 : amp) * 255 + 0.5f);
+        if (old == 0 && amp > 0.01f) old = 1;
+        s2a_pad_vibration w[2] = {{0}};
+        w[0].low_amp = amp;
+        if (s2a_android_rumble_level(w, s2a_android_rumble_gain(S2A_ANDROID_RUMBLE_LEVEL_DEFAULT)) != old) { CHECK(!"standard level changed the phone amplitude"); break; }
+        if (s2a_android_side_level(&w[0], s2a_android_rumble_gain(S2A_ANDROID_RUMBLE_LEVEL_DEFAULT)) != old) { CHECK(!"standard level changed the pad amplitude"); break; }
+    }
+}
+
+// 眼下谁来震（s2a_pad_rumble_session 与四指菜单那一行共用）：逐个手写期望。参数顺序：接着手柄、手柄震动能震（有马达且开着）、手柄有马达、手机震动开、手机有马达
+static void rumble_outlet(void) {
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PHONE);   // 没接手柄：手机马达
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 0, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手机震动关
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 1, 0) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手机没马达
+    CHECK(s2a_android_rumble_outlet(1, 1, 1, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PAD);     // 能震的手柄：手柄马达
+    CHECK(s2a_android_rumble_outlet(1, 1, 1, 0, 0) == S2A_ANDROID_RUMBLE_OUT_PAD);     // 手机那边关着也不影响手柄
+    CHECK(s2a_android_rumble_outlet(1, 0, 1, 1, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手柄有马达但手柄震动关：手机不接手、都不震（菜单那一行要灰）
+    CHECK(s2a_android_rumble_outlet(1, 0, 0, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PHONE);   // 手柄没马达：手机马达接手
+    CHECK(s2a_android_rumble_outlet(1, 0, 0, 0, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手柄没马达、手机震动关
+}
+
+// 换档试震不过 20 ms 节流；游戏自己的震动节流照旧
+static void rumble_preview_step(void) {
+    const uint64_t ms = 1000000;
+    s2a_android_rumble_state s = {0};
+    CHECK(s2a_android_rumble_step(&s, 100, 1000 * ms) == 100);              // 游戏刚发过一次
+    CHECK(s2a_android_rumble_step(&s, 128, 1005 * ms) == -1);               // 游戏 5 ms 后换振幅：节流吞掉（原规矩）
+    CHECK(s2a_android_rumble_step_preview(&s, 128, 1005 * ms) == 128);      // 试震同一时刻：照发
+    CHECK(s.level == 128 && s.issued_ns == 1005 * ms);                      // 租约从试震这次起算
+    CHECK(s2a_android_rumble_step(&s, 90, 1010 * ms) == -1);                // 之后游戏的提交照旧节流
+    CHECK(s2a_android_rumble_step_preview(&s, 128, 1012 * ms) == 128);      // 同一档也照发（玩家点一下就要摸到）
+    CHECK(s2a_android_rumble_step_preview(&s, 0, 1300 * ms) == 0 && s.level == 0);   // 停与原规矩相同
+    CHECK(s2a_android_rumble_step_preview(&s, 0, 1301 * ms) == -1);
+    // 认试震那一对：逐字段相同才算；游戏那一对（哪怕只差一个频率）不算
+    s2a_pad_vibration p[2], g[2];
+    s2a_android_rumble_preview_pair(p);
+    CHECK(p[0].low_amp == 0.5f && p[0].low_hz == 160 && p[1].high_amp == 0.5f && p[1].high_hz == 320);
+    CHECK(s2a_android_rumble_is_preview(p));
+    memcpy(g, p, sizeof g); g[1].high_hz = 321; CHECK(!s2a_android_rumble_is_preview(g));
+    memcpy(g, p, sizeof g); g[0].low_amp = 0.4f; CHECK(!s2a_android_rumble_is_preview(g));
+    memset(g, 0, sizeof g); CHECK(!s2a_android_rumble_is_preview(g));
+}
+
 int main(void) {
     axes();
     level();
     step();
     pad_axes();
     pad_rumble();
+    rumble_levels();
+    rumble_outlet();
+    rumble_preview_step();
     route();
     if (failures) { fprintf(stderr, "phone_feedback_test: %d failed\n", failures); return 1; }
     puts("phone_feedback_test: ok");

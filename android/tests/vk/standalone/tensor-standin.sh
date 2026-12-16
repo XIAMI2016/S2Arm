@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 S2Arm contributors
+# 门禁间接：android/tests/vk/run.sh 默认按 standalone/*.sh 通配逐个执行。
+# run.sh --tensor-standin：张量核超分网络顶替的安卓接线（rp_tensor.inc + 后端换域 / EASU 核），真 Vulkan 回放读回像素，期望值按 tensor_rules.h 的 ref 公式在测试里独立算。
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+out="$repo/build/vk-tensor-standin"
+mkdir -p "$out"
+: "${S2A_LAVAPIPE_ICD:?lavapipe required}"
+: "${S2A_VK_LAYER_DIR:?validation required}"
+[ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }
+inc=(-I "$repo/build/c883-ndk")
+for d in android/tests/vkhost android/tests/vk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include graphics/nvn/gfx/tex android/native android/native/nvn android/native/direct runtime/include; do
+    inc+=(-I "$repo/$d")
+done
+src=("$repo/android/tests/vk/t_tensor_standin.c")
+for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn/replay/rp_state.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/tex/nvn_deswizzle.c; do
+    src+=("$repo/$f")
+done
+cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
+    -Wl,--gc-sections -Wl,--wrap=nvn_gpu_cpipe_get -Wl,--wrap=nvn_gpu_dispatch -lvulkan -lpthread -lm -o "$out/test"
+export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
+export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+set +e
+timeout 180 "$out/test" 2>&1 | tee "$out/run.log"
+rc=${PIPESTATUS[0]}
+set -e
+if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/run.log" || ! grep -q 't_tensor_standin：7 臂，0 处红' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
+    echo "【红】张量核网络顶替安卓接线 Vulkan 验证失败 rc=$rc" >&2
+    exit 1
+fi
+echo '【绿】张量核网络顶替：认出后不取程序 / 不建管线 / 不派发，中间层跳过，出口层选对输入、平方 / sRGB / 有效区域与分屏区域逐像素准确，报红只一次，诊断关不写，validation 0 条'

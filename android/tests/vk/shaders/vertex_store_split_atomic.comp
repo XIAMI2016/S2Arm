@@ -1,0 +1,18 @@
+#version 450
+// 顶点存储拆分夹具（t_vertex_store_split.c）的原子版：每个顶点 × 实例恰好给计数加一。布局与越界保护同 vertex_store_split.comp；
+//   形状用 32×8（软件驱动的线程上限 256 也放得下）。-DNO_GUARD：去掉越界保护（多计的负对照）
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 1, std140) uniform vb_info { uvec4 vertex_counts; uvec4 geometry_counts; uvec4 vertex_strides[32]; uvec4 vertex_offsets[32]; };
+layout(set = 1, binding = 0, std430) buffer vertex_output { float data[]; };
+layout(set = 2, binding = 0) uniform usamplerBuffer ib_data;
+layout(set = 1, binding = 3, std430) buffer guest_store { uint v[]; } guest;
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+#ifndef NO_GUARD
+    if (x >= vertex_counts.x || y >= vertex_counts.y) return;
+#endif
+    uint vr = texelFetch(ib_data, int(geometry_counts.w + x)).x + vertex_counts.z;
+    if (vr < 0xFFFFFFF0u) atomicAdd(guest.v[0], 1u);
+    uint base = (y * vertex_counts.x + x) * 4u;
+    if (x < vertex_counts.x && y < vertex_counts.y) { data[base] = 0.0; data[base + 1u] = 0.0; data[base + 2u] = 0.5; data[base + 3u] = 1.0; }
+}
