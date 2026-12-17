@@ -71,22 +71,22 @@ int main(void) {
     // Whole frames only, padding counted, contents exact.
     uint8_t in[512], out[512];
     for (int i = 0; i < 512; i++) in[i] = (uint8_t)(i * 7 + 1);
-    CHECK(s2a_pcm_ring_write(&r, in, 3) == 0);
-    CHECK(s2a_pcm_ring_write(&r, in, 300) == 300 && s2a_pcm_ring_space(&r) == 212);
+    CHECK(s2a_pcm_ring_write(&r, in, 3) == 0 && s2a_pcm_ring_buffered_frames(&r) == 0);
+    CHECK(s2a_pcm_ring_write(&r, in, 300) == 300 && s2a_pcm_ring_space(&r) == 212 && s2a_pcm_ring_buffered_frames(&r) == 75);
     s2a_pcm_ring_read(&r, out, 50);
-    CHECK(!memcmp(out, in, 200));
+    CHECK(!memcmp(out, in, 200) && s2a_pcm_ring_buffered_frames(&r) == 25);
     memset(out, 0xee, sizeof out);
     s2a_pcm_ring_read(&r, out, 50);
-    CHECK(!memcmp(out, in + 200, 100));
+    CHECK(!memcmp(out, in + 200, 100) && s2a_pcm_ring_buffered_frames(&r) == 0);
     int zero = 1;
     for (int i = 100; i < 200; i++) zero &= out[i] == 0;
     CHECK(zero && r.frames_out == 75 && r.frames_padded == 25);
 
     // Wrap-around: positions are past 300 bytes, a 400-byte write crosses the end.
-    CHECK(s2a_pcm_ring_write(&r, in, 400) == 400);
-    CHECK(s2a_pcm_ring_write(&r, in, 400) == 112);   // only the remaining space
+    CHECK(s2a_pcm_ring_write(&r, in, 400) == 400 && s2a_pcm_ring_buffered_frames(&r) == 100);
+    CHECK(s2a_pcm_ring_write(&r, in, 400) == 112 && s2a_pcm_ring_buffered_frames(&r) == 128);   // only the remaining space
     s2a_pcm_ring_read(&r, out, 128);
-    CHECK(!memcmp(out, in, 400) && !memcmp(out + 400, in, 112));
+    CHECK(!memcmp(out, in, 400) && !memcmp(out + 400, in, 112) && s2a_pcm_ring_buffered_frames(&r) == 0);
 
     // Volume, i16 and float.
     int16_t s[4] = {1000, -1000, 32767, -32768};

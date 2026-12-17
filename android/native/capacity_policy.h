@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cstddef>
 #include <functional>
+#include <sched.h>
 #include <vector>
 namespace s2a {
 struct CpuCapacity { unsigned id, capacity; };
@@ -59,5 +60,15 @@ inline std::vector<unsigned> capacity_cpus(const std::vector<CpuCapacity>& cpus,
         return out;
     }
     return {};
+}
+// sd8g3-energy keeps audio and real-time threads off little cores (0,1) so they are not starved by background threads.
+inline bool is_sd8g3_audio_or_rt_thread(const char *comm, int sched_policy) {
+    if (sched_policy == SCHED_FIFO || sched_policy == SCHED_RR) return true;
+    if (!comm || !*comm) return false;
+    return std::strcmp(comm, "AudioRendererMa") == 0
+        || std::strcmp(comm, "AudioProcessor.") == 0
+        || std::strcmp(comm, "S2A.AAudio") == 0
+        || std::strncmp(comm, "AAudio", 6) == 0
+        || std::strncmp(comm, "AudioTrack", 10) == 0;
 }
 }

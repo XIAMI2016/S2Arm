@@ -476,7 +476,11 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
         const uint64_t pct = (dt * 100ULL) / (static_cast<uint64_t>(hz) * period_s);
 
         // Pin EVERY thread in the process so ZERO threads ever leak onto policy5 (cpu5-6) or policy7 (cpu7) in steady state!
-        if (tid == main_pid || comm == "RenderThread" || comm == "s2a-vk-record") {
+        // Keep audio worker/callback threads and SCHED_FIFO/SCHED_RR real-time threads on mid cores (heavy_tids) instead of
+        // starving them with 100+ background threads on little cores (0,1) — prevents FAST AudioTrack underruns and DSP stalls.
+        const int sched_pol = sched_getscheduler(tid);
+        if (tid == main_pid || comm == "RenderThread" || comm == "s2a-vk-record"
+            || s2a::is_sd8g3_audio_or_rt_thread(comm.c_str(), sched_pol)) {
             heavy_tids.push_back(tid);
             total_heavy_pct += pct;
             continue;

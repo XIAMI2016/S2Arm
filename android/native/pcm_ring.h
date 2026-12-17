@@ -31,6 +31,7 @@ void s2a_pcm_ring_free(struct s2a_pcm_ring *r);
 
 // Writer side. Bytes of whole frames that fit now, and a copy of up to that many.
 uint32_t s2a_pcm_ring_space(const struct s2a_pcm_ring *r);
+uint32_t s2a_pcm_ring_buffered_frames(const struct s2a_pcm_ring *r);
 uint32_t s2a_pcm_ring_write(struct s2a_pcm_ring *r, const void *src, uint32_t bytes);
 void s2a_pcm_ring_set_volume(struct s2a_pcm_ring *r, float volume);
 

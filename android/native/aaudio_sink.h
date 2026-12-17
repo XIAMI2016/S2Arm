@@ -42,6 +42,7 @@ void s2a_aaudio_notify_at(s2a_aaudio *a, uint64_t frames);
 int s2a_aaudio_wait(s2a_aaudio *a, int timeout_ms);
 void s2a_aaudio_wake(s2a_aaudio *a);
 uint32_t s2a_aaudio_space(s2a_aaudio *a);
+uint32_t s2a_aaudio_buffered_frames(s2a_aaudio *a);
 uint32_t s2a_aaudio_write(s2a_aaudio *a, const void *pcm, uint32_t bytes);
 void s2a_aaudio_set_volume(s2a_aaudio *a, float volume);
 void s2a_aaudio_stats(s2a_aaudio *a, struct s2a_aaudio_stats *out);

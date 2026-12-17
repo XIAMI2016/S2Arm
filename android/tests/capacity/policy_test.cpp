@@ -1,5 +1,6 @@
 #include "../../native/capacity_policy.h"
 #include <cassert>
+#include <sched.h>
 using s2a::CpuCapacity;
 int main() {
     using s2a::highest_capacity_cpus;
@@ -34,4 +35,21 @@ int main() {
     assert(capacity_cpus({{0,512}},"split",0).empty());
     assert(capacity_cpus({{0,0},{1,512}},"split",0).empty());
     assert(capacity_cpus(three,"bad",0).empty());
+
+    using s2a::is_sd8g3_audio_or_rt_thread;
+    // Audio worker and AAudio/AudioTrack callback threads must not be pinned to little cores.
+    assert(is_sd8g3_audio_or_rt_thread("AudioRendererMa", SCHED_OTHER));
+    assert(is_sd8g3_audio_or_rt_thread("AudioProcessor.", SCHED_OTHER));
+    assert(is_sd8g3_audio_or_rt_thread("S2A.AAudio", SCHED_OTHER));
+    assert(is_sd8g3_audio_or_rt_thread("AAudio_1", SCHED_OTHER));
+    assert(is_sd8g3_audio_or_rt_thread("AudioTrack", SCHED_OTHER));
+    assert(is_sd8g3_audio_or_rt_thread("AudioTrackThrea", SCHED_OTHER));
+    // Any SCHED_FIFO / SCHED_RR real-time thread must also stay off little cores.
+    assert(is_sd8g3_audio_or_rt_thread("worker", SCHED_FIFO));
+    assert(is_sd8g3_audio_or_rt_thread("worker", SCHED_RR));
+    // Ordinary low-CPU background threads stay on little cores for power savings.
+    assert(!is_sd8g3_audio_or_rt_thread("Binder:13385_1", SCHED_OTHER));
+    assert(!is_sd8g3_audio_or_rt_thread("FinalizerDaemon", SCHED_OTHER));
+    assert(!is_sd8g3_audio_or_rt_thread("", SCHED_OTHER));
+    assert(!is_sd8g3_audio_or_rt_thread(nullptr, SCHED_OTHER));
 }
