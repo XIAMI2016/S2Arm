@@ -1,9 +1,12 @@
 using Ryujinx.Audio.Backends.Common;
 using Ryujinx.Audio.Common;
 using Ryujinx.Audio.Integration;
+using Ryujinx.Audio.Renderer.Dsp;
+using Ryujinx.Audio.Renderer.Dsp.Command;
 using Ryujinx.Memory;
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace S2A.Audio.AAudio
@@ -29,6 +32,8 @@ namespace S2A.Audio.AAudio
         private const int ArmedTimeoutMilliseconds = 250;
         private const int IdleTimeoutMilliseconds = 1000;
 
+        private static int s_nextSessionIndex;
+        private readonly int _sessionIndex;
         private readonly AAudioHardwareDeviceDriver _driver;
         private readonly AudioSampleQueue _samples;
         private readonly int _bytesPerFrame;
@@ -50,14 +55,23 @@ namespace S2A.Audio.AAudio
         private bool _started;
         private float _volume = 1f;
         private long _diagLastTick = Stopwatch.GetTimestamp();
+        private ulong _diagLastOut;
         private ulong _diagLastPadded;
         private uint _diagLastXruns;
         private uint _diagLastReopens;
+        private uint _diagMinInRing = uint.MaxValue;
+        private uint _diagMaxInRing;
+        private int _diagPeak;
+        private int _diagMaxStep;
+        private long _diagClips;
+        private long _diagNonZero;
+        private readonly int[] _diagPrevSamples = new int[8];
 
         public AAudioHardwareDeviceSession(AAudioHardwareDeviceDriver driver, IVirtualMemoryManager memoryManager,
             SampleFormat sampleFormat, uint sampleRate, uint channelCount)
             : base(memoryManager, sampleFormat, sampleRate, channelCount)
         {
+            _sessionIndex = Interlocked.Increment(ref s_nextSessionIndex) - 1;
             _driver = driver;
             int format = sampleFormat switch
             {
@@ -176,6 +190,12 @@ namespace S2A.Audio.AAudio
                 ulong played;
                 AAudioSink.Stats stats;
                 uint inRing;
+                int peak = 0, maxStep = 0;
+                long clips = 0, nonZero = 0;
+                uint minRing = 0, maxRing = 0;
+                bool logNow = false;
+                long now = Stopwatch.GetTimestamp();
+
                 lock (_lock)
                 {
                     if (_sink == 0)
@@ -187,11 +207,34 @@ namespace S2A.Audio.AAudio
                     FeedLocked();
                     AAudioSink.s2a_aaudio_stats(_sink, &stats);
                     inRing = AAudioSink.s2a_aaudio_buffered_frames(_sink);
+                    if (inRing < _diagMinInRing) _diagMinInRing = inRing;
+                    if (inRing > _diagMaxInRing) _diagMaxInRing = inRing;
                     played = stats.FramesOut - _framesAccounted;
                     _framesAccounted = stats.FramesOut;
+
+                    if (now - _diagLastTick >= 10 * Stopwatch.Frequency)
+                    {
+                        _diagLastTick = now;
+                        logNow = true;
+                        peak = _diagPeak;
+                        maxStep = _diagMaxStep;
+                        clips = _diagClips;
+                        nonZero = _diagNonZero;
+                        minRing = _diagMinInRing == uint.MaxValue ? inRing : _diagMinInRing;
+                        maxRing = _diagMaxInRing;
+                        _diagPeak = 0;
+                        _diagMaxStep = 0;
+                        _diagClips = 0;
+                        _diagNonZero = 0;
+                        _diagMinInRing = uint.MaxValue;
+                        _diagMaxInRing = 0;
+                    }
                 }
 
-                MaybeLogDiag(in stats, inRing);
+                if (logNow)
+                {
+                    LogDiagWindow(in stats, minRing, maxRing, peak, clips, maxStep, nonZero);
+                }
 
                 if (played > 0)
                 {
@@ -202,27 +245,33 @@ namespace S2A.Audio.AAudio
             }
         }
 
-        private void MaybeLogDiag(in AAudioSink.Stats stats, uint inRing)
+        private void LogDiagWindow(in AAudioSink.Stats stats, uint minRing, uint maxRing, int peak, long clips, int maxStep, long nonZero)
         {
-            long now = Stopwatch.GetTimestamp();
-            if (now - _diagLastTick < 10 * Stopwatch.Frequency)
-            {
-                return;
-            }
-
-            _diagLastTick = now;
+            ulong outDelta = stats.FramesOut - _diagLastOut;
             ulong padDelta = stats.FramesPadded - _diagLastPadded;
             uint xrunDelta = stats.Xruns - _diagLastXruns;
             uint reopenDelta = stats.Reopens - _diagLastReopens;
+            _diagLastOut = stats.FramesOut;
             _diagLastPadded = stats.FramesPadded;
             _diagLastXruns = stats.Xruns;
             _diagLastReopens = stats.Reopens;
 
-            if (padDelta > 0 || xrunDelta > 0 || reopenDelta > 0)
+            if (outDelta == 0 && padDelta == 0 && xrunDelta == 0 && reopenDelta == 0 && nonZero == 0)
             {
-                Console.Error.WriteLine(
-                    $"[声] AAudio 10 秒：补零 {padDelta} 帧、xrun {xrunDelta}、重开 {reopenDelta}、在途 {inRing} 帧（burst={stats.BurstFrames} buf={stats.BufferFrames}）");
+                return;
             }
+
+            long nanSamples = Interlocked.Exchange(ref DeviceSinkCommand.S2ANaNSamples, 0);
+            long skipped = Interlocked.Exchange(ref AudioProcessor.S2ASkippedPeriods, 0);
+            long catchUps = Interlocked.Exchange(ref AudioProcessor.S2ACatchUps, 0);
+            long dropped = Interlocked.Exchange(ref AudioProcessor.S2ADroppedFrames, 0);
+            long maxLateNs = Interlocked.Exchange(ref AudioProcessor.S2AMaxLateNs, 0);
+
+            Console.Error.WriteLine(
+                $"[声] AAudio #{_sessionIndex} 10秒({RequestedSampleRate}Hz/{RequestedChannelCount}ch/{RequestedSampleFormat} sharing={stats.Sharing} burst={stats.BurstFrames} buf={stats.BufferFrames})：" +
+                $"出 {outDelta} 帧、补零 {padDelta} 帧、xrun {xrunDelta}、重开 {reopenDelta}、在途 [{minRing}..{maxRing}] 帧；" +
+                $"峰值 {peak}、削波 {clips}、最大跳变 {maxStep}、非零 {nonZero}；" +
+                $"渲染 NaN={nanSamples} 丢拍={skipped} 追拍={catchUps} 丢积压={dropped} 最晚={maxLateNs / 1e6:F1}ms");
         }
 
         // Ask the callback to wake this thread when the head buffer has played, or when the
@@ -307,10 +356,89 @@ namespace S2A.Audio.AAudio
                     return;
                 }
 
+                uint beforeRing = AAudioSink.s2a_aaudio_buffered_frames(_sink);
+                if (beforeRing < _diagMinInRing) _diagMinInRing = beforeRing;
+
+                uint written;
                 fixed (byte* p = chunk)
                 {
-                    AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                    written = AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
                 }
+
+                uint afterRing = AAudioSink.s2a_aaudio_buffered_frames(_sink);
+                if (afterRing > _diagMaxInRing) _diagMaxInRing = afterRing;
+
+                if (written > 0)
+                {
+                    InspectPcmLocked(chunk[..(int)written]);
+                }
+            }
+        }
+
+        private void InspectPcmLocked(ReadOnlySpan<byte> pcm)
+        {
+            int ch = Math.Clamp((int)RequestedChannelCount, 1, _diagPrevSamples.Length);
+            if (RequestedSampleFormat == SampleFormat.PcmInt16)
+            {
+                ReadOnlySpan<short> samples = MemoryMarshal.Cast<byte, short>(pcm);
+                int peak = _diagPeak;
+                int maxStep = _diagMaxStep;
+                long clips = _diagClips;
+                long nonZero = _diagNonZero;
+                int c = 0;
+
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    int v = samples[i];
+                    if (v != 0) nonZero++;
+                    int mag = v < 0 ? -v : v;
+                    if (mag > peak) peak = mag;
+                    if (v >= 32767 || v <= -32768) clips++;
+                    int diff = v - _diagPrevSamples[c];
+                    int adiff = diff < 0 ? -diff : diff;
+                    if (adiff > maxStep) maxStep = adiff;
+                    _diagPrevSamples[c] = v;
+                    if (++c == ch) c = 0;
+                }
+
+                _diagPeak = peak;
+                _diagMaxStep = maxStep;
+                _diagClips = clips;
+                _diagNonZero = nonZero;
+            }
+            else if (RequestedSampleFormat == SampleFormat.PcmFloat)
+            {
+                ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(pcm);
+                int peak = _diagPeak;
+                int maxStep = _diagMaxStep;
+                long clips = _diagClips;
+                long nonZero = _diagNonZero;
+                int c = 0;
+
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    float f = samples[i];
+                    if (!float.IsFinite(f))
+                    {
+                        clips++;
+                        continue;
+                    }
+                    if (f != 0f) nonZero++;
+                    int v = (int)Math.Clamp(f * 32767f, -32768f, 32767f);
+                    int mag = v < 0 ? -v : v;
+                    if (mag > peak) peak = mag;
+                    if (f >= 1.0f || f <= -1.0f) clips++;
+                    int diff = v - _diagPrevSamples[c];
+                    int adiff = diff < 0 ? -diff : diff;
+                    if (adiff > maxStep) maxStep = adiff;
+                    _diagPrevSamples[c] = v;
+                    if (++c == ch) c = 0;
+                }
+
+                _diagPeak = peak;
+                _diagMaxStep = maxStep;
+                _diagClips = clips;
+                _diagNonZero = nonZero;
             }
         }
 
