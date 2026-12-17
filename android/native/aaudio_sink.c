@@ -228,6 +228,7 @@ int s2a_aaudio_wait(s2a_aaudio *a, int timeout_ms) {
 }
 
 uint32_t s2a_aaudio_space(s2a_aaudio *a) { return s2a_pcm_ring_space(&a->ring); }
+uint32_t s2a_aaudio_buffered_frames(s2a_aaudio *a) { return s2a_pcm_ring_buffered_frames(&a->ring); }
 uint32_t s2a_aaudio_write(s2a_aaudio *a, const void *pcm, uint32_t bytes) { return s2a_pcm_ring_write(&a->ring, pcm, bytes); }
 void s2a_aaudio_set_volume(s2a_aaudio *a, float volume) { s2a_pcm_ring_set_volume(&a->ring, volume); }
 

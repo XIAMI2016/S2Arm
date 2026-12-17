@@ -1,7 +1,9 @@
 using Ryujinx.Audio.Backends.Common;
 using Ryujinx.Audio.Common;
+using Ryujinx.Audio.Integration;
 using Ryujinx.Memory;
 using System;
+using System.Diagnostics;
 using System.Threading;
 
 namespace S2A.Audio.AAudio
@@ -16,7 +18,10 @@ namespace S2A.Audio.AAudio
     // The feeder sleeps until the callback reports that the head buffer finished (the frame
     // position it arms), like the Apple session's per-buffer hand-back: while paused or with
     // nothing queued it does not wake, except for an idle timeout.
-    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase
+    // Implements IS2AOutputDepth so AudioProcessor.S2ADepthWait maintains ~30 ms of headroom in
+    // the ring instead of falling back to wall-clock pacing at near-zero depth (which causes
+    // periodic zero-padding silence clicks on 4 ms FAST and 20 ms Bluetooth A2DP bursts).
+    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase, IS2AOutputDepth
     {
         // More than everything a game keeps queued (witcher3: about 85 ms; the Apple pool takes 32 x 50 ms).
         private const int RingMilliseconds = 1000;
@@ -44,6 +49,10 @@ namespace S2A.Audio.AAudio
         private ulong _playedSampleCount;
         private bool _started;
         private float _volume = 1f;
+        private long _diagLastTick = Stopwatch.GetTimestamp();
+        private ulong _diagLastPadded;
+        private uint _diagLastXruns;
+        private uint _diagLastReopens;
 
         public AAudioHardwareDeviceSession(AAudioHardwareDeviceDriver driver, IVirtualMemoryManager memoryManager,
             SampleFormat sampleFormat, uint sampleRate, uint channelCount)
@@ -74,6 +83,70 @@ namespace S2A.Audio.AAudio
         /// <summary>Times the feeder thread woke up (diagnostics).</summary>
         public long Wakeups => Interlocked.Read(ref _wakeups);
 
+        public long S2ABufferedFrames
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    if (!_started || _closing || _sink == 0)
+                    {
+                        return -1;
+                    }
+
+                    return (long)AAudioSink.s2a_aaudio_buffered_frames(_sink) + _samples.Length / _bytesPerFrame;
+                }
+            }
+        }
+
+        public long S2ADropQueuedBeyond(long keepFrames)
+        {
+            long droppedBytes = 0;
+            lock (_lock)
+            {
+                if (!_started || _closing || _sink == 0)
+                {
+                    return 0;
+                }
+
+                long keep = Math.Max(0, keepFrames);
+                long inRing = AAudioSink.s2a_aaudio_buffered_frames(_sink);
+                long allowInQueueBytes = Math.Max(0, keep - inRing) * _bytesPerFrame;
+                int excessBytes = (_samples.Length - (int)Math.Min(allowInQueueBytes, int.MaxValue)) / _bytesPerFrame * _bytesPerFrame;
+                if (excessBytes <= 0)
+                {
+                    return 0;
+                }
+
+                Span<byte> discard = stackalloc byte[4096];
+                int remaining = excessBytes;
+                while (remaining > 0)
+                {
+                    int n = Math.Min(remaining, discard.Length) / _bytesPerFrame * _bytesPerFrame;
+                    if (n == 0)
+                    {
+                        break;
+                    }
+
+                    int read = _samples.Read(discard[..n]);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    droppedBytes += read;
+                    remaining -= read;
+                }
+            }
+
+            if (droppedBytes > 0)
+            {
+                ProcessPlayedSamples((ulong)droppedBytes);
+            }
+
+            return droppedBytes / _bytesPerFrame;
+        }
+
         public AAudioSink.Stats GetStats()
         {
             AAudioSink.Stats stats = default;
@@ -101,6 +174,8 @@ namespace S2A.Audio.AAudio
                 }
 
                 ulong played;
+                AAudioSink.Stats stats;
+                uint inRing;
                 lock (_lock)
                 {
                     if (_sink == 0)
@@ -110,11 +185,13 @@ namespace S2A.Audio.AAudio
 
                     AAudioSink.s2a_aaudio_service(_sink);
                     FeedLocked();
-                    AAudioSink.Stats stats;
                     AAudioSink.s2a_aaudio_stats(_sink, &stats);
+                    inRing = AAudioSink.s2a_aaudio_buffered_frames(_sink);
                     played = stats.FramesOut - _framesAccounted;
                     _framesAccounted = stats.FramesOut;
                 }
+
+                MaybeLogDiag(in stats, inRing);
 
                 if (played > 0)
                 {
@@ -122,6 +199,29 @@ namespace S2A.Audio.AAudio
                 }
 
                 Arm();
+            }
+        }
+
+        private void MaybeLogDiag(in AAudioSink.Stats stats, uint inRing)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now - _diagLastTick < 10 * Stopwatch.Frequency)
+            {
+                return;
+            }
+
+            _diagLastTick = now;
+            ulong padDelta = stats.FramesPadded - _diagLastPadded;
+            uint xrunDelta = stats.Xruns - _diagLastXruns;
+            uint reopenDelta = stats.Reopens - _diagLastReopens;
+            _diagLastPadded = stats.FramesPadded;
+            _diagLastXruns = stats.Xruns;
+            _diagLastReopens = stats.Reopens;
+
+            if (padDelta > 0 || xrunDelta > 0 || reopenDelta > 0)
+            {
+                Console.Error.WriteLine(
+                    $"[声] AAudio 10 秒：补零 {padDelta} 帧、xrun {xrunDelta}、重开 {reopenDelta}、在途 {inRing} 帧（burst={stats.BurstFrames} buf={stats.BufferFrames}）");
             }
         }
 
@@ -148,7 +248,7 @@ namespace S2A.Audio.AAudio
                 if (_started && _samples.Length > 0)
                 {
                     ulong ringFrames = (ulong)(RingMilliseconds * RequestedSampleRate / 1000);
-                    ulong filled = ringFrames - AAudioSink.s2a_aaudio_space(_sink) / (ulong)_bytesPerFrame;
+                    ulong filled = AAudioSink.s2a_aaudio_buffered_frames(_sink);
                     at = Math.Min(at, _framesAccounted + (filled > ringFrames / 2 ? filled - ringFrames / 2 : 0));
                 }
 

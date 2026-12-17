@@ -88,6 +88,8 @@ s2a_gate_step bash "$android_dir/tools/nvn_vk_desc_cache_test.sh"
 s2a_gate_step bash "$android_dir/tools/nvn_vk_tex_suballoc_test.sh"
 # AAudio 省电模式（deep_buffer 路由 + 回退 + 缓冲钳位）：固定省电、失败回退低延迟、用途恒为 GAME、容量上限校验。
 s2a_gate_step bash "$android_dir/tests/aaudio_power_save_test.sh"
+# AAudio 深度节拍（IS2AOutputDepth）：4 ms FAST 与 20 ms 蓝牙 A2DP 消费节拍下维持 ~30 ms 深度且稳态零补静音。
+s2a_gate_step bash "$android_dir/tests/aaudio_depth_pace_test.sh"
 # 程序结果里 bindings 超出容量必须准确失败（F1：绝不静默截断）；含撤守卫的反例说明。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_program_binding_cap.sh"
 s2a_gate_step bash "$android_dir/tools/vk_poolahb_alias_test.sh"

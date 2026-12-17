@@ -30,6 +30,13 @@ uint32_t s2a_pcm_ring_space(const struct s2a_pcm_ring *r) {
     return space / r->frame_bytes * r->frame_bytes;
 }
 
+uint32_t s2a_pcm_ring_buffered_frames(const struct s2a_pcm_ring *r) {
+    uint64_t w = atomic_load_explicit(&r->written, memory_order_acquire);
+    uint64_t rd = atomic_load_explicit(&r->read, memory_order_acquire);
+    uint64_t used = w >= rd ? (w - rd) : 0;
+    return r->frame_bytes ? (uint32_t)(used / r->frame_bytes) : 0;
+}
+
 uint32_t s2a_pcm_ring_write(struct s2a_pcm_ring *r, const void *src, uint32_t bytes) {
     uint32_t n = bytes / r->frame_bytes * r->frame_bytes, space = s2a_pcm_ring_space(r);
     if (n > space) n = space;
