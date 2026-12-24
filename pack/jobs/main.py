@@ -114,11 +114,8 @@ class StderrGuard:
 
 
 def hdd_mode_job(c):
-    pack = str(Path(c.engine) / "pack")
-    if pack not in sys.path:
-        sys.path.insert(0, pack)
-    import hdd_mode
-    return hdd_mode.job(c)
+    import core
+    return core._hdd_module(c).job(c)
 
 
 def run_request(request_path, *, context_class=Context, operation_overrides=None):
