@@ -82,5 +82,11 @@ s2a_cores() {
     [ "$dj" -gt "$S2A_JOBS" ] && dj=$S2A_JOBS; [ "$dj" -ge 1 ] || dj=1
     export S2A_DIRECT_J=$dj
   fi
+  # 外接机械盘模式（pack/hdd_mode.py）：只在作业写下 S2A_HDD_MODE=1 时把直连库路数压到上限，内存算出的值更低则仍用内存值
+  if [ "${S2A_HDD_MODE:-}" = 1 ]; then
+    local hdd_cap=${S2A_HDD_DIRECT_CAP:-2}
+    [ "${S2A_DIRECT_J:-1}" -gt "$hdd_cap" ] 2> /dev/null && export S2A_DIRECT_J=$hdd_cap
+    [ -n "${S2A_CORES_QUIET:-}" ] || echo "外接机械盘模式：开；散文件扫描 ${S2A_HDD_SCAN_J:-1} 路；直连库编译 ${S2A_DIRECT_J} 路；读 $(( ${S2A_HDD_READ_BPS:-31457280} / 1048576 )) MiB/s、写 $(( ${S2A_HDD_WRITE_BPS:-20971520} / 1048576 )) MiB/s；未限流：nx_unpack、dsh、metal"
+  fi
   [ -n "${S2A_CORES_QUIET:-}" ] || echo "并行度：本机 ${nc} 核、同机 ${ln} 单、出包优先级 nice $(ps -o nice= -p $$ | tr -d ' ')；本单 ${S2A_JOBS} 核${am:+、内存预算 ${am} MB（可用 ${av:-?} MB）}，重活 ${S2A_CPU_BAKE} 路、直连库编译 ${S2A_DIRECT_J} 路"
 }

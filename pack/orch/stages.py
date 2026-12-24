@@ -68,7 +68,7 @@ LIGHT_ORDER = ('rewrite', 'sysdata', 'uilayout', 'aoc', 'caps', 'romfsidx',
                'nacp', 'direct_profile')
 MECHANISM = ('pack/stage_keyfiles.sh', 'tools/stage_deps.py',
              'tools/stage_deps_hook/sitecustomize.py')
-ROOT_HELPERS = ('pack/resource_input_key.py', 'tools/direct_shards.py', 'tools/clonedir.py')
+ROOT_HELPERS = ('pack/resource_input_key.py', 'pack/hdd_mode.py', 'tools/direct_shards.py', 'tools/clonedir.py')
 ORCH = ('pack/orch/__init__.py', 'pack/orch/roots.py', 'pack/orch/stages.py', 'pack/orch/refresh.py')
 REWRITE_OUTPUTS = tuple(('*.code_patch.tsv *.patched.bin *.fixups.tsv *.gates.tsv '
     'degrade.rewrite.tsv *.sites.tsv *.gaps.tsv *.npdm *.widen.tsv widen_sites.tsv cpatch.tsv cpatch_rows.tsv '

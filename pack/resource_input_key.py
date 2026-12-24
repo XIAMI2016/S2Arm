@@ -21,6 +21,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'graphics' / 'nvn' 
 import romfs_list
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from progress import Ticker   # 出包进度（tools/progress.py，不进阶段键）
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import hdd_mode   # 外接机械盘模式：默认关，打开后才改散文件路数并给读盘记账
+except ImportError:   # 单测假仓库只拷了本文件：模式不存在，调度与改前相同
+    class hdd_mode:
+        charge = staticmethod(lambda *a, **k: 0)
+        scan_workers = staticmethod(lambda n: n)
+        note_scan = staticmethod(lambda *a, **k: None)
 
 BLOCK = 64 * 1024
 SHARED = os.environ.get('S2A_CONSUME') == '1'   # 一键出包 --consume：产物根里不可变输入可以是软链（见 inventory）；没设照旧拒绝软链
@@ -215,19 +223,26 @@ def read_digest(path, expected, full, image=None):
         if now(stream) != expected:
             raise OSError('resource changed before hashing')
         if full:
-            for data in iter(lambda: stream.read(1024 * 1024), b''):
+            while True:
+                hdd_mode.charge('read', 1024 * 1024)
+                data = stream.read(1024 * 1024)
+                if not data:
+                    break
                 h.update(data)
         elif expected[2] <= 2 * BLOCK:
+            hdd_mode.charge('read', 2 * BLOCK + 1)
             data = stream.read(2 * BLOCK + 1)
             if len(data) != expected[2]:
                 raise OSError('resource changed while hashing')
             h.update(data)
         else:
+            hdd_mode.charge('read', BLOCK)
             head = stream.read(BLOCK)
             if len(head) != BLOCK:
                 raise OSError('short resource sample read')
             h.update(head)
             stream.seek(-BLOCK, 2)
+            hdd_mode.charge('read', BLOCK)
             tail = stream.read(BLOCK)
             if len(tail) != BLOCK or stream.tell() != expected[2]:
                 raise OSError('resource changed while hashing')
@@ -245,15 +260,19 @@ GAP_READ = 1 << 20
 class SeqReader:
     """镜像的一个不带缓冲的句柄，按偏移递增取段：前跳 ≤ GAP_READ 读穿过去（一次读请求），更远或回跳才 seek"""
     def __init__(self, f):
-        self.f, self.pos = f, None
+        self.f, self.pos, self.nbytes = f, None, 0
 
     def read_at(self, off, n):
         gap = off - self.pos if self.pos is not None else -1
         if 0 <= gap <= GAP_READ:
+            hdd_mode.charge('read', gap + n)
             data = self.f.read(gap + n)[gap:]
+            self.nbytes += gap + len(data)
         else:
             self.f.seek(off)
+            hdd_mode.charge('read', n)
             data = self.f.read(n)
+            self.nbytes += len(data)
         self.pos = off + len(data) if data else None   # 读不到（越界 / 被截短）→ 位置不明，下一段 seek
         return data
 
@@ -341,7 +360,7 @@ def resource_key(root, *, handoff=False):
         entries.update(hit)
         changed = [row for row in changed if row[0] not in hit]
     # 进度（S2A_PROGRESS）：新解包 / 新克隆的根要逐个文件读首尾抽样（一款大作 4.8 万个文件约 6 GB、二十多秒），原先没有计数，界面在抽取开工前停半分钟
-    workers = min(env_jobs('S2A_JOBS'), max(1, len(changed)))
+    workers = hdd_mode.scan_workers(min(env_jobs('S2A_JOBS'), max(1, len(changed))))
     tk = Ticker('游戏输入键', len(changed))
     # 镜像里的成员按数据偏移排、一个句柄顺着读（#3185：一款 18.6 万个文件在一个 26 GB 镜像里，原先按路径名 + 多线程并行读，
     #   外接机械盘上几乎每次都寻道，这一遍 106 分钟；本机历史整步中位 521 秒）。同 romfs_list._read_heads_image 的读法；
@@ -355,6 +374,8 @@ def resource_key(root, *, handoff=False):
             rest.append(row)
         else:
             seq.setdefault(images[top], []).append((span[0], row))
+    import time as _hdd_time
+    t_seq = _hdd_time.monotonic(); seq_bytes = 0
     for image, rows in seq.items():
         with open(image, 'rb', buffering=0) as raw:
             stream = SeqReader(raw)
@@ -366,9 +387,13 @@ def resource_key(root, *, handoff=False):
                         raise
                     entries[name] = sample((name, sig))[1]
                 tk.step()
+            seq_bytes += stream.nbytes
+    hdd_mode.note_scan('image', seq_bytes, _hdd_time.monotonic() - t_seq)
+    t_rest = _hdd_time.monotonic()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for name, entry in pool.map(sample, rest):
             entries[name] = entry; tk.step()
+    hdd_mode.note_scan('loose', sum(sig[2] for _, sig in rest), _hdd_time.monotonic() - t_rest)
     after = inventory(root)
     if set(after) != set(current):
         raise OSError('resource membership changed while hashing')

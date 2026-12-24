@@ -697,6 +697,7 @@
 文件	pack/fn_match.py
 文件	pack/fonts/make_open_fonts.py
 文件	pack/fpslocker.py
+文件	pack/hdd_mode.py
 文件	pack/img.py
 文件	pack/iml_check.py
 文件	pack/iml_formats.py

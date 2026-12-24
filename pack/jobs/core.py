@@ -1327,10 +1327,10 @@ class Context:
         if os.name == "nt" and (runtime / "s2arm_env.cmd").is_file():   # Windows 随包运行时（launchers/windows/bundle_runtime_win.py）
             env.update(win_runtime_env(runtime, self.engine, env.get("SystemRoot") or r"C:\Windows"))
             env["S2A_METAL_BIN"] = win_metal_dir(os.environ)
-            return env
+            return self._hdd_env(env)
         if sys.platform.startswith("linux") and (runtime / "s2arm_env.sh").is_file():   # Linux 随包运行时（launchers/linux/bundle_runtime_linux.py）
             env.update(linux_runtime_env(runtime, self.engine))
-            return env
+            return self._hdd_env(env)
         # 3、4、5 都是「作业 PATH 只有 Runtime + 系统目录」的便携运行环境。4 起不再带 oead / GNU timeout；5 起不再带 .NET 运行时；
         # 旧 schema 3 仍走这条 PATH（构建侧 build_app 会因 schema / runtimeDeps 不符而重打，不在这里改 PATH）。
         schema = read(runtime / "versions.json", {}).get("runtimeSchema")
@@ -1371,7 +1371,15 @@ class Context:
                 env["S2A_PREBUILT_TOOLS"] = str(prebuilt_tools)
             paths = [str(Path(os.sys.executable).parent), str(runtime / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", env.get("PATH", "")]
         env["PATH"] = os.pathsep.join(dict.fromkeys(paths))
-        return env
+        return self._hdd_env(env)
+
+    def _hdd_env(self, env):
+        # 外接机械盘模式默认关；打开时由 pack/hdd_mode.py 在清掉外部 S2A_* 之后写入本库参数
+        sys.path.insert(0, str(Path(self.engine) / "pack"))
+        import hdd_mode
+        if not self.cancelled:
+            hdd_mode.clear_cancel(self.private)
+        return hdd_mode.apply_env(self.library, self.private, env)
 
     def reap(self, process, out):
         try:
@@ -1435,6 +1443,12 @@ class Context:
 
     def stop(self):
         self.cancelled = True
+        try:
+            sys.path.insert(0, str(Path(self.engine) / "pack"))
+            import hdd_mode
+            hdd_mode.request_cancel(self.private)
+        except OSError:
+            pass
 
     def _on_windows(self):
         return os.name == "nt"
