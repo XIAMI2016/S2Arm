@@ -216,17 +216,33 @@ def run_tool(argv):
 #   工具不认目标里的某个架构同属此类（12-20 Windows 出包机实测：iOS 27 目标带 applegpu_g19p，metal-tt 报「invalid architecture 'applegpu_g19p'」，2022 对逐对白跑约 3 分钟）
 TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target', 'invalid architecture')
 TOOL_STOP = threading.Event(); TOOL_WHY = []
+FAIL_MU = threading.Lock()
+
+
+def fail_record(path, what, rc, text):
+    """没编成的这一份的完整输出追加进 path（--fail-log，出包阶段给；只落失败的）：读数行和出包日志只留每份最后一行的前 160 字，
+    12-24 玩家版出包一对 metal-tt 退出 1、只剩「applegpu-nt command failed」，定不了因。一份一段：「=== 什么：退出 rc」+ 原样输出 + 空行。
+    path 为空、或这份根本没起进程（NotRun：工具级停下后，原因只在读数行报一次）→ 不记"""
+    if not path or isinstance(text, NotRun):
+        return
+    body = str(text).rstrip() or '（无输出）'
+    with FAIL_MU, open(path, 'a', encoding='utf-8', errors='replace') as f:
+        f.write(f'=== {what}：退出 {rc}\n{body}\n\n')
 
 
 def tool_level(text):
     return any(s in text for s in TOOL_LEVEL)
 
 
+class NotRun(str):
+    """run_tt 没起进程时回的原因（工具级停下之后）：不是这一份自己的输出，失败落盘不逐份重记"""
+
+
 def run_tt(argv, env, log):
     """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)
-    工具级失败（TOOL_LEVEL）撞上过就不再起进程，回 (1, 那句原话)"""
+    工具级失败（TOOL_LEVEL）撞上过就不再起进程，回 (1, NotRun(那句原话))"""
     if TOOL_STOP.is_set():
-        return 1, TOOL_WHY[0] if TOOL_WHY else 'metal-tt 不认这个目标'
+        return 1, NotRun(TOOL_WHY[0] if TOOL_WHY else 'metal-tt 不认这个目标')
     rc, text = _run_tt(argv, env, log)
     if rc and tool_level(text) and not TOOL_STOP.is_set():
         TOOL_WHY.append((text.strip().splitlines() or [''])[-1][:200]); TOOL_STOP.set()
@@ -532,6 +548,7 @@ def main():
     ap.add_argument('--plat', choices=('ios', 'macos'), required=True); ap.add_argument('--os', type=int, required=True)
     ap.add_argument('--arch', action='append', required=True); ap.add_argument('--cache', type=Path)
     ap.add_argument('-j', type=int, default=cores())
+    ap.add_argument('--fail-log', type=Path, help='没编成的每支完整输出追加进这个文件（出包阶段写在产物根、不进包；诊断包和完成页带上）')
     a = ap.parse_args()
     archs = sorted(set(a.arch))
     lib = container(a.direct)
@@ -608,6 +625,7 @@ def main():
                 time.sleep(0.2 * (n + 1) + random.random() * 0.2)
             if rc == 124: mark_timeout(cf)
             if rc or not tmp.is_file() or not tmp.stat().st_size:
+                fail_record(a.fail_log, f'计算管线 {k}（{a.plat} {a.os}.0，{" ".join(archs)}；metal-tt）', rc, text)
                 note('fail', (k, rc, text.strip().splitlines()[-1][:160] if text.strip() else '无输出')); return
             if cf:
                 cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)

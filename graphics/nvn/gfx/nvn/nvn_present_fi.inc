@@ -145,21 +145,30 @@ static int fi_mv_setup(NvPresentFI *f) {
         "kernel void match(texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> prev [[texture(1)]], device float2* out [[buffer(0)]], constant uint4& gm [[buffer(1)]],\n"
         "                  device const float2* pred [[buffer(2)]], constant uint2& pn [[buffer(3)]], device float* bs [[buffer(4)]],\n"
         "                  uint2 b [[threadgroup_position_in_grid]], uint2 t [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-        "  threadgroup float blk[64]; threadgroup float win[40 * 40]; threadgroup uint part[32]; threadgroup float zp[64];\n"
+        "  threadgroup float blk[64]; threadgroup float win[40 * 40]; threadgroup uint part[32]; threadgroup float zp[64]; threadgroup float cmean;\n"
         "  int W = cur.get_width(), H = cur.get_height(); int2 o = int2(b) * 8; int L = int(gm.z);\n"
         "  int2 pq = int2(0); if (pn.x) { uint2 pb = min(b / gm.w, pn - 1); pq = int2(round(pred[pb.y * pn.x + pb.x] / float(L))); }   // 上一层矢量折到这一层像素：搜索窗以它为中心\n"
-        "  if (li < 64) { int2 p = clamp(o + int2(li % 8, li / 8), int2(0), int2(W - 1, H - 1)); blk[li] = cur.read(uint2(p)).r; zp[li] = abs(blk[li] - prev.read(uint2(p)).r); }\n"
+        "  if (li < 64) { int2 p = clamp(o + int2(li % 8, li / 8), int2(0), int2(W - 1, H - 1)); blk[li] = cur.read(uint2(p)).r; zp[li] = prev.read(uint2(p)).r; }\n"
         "  for (uint k = li; k < 1600; k += 1024) { int2 q = clamp(o + pq + int2(int(k % 40) - 16, int(k / 40) - 16), int2(0), int2(W - 1, H - 1)); win[k] = prev.read(uint2(q)).r; }\n"
         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "  float sad = 0; for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) sad += abs(blk[y * 8 + x] - win[(int(t.y) + y) * 40 + int(t.x) + x]);\n"
-        "  uint key = (as_type<uint>(sad) & ~0x3FFu) | li;   // 正浮点按位序即数值序：低 10 位换成线程号，取最小同时带出位移\n"
+        "  if (li == 0) { float s = 0; for (int i = 0; i < 64; i++) s += blk[i]; cmean = s / 64.0; }\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "  float cm = cmean, wm = 0; for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) wm += win[(int(t.y) + y) * 40 + int(t.x) + x]; wm /= 64.0;\n"
+        "  float zmsad = 0; for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) zmsad += abs((blk[y * 8 + x] - cm) - (win[(int(t.y) + y) * 40 + int(t.x) + x] - wm));\n"
+        "  float cost = zmsad + 16.0 * abs(cm - wm);   // Zero-mean SAD + weighted DC: tracks solid moving objects without mistaking brightness flicker on gradients for motion\n"
+        "  uint key = (as_type<uint>(cost) & ~0x3FFu) | li;   // 正浮点按位序即数值序：低 10 位换成线程号，取最小同时带出位移\n"
         "  key = simd_min(key); if (sl == 0) part[sg] = key;\n"
         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "  if (sg == 0) { uint k2 = simd_min(sl < 32 ? part[sl] : 0xFFFFFFFFu);\n"
-        "    if (sl == 0) { uint bi = k2 & 0x3FFu; float best = as_type<float>(k2 & ~0x3FFu); int2 bd = pq + int2(int(bi % 32) - 16, int(bi / 32) - 16);\n"
-        "      float zsad = 0; for (int i = 0; i < 64; i++) zsad += zp[i];   // 零位移的差（搜索窗不一定含零位移）\n"
-        "      if (zsad <= best * 1.02 + 0.05) bd = int2(0);   // 不动或平坦处偏向零位移，免得乱跳\n"
-        "      out[b.y * gm.x + b.x] = float2(bd * L); bs[b.y * gm.x + b.x] = min(best, zsad) / 64; } } }\n"
+        "    if (sl == 0) { uint bi = k2 & 0x3FFu; int bx = int(bi % 32), by = int(bi / 32); int2 bd = pq + int2(bx - 16, by - 16);\n"
+        "      float pm = 0, bwm = 0; for (int i = 0; i < 64; i++) pm += zp[i]; pm /= 64.0;\n"
+        "      for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) bwm += win[(by + y) * 40 + (bx + x)]; bwm /= 64.0;\n"
+        "      float rzsad = 0, zmzsad = 0, rbest = 0, zmbest = 0;\n"
+        "      for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {\n"
+        "        float c = blk[y * 8 + x], p0 = zp[y * 8 + x], pw = win[(by + y) * 40 + (bx + x)];\n"
+        "        rzsad += abs(c - p0); zmzsad += abs((c - cm) - (p0 - pm)); rbest += abs(c - pw); zmbest += abs((c - cm) - (pw - bwm)); }\n"
+        "      if (rzsad <= rbest * 1.05 + 0.15 || (zmzsad <= zmbest * 1.15 + 0.25 && abs(cm - pm) < 0.12)) bd = int2(0);   // Suppress static noise and exposure/flicker shifts on gradients\n"
+        "      out[b.y * gm.x + b.x] = float2(bd * L); bs[b.y * gm.x + b.x] = min(rbest, rzsad) / 64.0; } } }\n"
         // 切镜头：粗层每块对准后的平均亮度差再取整帧平均，超过阈值写 1（一个线程组，块数不多）
         "kernel void cut(device const float* bs [[buffer(0)]], constant uint4& gm [[buffer(1)]], constant float& th [[buffer(2)]], device uint* flag [[buffer(3)]], uint li [[thread_index_in_threadgroup]]) {\n"
         "  threadgroup float acc[256]; float s = 0; uint n = gm.x * gm.y; for (uint i = li; i < n; i += 256) s += bs[i]; acc[li] = s;\n"
@@ -192,7 +201,7 @@ static int fi_mv_setup(NvPresentFI *f) {
     // Metal 4 没有 setBytes：常量都在这一块共享缓冲里按偏移绑（建时写一次，方向每帧写）：0 细层块数 uint2（铺开用）、8 方向 float、12 铺开比例 uint、
     //   16 粗层 gm uint4、32 细层 gm uint4、48 粗层 pn uint2（0 = 没有预测）、56 细层 pn uint2（粗层网格）、64 切镜头阈值 float
     f->mvArgs = [g_dev newBufferWithLength:80 options:MTLResourceStorageModeShared];
-    NSError *te = nil; f->mvTab = tab_new(4, 3, 1, &te);
+    NSError *te = nil; f->mvTab = tab_new(5, 3, 1, &te);
     if (!f->mvDown || !f->mvDown2 || !f->mvMatch || !f->mvSpread || !f->mvCut || !f->luma[0] || !f->luma[1] || !f->luma16[0] || !f->luma16[1] || !f->mvBlocks || !f->mvCoarse || !f->mvSad || !f->mvFlag || !f->mvArgs || !f->mvTab) {
         MLOG("【红】 frame interpolation motion setup: %s", (e ?: te).localizedDescription.UTF8String ?: "resources"); return 0; }
     res_add(f->mvBlocks); res_add(f->mvCoarse); res_add(f->mvSad); res_add(f->mvFlag); res_add(f->mvArgs);
@@ -434,7 +443,7 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
             if (use_fx) {
                 id<MTLFXFrameInterpolatorBase> fx = f->mfx;
                 fx.colorTexture = f->in_tex[k]; fx.prevColorTexture = f->in_tex[k ^ 1]; fx.outputTexture = f->mid_tex;
-                fx.depthTexture = f->depth; fx.motionTexture = f->motion; fx.motionVectorScaleX = fx.motionVectorScaleY = (float)f->motion.width / (float)f->w;   // 矢量按全尺寸像素算；按 1/4 尺寸交时换成输入像素
+                fx.depthTexture = f->depth; fx.motionTexture = f->motion; fx.motionVectorScaleX = (float)f->motion.width / (float)f->w; fx.motionVectorScaleY = (float)f->motion.height / (float)f->h;   // 矢量按全尺寸像素算；按 1/4 尺寸交时换成输入像素
                 fx.deltaTime = period > 0 ? (float)period : 1.f / 30; fx.nearPlane = .1f; fx.farPlane = 1000; fx.fieldOfView = 60; fx.aspectRatio = (float)f->w / f->h;
                 fx.jitterOffsetX = fx.jitterOffsetY = 0; fx.depthReversed = NO; fx.shouldResetHistory = f->last_pair_seq == UINT64_MAX || seq - 1 != f->last_pair_seq || atomic_load(&f->cut_seq) == seq - 1;   // 断开过（不补的帧 / 没配上）或上一帧切了镜头就重置历史
                 [(id)f->mfx encodeToCommandBuffer:cb];   // 同 nvn_present_fx.inc：经 id 发消息（MTL4 棘轮：新代码不直接写 MTL4 类型）

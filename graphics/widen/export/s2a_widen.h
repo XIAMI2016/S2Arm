@@ -233,6 +233,8 @@ size_t s2a_widen_spirv_cbuf_use(const void *spv, size_t len, const int32_t *slot
 //   返回 1 铺满（NDC x 两侧到 ±1）、0 只盖部分、−1 判不出；mnmx 可空，写 NDC 最小 / 最大
 typedef struct { int (*attr)(void *u, int location, int lane, uint32_t vid, uint32_t iid, uint32_t *bits); int (*ubo)(void *u, int binding, int offset, uint32_t *bits); void *u; } s2a_widen_geom_env;
 int s2a_widen_geom(uint64_t key, const uint8_t *slice, int len, const uint32_t *vids, int n, uint32_t inst, const s2a_widen_geom_env *env, float *mnmx);
+// Evaluate NDC x and y coverage: bit 0 = covers X [-1, 1], bit 1 = covers Y [-1, 1], -1 = unknown; mnmx writes [minX, maxX, minY, maxY] when non-NULL.
+int s2a_widen_geom_xy(uint64_t key, const uint8_t *slice, int len, const uint32_t *vids, int n, uint32_t inst, const s2a_widen_geom_env *env, float *mnmx);
 // 核心在「原尺寸居中层收缩」候选笔上回调宿主要本笔几何结论：1 / 0 / −1 同 s2a_widen_geom，−2 = 这支顶点着色器没有位置切片（照旧收缩）
 void s2a_widen_set_geom_cb(int (*cb)(void));
 char *s2a_widen_geom_why(void);     // 上一次 s2a_widen_geom 返回 −1 的原因（UTF-8）

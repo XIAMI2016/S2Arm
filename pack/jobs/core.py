@@ -1164,22 +1164,24 @@ class Context:
                 pass
         return dict(sources=sources, library=getattr(self, "library", None))
 
-    def describe_failure(self, error, severity="error", exit_code=None):
+    def describe_failure(self, error, severity="error", exit_code=None, log=None):
+        # log：这一条自己的日志（缺省本任务最近一份日志 last_log）。完成页「打开日志」开它、「复制错误摘要」带它的末尾
+        log = Path(log) if log else self.last_log
         failure = explain(error, **self.failure_roots())
         code = failure.code
         said = estimate_low(str(failure), getattr(self, "space_budget", None)) if code == "disk_full" else str(failure)   # 预检说够却写满：说清是预估偏低（#444）
         result = dict(code=code, severity=severity, summary=self.redact(said),
                       suggestion=getattr(failure, "advice", None) or recovery(code, packaged=bool(self.r.get("engineBundle")), tv=str(getattr(self, "operation", "")).startswith("tv"), device=device_of(self)), detail="", stage=self.stage,
-                      component="S2Arm", logPath=str(self.last_log) if self.last_log else None)
+                      component="S2Arm", logPath=str(log) if log else None)
         if exit_code is not None:
             result["exitCode"] = exit_code
         if failure.holder is not None:   # library_busy：占锁任务 {taskId, operation, gameId, pid, startedAt}，前端据此说「在等谁」
             result["holder"] = failure.holder
         if getattr(failure, "facts", None):   # 机读失败事实（errors.cause_facts）：改写失败的模块 / 缺口数 / 缺口类别
             result["facts"] = failure.facts
-        if self.last_log and self.last_log.is_file():
-            with self.last_log.open("rb") as f:
-                f.seek(max(0, self.last_log.stat().st_size - 16000))
+        if log and log.is_file():
+            with log.open("rb") as f:
+                f.seek(max(0, log.stat().st_size - 16000))
                 result["detail"] = self.redact(f.read().decode(errors="replace"))
         # 内部原文（阶段 / rc / 构建号 / 红行 / 归因依据）不上屏，放 detail 开头随「复制错误摘要」带走
         internal = getattr(failure, "internal", "")
@@ -1187,12 +1189,12 @@ class Context:
             result["detail"] = self.redact(internal) + ("\n\n" + result["detail"] if result["detail"] else "")
         # 失败事实随错误摘要带走（玩家 #5 #8：摘要里只有「工具退出」，看不出阶段、退出码和原文）
         rc = exit_code if exit_code is not None else (self.last_rc or None if hasattr(self, "last_rc") else None)
-        result["failureSummary"] = failure_summary(self.stage, rc, [self.redact(line, limit=None) for line in last_output_lines(self.last_log)])
+        result["failureSummary"] = failure_summary(self.stage, rc, [self.redact(line, limit=None) for line in last_output_lines(log)])
         return result
 
-    def diagnostic(self, message, code="job_failed", severity="error", exit_code=None, internal="", holder=None, facts=None, advice=None):
+    def diagnostic(self, message, code="job_failed", severity="error", exit_code=None, internal="", holder=None, facts=None, advice=None, log=None):
         # holder / facts 原样带进失败结果（原先这里只按原句 + 码 + internal 重建 Failure，library_busy 的占锁者、改写失败的机读事实走真作业路径时都丢了）
-        result = self.describe_failure(Failure(message, code=code, internal=internal, holder=holder, facts=facts, advice=advice), severity, exit_code)
+        result = self.describe_failure(Failure(message, code=code, internal=internal, holder=holder, facts=facts, advice=advice), severity, exit_code, log)
         self.job["diagnostics"].append(result)
         self.emit("diagnostic", result["summary"], diagnostic=result, error=result,
                   diagnostics=self.job["diagnostics"], logRef=result["logPath"])

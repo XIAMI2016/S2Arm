@@ -114,6 +114,7 @@ static void bufsub_close(VkDevice d) {
 }
 
 static void buffer_destroy_storage(VkDevice d, struct nvn_gpu_buf_s *b) {
+    for (int i = 0; i < 2; i++) if (b->texel_alias[i]) vkDestroyBuffer(d, b->texel_alias[i], NULL);   // 纹素别名（texel_alias_locked）先于显存释放
     if (b->buffer) vkDestroyBuffer(d, b->buffer, NULL);
     if (b->sub_block1) {
         bufsub_put(d, b);

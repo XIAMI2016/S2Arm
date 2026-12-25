@@ -51,12 +51,13 @@ rm -rf "$W/shaders/direct/pipelines" "$W"/shaders/direct/pipelines.*
 #   内存不靠路数管：metal-tt 自己只有几 MB，真正编的子进程 applegpu-nt 普通对约 0.1 GB、大片元单份 2–4 GB（12-18 一款大型 3D 游戏 13 对，按核数并行时进程树 16.9 GB），
 #   两个工具里按每份估值放行、在编之和不超可用内存（cs_pipelines.py MemGate；S2A_PSO_MEM_MB 可指定预算）
 NOTE=; OUTS=; SUMS=; CNT=$W/.stage_direct_cpso.count; rm -f "$CNT"   # 各大版本基础管线「出 / 共」（base_pipelines.py --count），完成页读
+FL=$W/.stage_direct_cpso.fail.log; rm -f "$FL"   # 没编成的每支 / 每对完整输出（两个工具的 --fail-log，只落失败的）：作业层收尾拷进任务日志，完成页和诊断包带上（pack/jobs/ipa.py pipeline_failures）
 for OSV in $VS; do
   ARCHS=$(awk -F'\t' -v v="$OSV" '$2 == v { print $1 }' <<< "$PAIRS" | sort -u | tr '\n' ' '); ARCHS=${ARCHS% }
   PD=$(pdir "$OSV"); P=$W/shaders/direct/$PD; OUTS="$OUTS shaders/direct/$PD"
-  o=$("$PY" "$R/graphics/tools/direct/cs_pipelines.py" "$W/shaders/direct" "$P" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rc=$?
+  o=$("$PY" "$R/graphics/tools/direct/cs_pipelines.py" "$W/shaders/direct" "$P" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" --fail-log "$FL" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rc=$?
   if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then root_abort "$G" "$TAG"; soft "cs_pipelines.py（${PLAT} ${OSV}）退出 ${rc}：$(tail -1 <<< "$o" | cut -c1-200)"; fi
-  ob=$("$PY" "$R/graphics/tools/direct/base_pipelines.py" "$W/shaders/direct" "$P" --count "$CNT" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rb=$?
+  ob=$("$PY" "$R/graphics/tools/direct/base_pipelines.py" "$W/shaders/direct" "$P" --count "$CNT" --fail-log "$FL" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rb=$?
   if [ "$rb" != 0 ] && [ "$rb" != 3 ]; then root_abort "$G" "$TAG"; soft "base_pipelines.py（${PLAT} ${OSV}）退出 ${rb}：$(tail -1 <<< "$ob" | cut -c1-200)"; fi
   if [ "$rc" = 3 ] && [ -f "$CNT" ]; then
     awk -F'\t' -v d="$PD" '!($1 == d && $3 == 0)' "$CNT" > "$CNT.t" || { root_abort "$G" "$TAG"; exit 1; }
@@ -70,6 +71,6 @@ for OSV in $VS; do
 "
 done
 stage_deps_save "$W" direct_cpso "$KB" "$SELF" > "$W/.stage_direct_cpso" || { root_abort "$G" "$TAG"; exit 1; }
-ROOT_REPLAY="${OUTS# } .stage_direct_cpso .stage_direct_cpso.deps .stage_direct_cpso.count" root_commit "$G" "$TAG" || exit 1
+ROOT_REPLAY="${OUTS# } .stage_direct_cpso .stage_direct_cpso.deps .stage_direct_cpso.count .stage_direct_cpso.fail.log" root_commit "$G" "$TAG" || exit 1
 printf '%s' "$SUMS"
 echo "🟢 $G 随包管线：$(awk -F'\t' '{ printf "%s 基础管线 %s / %s 对 ", $1, $2, $3 }' "$(root_cur "$G")/.stage_direct_cpso.count" 2> /dev/null)${NOTE}（现行 → $(basename "$(root_cur "$G")")）"

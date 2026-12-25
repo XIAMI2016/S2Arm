@@ -79,7 +79,13 @@ def roots_copy_file():   # 按需载入 pack.orch.roots（只 Mac / Linux 分支
         # 仓库的 pack 是命名空间包（没有 __init__.py）：模块路径里只要有 pack/（本脚本目录），pack/pack.py 这个普通模块就优先于它，
         #   import pack.orch 报「pack 不是包」（同 pack/ship_ext.py）——载入期间只留仓根、拿掉 pack/，载完还原
         here = os.path.dirname(os.path.abspath(__file__)); saved = sys.path[:]
-        sys.path[:] = [os.path.dirname(here)] + [p for p in saved if os.path.abspath(p or '.') != here]
+        def _s2a_same(p):
+            # macOS 大小写不敏感：abspath 字符串比较会漏掉同一目录的另一种大小写，用 samefile 比 inode
+            try:
+                return os.path.samefile(p or '.', here)
+            except OSError:
+                return os.path.abspath(p or '.') == here
+        sys.path[:] = [os.path.dirname(here)] + [p for p in saved if not _s2a_same(p)]
         try:
             from pack.orch.roots import copy_file
         finally:

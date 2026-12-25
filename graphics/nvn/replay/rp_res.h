@@ -24,6 +24,29 @@ static inline int rp_lser_env_moved(uint64_t map_at_read, _Atomic uint64_t *n_mo
     return 1;
 }
 
+// 当前后端无原生稀疏驻留。只有超限且带 SPARSE 标志的图才需核对虚拟池。
+enum { SPARSE_TEX_MAX = 256 << 20 };
+static inline int rp_sparse_candidate(const tex_t *t) {
+    return t && (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && t->L.size > SPARSE_TEX_MAX && t->pool;
+}
+int rp_sparse_reject(const tex_t *t);
+#ifndef S2A_REPLAY_LINKED
+// 独立绘制 / 缓冲夹具可能不链接资源层。缺实现时同样禁止超限候选进入后端。
+#pragma weak rp_sparse_reject
+#endif
+static inline int rp_sparse_blocked(const tex_t *t) {
+    if (!rp_sparse_candidate(t)) return 0;
+#ifndef S2A_REPLAY_LINKED
+    if (!rp_sparse_reject) {
+        nvn_plat_log(NVN_PLAT_LOG_RED, "tex", "超限稀疏贴图缺资源解析器");
+        return 1;
+    }
+#endif
+    return rp_sparse_reject(t);
+}
+// 当前线程拒绝次数，取视图前后比较，区分「未绑的空槽」与「明确不能用的贴图」。
+uint64_t rp_sparse_epoch(void);
+
 // 贴图对象 → 后端贴图。首次使用时建；内容来自游戏内存的，在 c 这一段里上传 / 脏了重传。NULL = 取不到（已经 nvn_unimpl 记账）。线程：[提交]。
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c);
 // 拷贝端点必须保留源格式语义，调用方已结束通道。

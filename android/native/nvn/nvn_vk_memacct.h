@@ -16,6 +16,7 @@ enum {
     NVK_MA_WSI,          // 上屏中间图
     NVK_MA_BUF_PRE,      // 大池预分配后台线程预建的缓冲（backend_vulkan_buf_pre.inc；领走后照旧记在这一类）
     NVK_MA_OTHER,
+    NVK_MA_SPARSE,       // 稀疏物理页堆块：只在真实分配 / 释放时记，映射和共享不重复记
     NVK_MA_N
 };
 

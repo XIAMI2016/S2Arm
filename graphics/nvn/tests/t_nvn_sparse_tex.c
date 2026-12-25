@@ -8,6 +8,7 @@
 //   ④ 随包布局：真机的流式角色贴图是「标志只有 SPARSE、带随包布局（字节 03 04）、池标志 0x2a1、压缩格式」。这一类过去先被「随包布局 = CPU 内容」
 //      接走，到上传又被「SPARSE 标志不是线性族」拒掉，一次都没传过（后端存储全零：ASTC 解出洋红、BC 解出黑）。现在先看虚拟池再看随包布局：
 //      走页表读，逐级字节与「期望存储直接交公共反交织」相同（SPARSE 标志的贴图在普通池里没有参照路径，期望走这条独立路径），背后的页变了重传。
+//   ⑤ 超限稀疏图：按身份只红一次，不进稠密创建；直接引用时跳笔记账，整池只替换实际解析的超限槽，后续提交仍可用。
 // 虚拟池的页表、映射日志、物理页写代号都是本文件里的替身（接口与 hle_nvn.c 的 nvn_sparse_* 同形）。贴图的 mem 指在预留范围之外 32 GiB 处
 //   （同真机的稀疏贴图），任何直接读 t->mem 的实现在这里都会崩或读到别的内容。
 // 负对照：环境变量 T_NVN_SPARSE_OFF=1 把开关 nvk_sparse_tex 关掉（走改动前的行为）；设了再跑，内容 / 判脏各例必须变红。
@@ -17,7 +18,11 @@
 #define nvn_gpu_tex_upload fixture_gpu_tex_upload
 #define nvn_sparse_pool fixture_sparse_pool   // t_nvn_replay.c 按资源落地用例自带虚拟池替身；本文件用下面自己的页表替身
 #define nvn_sparse_runs fixture_sparse_runs
+#define nvn_plat_log fixture_plat_log
+#define nvn_gpu_tex_create fixture_tex_create
 #include "t_nvn_replay.c"
+#undef nvn_gpu_tex_create
+#undef nvn_plat_log
 #undef nvn_sparse_runs
 #undef nvn_sparse_pool
 #undef nvn_gpu_tex_upload
@@ -428,7 +433,286 @@ static void t_sp_packaged(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 }
 
+// 宿主后端仅建小句柄，允许在修前直接观察名义数 GiB 的错误建图请求。
+static uint64_t g_vpool_id = 37;
+void nvn_sparse_pool_gen(const void *pool, uint64_t *gen, uint64_t *id) {
+    *gen = g_vgen;
+    *id = pool == &g_vpool ? g_vpool_id : pool == &g_vpool2 ? 2 : 0;
+}
+static unsigned cap_red, cap_creates;
+static char cap_line[512];
+void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (level == NVN_PLAT_LOG_RED && strstr(text, "tex_sparse_cap")) {
+        cap_red++;
+        snprintf(cap_line, sizeof cap_line, "%s", text);
+    }
+    fixture_plat_log(level, cls, text);
+}
+nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_gpu_err *err) {
+    if (d->d.flags & NVN_TEXTURE_FLAGS_SPARSE) cap_creates++;
+    return fixture_tex_create(d, out, err);
+}
+static void t_sp_cap(void) {
+    static const struct { int fmt; uint32_t w, layers, levels; int extra; } cases[] = {
+        {NVN_FORMAT_RGBA_ASTC_8x8_SRGB, 8192, 68, 12, 0},
+        {NVN_FORMAT_RG16, 8192, 1, 5, NVN_TEXTURE_FLAGS_COMPRESSIBLE},
+        {NVN_FORMAT_R8, 16384, 1, 6, NVN_TEXTURE_FLAGS_COMPRESSIBLE},
+        {NVN_FORMAT_RGBA8SN, 6144, 2, 4, 0},
+        {NVN_FORMAT_BPTC_UFLOAT, 8192, 68, 12, 0},
+    };
+    sp_fresh(); nvn_be_sub_begin();
+    const unsigned red = cap_red, made = cap_creates;
+    const int calls = g_tex_creates;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        tex_t t = sp_tex(9300 + i, 0, cases[i].fmt, cases[i].w, cases[i].w, cases[i].levels,
+                         NVN_TEXTURE_FLAGS_SPARSE | cases[i].extra);
+        if (cases[i].layers > 1) {
+            t.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+            t.d.depth = cases[i].layers;
+            nvn_tex_layout(&t.d, &t.L);
+        }
+        CHECK(t.L.size > (256ull << 20) && (i != 4 || t.L.size > (4ull << 30)));
+        CHECK(!rp_tex_resolve(&t, &g_fake_cmd));
+        CHECK(!rp_tex_resolve_plain(&t, &g_fake_cmd));
+        nvn_be_reg_tex(3, &t, NULL);
+        CHECK(!rp_view_by_id(3, &g_fake_cmd, NULL));
+        CHECK(!rp_view_by_id_decl(3, NVN_TEXTURE_TARGET_2D + 1, 0, 1, &g_fake_cmd, NULL));
+        char size[48], fmt[32], dim[64];
+        snprintf(size, sizeof size, "nominal=%llu", (unsigned long long)t.L.size);
+        snprintf(fmt, sizeof fmt, "fmt=%#x", t.d.format);
+        snprintf(dim, sizeof dim, "%ux%ux%u", t.d.width, t.d.height, t.d.depth);
+        CHECK(cap_red == red + i + 1 && strstr(cap_line, size) && strstr(cap_line, fmt) &&
+              strstr(cap_line, dim) && strstr(cap_line, "pool=") && strstr(cap_line, "id=37"));
+    }
+    CHECK(cap_creates == made && g_tex_creates == calls && !g_spc.copy_calls);
+    CHECK(nvn_unimpl_count("limit", "tex_sparse_cap") == 5);
+    // 同址同序号，改页表无需重报。池对象收尾、新池复用、贴图销毁都必须独立失效。
+    tex_t a = sp_tex(9301, 0, NVN_FORMAT_RG16, 8192, 8192, 5, NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    g_vgen++;
+    CHECK(!rp_tex_resolve(&a, NULL) && cap_red == red + 5);
+    nvn_be_alias_drop_pool(a.pool);
+    CHECK(!rp_tex_resolve(&a, NULL) && cap_red == red + 6);
+    g_vpool_id++;
+    CHECK(!rp_tex_resolve(&a, NULL) && cap_red == red + 7);
+    nvn_be_tex_release(&a);
+    CHECK(!rp_tex_resolve(&a, NULL) && cap_red == red + 8);
+    // 同一登记号可换成小图。恰在上限、D16、普通池带或不带 SPARSE 均应建图。
+    tex_t ok = sp_tex(a.serial, 0, NVN_FORMAT_R8, 16384, 16384, 1, NVN_TEXTURE_FLAGS_SPARSE);
+    CHECK(ok.L.size == (256ull << 20));
+    nvn_be_reg_tex(3, &ok, NULL);
+    CHECK(rp_view_by_id(3, NULL, NULL) != NULL);
+    tex_t depth = sp_tex(9310, 0, NVN_FORMAT_DEPTH16, 512, 512, 4, NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    depth.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; depth.d.depth = 101;
+    nvn_tex_layout(&depth.d, &depth.L);
+    CHECK(depth.L.size < (256ull << 20) && rp_tex_resolve(&depth, &g_fake_cmd));
+    for (int i = 0; i < 2; i++) {
+        tex_t big = mk_tex(9320 + i, 0, NVN_FORMAT_RGBA8, 16384, 8192, 1, i ? NVN_TEXTURE_FLAGS_SPARSE : 0);
+        CHECK(big.L.size > (256ull << 20) && rp_tex_resolve(&big, NULL));
+    }
+    CHECK(cap_red == red + 8);
+    // 同序号登记过别的描述后，即使换回原描述，旧拒绝也应已作废。
+    nvn_be_reg_tex(3, &a, NULL);
+    CHECK(!rp_view_by_id(3, NULL, NULL) && cap_red == red + 9);
+    nvn_be_reg_tex(3, &a, NULL);
+    CHECK(!rp_view_by_id(3, NULL, NULL) && cap_red == red + 9);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
+}
+
+static void t_sp_cap_ops(void) {
+    pass_fresh(); sp_fresh(); nvn_be_sub_begin();
+    const unsigned red = cap_red, made = cap_creates;
+    tex_t t = sp_tex(9351, 0, NVN_FORMAT_RGBA8, 16384, 8192, 1, NVN_TEXTURE_FLAGS_SPARSE);
+    tex_t small = mk_tex(9352, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    NVNcopyRegion r = {0, 0, 0, 4, 4, 1};
+    const int copies = g_nct, tb = g_ntb;
+    rp_op_copy_t2t(&g_fake_cmd, &(p_copy_t2t){.src=&t, .dst=&small, .sr=r, .dr=r}, NULL);
+    rp_op_copy_t2t(&g_fake_cmd, &(p_copy_t2t){.src=&small, .dst=&t, .sr=r, .dr=r}, NULL);
+    p_copy_b2t b = {.tex=&t, .r=r, .src=(uintptr_t)g_tmem};
+    rp_op_copy_b2t(&g_fake_cmd, &b, NULL);
+    rp_op_copy_t2b(&g_fake_cmd, &b, NULL);
+    CHECK(g_nct == copies && g_ntb == tb && nvn_unimpl_count("sparse", "copy") == 4);
+    rp_op_clear_tex(&g_fake_cmd, &(p_clear_tex){.tex=&t, .r=r, .mask=15}, NULL);
+    rp_pass_set_rt(&g_fake_cmd, &(p_set_rt){.n=1, .color={&t}});
+    rp_pass_clear_color(&g_fake_cmd, &(p_clear_color){.mask=15}, NULL);
+    CHECK(!rp_pass_begin(&g_fake_cmd) && !g_npd);
+    CHECK(nvn_unimpl_count("sparse", "clear") == 2 && nvn_unimpl_count("sparse", "attachment") == 1);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_be_wait(nvn_be_last_fence(), 0) == 1);
+
+    g_resolve_rc = g_cresolve_rc = g_gdraws = 0;
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(3, &t, NULL); nvn_be_reg_samp(0, &(samp_par){0});
+    nvn_gpu_layout_ent e = {.cls=NVN_GPU_RES_TEX_SAMP, .src_kind=NVN_RB_TEX, .src_reg=1,
+                            .src_reg2=UINT16_MAX, .count=1, .access=NVN_GPU_ACC_R};
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1; g_fprog.ent[1][0] = e;
+    p_bind_handles *h = put(&s, OP_BIND_TEX, sizeof *h); h->stage = 1; h->first = 1; h->n = 1; h->h[0] = 3;
+    q_draw(&s); q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 0 && nvn_unimpl_count("sparse", "draw") == 2);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1; g_cprog.ent[0][0] = e; rp_S.tex[5][1] = 3;
+    int dispatches = g_ndisp;
+    p_dispatch dp = {.x=1, .y=1, .z=1};
+    nvn_be_sub_begin(); rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatches && nvn_unimpl_count("sparse", "dispatch") == 1);
+    // 数组里一项有效、一项超限，整次派发不能靠有效项或零贴图补齐。
+    nvn_be_reg_tex(2, &small, NULL);
+    g_cprog.ent[0][0].count = 2; g_cprog.ent[0][0].src_reg = 4;
+    rp_S.tex[5][0] = 2;
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatches && nvn_unimpl_count("sparse", "dispatch") == 2);
+    g_cprog.ent[0][0] = e;
+    CHECK(cap_red == red + 1 && cap_creates == made);
+    nvn_be_reg_tex(3, &small, NULL);
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatches + 1);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    stream good = {0}; q_env(&good); q_draw(&good); end(&good); submit1(&good); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 1 && nvn_be_wait(nvn_be_last_fence(), 0) == 1);
+    pass_fresh();
+}
+
+// 同一批绘制提交两次，第二次提交前模拟着色器读普通槽 2、可选再读超限槽 4。
+// 离线库没有 PMARK，须从初次建表起就处理全部四张超限图。
+static void t_sp_cap_pool(int marked, int read_big) {
+    pass_fresh(); sp_fresh();
+    const int auto_cpu = g_buf_cpu_auto;
+    g_buf_cpu_auto = 1; g_arena_used = 0; g_resolve_rc = 0;
+    const unsigned red = cap_red, made = cap_creates;
+    tex_t ok = mk_tex(9360, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    tex_t big = sp_tex(9370, 0, NVN_FORMAT_R8, 16384, 16384, 6, NVN_TEXTURE_FLAGS_SPARSE);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &ok, NULL);
+    for (int i = 0; i < 4; i++) {
+        big.serial = 9370 + i;
+        nvn_be_reg_tex(4 + i, &big, NULL);
+    }
+    stream s = {0}; q_env(&s);
+    rp_S.tex_base = 0; rp_S.tex_pool_n = 8;
+    g_fprog.nent[1] = marked ? 2 : 1;
+    g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_TEX, .src_kind=NVN_RB_TEXP,
+                                            .src_reg2=UINT16_MAX, .count=9, .access=NVN_GPU_ACC_R};
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+    if (marked) g_fprog.ent[1][1] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_SSBO, .src_kind=NVN_RB_PMARK,
+                                                       .binding=1, .count=1, .access=NVN_GPU_ACC_RW};
+    for (int i = 0; i < 10; i++) q_draw(&s);
+    end(&s);
+    const int creates = g_pool_creates;
+    const unsigned patched = g_pool_patched;
+    for (int batch = 0; batch < 2; batch++) {
+        if (marked && batch) {
+            nvn_gpu_buf buf = rp_pool_mark_buf();
+            uint32_t *marks = buf ? (uint32_t *)nvn_gpu_buf_cpu(buf) : NULL;
+            CHECK(marks);
+            if (marks) { marks[2] = 1; if (read_big) marks[4] = 1; }
+        }
+        const int draws = g_gdraws;
+        g_pool_bind_n = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        const unsigned blocked = marked ? (unsigned)(batch && read_big) : 4;
+        CHECK(g_gdraws == draws + 10 && g_pool_bind_n == 10 && !nvn_unimpl_count("sparse", "draw"));
+        CHECK(cap_creates == made && cap_red == red + blocked && nvn_unimpl_count("limit", "tex_sparse_cap") == blocked);
+        CHECK(nvn_unimpl_count("sparse", "pool_slot") == blocked);
+        if (marked && blocked) CHECK(strstr(cap_line, "ser=9370 "));
+        nvn_gpu_pool_table t = g_pool_bind_n ? g_pool_bind_log[0].t : NULL;
+        CHECK(t && t->dummy && t->dummy->of && t->dummy->of->d.d.target == NVN_TEXTURE_TARGET_2D);
+        CHECK(t && (t->views[2] != NULL) == (!marked || batch));
+        for (int i = 4; i < 8; i++) {
+            if (!batch) CHECK(g_pool_last[i].state == NVN_GPU_POOL_EMPTY);
+            CHECK(t && !t->views[i]);
+        }
+    }
+    CHECK(g_pool_creates == creates + 1 && g_pool_patched == patched + (marked ? 1u + read_big : 0));
+    rp_S.tex_pool_n = 0; g_buf_cpu_auto = auto_cpu; pass_fresh();
+}
+
+// 已发布的真实视图换成超限图时，增量补丁须清掉旧视图；换回普通图仍可用。全程不得重建整表。
+static void t_sp_cap_pool_delta(void) {
+    pass_fresh(); sp_fresh(); nvn_be_sub_begin();
+    tex_t ok = mk_tex(9380, 0, NVN_FORMAT_R8, 8, 8, 1, 0);
+    tex_t big = sp_tex(9381, 0, NVN_FORMAT_R8, 16384, 16384, 6, NVN_TEXTURE_FLAGS_SPARSE);
+    nvn_be_set_tex_pool_n(8);
+    const unsigned red = cap_red, made = cap_creates, patched = g_pool_patched;
+    const int creates = g_pool_creates;
+    const char *why = NULL;
+    for (int i = 0; i < 5; i++) {
+        nvn_be_reg_tex(2, (i & 1) ? &big : &ok, NULL);
+        const uint64_t before = rp_sparse_epoch();
+        rp_pool_unmarked_note();
+        nvn_gpu_pool_table t = rp_pool_table(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_2D + 1, 0, &why);
+        CHECK(t && !why && t->dummy && (t->views[2] != NULL) == !(i & 1));
+        CHECK(g_pool_creates == creates + 1 && g_pool_patched == patched + i);
+        CHECK(rp_sparse_epoch() == before);
+        if (i & 1) CHECK(!rp_view_by_id(2, &g_fake_cmd, NULL) && rp_sparse_epoch() == before + 1);
+    }
+    CHECK(cap_creates == made && cap_red == red + 1 && nvn_unimpl_count("sparse", "pool_slot") == 2);
+    CHECK(rp_view_by_id(2, &g_fake_cmd, NULL) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
+}
+
+int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]) {
+    if (key[0] != 23) return 0;
+    cls[0] = 1; return 1;
+}
+int rp_shader_reflect_compute(const struct rp_prog **out) { *out = &g_cprog; return 0; }
+
+static void t_sp_cap_bindings(void) {
+    pass_fresh(); sp_fresh();
+    const unsigned red = cap_red, made = cap_creates;
+    tex_t big = sp_tex(9362, 0, NVN_FORMAT_RGBA8, 16384, 8192, 1, NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_IMAGE);
+    tex_t depth = sp_tex(9363, 0, NVN_FORMAT_DEPTH16, 16384, 16384, 1, NVN_TEXTURE_FLAGS_SPARSE);
+    tex_t ok = mk_tex(9364, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &ok, NULL); nvn_be_reg_tex(3, &big, NULL);
+    nvn_be_reg_samp(0, &(samp_par){0});
+    g_gdraws = g_ndt = 0; g_caps_extra = NVN_GPU_CAP_DRAW_TEX;
+    stream s = {0}; q_env(&s); put_set_rt(&s, &big, NULL); q_draw(&s);
+    put_draw_tex(&s, 2, 0, 0, 0, 8, 8, 0, 0, 8, 8);
+    put_set_rt(&s, &ok, &depth); q_draw(&s);
+    p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd); cd->depth_mask = 1;
+    put_set_rt(&s, &ok, NULL); put_draw_tex(&s, 3, 0, 0, 0, 8, 8, 0, 0, 8, 8);
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); g_caps_extra = 0;
+    CHECK(!g_gdraws && !g_ndt && !g_npd);
+    CHECK(nvn_unimpl_count("sparse", "draw") == 4 && nvn_unimpl_count("sparse", "attachment") == 3);
+    CHECK(nvn_unimpl_count("sparse", "clear") == 1);
+    nvn_be_sub_begin();
+    CHECK(!rp_tex_ensure_storage(&big, &g_fake_cmd));
+    CHECK(!rp_tex_ensure_view_format(&big, NULL, &g_fake_cmd, 1));
+    CHECK(!rp_view_by_ubo_handle_decl(3, 2, 0, &g_fake_cmd, NULL));
+    CHECK(!rp_view_by_id_decl(3, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL));
+    const int dispatches = g_ndisp;
+    p_dispatch dp = {.x=1, .y=1, .z=1};
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_IMAGE, .src_kind=NVN_RB_IMG, .src_reg=2, .count=1, .access=NVN_GPU_ACC_RW};
+    rp_S.img[5][2] = 3; rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatches && nvn_unimpl_count("sparse", "dispatch") == 1);
+    // 张量核替代派发在普通 compute_views 之前接走，也须拒绝写超限输出。
+    rp_S.skey_ok |= 1u << 5; rp_S.skey[5][0] = 23;
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatches && nvn_unimpl_count("sparse", "dispatch") == 2);
+    // 合法输出 + 新的超限输入：实际进入张量输入扫描，不能当成缺输入继续挑图。
+    tex_t input = sp_tex(9365, 0, NVN_FORMAT_RGBA8, 16384, 8192, 1, NVN_TEXTURE_FLAGS_SPARSE);
+    nvn_be_reg_tex(4, &input, NULL);
+    g_cprog.nent[0] = 2;
+    g_cprog.ent[0][1] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_TEX, .src_kind=NVN_RB_TEX, .src_reg=1,
+                                            .src_reg2=UINT16_MAX, .count=1, .access=NVN_GPU_ACC_R};
+    rp_S.img[5][2] = 2; rp_S.tex[5][1] = 4;
+    const int blits = g_nbl;
+    rp_dispatch(&g_fake_cmd, &dp, NULL); rp_S.skey_ok &= ~(1u << 5);
+    CHECK(g_ndisp == dispatches && g_nbl == blits && nvn_unimpl_count("sparse", "dispatch") == 3);
+    CHECK(strstr(cap_line, "ser=9365 ") && !(rp_tex_debug_state(ok.serial) & 4));
+    rp_op_dlss(&g_fake_cmd, &(p_dlss){.tex={[DLT_COLOR]=&ok, [DLT_OUTPUT]=&big}}, NULL);
+    CHECK(nvn_unimpl_count("sparse", "dispatch") == 4);
+    CHECK(cap_red == red + 3 && cap_creates == made && !(rp_tex_debug_state(big.serial) & 4));
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
+}
+
 int main(void) {
+    t_sp_cap();
+    t_sp_cap_ops();
+    t_sp_cap_pool(1, 0);
+    t_sp_cap_pool(1, 1);
+    t_sp_cap_pool(0, 0);
+    t_sp_cap_pool_delta();
+    t_sp_cap_bindings();
     t_sp_content();
     t_sp_steady();
     t_sp_changes();

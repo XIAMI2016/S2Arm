@@ -36550,3 +36550,4 @@ key	cf31353714388065	ff13cc9c52c5796e
 key	cf31353714388065	ff2c3033e5655780
 key	cf31353714388065	ff5c43699a887e34
 key	cf31353714388065	ffcd8b599c81077d
+step	cf31353714388065	522b81ea927aae9e	2	宽屏几何求值 SpirvPosSlice.Eval 多出 y 轴 NDC 范围（一款大型 3D 游戏竖向半屏界面快照判 CenterNative）：只改宽屏核心的几何求值，不改译出内容。合 main fb5453ce5 后在合并后源码上重出，苹果侧 1 款 5798 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal）（#3417 接手：变基到 main 后改接 cf31353714388065 → 522b81ea927aae9e，本支与 main 的译出器源码只差这一处 SpirvPosSlice）；维护方复测：main 与本支两棵树各翻两款现成包（19612 + 41984 = 61596 键），产物变了 0 键（同树翻两遍自检 0 键）；安卓不走 Eval（宽屏几何判据只在 Metal 宿主调），SPIR-V 产物不受影响

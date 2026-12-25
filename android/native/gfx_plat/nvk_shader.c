@@ -974,7 +974,7 @@ static int request_texture_fact(uint32_t fmt, uint32_t target, uint32_t layers,
 
 // 图像高槽（c2 字 72 + 2×槽）没出编译事实的原因（#999；只记录，不改行为）。fill_facts 的高槽循环对下面三种情形静默跳过；
 // 编译器随后若按「image 句柄没有同字直接事实」拒绝这份程序，拒收时按这份请求当时记下的原因说清是哪一种（reject_context）。
-enum { IMGF_GIVEN = 0, IMGF_UNBOUND, IMGF_NO_TEXTURE, IMGF_NO_FACT };
+enum { IMGF_GIVEN = 0, IMGF_UNBOUND, IMGF_NO_TEXTURE, IMGF_NO_FACT, IMGF_DEFAULT };   // IMGF_DEFAULT：组合槽号没登记，给的是池缺省事实
 struct img_miss { uint8_t why; int32_t id; uint32_t handle, fmt, target, layers; };
 struct facts {
     struct s2a_compile_graphics_src gfx;
@@ -985,6 +985,7 @@ struct facts {
     uint32_t ubo_bytes[RP_PROG_STAGES][16];   // 用户常量缓冲绑定字节数（0 = 没绑）；QueryTextureArrayLengthFromBuffer 的按阶段长度来源
     struct img_miss img[RP_PROG_STAGES][8];   // [阶段][高槽]：why = IMGF_*（0 = 事实给了）
     struct img_miss sep[RP_PROG_STAGES][128];   // [阶段][c2 分离槽 0..127，字 90 + 2×槽]：同上，供 sep_fact_reject 说清缺事实是哪一种
+    struct img_miss combo[RP_PROG_STAGES][32];  // [阶段][组合槽 0..31，字 8 + 2×槽]：同上，供 combo_fact_reject 说清缺事实是哪一种
     struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
     char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
 };
@@ -1422,7 +1423,10 @@ static void fill_facts(const struct rp_state *S, const struct rp_shader_req *q, 
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 32; slot++) {
         uint64_t h = S->tex[st][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
         const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, slot, (int)id, memo, registry, &tmp);
-        if (!m->valid) continue;   // 表达不了的格式或目标由编译器按缺项拒绝
+        struct img_miss *miss = &f->combo[st][slot];
+        *miss = (struct img_miss){m->snap.present ? IMGF_GIVEN : IMGF_DEFAULT, (int32_t)id, (uint32_t)h, 0, 0, 0};
+        if (m->snap.present) { miss->fmt = m->snap.format; miss->target = m->snap.target; miss->layers = m->snap.layers; }
+        if (!m->valid) { f->combo[st][slot].why = IMGF_NO_FACT; continue; }   // 表达不了的格式或目标由编译器按缺项拒绝，拒收时 combo_reject_context 说清原因
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf->format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf->sampler_type, sizeof f->tsmp[n]);
@@ -3354,6 +3358,40 @@ static void sep_reject_context(const struct work_snap *s, const char *reason, co
     }
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
 }
+// 组合贴图槽缺事实（#3515 真机：一款游戏 fs「QueryTextureIsBuffer has no source (stage=fs,handle=44,cbufSlot=-1)」，每局都有、用它的绘制被跳过）：
+//   组合槽（c2 字 8 + 2×槽，槽 0..31；cbufSlot -1，或 2 回落到 -1）号没登记时宿主给池缺省事实，所以编译器还报缺只剩两种：
+//   登记了但格式 / 目标出不了事实（no_fact，行里带 texture_facts 给的具体原因），或事实给了编译器仍拒（given / given_default：读法不对，换方向查）。
+//   只记录，不改行为；同 sep_reject_context 的口径。
+static void combo_reject_context(const struct work_snap *s, const char *reason, const char *message, const char *key) {
+    if (strncmp(reason, "MISSING_FACT.Query", 18)) return;
+    const char *p = strstr(message, "(stage=");
+    if (!p) return;
+    char sn[8] = ""; long word = 0, cbuf = 0;
+    if (sscanf(p, "(stage=%7[a-z],handle=%ld,cbufSlot=%ld)", sn, &word, &cbuf) != 3) return;
+    if ((cbuf != 2 && cbuf != -1) || word < 8 || word > 70 || (word & 1)) return;
+    int st = -1; for (int k = 0; k < RP_PROG_STAGES; k++) if (!strcmp(sn, ubo_st_name(k))) { st = k; break; }
+    const int slot = (int)((word - 8) / 2);
+    const struct img_miss *m = st >= 0 && st < RP_PROG_STAGES && (s->stages & (1u << st)) ? &s->f.combo[st][slot] : NULL;
+    const char *name = !m ? "combo_fact_stage_unexpected" : m->why == IMGF_NO_FACT ? "combo_fact_no_fact" :
+                       m->why == IMGF_DEFAULT ? "combo_fact_given_default" : "combo_fact_given";
+    nvn_unimpl("shader", name, NULL);
+    static int lines;
+    if (lines >= REJECT_LINES_MAX) return;
+    lines++;
+    char line[480];
+    int n = snprintf(line, sizeof line, "combo_fact_reject reason=%s stage=%s word=%ld cbuf=%ld slot=%d key=%s", name + strlen("combo_fact_"), sn, word, cbuf, slot, key);
+    if (m && n > 0 && (size_t)n < sizeof line) {
+        n += snprintf(line + n, sizeof line - (size_t)n, " handle=0x%x texture=%ld", m->handle, (long)m->id);
+        if (m->why != IMGF_DEFAULT && n > 0 && (size_t)n < sizeof line)
+            n += snprintf(line + n, sizeof line - (size_t)n, " format=0x%x target=%u layers=%u", m->fmt, m->target, m->layers);
+        if (m->why == IMGF_NO_FACT && n > 0 && (size_t)n < sizeof line) {
+            struct s2a_nvn_texture_fact nf; char why[96] = "";
+            (void)request_texture_fact(m->fmt, m->target, m->layers, &nf, why, sizeof why);
+            snprintf(line + n, sizeof line - (size_t)n, " why=%s", why);
+        }
+    }
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
+}
 static void reject_context(const struct work_snap *s, const char *reason, const char *message) {
     char key[RP_PROG_STAGES * 16 + 1] = "", line[400];
     int o = 0;
@@ -3366,6 +3404,7 @@ static void reject_context(const struct work_snap *s, const char *reason, const 
         nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
     }
     sep_reject_context(s, reason, message, key);
+    combo_reject_context(s, reason, message, key);
     const char *img = strstr(message, "[kind=image ");
     if (!img || strcmp(reason, "cbuf_handle_unsupported")) return;
     const int st = !strncmp(message, "vs:", 3) ? 0 : !strncmp(message, "fs:", 3) ? 1 : !strncmp(message, "gs:", 3) ? 2 : -1;   // 消息以阶段名开头

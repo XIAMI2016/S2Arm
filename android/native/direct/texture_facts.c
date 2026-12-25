@@ -135,7 +135,8 @@ static int int_to_float_format(uint32_t f) {   // UI2F / I2F：整数存储按�
 
 // 缓存：本函数是 (nvn_format, nvn_target, layers) 的纯函数，而逐笔 draw 会对同一批纹理
 // 反复调用它（实测 22 条/笔 × 274 笔/帧）。命中省掉格式表线性查找 + 两次 snprintf + strstr。
-// 直接映射、容量小、只由渲染线程访问；失败结果也缓存（否则未映射格式会每笔重算）。
+// 直接映射、容量小、只由渲染线程访问；失败结果也缓存（否则未映射格式会每笔重算），连同当时的具体原因：
+// 命中失败项时回原句，不回笼统的「已缓存」——拒收上下文（nvk_shader.c combo_reject_context）要按原因定是哪种格式 / 目标缺口（#3515）。
 static int s2a_nvn_texture_fact_compute(uint32_t nvn_format, uint32_t nvn_target, uint32_t layers,
                                         struct s2a_nvn_texture_fact *out, char *why, size_t why_size);
 #define FACT_MEMO 64
@@ -143,6 +144,7 @@ static struct {
     uint32_t fmt, target, layers;
     int ok;
     struct s2a_nvn_texture_fact v;
+    char why[96];
 } g_fact_memo[FACT_MEMO];
 
 int s2a_nvn_texture_fact(uint32_t nvn_format, uint32_t nvn_target, uint32_t layers,
@@ -157,13 +159,15 @@ int s2a_nvn_texture_fact(uint32_t nvn_format, uint32_t nvn_target, uint32_t laye
         if (g_fact_memo[k].fmt == nvn_format && g_fact_memo[k].target == nvn_target &&
             g_fact_memo[k].layers == layers) {
             if (g_fact_memo[k].ok) { *out = g_fact_memo[k].v; return 0; }
-            setwhy(why, why_size, "NVN 纹理格式/目标未映射（已缓存）");
+            setwhy(why, why_size, g_fact_memo[k].why);
             return -1;
         }
-        int rc = s2a_nvn_texture_fact_compute(nvn_format, nvn_target, layers, out, why, why_size);
+        char w[sizeof g_fact_memo[k].why] = "";
+        int rc = s2a_nvn_texture_fact_compute(nvn_format, nvn_target, layers, out, w, sizeof w);
         g_fact_memo[k].fmt = nvn_format; g_fact_memo[k].target = nvn_target; g_fact_memo[k].layers = layers;
         g_fact_memo[k].ok = (rc == 0);
         if (rc == 0) g_fact_memo[k].v = *out;
+        else { memcpy(g_fact_memo[k].why, w, sizeof w); setwhy(why, why_size, w); }
         return rc;
     }
 }
@@ -223,13 +227,34 @@ int s2a_nvn_default_texture_fact(int64_t id, int32_t pool_base, uint32_t pool_n,
     return in_pool;
 }
 
+// 三分量格式在编译器格式枚举里没有名字。采样缓冲贴图在编译器里只用格式定数值类与是否 SNORM，取同分量类型、同位宽的四分量名，
+//   编出的代码与那种四分量缓冲相同；视图格式仍由回放按真实 NVN 格式建（rp_draw.c tbuf_prepare）。#3515 一款游戏片元着色器的
+//   RGB32F 缓冲贴图原先因此整个着色器拒收、3D 场景全黑。SNORM 三分量不映射：回放只给六种 SNORM 换 SINT 视图，没有三分量的，照旧拒
+static uint32_t buffer_rgb_sibling(uint32_t f) {
+    switch (f) {
+    case NVN_FORMAT_RGB8: return NVN_FORMAT_RGBA8;
+    case NVN_FORMAT_RGB8UI: return NVN_FORMAT_RGBA8UI;
+    case NVN_FORMAT_RGB8I: return NVN_FORMAT_RGBA8I;
+    case NVN_FORMAT_RGB16F: return NVN_FORMAT_RGBA16F;
+    case NVN_FORMAT_RGB16: return NVN_FORMAT_RGBA16;
+    case NVN_FORMAT_RGB16UI: return NVN_FORMAT_RGBA16UI;
+    case NVN_FORMAT_RGB16I: return NVN_FORMAT_RGBA16I;
+    case NVN_FORMAT_RGB32F: return NVN_FORMAT_RGBA32F;
+    case NVN_FORMAT_RGB32UI: return NVN_FORMAT_RGBA32UI;
+    case NVN_FORMAT_RGB32I: return NVN_FORMAT_RGBA32I;
+    default: return 0;
+    }
+}
+
 int s2a_nvn_texture_buffer_fact(uint32_t nvn_format, struct s2a_nvn_texture_fact *out,
                                 char *why, size_t why_size) {
     // Producers may supply this fact; replay must still reject a BUFFER
     // resource until its binding is supported.
-    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN || !format_name(nvn_format)) {
+    // 编译器对缓冲贴图要真格式名（Ryujinx ResourceManager 定数值类、TexturePass 判 SNORM 规范化都调 QueryTextureFormat，Unknown 即拒）
+    const uint32_t named = format_name(nvn_format) ? nvn_format : buffer_rgb_sibling(nvn_format);
+    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN || !named || !format_name(named)) {
         setwhy(why, why_size, "buffer texture format is not mapped");
         return -1;
     }
-    return s2a_nvn_texture_fact_compute(nvn_format, NVN_TEXTURE_TARGET_BUFFER, 1, out, why, why_size);
+    return s2a_nvn_texture_fact_compute(named, NVN_TEXTURE_TARGET_BUFFER, 1, out, why, why_size);
 }

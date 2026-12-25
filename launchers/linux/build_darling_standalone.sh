@@ -88,10 +88,17 @@ for directory in "$SOURCE"/src/external/*/; do
     fi
 done
 
-# S2Arm patches on Darling submodules (launchers/linux/darling-patches/<file>.patch, applied in the submodule
-# named by PATCHES below).  Both are what Apple's Metal pipeline translator (metal-tt → air-nt → wrapper-nt.dylib →
-# lib/libapplegpu*-nt.dylib) needs to run; metal / metallib alone run without them.  Re-runs keep an applied patch.
-PATCHES="src/external/libtrace:libtrace-os-crash-msg src/external/dyld:dyld-preflight-loaded"
+# S2Arm patches on Darling (launchers/linux/darling-patches/<file>.patch, applied in the repository or submodule
+# named by PATCHES below; "." is Darling itself).  Re-runs keep an applied patch.
+#  - libtrace-os-crash-msg, dyld-preflight-loaded: what Apple's Metal pipeline translator (metal-tt → air-nt →
+#    wrapper-nt.dylib → lib/libapplegpu*-nt.dylib) needs to run; metal / metallib alone run without them.
+#  - mldr-commpage-fixed: map the commpage at its fixed address or re-exec (named error after 3 tries).  When the
+#    randomized initial stack sat over it, the commpage silently went elsewhere and the guest read 0 CPUs there
+#    (integer divide-by-zero in libsystem_malloc; a few pipeline pairs per thousands failed at random).
+#  - sigexc-fatal-self: a fatal signal's default action kills only the guest itself, right away.  It used to be
+#    sent to the whole process group (darlingserver and the parent tool) and the guest then hung as an orphan.
+#  tests/darling_guard_test.py checks the last two on a built install.
+PATCHES="src/external/libtrace:libtrace-os-crash-msg src/external/dyld:dyld-preflight-loaded .:mldr-commpage-fixed src/external/xnu:sigexc-fatal-self"
 for entry in $PATCHES; do
     module=${entry%%:*}; patch=$ROOT/launchers/linux/darling-patches/${entry#*:}.patch
     if git -C "$SOURCE/$module" apply --reverse --check "$patch" 2>/dev/null; then

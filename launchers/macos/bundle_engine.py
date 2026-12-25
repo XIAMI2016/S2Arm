@@ -279,6 +279,13 @@ def strip_debug_maps(root, developer_dir, keep_dir=None):
     return len(machos)
 
 
+def rust_job_env(c, rust_pin):
+    """交给 c.run 起 cargo 的环境：以作业层 c.env() 为底（DEVELOPER_DIR、缓存目录、LC_ALL 等都在里面）再加钉的 RUSTUP_TOOLCHAIN。
+    12-24：原先不带底的 rust_pin.env 以 os.environ 为底，替掉了作业层环境——门禁里只有 S2A_DEVELOPER_DIR、没有 DEVELOPER_DIR，
+    core.run 记工具链那行 KeyError，Mac 发版构建从 rustpin（cbed02280）起连红"""
+    return rust_pin.env(c.env())
+
+
 def bundle(destination, developer_dir):
     c = Context(dict(schema=1, taskId="bundle-engine", operation="prepareEngine", engineDir=str(ROOT),
                      privateRoot=str(ROOT / "build/macos/engine-build"), developerDir=developer_dir))
@@ -386,7 +393,7 @@ def bundle(destination, developer_dir):
     cargo = find_cargo() or str(Path.home() / ".cargo/bin/cargo")   # PATH → $HOME → 真实用户家目录（门禁步 HOME 是沙箱家目录；12-12）
     # 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于机器的 rustup default），对不上就红，不吃缺省工具链
     sys.path.insert(0, str(ROOT / "tools")); import rust_pin
-    rust_env = rust_pin.env()
+    rust_env = rust_job_env(c, rust_pin)
     if (why := rust_pin.verify(cargo, rust_env)):
         raise SystemExit(f"【红】编 devpush / selfsign：{why}")
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml", "--target-dir", ROOT / "build/devpush"],

@@ -25,6 +25,7 @@ void rp_op_copy_t2b(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
     const tex_t *t = o->tex;
     if (!c) return;   // 本段未建立，提交本身已失败。
     if (!t) { nvn_unimpl("tex", "t2b_no_texture", rec); return; }
+    if (rp_sparse_blocked(t)) { nvn_unimpl_count_only("sparse", "copy"); return; }
     nvn_texdesc d = t->d;
     rp_fold_1d_desc(&d);
     int target = d.target, is3d = target == NVN_TEXTURE_TARGET_3D;

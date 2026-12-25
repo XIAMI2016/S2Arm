@@ -1142,6 +1142,27 @@ def no_pipelines_notes(d):
     return [NO_PIPELINES, errors.RECOVERY["base_pipelines_missing"]]
 
 
+PIPELINE_FAIL = ".stage_direct_cpso.fail.log"   # 产物根：出包阶段两个管线工具的 --fail-log（pack/stage_direct_cpso.sh；Windows / Linux pack/orch/oneclick_win.py cpso）
+
+
+def pipeline_failures(c, root):
+    """随包管线没编成的每支 / 每对完整输出（出包阶段只落失败的）→ 拷进本任务日志 <任务>-pipelines-fail.log：诊断包按任务收日志目录，
+    完成页这几条提醒的「打开日志」「复制错误摘要」也指它（产物根收尾会清，诊断包不收产物根）。12-24 玩家版出包一对 metal-tt 退出 1，
+    读数只剩一行「applegpu-nt command failed」，原因要靠我们的机器复现。→ 日志路径；没有失败 / 读不出 → None"""
+    try:
+        text = (Path(root) / PIPELINE_FAIL).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.strip():
+        return None
+    dest = c.logs / f"{c.task}-pipelines-fail.log"
+    try:
+        make_dirs(dest.parent); dest.write_text(text, encoding="utf-8")
+    except OSError:
+        return None
+    return dest
+
+
 def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     """出包收尾：这款有 Metal 直连库、包里却一份随包基础管线都没有 → 完成页明说没带上、为什么（不拦出包）；
     Windows 出包机的 Metal 工具出不了某个系统大版本（12-02：Windows 出包机的 32023.850 出不了 iOS 27）→ 明说缺了哪个大版本；
@@ -1151,7 +1172,8 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     if (d / "runtime_only.txt").is_file() or not any(p.is_file() for p in d.glob("b-*/lib.idx") if not p.parent.name.endswith("-vk")):
         return None
     have = {p.name for p in d.glob("pipelines*") if any(p.glob("p*.mtl4archive*"))}
-    out = []
+    out, flog = [], pipeline_failures(c, root)
+    flog = {"log": flog} if flog else {}   # 有失败原文才指过去：没有时照旧指本任务日志
     win = os.name == "nt" if win is None else win
     try:
         rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
@@ -1170,7 +1192,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
             whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包"] if by_tool else []
             whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
             for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
-                c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
+                c.diagnostic(why, code="base_pipelines_missing", severity="warning", **flog); out.append(why)
     if have and src == "default":
         by = {}
         for t in tgts:
@@ -1189,7 +1211,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
             part.append(f"{'iOS ' + v[3:] if v.startswith('ios') else 'macOS ' + v[5:] if v.startswith('macos') else 'Mac'}: {got} / {total}")   # 不带中文标点：译文里原样嵌
     if part:
         why = f"这次随包管线只出了一部分（{' · '.join(part)}），没编成的画面第一次遇到要手机现编"
-        c.diagnostic(why, code="base_pipelines_partial", severity="warning"); out.append(why)
+        c.diagnostic(why, code="base_pipelines_partial", severity="warning", **flog); out.append(why)
     if have or out:
         return "；".join(out) or None
     if unknown and not tgts:
@@ -1198,7 +1220,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         why = "这款没带上随包管线：导出时没选要装的设备，这台电脑也没连过 iPhone / iPad"
     else:
         why = NO_PIPELINES
-    c.diagnostic(why, code="base_pipelines_missing", severity="warning")
+    c.diagnostic(why, code="base_pipelines_missing", severity="warning", **flog)
     return why
 
 

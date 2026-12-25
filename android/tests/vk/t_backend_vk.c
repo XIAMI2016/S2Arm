@@ -5404,10 +5404,15 @@ static void c59a_buffer_view(void) {
                                  : VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
         v = NULL;
         r = nvn_gpu_view_create_buf(b, 0, 16, NVN_FORMAT_R32UI, &v, &e);
-        CHECK(r.code == NVN_GPU_E_UNSUPPORTED && !v,
-              "C59a 模拟缺一种 texel 特性时不可创建双 usage 视图（%d）：%d", i, r.code);
+        // #3515：缺一种 texel 特性（Adreno 830 的 R32G32B32 只有采样纹素）→ 视图建在只声明另一种用途的别名缓冲上，照样建得出
+        CHECK(OK(r) && v != NULL, "C59a 模拟缺一种 texel 特性（%d）时视图应建在别名缓冲上：%d %s", i, r.code, e.why);
         if (v) nvn_gpu_view_release(v);
     }
+    g_texel_feature_mask = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    v = NULL;
+    r = nvn_gpu_view_create_buf(b, 0, 16, NVN_FORMAT_R32UI, &v, &e);
+    CHECK(r.code == NVN_GPU_E_UNSUPPORTED && !v, "C59a 两种 texel 特性都没有时不可创建视图：%d", r.code);
+    if (v) nvn_gpu_view_release(v);
     g_texel_feature_mask = 0;
     const uint64_t offsets[] = {0, 0, 16};
     const uint64_t lengths[] = {0, 15, 4};
@@ -5479,6 +5484,62 @@ static void c59_tbuf(const char *dir) {
         nvn_gpu_view_release(view);
     }
     nvn_gpu_buf_release(input, NULL, NULL); nvn_gpu_buf_release(output, NULL, NULL);
+    nvn_gpu_shader_release(sh);
+}
+
+// C59w（#3515）：只有采样纹素特性时视图建在别名缓冲上。同一段显存先经原缓冲传输写（fill_buf），再经别名视图采样：
+//   读回必须是新值，同步校验（run.sh 开 validate_sync，按显存地址记访问）不得报冒险。挂在原缓冲上的缓冲屏障管不到别名，
+//   这条保住「写 → 纹素读」之间走的是全局内存屏障（派发前的传输屏障 mem_barrier_raw）
+void nvn_gpu_vk_test_xfer_barrier(int on);   // 后端测试钩子（backend_vulkan.c 文件末）
+// no_xfer_bar=1：负对照，第二次派发前撤掉「传输写 → 派发」屏障，同步校验（开 syncval_shader_accesses_heuristic）须报别名上的写后读
+static void c59w_alias_write_then_read(const char *dir, int no_xfer_bar) {
+    nvn_gpu_layout_ent ents[2] = {0};
+    ents[0].cls = NVN_GPU_RES_TBUF; ents[0].access = NVN_GPU_ACC_R;
+    ents[0].binding = 0; ents[0].count = 1; ents[0].stages = 1u << NVN_GPU_SH_CS;
+    ents[1].cls = NVN_GPU_RES_SSBO; ents[1].access = NVN_GPU_ACC_W;
+    ents[1].binding = 1; ents[1].count = 1; ents[1].stages = 1u << NVN_GPU_SH_CS;
+    nvn_gpu_layout lay = {0}; lay.ent = ents; lay.nent = 2;
+    nvn_gpu_shader sh = NULL;
+    nvn_gpu_pipe cp = mk_cpipe(dir, "tbuf.comp", &lay, &sh);
+    CHECK(cp != NULL, "C59w 管线创建失败");
+    if (!cp) { if (sh) nvn_gpu_shader_release(sh); return; }
+    const uint32_t old[4] = {11, 22, 33, 44}, fresh = 0x99u;
+    const uint32_t want[4] = {fresh, fresh, fresh, fresh};
+    nvn_gpu_buf input = make_buf(sizeof old, NVN_GPU_MEM_SHARED, old);
+    nvn_gpu_buf before = make_buf(sizeof old, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf output = make_buf(sizeof old, NVN_GPU_MEM_SHARED, NULL);
+    g_texel_feature_mask = VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;   // 只剩采样纹素 → 视图走别名缓冲
+    nvn_gpu_view view = NULL; nvn_gpu_err e;
+    nvn_gpu_rc r = nvn_gpu_view_create_buf(input, 0, sizeof old, NVN_FORMAT_R32UI, &view, &e);
+    g_texel_feature_mask = 0;
+    CHECK(OK(r) && view, "C59w 别名视图创建失败：%d %s", r.code, e.why);
+    if (view) {
+        // 同一命令里：先经别名读一次旧值（段首的同步在这次派发前用掉），再经原缓冲传输写，再经别名读：
+        //   第二次派发前只有「传输写 → 派发」那一道屏障，读到的必须是新值
+        nvn_gpu_cmd c = begin_cmd();
+        nvn_gpu_set_pipe(c, cp);
+        nvn_gpu_binding b[2] = {0};
+        b[0].ent = 0; b[0].cls = NVN_GPU_RES_TBUF; b[0].u.view = view;
+        b[1].ent = 1; b[1].cls = NVN_GPU_RES_SSBO; b[1].u.b.buf = before; b[1].u.b.len = sizeof old;
+        nvn_gpu_bind(c, NVN_GPU_SH_CS, b, 2);
+        nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);   // 经别名视图读旧值
+        nvn_gpu_fill_buf(c, input, 0, sizeof old, fresh);   // 经原缓冲的传输写
+        nvn_gpu_set_pipe(c, cp);
+        b[1].u.b.buf = output;
+        nvn_gpu_bind(c, NVN_GPU_SH_CS, b, 2);
+        if (no_xfer_bar) nvn_gpu_vk_test_xfer_barrier(0);
+        nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);   // 经别名视图读新值
+        if (no_xfer_bar) nvn_gpu_vk_test_xfer_barrier(1);
+        r = nvn_gpu_cmd_commit(c, 109, on_done, NULL, &e);
+        CHECK(OK(r), "C59w commit：%d %s", r.code, e.why);
+        r = nvn_gpu_fence_wait(109, S2A_TEST_FENCE_NS, &e);
+        CHECK(OK(r), "C59w wait：%d %s", r.code, e.why);
+        CHECK(!memcmp(buf_cpu(before), old, sizeof old), "C59w 写前经别名视图应读到旧值");
+        CHECK(!memcmp(buf_cpu(output), want, sizeof want), "C59w 先写后读：别名视图读到的不是新值（%u %u %u %u）",
+              ((uint32_t *)buf_cpu(output))[0], ((uint32_t *)buf_cpu(output))[1], ((uint32_t *)buf_cpu(output))[2], ((uint32_t *)buf_cpu(output))[3]);
+        nvn_gpu_view_release(view);
+    }
+    nvn_gpu_buf_release(input, NULL, NULL); nvn_gpu_buf_release(before, NULL, NULL); nvn_gpu_buf_release(output, NULL, NULL);
     nvn_gpu_shader_release(sh);
 }
 
@@ -8818,11 +8879,61 @@ static void c690_edge_copy(void) {
     if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
 }
 
+// 单端贴边：14×10 的 4×3 个原块写到 16×16 的 mip 3，再反向拷到另一张小图。
+// 回读整个目标，末行 4 块必须保留原值；反向也逐字节核对，不靠两次拷贝相互抵消。
+static void c690_staged_edge_copy(uint32_t fmt, uint32_t block_bytes, uint64_t signal) {
+    if ((g_dev.bc_decode_mask & (1u << (fmt - 0x41))) || !(nvn_gpu_format_caps(fmt) & NVN_GPU_FMT_SAMPLE)) {
+        printf("C690：格式 %#x 非原生存储，跳过单端贴边拷贝\n", fmt);
+        return;
+    }
+    const uint32_t row = 4 * block_bytes, small = 3 * row, large = 4 * row;
+    const uint32_t usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD;
+    nvn_gpu_tex src = make_tex(14, 10, fmt, usage), back = make_tex(14, 10, fmt, usage), dst = NULL;
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; td.d.format = (int)fmt;
+    td.d.width = td.d.height = 128; td.d.depth = 2; td.d.levels = 4; td.usage = usage;
+    nvn_gpu_err e = {0};
+    nvn_gpu_rc r = nvn_gpu_tex_create(&td, &dst, &e);
+    CHECK(OK(r) && dst, "C690 单端贴边目标图：%d %s", r.code, e.why);
+    nvn_gpu_buf rb = make_buf(large + small, NVN_GPU_MEM_SHARED, NULL);
+    if (src && dst && back && rb) {
+        uint8_t a[12 * 16], b[16 * 16];
+        for (unsigned i = 0; i < small; i++) a[i] = (uint8_t)(17 * (i / block_bytes) + i % block_bytes);
+        for (unsigned i = 0; i < large; i++) b[i] = (uint8_t)(255 - i);
+        const NVNcopyRegion region = {0, 0, 0, 14, 10, 1};
+        nvn_gpu_cmd c = begin_cmd();
+        if (c) {
+            nvn_gpu_tex_upload(c, dst, 3, 1, NULL, b, row, large);
+            nvn_gpu_tex_upload(c, src, 0, 0, NULL, a, row, small);
+            nvn_gpu_copy_tex(c, src, 0, 0, NULL, dst, 3, 1, &region);
+            nvn_gpu_copy_tex(c, dst, 3, 1, &region, back, 0, 0, NULL);
+            nvn_gpu_copy_tex_buf(c, dst, 3, 1, NULL, rb, 0, row, large);
+            nvn_gpu_copy_tex_buf(c, back, 0, 0, NULL, rb, large, row, small);
+            r = nvn_gpu_cmd_commit(c, signal, on_done, NULL, &e);
+            CHECK(OK(r), "C690 单端贴边提交：%d %s", r.code, e.why);
+            if (OK(r)) {
+                r = nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &e);
+                CHECK(OK(r), "C690 单端贴边等待：%d %s", r.code, e.why);
+                if (OK(r)) {
+                    const uint8_t *got = buf_cpu(rb);
+                    CHECK(!memcmp(got, a, small), "C690 格式 %#x 正向 12 块不符", fmt);
+                    CHECK(!memcmp(got + small, b + small, row), "C690 格式 %#x 越写末行", fmt);
+                    CHECK(!memcmp(got + large, a, small), "C690 格式 %#x 反向 12 块不符", fmt);
+                }
+            }
+        }
+    }
+    if (src) nvn_gpu_tex_release(src);
+    if (dst) nvn_gpu_tex_release(dst);
+    if (back) nvn_gpu_tex_release(back);
+    if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
+}
+
 // 每个非法命令都使时间线进入失败终态，调用方为每例另开会话。
 static void c690_bad_region(int k) {
     const uint32_t fmt = NVN_FORMAT_RGB_DXT1_SRGB;
     if ((g_dev.bc_decode_mask & (1u << (fmt - 0x41))) || !(nvn_gpu_format_caps(fmt) & NVN_GPU_FMT_SAMPLE)) return;
-    uint32_t sw = k == 6 ? 6 : 8, dw = k == 7 ? 6 : 8;
+    uint32_t sw = k == 6 ? 6 : k == 7 ? 7 : 8, dw = k == 7 ? 6 : k == 6 ? 7 : 8;
     nvn_gpu_tex src = make_tex(sw, 8, fmt, NVN_GPU_TEX_SAMPLED);
     nvn_gpu_tex dst = make_tex(dw, 8, fmt, NVN_GPU_TEX_SAMPLED);
     if (src && dst) {
@@ -8834,7 +8945,7 @@ static void c690_bad_region(int k) {
         case 3: dr.yoffset = 1; break;
         case 4: sr.width = dr.width = 2; break;
         case 5: sr.height = dr.height = 2; break;
-        case 6: case 7: sr.width = dr.width = 6; break; // 只到其中一张图的边缘
+        case 6: case 7: sr.width = dr.width = 6; break; // 6 贴边，另一端宽 7，放不下补齐后的 8
         }
         nvn_gpu_cmd c = begin_cmd(); nvn_gpu_err e = {0};
         if (c) {
@@ -13188,6 +13299,21 @@ int main(int argc, char **argv) {
         printf("HIGH_BINDING failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    // #3515 别名缓冲的同步：默认档的层设置不含着色器访存启发，看不见纹素视图上的写后读；这一档由 run.sh 带设置文件单跑
+    if (argc > 2 && (!strcmp(argv[2], "--alias-sync") || !strcmp(argv[2], "--alias-sync-neg"))) {
+        g_desc.host_device = &g_dev;
+        g_desc.app_label = "alias-sync-test";
+        if (!open_backend()) {
+            s2a_vk_device_destroy(&g_dev, 1);
+            return 1;
+        }
+        c59w_alias_write_then_read(argv[1], !strcmp(argv[2], "--alias-sync-neg"));
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C59w close %s", e.why);
+        CHECK(!s2a_vk_device_destroy(&g_dev, 1), "C59w destroy");
+        printf("C59w alias sync failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--compute-warm-core")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "compute-warm-test";
@@ -13495,6 +13621,8 @@ int main(int argc, char **argv) {
     c690_native_bc_image_copy(NVN_FORMAT_RGB_DXT1_SRGB, 8, 1);
     c690_native_bc_image_copy(NVN_FORMAT_RGBA_DXT5, 16, 2);
     c690_edge_copy();
+    c690_staged_edge_copy(NVN_FORMAT_RGB_DXT1_SRGB, 8, 4);
+    c690_staged_edge_copy(NVN_FORMAT_BPTC_UNORM, 16, 5);
     { nvn_gpu_err e690; CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e690)), "C690 close：%d %s", e690.rc.code, e690.why); }
     for (int k = 0; k < 8; k++) {
         if (!open_backend()) return 1;
@@ -13741,6 +13869,14 @@ int main(int argc, char **argv) {
     c48_mismatch(argv[1]);
     nvn_gpu_err e17;
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e17)), "C48 mismatch close：%d %s", e17.rc.code, e17.why);
+    // #3515 别名会话：commit 的 signal 要严格递增（契约 v2），C59 的 105 / 106 在下一会话还要用，这里独占一会话。
+    //   只有采样纹素特性（存储位抹掉）时视图建在别名缓冲上：C59 采样读回须与输入一致，C59w 先写后读须读到新值
+    if (!open_backend()) return 1;
+    g_texel_feature_mask = VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    c59_tbuf(argv[1]);
+    g_texel_feature_mask = 0;
+    c59w_alias_write_then_read(argv[1], 0);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e17)), "#3515 别名会话 close：%d %s", e17.rc.code, e17.why);
     if (!open_backend()) return 1;
     // 成功路径同会话；C58a–c 预期失败提交，每个独占会话（失败段进终态，关会话重开恢复）。
     c56_push_fs(argv[1]);

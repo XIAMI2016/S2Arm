@@ -433,6 +433,11 @@ static void wd_reaspect_to(int sw, int sh) {
     g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = (was > 0 || g_wd_restore) && g_wd == 0;
     pthread_mutex_unlock(&g_wd_mu);
     g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
+    // Back to 16:9 (core off): wd_draw no longer runs, so the per-draw 16:9 sampling remap would keep the last widened draw's value and uvx_fill would read the centre rows
+    //   of a game-size storage (12-06 title 01007960049A0000 Duo cutscene, picture shifting 90 rows per pass; t_nvn_wdrevert ②)
+    //   Storages tex_widen grew go back to the game size now, keeping their centre region (tex_shrink_native): the refit below as each target is next
+    //   drawn copies the top-left rows and never reaches a grown storage that is only sampled after the revert (t_nvn_wdrevert ③④⑥)
+    if (g_wd_restore) { g_wd_uvx = 0; g_wd_uvext = 0; int k = tex_shrink_grown(); MLOG("S2Arm widen: revert to 16:9 shrank %d widened storages to the game size (centre region kept)", k); }
     MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; render targets are refitted to the new size as they are next used",
          sw, sh, (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky());
 }
@@ -749,7 +754,7 @@ static void wd_rscale(float fs, int n, const uint8_t *ix, const float *v, float 
 //   不然这个程序按真实像素坐标画（同通用模式 RealPx：不除片元坐标、不写取图倍率）。返回项数
 // 调用方已持 g_rmu（encode_args_ 遍历绑定时持着它：内部分辨率 rs_support 从那里调）；不持锁的调用方用下面的 wd_tex_scales
 static int wd_tex_scales_locked(const NvShader *fs, float tk, uint8_t *ix, float *v, float tky, float *vy) {   // tky / vy：纵向同理（窄屏加高的贴图：实际存储高 ÷ 客体高）
-    int n = 0; if (!fs || fs->exact != 1) return 0;
+    int n = 0; if (!fs || (fs->exact != 1 && !fs->wd_fragc_imgw)) return 0;
     for (int i = 0; i < fs->nts; i++) {
         unsigned reg = fs->ts[i].reg; uint64_t h = fs->ts[i].img ? (reg < 32 ? S.img[1][reg] : 0) : tex_slot_h(S.tex[1], S.img[1], reg); int tid = (int)(h & 0xfffff);
         float r = 1.0f, ry = 1.0f;
@@ -813,6 +818,10 @@ static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) 
         MLOG("S2Arm widen trace: frame %llu dispatch %s: %d image(s)%s%s, groups x %u%s", (unsigned long long)g_wd_frame, cs->key, nim, il, on_wide ? " widened" : "", *gx, nx < 0 && on_wide ? " (not per pixel, as given)" : ""); }
     pthread_mutex_unlock(&g_wd_mu);
 }
+static uint64_t g_wd_pb_frame = ~0ull, g_wd_pb_src, g_wd_pb_dst;
+static __strong id<MTLTexture> g_wd_pb_sm;
+// Snapshot target and source hold the same canvas (t_nvn_wdpreblit): canvas units, not storage, since internal resolution scales one and not the other
+static int wd_pb_same_canvas(id<MTLTexture> a, id<MTLTexture> b) { return rs_cw(a) == rs_cw(b) && rs_ch(a) == rs_ch(b); }
 static void wd_draw(NvProg *pr) {
     if (__builtin_expect(g_wd_prof < 0, 0)) g_wd_prof = getenv("S2A_WIDEN_PROF") != NULL;
     pthread_mutex_lock(&g_wd_mu);
@@ -886,7 +895,8 @@ static void wd_draw_(NvProg *pr) {
         for (int st = 0; st < 5; st++) if (g_wd_had[st]) { for (int r = 0; r < 16; r++) g_wd_gpu[st][r] = 0; g_wd_had[st] = 0; g_args_dirty[st] = 1; }
         return;
     }
-    in.target_scale = 1; in.flags = (c0 ? S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES : 0) | (c0 && !(S.color.blend_en & 1) && (S.chmask.mask & 0xf) == 0xf ? S2A_WIDEN_DRAW_OPAQUE : 0) | (pr->sh[1] && pr->sh[1]->fragc && pr->sh[1]->exact != 0 ? S2A_WIDEN_DRAW_FRAGCOORD : 0)
+    int c0_write = c0 && (S.chmask.mask & 0xf) != 0;
+    in.target_scale = 1; in.flags = (c0_write ? S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES : 0) | (c0_write && !(S.color.blend_en & 1) && (S.chmask.mask & 0xf) == 0xf ? S2A_WIDEN_DRAW_OPAQUE : 0) | (wd_shader_fragc_ok(pr->sh[1]) ? S2A_WIDEN_DRAW_FRAGCOORD : 0)
                | (d0 && S.ds.dt && S.ds.dw ? S2A_WIDEN_DRAW_DEPTH_WRITE : 0) | (g_wd_inst > 1 ? S2A_WIDEN_DRAW_INSTANCED : 0) | (g_wd_vc > 6 ? S2A_WIDEN_DRAW_PATCHES : 0);   // 写深度（同 pso 的 depthWriteEnabled：要深度目标与深度测试）：核心不外推   // 读片元坐标：核心给屏幕尺寸常量原值、片元坐标按 frag_scale_x 除回客体坐标；
     //   本回放层把颜色清屏（OP_CLEAR_COLOR → s2a_widen_target_cleared）、贴图拷贝（copy_t2t）、计算写图像（wd_dispatch）都报给核心：核心据此判放宽目标两侧带本帧有没有确定内容（S2A_WIDEN_DRAW_WRITES）；
     //   颜色目标 0 不混合、四通道全写 = 不透明（S2A_WIDEN_DRAW_OPAQUE：本帧第一笔不透明铺满全宽就不用先清两侧）
@@ -924,7 +934,9 @@ static void wd_draw_(NvProg *pr) {
         } }
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (sh) in.shader[st] = wd_sh(st, sh); wd_bind_stage(st, sh); }
     s2a_widen_draw_out out; s2a_widen_emit_info info;
-    g_wd_mode = s2a_widen_draw_info(&in, &out, &info); wd_uvx_set(g_wd_mode);
+    g_wd_mode = s2a_widen_draw_info(&in, &out, &info);
+    int fc_center = g_wd_mode == S2A_WIDEN_CENTER && (in.flags & S2A_WIDEN_DRAW_FRAGCOORD) != 0;
+    wd_uvx_set(fc_center ? S2A_WIDEN_HOR : g_wd_mode);   // CenterNative + gl_FragCoord: gl_FragCoord is already in widened target space; divide by target k/ky below and skip uvx_fill (+pad would double-shift)
     // 纯 2D 帧：数各目标的 HOR 笔数（上屏时取最多的作世界目标）。回退中没有笔按放宽画，改数全部笔——
     //   否则回退期间游戏换了目标（植物大战僵尸开机黑屏回退后第 335 次出图起）新目标进不了小环，再不放哨兵、回退锁死
     if ((g_wd_mode == S2A_WIDEN_HOR || g_p2_fb) && c0 && s2a_widen_pure2d()) {
@@ -934,10 +946,12 @@ static void wd_draw_(NvProg *pr) {
     static __strong id<MTLTexture> c0_last; static uint64_t c0_ser = ~0ull, c0_gen = ~0ull;
     id<MTLTexture> c0m = nil; int c0m_ok = 0;
     if (c0 && c0->serial == c0_ser && c0_gen == g_ser_gen) { c0m = c0_last; c0m_ok = 1; }
-    { float tk = 1.0f, tky = 1.0f; if ((g_wd_mode == S2A_WIDEN_SCALEK || g_wd_mode == S2A_WIDEN_HOR) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } NSUInteger mw = c0m.width, mh = c0m.height; if (mw) tk = (float)mw / (float)c0->d.width; if (mh && c0->d.height) tky = (float)mh / (float)c0->d.height; }
+    { float tk = 1.0f, tky = 1.0f; if ((g_wd_mode == S2A_WIDEN_SCALEK || g_wd_mode == S2A_WIDEN_HOR || fc_center) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } NSUInteger mw = c0m.width, mh = c0m.height; if (mw) tk = (float)mw / (float)c0->d.width; if (mh && c0->d.height) tky = (float)mh / (float)c0->d.height; }
       uint8_t six[72]; float sv[72], svy[72]; int sn = wd_tex_scales(pr->sh[1], tk, six, sv, tky, svy);
       int fc = (in.flags & S2A_WIDEN_DRAW_FRAGCOORD) != 0;
-      wd_rscale(fc ? out.frag_scale_x : 1.0f, sn, six, sv, fc ? info.frag_scale_y : 1.0f, svy); }
+      float fsx = fc ? (fc_center && c0m && c0 && c0->d.width ? (float)rs_cw(c0m) / (float)c0->d.width : out.frag_scale_x) : 1.0f;
+      float fsy = fc ? (fc_center && c0m && c0 && c0->d.height ? (float)rs_ch(c0m) / (float)c0->d.height : info.frag_scale_y) : 1.0f;
+      wd_rscale(fsx, sn, six, sv, fsy, svy); }
     g_wd_side_on = (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) && s2a_widen_page_sides(g_wd_sides);
     g_wd_row_on = (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) && s2a_widen_page_rows(g_wd_rows);   // 窄屏：页只占中间 [pad, pad+h0) 行，上下两条没人写（10-28 B06）
     wd_trace("core", &in, ntx, tx);
@@ -945,6 +959,22 @@ static void wd_draw_(NvProg *pr) {
     { float ue = 0; if ((out.flags & S2A_WIDEN_OUT_UV_EXTEND) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } id<MTLTexture> ct = c0m; if (ct && rs_cw(ct) > c0->d.width) ue = (float)rs_cw(ct) / (float)c0->d.width; }
       wd_uvext_set(ue); }
     if (c0m_ok && c0) { c0_last = c0m; c0_ser = c0->serial; c0_gen = g_ser_gen; }
+    // Partial-canvas opaque 2D snapshot from a widened source onto a widened target (e.g. Frostpunk UI overlay snapshots on 3-buffer swapchains):
+    // CenterNative aligns the middle 16:9 [pad, pad+h0) band, but Hor UI widgets whose geometry extends slightly beyond y_game < 0 or > 720 (e.g. top bar and top of -30C dial)
+    // sample the swapchain outside [pad, pad+h0) and read black if those bands were never populated. Seed the target in-pass once per frame (without ending the pass or flushing ubd).
+    if (g_wd_mode == S2A_WIDEN_CENTER && (in.flags & S2A_WIDEN_DRAW_OPAQUE) && !d0 && ntx == 1 && c0 && c0->serial != txt[0].serial &&
+        (g_wd_pb_frame != g_wd_frame || g_wd_pb_dst != c0->serial || g_wd_pb_src != txt[0].serial)) {
+        if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; }
+        id<MTLTexture> sm = tex_mtl(&txt[0]);
+        // Same canvas, compared in canvas units (rs_cw / rs_ch): internal resolution scales the swapchain target and not the snapshot source, so their storages differ
+        //   (1920×1350 vs 1280×900) and a storage-size check never seeded the overhang rows (12-23 Frostpunk day 16: black band over the top HUD, cf9d66ba3e69eac8 reads them)
+        if (c0m && sm && c0m != sm && wd_pb_same_canvas(c0m, sm) &&
+            c0m.textureType == MTLTextureType2D && sm.textureType == MTLTextureType2D &&
+            c0m.sampleCount == 1 && sm.sampleCount == 1 && (rs_ch(c0m) > c0->d.height || rs_cw(c0m) > c0->d.width)) {
+            g_wd_pb_frame = g_wd_frame; g_wd_pb_dst = c0->serial; g_wd_pb_src = txt[0].serial;
+            g_wd_pb_sm = sm;
+        }
+    }
     if (out.want_flat) for (int i = 0; i < ntx; i++) if (tx[i].id == out.want_flat) { wd_flat_want(&txt[i]); break; }   // 核心点名：这张只因尺寸被判有细节、还没量过   // 顶点外推参数（S2A_WIDEN_PUSH_SLOT，回放层 bind_vbufs 绑；不外推的笔核心给 0）
     int any = 0, skipped = 0;
     // 只去掉 CbufEmit 自己会立即返回 0 的槽。上一笔有过改写时仍清地址、标记参数表失效。

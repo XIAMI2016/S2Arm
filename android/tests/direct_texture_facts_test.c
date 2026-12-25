@@ -103,6 +103,28 @@ int main(void) {
         }
         CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA8_UI2F, &f, why, sizeof why) != 0,
               "buffer UI2F does not invent integer sampler semantics");
+        // #3515：三分量缓冲贴图按同分量类型、同位宽的四分量名出事实（编译器 QueryTextureFormat 对 Unknown 即拒）
+        //   表驱动：NVN 全部三分量格式逐个列出（浮点 / 归一 / 无符号整数 / 有符号整数，期望名照编译器 TextureFormat 枚举手写）
+        const struct { uint32_t format; const char *name; } rgb[] = {
+            { NVN_FORMAT_RGB8, "R8G8B8A8Unorm" }, { NVN_FORMAT_RGB8UI, "R8G8B8A8Uint" }, { NVN_FORMAT_RGB8I, "R8G8B8A8Sint" },
+            { NVN_FORMAT_RGB16F, "R16G16B16A16Float" }, { NVN_FORMAT_RGB16, "R16G16B16A16Unorm" },
+            { NVN_FORMAT_RGB16UI, "R16G16B16A16Uint" }, { NVN_FORMAT_RGB16I, "R16G16B16A16Sint" },
+            { NVN_FORMAT_RGB32F, "R32G32B32A32Float" }, { NVN_FORMAT_RGB32UI, "R32G32B32A32Uint" }, { NVN_FORMAT_RGB32I, "R32G32B32A32Sint" },
+        };
+        for (unsigned i = 0; i < sizeof rgb / sizeof rgb[0]; i++) {
+            memset(&f, 0, sizeof f);
+            CHECK(!s2a_nvn_texture_buffer_fact(rgb[i].format, &f, why, sizeof why) &&
+                  !strcmp(f.sampler_type, "buffer") && !strcmp(f.format, rgb[i].name) && f.is_buffer == 1 && f.array_length == 1,
+                  "three-component buffer texture takes the four-component name of the same component type");
+        }
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB8SN, &f, why, sizeof why) != 0,
+              "three-component SNORM buffer has no SINT view replacement and stays rejected");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB16SN, &f, why, sizeof why) != 0,
+              "RGB16SN buffer stays rejected");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA_DXT1, &f, why, sizeof why) != 0,
+              "block-compressed format cannot back a buffer texture");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_DEPTH24_STENCIL8, &f, why, sizeof why) != 0,
+              "depth-stencil format cannot back a buffer texture");
         CHECK(s2a_nvn_texture_buffer_fact(S2A_NVN_FORMAT_UNKNOWN, &f, why, sizeof why) != 0,
               "buffer texture format must have a real mapping");
         CHECK(s2a_nvn_texture_buffer_fact(0x7fffffffu, &f, why, sizeof why) != 0,

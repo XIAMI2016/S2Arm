@@ -349,7 +349,13 @@ namespace S2Arm.Gfx.Widen
             //   同包装层按贴图放宽比改采样坐标（10-26 马车8 主菜单：磨砂底板采样放宽的模糊图，按 k 画就和页里的遮罩错开）
             Frame.NoteCanvas(vpX, vpW, vpH);
             bool page = Frame.TargetWide && !Frame.TargetNative && colorOut && (Frame.PageActive || TryBeginPage(vpX, vpW, vpH, targetScale > 0 ? targetScale : 1f, tex));
-            ViewportMode m = Frame.OnDraw(_reads.AsSpan(0, n), null, out DrawClass cls, page, fragY);
+            bool fullOut = true;
+            if (colorOut && Frame.TargetWide && !Frame.TargetNative && !page && wide && (flags & DrawDepthWrite) == 0 && (Frame.IsOutTarget || Frame.IsPresentedTarget) && GeomCovers != null)
+            {
+                int g = GeomCovers();
+                if (g >= 0) fullOut = Rewriter.Tall ? (g & 2) != 0 : (g & 1) != 0;
+            }
+            ViewportMode m = Frame.OnDraw(_reads.AsSpan(0, n), null, out DrawClass cls, page, fragY, colorOut, fullOut);
             // 拉伸风险（11-06 满屏泛化：大范围默认开的安全网，宿主 runtime/src/qprompt_host.c 按局内窗口判、命中自动退回 16:9）。只数「放宽目标上、挂着深度目标、
             //   写颜色、不在 16:9 原比例页里」的场景笔（3D 世界）：
             //   对 = 读到改写过的 16:9 镜头（Hor），或读到游戏自己已按屏幕比算的镜头（WideProjection，按 k 放宽视口正好），或采样了放宽贴图（整屏后处理 / 合成）；
@@ -619,8 +625,7 @@ namespace S2Arm.Gfx.Widen
         bool GeomAllows()
         {
             int g = GeomCovers?.Invoke() ?? -2;
-            if (g == 1) { GeomShrinkCovered++; return true; }
-            if (g == 0) { GeomShrinkPartial++; return false; }
+            if (g >= 0) { if ((g & 1) != 0) { GeomShrinkCovered++; return true; } GeomShrinkPartial++; return false; }
             if (g == -1) { GeomShrinkUnknown++; return false; }
             GeomShrinkNoSlice++; return true;
         }

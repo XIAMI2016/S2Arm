@@ -10,7 +10,7 @@
 #define MA_STEP (256ull << 20)
 #define MA_SLOTS (1u << 17)
 static const char *const ma_names[NVK_MA_N] = {
-    "tex", "tex-bcdec", "bc-decode-dst", "bc-staging", "bc-shadow", "upload-staging", "frontend-buf", "wsi", "buf-pre", "other",
+    "tex", "tex-bcdec", "bc-decode-dst", "bc-staging", "bc-shadow", "upload-staging", "frontend-buf", "wsi", "buf-pre", "other", "sparse",
 };
 static struct { VkDeviceMemory m; uint64_t bytes; uint32_t cat; } g_ma_tab[MA_SLOTS];
 static pthread_mutex_t g_ma_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -45,9 +45,27 @@ static int ma_cats_locked(char *b, size_t n) {   // 各类别现存量：名字=
 // 理论字节 = Σ级（宽 × 高 × 深 / 块）× 每块字节 × 层 × 采样；BC 现解按解码后的格式，展开格式按展开后的每像素字节。
 enum { MT_BC = 0, MT_INTERNAL, MT_UPLOAD, MT_STORAGE, MT_RT, MT_SAMPLED, MT_NREASON };
 static const char *const mt_names[MT_NREASON] = { "bc-decoded", "internal", "upload", "storage", "gpu-rt", "gpu-sampled" };
-enum { MT_BKT = 2048 };   // 开放寻址、只增不删（存活 0 的桶留着，计数照旧）；满了落进 0 号溢出桶
-typedef struct { int32_t vkfmt; uint32_t nvnfmt, w, h, d, levels, samples, usage, flags; uint8_t reason, used; } mt_key;
-static struct { mt_key k; uint64_t live, bytes, created, destroyed, dangling, theo, req; } g_mt[MT_BKT];
+enum { MT_BKT = 2048, MT_TOTAL = MT_BKT + 2 };   // 开放寻址，满后稠密 / 稀疏分开汇总，避免混算
+typedef struct { int32_t vkfmt; uint32_t nvnfmt, w, h, d, levels, samples, usage, flags; uint8_t reason, used, sparse; } mt_key;
+static struct { mt_key k; uint64_t live, bytes, nominal, created, destroyed, dangling, theo, req; } g_mt[MT_TOTAL];
+// 每个真实物理页持有一份，初始清零。桶内按虚拟绑定量显示，共享页只在首绑 / 末解绑进出合计。
+// PR-2 在映射提交成功后逐页调用，销图前先撤掉全部绑定。这里不动按物理堆块记的 g_ma_total。
+typedef struct { uint64_t bytes, refs; } ma_sparse_page;
+static uint64_t g_mt_sparse_bound;
+static inline int ma_tex_sparse_page(uint32_t b, ma_sparse_page *page, uint64_t bytes, int bind) {
+    if (!page || !bytes || b >= MT_TOTAL) return 0;
+    pthread_mutex_lock(&g_ma_mu);
+    int ok = g_mt[b].k.sparse && g_mt[b].live && (!page->refs || page->bytes == bytes);
+    if (ok && bind) {
+        if (!page->refs++) { page->bytes = bytes; g_mt_sparse_bound += bytes; }
+        g_mt[b].bytes += bytes;
+    } else if (ok && page->refs && g_mt[b].bytes >= bytes) {
+        if (!--page->refs) g_mt_sparse_bound -= bytes;
+        g_mt[b].bytes -= bytes;
+    } else ok = 0;
+    pthread_mutex_unlock(&g_ma_mu);
+    return ok;
+}
 static uint64_t g_mt_created[MT_NREASON], g_mt_destroyed[MT_NREASON], g_mt_dangling, g_mt_dangling_bytes;
 static uint64_t g_mt_pad_n, g_mt_pad_bytes, g_mt_dump_ns; static int g_mt_dump_pending;
 static int g_mt_hold_pending;   // 台阶表报过且有悬着的贴图：下一次贴图 release 时做一遍持有者普查（backend_vulkan.c ma_holders_maybe）
@@ -99,15 +117,18 @@ static uint32_t mt_hash(const mt_key *k) {
 // 建图成功后登记；返回桶号（存在贴图上，拆的时候按它出账）。
 static uint32_t ma_tex_add(const mt_key *key, uint64_t bytes, uint64_t req, uint64_t theo, VkFormat fmt) {
     mt_key k; memcpy(&k, key, sizeof k); k.used = 1;   // 调用方整体清零过（填充字节参与比较）
+    // flags 是建图时的后端标志。小稀疏图用稠密副本时仍按稠密图报。稀疏图 add/del 的 bytes 传名义字节。
+    k.sparse = !!(k.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
     char pad[240]; pad[0] = 0;
     pthread_mutex_lock(&g_ma_mu);
     uint32_t i = mt_hash(&k), n = 0;
     while (g_mt[i].k.used && memcmp(&g_mt[i].k, &k, sizeof k) && ++n < MT_BKT) i = (i + 1) & (MT_BKT - 1);
-    if (n >= MT_BKT) i = 0;   // 表满：混进 0 号桶（形状按 0 号桶最早那张报）
+    if (n >= MT_BKT) i = MT_BKT + k.sparse;
     if (!g_mt[i].k.used) { g_mt[i].k = k; g_mt[i].theo = theo; g_mt[i].req = req; }
-    g_mt[i].live++; g_mt[i].bytes += bytes; g_mt[i].created++;
+    g_mt[i].live++; g_mt[i].created++;
+    if (k.sparse) g_mt[i].nominal += bytes; else g_mt[i].bytes += bytes;
     g_mt_created[k.reason]++;
-    if (theo && req > theo + theo / 2 + (64u << 10)) {
+    if (!k.sparse && theo && req > theo + theo / 2 + (64u << 10)) {
         g_mt_pad_n++; g_mt_pad_bytes += req - theo;
         if (g_mt_pad_n <= 16 || !(g_mt_pad_n & 63))
             snprintf(pad, sizeof pad, "memacct tex-pad #%llu: req=%.2fMiB theo=%.2fMiB (x%.2f) vk %d nvn %#x %ux%ux%u L%u S%u usage %#x flags %#x %s",
@@ -121,15 +142,19 @@ static uint32_t ma_tex_add(const mt_key *key, uint64_t bytes, uint64_t req, uint
 }
 static void ma_tex_dangle(uint32_t b, uint64_t bytes) {   // release 时还被引用：悬着（段 / 视图还拿着）
     pthread_mutex_lock(&g_ma_mu);
-    if (b < MT_BKT) g_mt[b].dangling++;
-    g_mt_dangling++; g_mt_dangling_bytes += bytes;
+    if (b < MT_TOTAL) g_mt[b].dangling++;
+    g_mt_dangling++;
+    if (b < MT_TOTAL && !g_mt[b].k.sparse) g_mt_dangling_bytes += bytes;   // 共享页不能按每图名义量计悬挂字节
     pthread_mutex_unlock(&g_ma_mu);
 }
 static void ma_tex_del(uint32_t b, uint64_t bytes, int dangled) {
     pthread_mutex_lock(&g_ma_mu);
-    if (b < MT_BKT && g_mt[b].k.used) {
+    if (b < MT_TOTAL && g_mt[b].k.used) {
         if (g_mt[b].live) g_mt[b].live--;
-        g_mt[b].bytes -= bytes < g_mt[b].bytes ? bytes : g_mt[b].bytes;
+        if (g_mt[b].k.sparse) {
+            g_mt[b].nominal -= bytes < g_mt[b].nominal ? bytes : g_mt[b].nominal;
+            bytes = 0;
+        } else g_mt[b].bytes -= bytes < g_mt[b].bytes ? bytes : g_mt[b].bytes;
         g_mt[b].destroyed++;
         g_mt_destroyed[g_mt[b].k.reason]++;
         if (dangled) { if (g_mt[b].dangling) g_mt[b].dangling--; if (g_mt_dangling) g_mt_dangling--; g_mt_dangling_bytes -= bytes < g_mt_dangling_bytes ? bytes : g_mt_dangling_bytes; }
@@ -138,7 +163,7 @@ static void ma_tex_del(uint32_t b, uint64_t bytes, int dangled) {
 }
 static _Atomic uint64_t g_mt_mut_saved;   // 建图时 nvk_rt_mutable_min 省掉 MUTABLE_FORMAT 的累计张数（backend_vulkan.c nvn_gpu_tex_create 加；tex-top 行 mut-min=）
 static void ma_tex_dump_maybe(void) {
-    enum { TOP = 15, LINE = 280 };
+    enum { TOP = 15, LINE = 448 };
     static char buf[(TOP + 1) * LINE];   // 只在持 g_ma_mu 时写；打印在锁外，靠 dumping 标志防两个线程同时用
     static int dumping;
     int nl = 0;
@@ -148,8 +173,8 @@ static void ma_tex_dump_maybe(void) {
     const uint64_t now = ma_now_ns();
     if (!g_mt_dump_pending || dumping || (g_mt_dump_ns && now - g_mt_dump_ns < 1000000000ull)) { pthread_mutex_unlock(&g_ma_mu); return; }
     g_mt_dump_pending = 0; g_mt_dump_ns = now; dumping = 1;
-    uint64_t live = 0, bytes = 0;
-    for (uint32_t i = 0; i < MT_BKT; i++) if (g_mt[i].k.used) { live += g_mt[i].live; bytes += g_mt[i].bytes; }
+    uint64_t live = 0, bytes = g_mt_sparse_bound;
+    for (uint32_t i = 0; i < MT_TOTAL; i++) if (g_mt[i].k.used) { live += g_mt[i].live; if (!g_mt[i].k.sparse) bytes += g_mt[i].bytes; }
     uint64_t gi = 0, gr = 0;
     if (nvn_be_tex_counters) nvn_be_tex_counters(&gi, &gr);
     int at = snprintf(buf, LINE, "memacct tex-top @%.0fMiB: live=%llu %.1fMiB dangling=%llu/%.1fMiB pad=%llu/%.1fMiB texmem-pool=%.1fMiB guest-init=%llu guest-rel=%llu mut-min=%llu |",
@@ -160,22 +185,25 @@ static void ma_tex_dump_maybe(void) {
     for (int r = 0; r < MT_NREASON && at > 0 && at < LINE; r++)
         at += snprintf(buf + at, LINE - (size_t)at, " %s=+%llu/-%llu", mt_names[r], (unsigned long long)g_mt_created[r], (unsigned long long)g_mt_destroyed[r]);
     nl = 1;
-    uint8_t taken[MT_BKT]; memset(taken, 0, sizeof taken);
+    uint8_t taken[MT_TOTAL]; memset(taken, 0, sizeof taken);
     for (int t = 0; t < TOP; t++) {
         int best = -1;
-        for (uint32_t i = 0; i < MT_BKT; i++)
-            if (g_mt[i].k.used && !taken[i] && g_mt[i].bytes && (best < 0 || g_mt[i].bytes > g_mt[best].bytes)) best = (int)i;
+        for (uint32_t i = 0; i < MT_TOTAL; i++)
+            if (g_mt[i].k.used && !taken[i] && (g_mt[i].bytes || g_mt[i].nominal) && (best < 0 || g_mt[i].bytes > g_mt[best].bytes)) best = (int)i;
         if (best < 0) break;
         taken[best] = 1;
         const mt_key *k = &g_mt[best].k;
+        char sparse[96] = "";
+        if (k->sparse) snprintf(sparse, sizeof sparse, " sparse nominal=%.2fMiB bound=%.2fMiB",
+                                (double)g_mt[best].nominal / 1048576.0, (double)g_mt[best].bytes / 1048576.0);
         snprintf(buf + (size_t)nl * LINE, LINE,
-                 "memacct tex-top #%d: %.1fMiB live=%llu (+%llu/-%llu dangling %llu) vk %d nvn %#x %ux%ux%u L%u S%u usage %#x flags %#x[%s%s%s%s] %s req=%.2fMiB theo=%.2fMiB",
+                 "memacct tex-top #%d: %.1fMiB live=%llu (+%llu/-%llu dangling %llu) vk %d nvn %#x %ux%ux%u L%u S%u usage %#x flags %#x[%s%s%s%s] %s req=%.2fMiB theo=%.2fMiB%s",
                  t + 1, (double)g_mt[best].bytes / 1048576.0, (unsigned long long)g_mt[best].live, (unsigned long long)g_mt[best].created,
                  (unsigned long long)g_mt[best].destroyed, (unsigned long long)g_mt[best].dangling, k->vkfmt, k->nvnfmt, k->w, k->h, k->d, k->levels,
                  k->samples, k->usage, k->flags,
                  (k->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? "M" : "", (k->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) ? "E" : "",
                  (k->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? "C" : "", (k->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) ? "A" : "",
-                 mt_names[k->reason], (double)g_mt[best].req / 1048576.0, (double)g_mt[best].theo / 1048576.0);
+                 mt_names[k->reason], (double)g_mt[best].req / 1048576.0, (double)g_mt[best].theo / 1048576.0, sparse);
         nl++;
     }
     if (g_mt_dangling) __atomic_store_n(&g_mt_hold_pending, 1, __ATOMIC_RELAXED);

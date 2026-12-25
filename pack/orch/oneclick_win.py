@@ -895,6 +895,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     Mac 包（plat='macos'，Linux / Windows 出给 Mac）：出包机看不到那台 Mac，作业层没给目标就出表里全部 macOS「架构 × 大版本」（S2A_PSO_ARCHS_ALL=1，
     宁多不缺），Mac 宿主按本机大版本取 pipelines.macos<大版本>（graphics/nvn/gfx/nvn/pso_archive.h par_bundle_dir）。
     原先 Windows 一键出包没有这一段，Windows 出的包一份随包管线都没有、首遇全靠设备现编（12-02 根因②）；Linux 出包 12-08 前同样没有。出不了照常出包：打黄、记事件，作业层完成页明说没带上"""
+    fl = run.out / 'cpso.fail.log'; fl.unlink(missing_ok=True)   # 没编成的每支 / 每对完整输出（两个工具的 --fail-log，只落失败的）：组工作根时拷成 .stage_direct_cpso.fail.log，作业层收尾带进完成页和诊断包
     cnt = run.out / 'cpso.count'; cnt.unlink(missing_ok=True)   # 各大版本基础管线「出 \t 共」（base_pipelines.py --count）：组工作根时拷成 .stage_direct_cpso.count，完成页读
     if not dlib or not Path(dlib).is_dir():
         return
@@ -924,7 +925,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     got, miss, broke, none = [], [], [], []   # 出了 / 工具出不了这个大版本 / 别的原因没编成 / 没有可提前编的
     for osv in sorted({int(r[1]) for r in rows}, reverse=True):
         archs = sorted({r[0] for r in rows if int(r[1]) == osv}); out = Path(dlib) / f'pipelines.{plat}{osv}'
-        arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '-j', str(jobs)]
+        arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '--fail-log', mixed(fl), '-j', str(jobs)]
         rcs, why = [], ''
         try:
             for tool in ('cs_pipelines', 'base_pipelines'):
@@ -1379,6 +1380,7 @@ def main(argv=None):
         if (WIN or LINUX) and a.target in ('ios', 'mac'): cpso(run, dlib, a.jobs, tid, 'ios' if a.target == 'ios' else 'macos')
         w = run.step('组工作根', lambda: product(run, cur, dlib))
         if (run.out / 'cpso.count').is_file(): shutil.copy2(run.out / 'cpso.count', w / '.stage_direct_cpso.count')   # 完成页读（pack/jobs/ipa.py base_pipelines_note）
+        if (run.out / 'cpso.fail.log').is_file(): shutil.copy2(run.out / 'cpso.fail.log', w / '.stage_direct_cpso.fail.log')   # 作业层收尾拷进任务日志（pack/jobs/ipa.py pipeline_failures）
         sub_programs(run, a, x, w, src_dir)
         te, th = tool_error(w, cur)
         if a.target == 'ios':

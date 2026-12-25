@@ -373,6 +373,7 @@ lane_metal() {
   has "$RUNG" m3pack && job pipelines_direct timeout 120 python3 graphics/tools/direct/tests/t_pipelines_direct.py   # Windows 出包：随包管线绕开 metal-tt 的查询锁，头一份内容相同才直调（假工具包）
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
   has "$RUNG" m3pack && job pipelines_memgate timeout 120 python3 graphics/tools/direct/tests/t_pipelines_memgate.py   # 管线出包按内存放行：在编估值之和不超预算、超预算独占、不饿死、实测超估值回写、wait4 量到孙进程（12-18）
+  has "$RUNG" m3pack && job pipelines_faillog timeout 120 python3 graphics/tools/direct/tests/t_pipelines_faillog.py   # 随包管线没编成的每份完整输出落盘（--fail-log）：只落失败的、每份带全部原文、工具级只记真起过进程的那次（假 metal-tt）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
   need_nvn && job fps_plan timeout 60 bash -c 'FPS_PLAN_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh && FPS_PLAN_ONLY=1 FPS_INTERVAL3_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh'

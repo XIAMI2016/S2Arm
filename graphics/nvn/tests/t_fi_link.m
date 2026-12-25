@@ -208,6 +208,50 @@ int main(void) { @autoreleasepool {
                        NSUInteger n = fi_mfx_kept().count; CHECK(n == n0, "⑧ 横竖屏来回换 12 次、尺寸每次都不同：留着的插值器 %lu → %lu 个（期望不变）", (unsigned long)n0, (unsigned long)n); }
           fi_release(g_fi); g_fi = nil; g_fi_state = 0; unsetenv("DM_PRESENT_FI"); }
     }
+    // ⑨ Brightness flicker on a static dark gradient must not generate spurious motion vectors or mosaic pixel blocks (title 010076F0049A2000 chapter map star regression).
+    if (@available(macOS 26.0, iOS 26.0, *)) if (!g_m3) {
+        const int W = 1280, H = 720, N = 6;
+        g_fi = nil; setenv("DM_PRESENT_FI", "1", 1); g_fi_state = -1; s2a_fi_set_live(1);
+        CAMetalLayer *l = [CAMetalLayer layer]; l.device = g_dev; l.pixelFormat = MTLPixelFormatBGRA8Unorm; l.drawableSize = CGSizeMake(W, H); l.framebufferOnly = NO;
+        [g_q4 addResidencySet:l.residencySet];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> srcs[2] = {[g_dev newTextureWithDescriptor:td], [g_dev newTextureWithDescriptor:td]}; res_add(srcs[0]); res_add(srcs[1]); res_commit();
+        uint32_t *px = malloc((size_t)W * H * 4); uint64_t ticket0 = 9000, fake = now_ns();
+        for (int i = 0; i < N; i++) {
+            int bias = (i & 1) ? 10 : 0;   // +-4% old-film projector brightness flicker on a static dark vignette + diagonal rays
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                float dx = (x - W * 0.5f) / (W * 0.5f), dy = (y - H * 0.5f) / (H * 0.5f);
+                float r = sqrtf(dx * dx + dy * dy);
+                int v = (int)(110.f * fmaxf(0.f, 1.f - r * 0.85f)) + (((x + y) & 31) < 2 ? 18 : 0) + bias;
+                if (v < 0) v = 0; if (v > 255) v = 255;
+                px[y * W + x] = 0xFF000000u | (uint32_t)v << 16 | (uint32_t)(v * 4 / 5) << 8 | (uint32_t)(v * 2 / 3);
+            }
+            id<MTLTexture> t = srcs[i & 1];
+            pthread_mutex_lock(&g_pq_mu);
+            while (i >= 2 && g_pq_done < ticket0 + (uint64_t)(i - 2)) { struct timespec ts = {0, 10000000}; pthread_mutex_unlock(&g_pq_mu); nanosleep(&ts, NULL); pthread_mutex_lock(&g_pq_mu); }
+            pthread_mutex_unlock(&g_pq_mu);
+            [t replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4];
+            if (i) fake += 1000000000ull / 30;
+            atomic_store(&g_fake_ns, fake); (void)fi_frame(t, NULL, l, 1.0 / 30, ticket0 + (uint64_t)i); atomic_store(&g_fake_ns, 0);
+        }
+        pthread_mutex_lock(&g_pq_mu);
+        while (g_pq_done < ticket0 + (uint64_t)(N - 1)) { struct timespec ts = {0, 10000000}; pthread_mutex_unlock(&g_pq_mu); nanosleep(&ts, NULL); pthread_mutex_lock(&g_pq_mu); }
+        pthread_mutex_unlock(&g_pq_mu);
+        NvPresentFI *f = g_fi;
+        int nz_blk = -1; float max_mv = -1.f;
+        if (f && f->mvBlocks) {
+            dispatch_semaphore_wait(f->slot_free[1], DISPATCH_TIME_FOREVER); dispatch_semaphore_signal(f->slot_free[1]);
+            size_t bytes = (size_t)(f->bw * f->bh) * 8;
+            id<MTLBuffer> rb = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> c = [[g_dev newCommandQueue] commandBuffer]; id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+            [b copyFromBuffer:f->mvBlocks sourceOffset:0 toBuffer:rb destinationOffset:0 size:bytes]; [b endEncoding]; [c commit]; [c waitUntilCompleted];
+            const float *v = rb.contents; nz_blk = 0; max_mv = 0.f;
+            for (int i = 0; i < f->bw * f->bh; i++) { float m = hypotf(v[2 * i], v[2 * i + 1]); if (m > 0.f) { nz_blk++; if (m > max_mv) max_mv = m; } }
+        }
+        CHECK(nz_blk == 0 && max_mv == 0.f, "⑨ 静态暗部渐变亮度闪烁（±4%%）：误判运动块 %d 个、最大位移 %.1f px（期望 0 / 0.0）", nz_blk, max_mv);
+        free(px); fi_release(g_fi); g_fi = nil; g_fi_state = 0; unsetenv("DM_PRESENT_FI");
+    }
     printf("%s t_fi_link：%u 项，%u 项不符\n", failures ? "✗" : "✓", checks, failures);
     return failures != 0;
 } }

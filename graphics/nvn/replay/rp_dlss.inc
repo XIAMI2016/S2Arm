@@ -157,6 +157,7 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
     if (!c) return;
     const tex_t *tc = d ? d->tex[DLT_COLOR] : NULL, *to = d ? d->tex[DLT_OUTPUT] : NULL;
     if (!tc || !to || !tc->serial || !to->serial) { nvn_unimpl("dlss", "missing_texture", rec); return; }
+    for (int i = 0; i < DLT_N; i++) if (rp_sparse_blocked(d->tex[i])) { sparse_skip(1); return; }
     if (rp_fold_1d_target(tc->d.target) != NVN_TEXTURE_TARGET_2D || tc->d.samples > 1 ||
         rp_fold_1d_target(to->d.target) != NVN_TEXTURE_TARGET_2D || to->d.samples > 1) {
         nvn_unimpl("dlss", "target_not_2d", rec); return;

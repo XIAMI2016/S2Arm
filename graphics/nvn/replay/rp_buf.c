@@ -1914,6 +1914,7 @@ static void clear_xfer_tex(nvn_gpu_cmd c, const tex_t *t, uint32_t level) {
 void rp_op_copy_b2t(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
     const tex_t *t = o->tex;
     if (!t || !c) return;
+    if (rp_sparse_blocked(t)) { nvn_unimpl_count_only("sparse", "copy"); return; }
     nvn_fmt_info fi;
     if (!nvn_fmt_info_of(t->d.format, &fi) || o->r.width <= 0 || o->r.height <= 0 || o->r.depth < 0) {
         nvn_unimpl("tex", "b2t_bad_format_or_region", rec); return;
@@ -1997,6 +1998,8 @@ void rp_op_copy_b2t(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
 // 降采样记录（DM_COPY_RESOLVE）单独处理。普通二维颜色拷贝的缩放、换格式、镜像由后端执行，多重采样颜色源先逐纹素平均。
 void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) {
     const tex_t *s = o->src, *d = o->dst; if (!s || !d || !c) return;
+    const int src_blocked = rp_sparse_blocked(s), dst_blocked = rp_sparse_blocked(d);
+    if (src_blocked || dst_blocked) { nvn_unimpl_count_only("sparse", "copy"); return; }
     // 内部分辨率（rp_rscale.h）：S1 不做两边比例不同的缩放拷贝，碰到缩放存储先把它换回原尺寸（通道已由回放循环收掉；关着时一句返回）
     if (rp_rs_on()) {
         rp_rs_native(c, s, (o->flags & DM_COPY_RESOLVE) ? "多重采样解析 / 降采样拷贝的源" : "贴图拷贝的源");

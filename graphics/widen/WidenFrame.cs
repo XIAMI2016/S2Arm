@@ -113,6 +113,7 @@ namespace S2Arm.Gfx.Widen
         // 常驻集合只收「选出的就是上屏图本身」的交换链图；按采样选出的合成源（≠ 上屏图）只当本次 T_out、下次选出别的就不算（10-23 暗黑2 物品栏：开局第一次上屏误选合成图 6，
         // 留在集合里后每帧画在 6 上的全画布压暗遮罩被判成界面层收进中间，16:9 边界亮度跳 7.6）
         readonly List<uint> _outs = new(2); readonly HashSet<uint> _outFresh = new(); uint _pres1, _pres2; bool _dbl;
+        readonly HashSet<uint> _presented = new();   // Swapchain buffers seen by OnPresent (for partial-canvas UI snapshot detection even on 3-buffer swapchains where _out is the upstream composite target)
 
         /// <summary>可选：每个改写命中都转告（诊断 / 录像核对用）。</summary>
         public IWidenHitSink Observer;
@@ -386,7 +387,7 @@ namespace S2Arm.Gfx.Widen
         public void OnFixedTexture(uint id) { OnReleaseTexture(id); _fixed.Add(id); }
         readonly HashSet<uint> _fixed = new();
         readonly HashSet<uint> _layered = new();   // 按需放宽过的贴图（LayerWiden），重登记时保留放宽
-        public void OnReleaseTexture(uint id) { _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); DropWide(id); DropNative(id); _gwDrawn.Remove(id); _pages.Remove(id); _composited.Remove(id); SetTag(id, PageSource | Bands | ScreenCopy, false); _sidesAt.Remove(id); _drawnAt.Remove(id); }
+        public void OnReleaseTexture(uint id) { _presented.Remove(id); _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); DropWide(id); DropNative(id); _gwDrawn.Remove(id); _pages.Remove(id); _composited.Remove(id); SetTag(id, PageSource | Bands | ScreenCopy, false); _sidesAt.Remove(id); _drawnAt.Remove(id); }
         public bool IsNative(uint id) => (Tags(id) & Native) != 0;
         public bool IsWide(uint id) => (Tags(id) & Wide) != 0;
         public bool TryWide(uint id, out int w0, out int w1)
@@ -1067,10 +1068,13 @@ namespace S2Arm.Gfx.Widen
         /// <param name="fragY">本次绘制的程序读片元坐标（y 已去缩放、包装层按目标放宽比写 render_scale[0]）：放宽目标上按 ScaleK / Hor 画时它看到的是客体 x 坐标，
         /// 读到的屏幕尺寸常量要是原值（10-22 巫师3：屏幕尺寸 1280 → 1564 再叠上片元坐标 ÷ k，屏幕空间算法取图只覆盖 0..0.82 → 整幅放大 + 重影）；
         /// 计算着色器、不读片元坐标的程序看到的是真实宽像素，照用改写值</param>
-        public ViewportMode OnDraw(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool fragY)
+        public bool IsOutTarget => _rt0 != 0 && (_rt0 == _out || _dbl && _outs.Contains(_rt0));
+        public bool IsPresentedTarget => _rt0 != 0 && _presented.Contains(_rt0);
+
+        public ViewportMode OnDraw(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool fragY, bool colorOut = true, bool fullOut = true)
         {
             _guestX = fragY;
-            ViewportMode m = OnDrawCore(reads, patcher, out cls, page);
+            ViewportMode m = OnDrawCore(reads, patcher, out cls, page, colorOut, fullOut);
             if (m is ViewportMode.ScaleK or ViewportMode.Hor or ViewportMode.CenterNative)   // 放宽目标（没放宽 / 原比例页已在 OnDrawCore 整个写回原值）
             {
                 bool gx = fragY && !_rtNative && m != ViewportMode.CenterNative;
@@ -1103,9 +1107,9 @@ namespace S2Arm.Gfx.Widen
             SetTag(_rt0, PageSource, SamplesPageSource());
         }
 
-        ViewportMode OnDrawCore(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page)
+        ViewportMode OnDrawCore(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool colorOut, bool fullOut)
         {
-            ViewportMode m = OnDrawMode(reads, patcher, out cls, page);
+            ViewportMode m = OnDrawMode(reads, patcher, out cls, page, colorOut, fullOut);
             if (GameWide && _rtNative && !_subVp && _rt0 != 0) _gwLastMode[_rt0] = m;   // 铺满区域的绘制：记下界面层当前方式（子视口跟它走）
             // 页来源传播（按内容记、不按帧号）：ScaleK（全屏合成）采样了页来源 → 标当前目标为页来源；Hor（新 3D 场景）→ 清标记；其余（Page / CenterNative / Keep）不变
             if (_rt0 != 0)
@@ -1116,7 +1120,7 @@ namespace S2Arm.Gfx.Widen
             return m;
         }
         readonly Dictionary<uint, ViewportMode> _gwLastMode = new();
-        ViewportMode OnDrawMode(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page)
+        ViewportMode OnDrawMode(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool colorOut, bool fullOut)
         {
             Draws++; DrawReadCam = false;
             Check?.Draw(reads);
@@ -1146,10 +1150,11 @@ namespace S2Arm.Gfx.Widen
             DrawReadCam = cov;
             if (_rt0 != 0 && (_rt0 == _out || _dbl && _outs.Contains(_rt0)))
             {
-                if (_outFresh.Remove(_rt0)) { cls = DrawClass.FirstToOut; return ViewportMode.ScaleK; }
+                if (colorOut && fullOut && _outFresh.Remove(_rt0)) { cls = DrawClass.FirstToOut; return ViewportMode.ScaleK; }
                 // 采样了放宽一族贴图的（读的是场景画面本身）= 第一次合成之后的又一道全屏后处理（调色 / 抗锯齿 / 合成），不是界面层（界面层采样界面图集）：按 k 铺满。
                 //   10-25 数码宝贝 GL 第三层：第二道全屏合成被判成界面层原宽居中，中间一块 16:9、两侧拼着下面那层，竖接缝
-                if (!cov && SamplesWide()) { cls = DrawClass.Scene; DrawsOutPost++; return ViewportMode.ScaleK; }
+                //   Stencil-only draws (colorOut == false) and proven partial-canvas sub-rect copies on _out (fullOut == false, e.g. Frostpunk UI overlay snapshots) stay in the HUD path so they align with the UI widgets they serve.
+                if (colorOut && fullOut && !cov && SamplesWide()) { cls = DrawClass.Scene; DrawsOutPost++; return ViewportMode.ScaleK; }
                 // 读宽排版界面正交（WidenRewriter.IsUiOrthoWide：画布 = 放宽后的屏幕比）= 游戏按宽分辨率自己排的界面，坐标已经铺满原生宽区域：原样画，不收回中间 16:9。
                 //   10-26 暗黑2 直连菜单（第二层自动表，flags 0x5 没有 LAYOUT 位）：2085 笔被收进中间 1280，右侧露黑 160 像素、界面不居中，菜单认不出
                 if (!cov && ReadsKind(reads, WidenKind.UiOrthoWide)) { cls = DrawClass.Scene; DrawsUiWide++; return ViewportMode.ScaleK; }
@@ -1165,6 +1170,9 @@ namespace S2Arm.Gfx.Widen
                     if (r.Use != null && ReadsKind(r, WidenKind.UiOrtho)) { cls = DrawClass.Hud; DrawsHud++; DrawsHudCentered++; DrawsUiLayer++; return ViewportMode.CenterNative; }
             cls = DrawClass.Scene;
             if (cov) return ViewportMode.Hor;
+            // Partial-canvas 2D blit from a widened target onto a presented swapchain buffer (e.g. Frostpunk UI overlay snapshots on 3-buffer swapchains where _out is the upstream scene+UI target):
+            // ScaleK would misalign the copied region with the centered 16:9 UI layer; CenterNative aligns both destination coordinates and (via uvx_fill) source UVs 1:1.
+            if (colorOut && !fullOut && IsPresentedTarget && SamplesWide()) { cls = DrawClass.Hud; DrawsHud++; DrawsHudCentered++; return ViewportMode.CenterNative; }
             // 没读到改写镜头、没采样放宽贴图、采样了没放宽且不属 16:9 一族的渲染目标（游戏按原比例画的特效离屏层）：原尺寸居中，与按 Hor 放宽的世界逐点对齐。
             //   按 k 整幅拉宽会把原比例内容以中心为轴往外拉开：11-02 你裁我剪登场光晕（离屏 1024×512）合成笔带模型缩放的透视矩阵，改写器有时认不出，
             //   认出的帧按 Hor 对齐、认不出的帧按 ScaleK 拉开 1.22 倍，角色旁一闪一闪多出淡紫色副本。横向无细节的层（泛光等）照旧由推满规则铺满宽屏
@@ -1316,6 +1324,7 @@ namespace S2Arm.Gfx.Widen
         {
             Frames++; _composited.Clear(); _rw.EndFrame();
             _sh.EndFrame();
+            if (presented != 0) _presented.Add(presented);
             uint next = 0;
             if (_lastDrawRt == presented && presented != 0)
             {

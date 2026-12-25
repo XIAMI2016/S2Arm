@@ -106,6 +106,7 @@ static void tensor_standin(nvn_gpu_cmd c, struct tensor_ent *t, const uint8_t ke
         }
     }
     if (otid < 0) { g_tensor_skip++; return; }   // 只写缓冲区的一层（网络入口 / 中间层）
+    if (rp_sparse_blocked(&os)) { sparse_skip(1); return; }
     rp_view_pin_begin();   // 连取好几个视图：取后面的不能把前面的轮转放掉
     view_t vd; memset(&vd, 0, sizeof vd);
     vd.set_levels = 1; vd.base_level = 0; vd.nlevels = 1; vd.set_layers = 1; vd.min_layer = 0; vd.nlayers = 1;
@@ -125,6 +126,7 @@ static void tensor_standin(nvn_gpu_cmd c, struct tensor_ent *t, const uint8_t ke
         } else continue;
         tex_t s; view_t sv; int shv = 0;
         if (tid <= 0 || tid == otid || !rp_tex_snap_by_id(tid, &s, &sv, &shv)) continue;
+        if (rp_sparse_blocked(&s)) { rp_view_pin_end(); sparse_skip(1); return; }
         if ((shv && sv.set_target ? sv.target : s.d.target) != NVN_TEXTURE_TARGET_2D || s.d.samples > 1) continue;
         nvn_gpu_view v = rp_view_by_id(tid, c, &s);
         uint32_t iw, ih;

@@ -1,9 +1,10 @@
-// 满屏自检自动退回（runtime/src/qprompt_host.c widen_auto_revert）：玩家手动开的我方通用满屏一次就记住（11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」，
-//   失败下一局自动关）。只链 qprompt_host.c，判定 / 宽屏 / 记次数都打桩：判定这一帧回「局内满屏没铺满」，退回成功（1），这是第 1 次启动触发（两次规则下不持久）。
-//   期望手写：
-//   A 手动开（S2A_WIDEN_VERIFIED=1 + S2A_WIDESCREEN=1）、这款以前问过 → 自检照开（w = 1）、持久（persist 1）、S2A_DOCS 下留 widen_auto_off（Mac 启动器收局读）
-//   B 没手动开（缺省口径）、没问过 → 自检开、第 1 次不持久（persist 0）、不留标记（两次启动规则不变）
-//   旧实现：A 问过就不自检（w = 0），就算触发也要两次启动才记住、不留标记（红）
+// Fullscreen self-check auto revert (runtime/src/qprompt_host.c widen_auto_revert). Links only qprompt_host.c; the judgement, widen and launch counting are stubs:
+//   this frame the judgement reports "fullscreen not filled in game", a revert would succeed (1), and this is the first launch that triggered (not persistent under the two-launch rule).
+//   Expected by hand:
+//   A fullscreen turned on by the player (S2A_WIDEN_VERIFIED=1 + S2A_WIDESCREEN=1), asked before -> the self-check still runs (w = 1) but only logs (founder 12-06):
+//     no hot revert (s2a_widen_force_native not called), the setting is not turned off (s2a_ios_widen_auto not called, persist stays -1), no widen_auto_off marker
+//   B not turned on by the player (default), not asked -> self-check on, reverts, first launch not persistent (persist 0), no marker (two-launch rule unchanged)
+//   Old code: A reverted at once and remembered it (persist 1, marker left): 12-06 title 01007960049A0000 Duo cutscene, the revert itself broke the picture (red)
 #include <stdint.h>
 #include "s2a_qprompt.h"
 #include <stdio.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-static int g_w = -1, g_persist = -1, g_asked;
+static int g_w = -1, g_persist = -1, g_asked, g_forced;
 void s2a_qp_config(int f, int w) { (void)f; g_w = w; }
 int s2a_qp_present(uint64_t t, uint32_t d, int v, int c, int u, int f, int fl, int gi) { (void)t; (void)d; (void)v; (void)c; (void)u; (void)f; (void)fl; (void)gi; return S2A_QP_FIT; }
 int s2a_qp_secs(void) { return 20; }
@@ -29,7 +30,7 @@ int s2a_screen_w(void) { return 1920; }
 int s2a_screen_h(void) { return 1080; }
 int s2a_widen_full(void) { return 0; }
 int s2a_widen_game(void) { return 0; }
-int s2a_widen_force_native(int on) { (void)on; return 1; }
+int s2a_widen_force_native(int on) { (void)on; g_forced++; return 1; }
 int s2a_wr_note(const char *p) { (void)p; return 1; }
 int s2a_wr_load(const char *p) { (void)p; return 0; }
 int s2a_wr_persist(int n) { return n >= 2; }
@@ -43,8 +44,8 @@ static int one(int manual, int asked, const char *docs) {
         if (manual) { setenv("S2A_WIDEN_VERIFIED", "1", 1); setenv("S2A_WIDESCREEN", "1", 1); }
         g_asked = asked; s2a_qp_frame(100, 0, 0, 1);
         char mk[600]; snprintf(mk, sizeof mk, "%s/widen_auto_off", docs); int has = access(mk, F_OK) == 0; unlink(mk);
-        printf("%s：自检 %d、持久 %d、标记 %d\n", manual ? "A 手动开、问过" : "B 缺省、没问过", g_w, g_persist, has); fflush(stdout);
-        _exit(manual ? !(g_w == 1 && g_persist == 1 && has) : !(g_w == 1 && g_persist == 0 && !has));
+        printf("%s：自检 %d、退回 %d、持久 %d、标记 %d\n", manual ? "A 手动开、问过" : "B 缺省、没问过", g_w, g_forced, g_persist, has); fflush(stdout);
+        _exit(manual ? !(g_w == 1 && g_forced == 0 && g_persist == -1 && !has) : !(g_w == 1 && g_forced == 1 && g_persist == 0 && !has));
     }
     int st = 0; waitpid(c, &st, 0); return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }

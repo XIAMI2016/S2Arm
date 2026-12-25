@@ -35,8 +35,19 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-if sys.path and Path(sys.path[0]).resolve() == HERE:   # 直接按脚本跑时 pack/ 在路径首位，pack/pack.py 会顶掉仓库的 pack 包（同 app_bundle.py）
-    sys.path.pop(0)
+
+def _s2a_is_here(p):
+    # macOS 大小写不敏感：sys.path[0] 可能被规范成另一种大小写的同一目录，字符串比较会漏掉，
+    # pack/pack.py 会顶掉仓库的 pack 包；用 samefile 比 inode 才可靠。
+    try:
+        return os.path.samefile(p or '.', HERE)
+    except OSError:
+        try:
+            return Path(p).resolve() == HERE
+        except OSError:
+            return False
+
+sys.path[:] = [p for p in sys.path if not _s2a_is_here(p)]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tools'))
 from pack import app_bundle  # noqa: E402

@@ -1469,6 +1469,11 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     if (P.open && P.colors == colors && P.layered == layered && P.slice1 == slice1) return 1;
     if (P.open) { g_rl_why = 'M'; rp_pass_end(c); }
     if (!c || !P.has_rt) { if (c) nvn_unimpl("pass", "draw_without_target", NULL); return 0; }
+    // 必须先于缩放、格式影子建图和待折清除。不能卸掉故障附件后继续画剩余槽。
+    int blocked = rp_sparse_blocked(P.rt.depth);
+    for (int i = 0; i < P.rt.n && i < 8; i++)
+        if ((colors >> i) & 1) blocked |= rp_sparse_blocked(P.rt.color[i]);
+    if (blocked) { nvn_unimpl_count_only("sparse", "attachment"); return 0; }
     P.colors = colors;
     // 内部分辨率：开通道之前给这组目标定比例（缩放模式下可能换存储、退回原尺寸，所以在取附件视图之前）。两个开关都关时 rp_rs_on() 为 0
     const tex_t *rs_ts[9]; const char *rs_why[9]; int rs_n = 0;
@@ -1970,6 +1975,7 @@ void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec
     if (!P.has_rt || cc->index < 0 || cc->index >= P.rt.n || cc->index >= 8 || !P.rt.color[cc->index]) { nvn_unimpl("pass", "clear_color_no_target", rec); return; }
     if (!(cc->mask & 0xf)) return;
     int i = cc->index;
+    if (rp_sparse_blocked(P.rt.color[i])) { nvn_unimpl_count_only("sparse", "clear"); return; }
     if (rp_tex_clear_active) tex_clear_land_target(c, P.rt.color[i], RP_TF_FALL_CLEAR);
     if ((cc->mask & 0xf) != 0xf || !scissor_full(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i])) {
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = i; cl.color_mask = (uint8_t)(cc->mask & 0xf); cl.stencil_mask = 0xff;
@@ -1991,6 +1997,7 @@ void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec) {
     if (!P.has_rt || !P.rt.depth) { nvn_unimpl("pass", "clear_ds_no_target", rec); return; }
     int sm = cd->stencil_mask & 0xff;
     if (!cd->depth_mask && !sm) return;
+    if (rp_sparse_blocked(P.rt.depth)) { nvn_unimpl_count_only("sparse", "clear"); return; }
     // 目标实际有哪些面：没有的面这次清除对它无事可做（同 rp_pass_begin 的附件判定）
     nvn_fmt_info fi = {0}; int ok = nvn_fmt_info_of((uint32_t)P.rt.depth->d.format, &fi);
     int do_d = cd->depth_mask && (!ok || fi.depth), do_s = sm && ok && fi.stencil;

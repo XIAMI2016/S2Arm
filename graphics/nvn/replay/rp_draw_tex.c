@@ -33,6 +33,7 @@ void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec) {
     const int tid = (int)(o->handle & 0xfffff), sid = (int)(o->handle >> 20);
     tex_t st; view_t sv; int has_sv = 0;
     if (!rp_tex_snap_by_id(tid, &st, &sv, &has_sv)) { nvn_unimpl("draw_tex", "texture_unregistered", rec); return; }
+    if (rp_sparse_blocked(&st)) { nvn_unimpl_count_only("sparse", "draw"); return; }
     const int starget = has_sv && sv.set_target ? sv.target : st.d.target;
     const uint32_t sfmt = has_sv && sv.set_format ? sv.format : (uint32_t)st.d.format;
     nvn_fmt_info sfi;
@@ -46,6 +47,12 @@ void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec) {
     // 目标：颜色 0 必须有图且不是整数格式
     const p_set_rt *rt = rp_pass_target();
     if (!rt || rt->n < 1 || !rt->color[0]) { nvn_unimpl("draw_tex", "no_color0_target", rec); return; }
+    // DrawTexture 只写颜色 0，深度仍随通道绑定。先拒绝目标，避免白建源视图。
+    if (rp_sparse_blocked(rt->color[0]) || rp_sparse_blocked(rt->depth)) {
+        nvn_unimpl_count_only("sparse", "attachment");
+        nvn_unimpl_count_only("sparse", "draw");
+        return;
+    }
     const uint32_t cfmt = rt->has_cview[0] && rt->cview[0].set_format ? rt->cview[0].format : (uint32_t)rt->color[0]->d.format;
     if (fmt_int(cfmt)) { nvn_unimpl("draw_tex", "target_integer", rec); return; }
     for (int i = 0; i < rt->n && i < 8; i++)

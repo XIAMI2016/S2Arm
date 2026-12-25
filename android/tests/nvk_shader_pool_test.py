@@ -1414,6 +1414,22 @@ void main() {{
              'constant handle 126, slot 18 handle names an unregistered texture: counter'),
             ('sep-texture-not-printed', '" handle=0x%x texture=%d", m->handle, (int)m->id', '" handle=0x%x texture=%d", m->handle, 0', 1,
              'constant handle 126, slot 18 handle names an unregistered texture: one separate-fact line that says why'),
+            # 组合贴图槽缺事实（#3515 combo_fact_reject）：分类、缺省事实、坐标换算 / 过滤、接线、原因句各撤一次，对应用例必须变红
+            ('combo-no-fact-dropped', '{ f->combo[st][slot].why = IMGF_NO_FACT; continue; }', '{ continue; }', 1,
+             'handle 44 = slot 18, registered UI2F texture has no fact: counter combo_fact_no_fact'),
+            ('combo-default-as-given', 'm->snap.present ? IMGF_GIVEN : IMGF_DEFAULT', 'IMGF_GIVEN', 1,
+             'slot 18 texture not registered: pool default fact: counter combo_fact_given_default'),
+            ('combo-slot-offset', 'const int slot = (int)((word - 8) / 2);', 'const int slot = (int)((word - 6) / 2);', 1,
+             'handle 44 = slot 18, registered UI2F texture has no fact: counter'),
+            ('combo-word-range-widened', 'word < 8 || word > 70', 'word < 8 || word > 72', 1, 'word 72 above the table: no combined-fact line'),
+            ('combo-cbuf-ignored', '(cbuf != 2 && cbuf != -1) || ', '', 1, 'cbuf slot 1: no combined-fact line'),
+            ('combo-odd-word-accepted', 'word > 70 || (word & 1)) return;', 'word > 70) return;', 1, 'odd word 45: no combined-fact line'),
+            ('combo-never-called', '    combo_reject_context(s, reason, message, key);\n', '    if (0) combo_reject_context(s, reason, message, key);\n', 1,
+             'handle 44 = slot 18, registered UI2F texture has no fact: counter'),
+            ('combo-why-not-printed', 'snprintf(line + n, sizeof line - (size_t)n, " why=%s", why);', '(void)why;', 1,
+             'handle 44 = slot 18, registered UI2F texture has no fact: the line carries the texture-facts reason'),
+            ('combo-texture-not-printed', '" handle=0x%x texture=%ld", m->handle, (long)m->id', '" handle=0x%x texture=%ld", m->handle, 0L', 1,
+             'handle 44 = slot 18, registered UI2F texture has no fact: one combined-fact line that says why'),
         ]
         for name, before, after, count, expected, *more in changes:
             assert text.count(before) == count, (name, 'mutation anchor')

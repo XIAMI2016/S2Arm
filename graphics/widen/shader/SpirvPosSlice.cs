@@ -260,15 +260,18 @@ namespace S2Arm.Gfx.Widen
         }
 
         /// <summary>按输入算一个顶点的 gl_Position.x / w；判不出返回 false（原因在 LastFail）。</summary>
-        public bool Eval(IPosEnv env, out float x, out float w)
+        public bool Eval(IPosEnv env, out float x, out float w) => Eval(env, out x, out _, out w, needY: false);
+        /// <summary>按输入算一个顶点的 gl_Position.x / y / w；判不出返回 false（原因在 LastFail）。</summary>
+        public bool Eval(IPosEnv env, out float x, out float y, out float w) => Eval(env, out x, out y, out w, needY: true);
+        bool Eval(IPosEnv env, out float x, out float y, out float w, bool needY)
         {
-            x = 0; w = 1;
-            try { return EvalCore(env, out x, out w); }
+            x = 0; y = 0; w = 1;
+            try { return EvalCore(env, out x, out y, out w, needY); }
             finally { ReturnAll(); }
         }
-        bool EvalCore(IPosEnv env, out float x, out float w)
+        bool EvalCore(IPosEnv env, out float x, out float y, out float w, bool needY)
         {
-            x = 0; w = 1;
+            x = 0; y = 0; w = 1;
             St st = _st; st.Env = env; st.Mem.Clear(); st.Unk.Clear(); st.Steps = 0; st.Fail = null;
             foreach (var kv in _vars) if (kv.Value.Sc is ScPrivate or ScOutput) st.Mem[kv.Key] = RentZero(Flat(Pointee(kv.Value.Ptr)));
             Call(st, _fns[_entry], FrameAt(0), 0);
@@ -284,8 +287,8 @@ namespace S2Arm.Gfx.Widen
                 if (baseOff < 0) continue;
                 uint[] mem = st.Mem[kv.Key];
                 if (baseOff + 3 >= mem.Length) { LastFail = "位置输出越界"; return false; }
-                if (st.Unk.Contains((kv.Key, baseOff)) || st.Unk.Contains((kv.Key, baseOff + 3))) { LastFail = "位置依赖未知值"; return false; }
-                x = BitConverter.UInt32BitsToSingle(mem[baseOff]); w = BitConverter.UInt32BitsToSingle(mem[baseOff + 3]);
+                if (st.Unk.Contains((kv.Key, baseOff)) || needY && st.Unk.Contains((kv.Key, baseOff + 1)) || st.Unk.Contains((kv.Key, baseOff + 3))) { LastFail = "位置依赖未知值"; return false; }
+                x = BitConverter.UInt32BitsToSingle(mem[baseOff]); y = BitConverter.UInt32BitsToSingle(mem[baseOff + 1]); w = BitConverter.UInt32BitsToSingle(mem[baseOff + 3]);
                 return true;
             }
             LastFail = "没有位置输出"; return false;

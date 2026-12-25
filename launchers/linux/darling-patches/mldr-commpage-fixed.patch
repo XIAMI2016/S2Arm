@@ -1,0 +1,117 @@
+diff --git a/src/startup/mldr/commpage.c b/src/startup/mldr/commpage.c
+index d9a7aea9..e93b8337 100644
+--- a/src/startup/mldr/commpage.c
++++ b/src/startup/mldr/commpage.c
+@@ -33,10 +33,28 @@ void commpage_setup(bool _64bit)
+ 	uint8_t *user_page_shift, *kernel_page_shift;
+ 	struct sysinfo si;
+ 
+-	commpage = (uint8_t*) mmap((void*)(_64bit ? _COMM_PAGE64_BASE_ADDRESS : _COMM_PAGE32_BASE_ADDRESS),
+-			_64bit ? _COMM_PAGE64_AREA_LENGTH : _COMM_PAGE32_AREA_LENGTH, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
++	// S2Arm: Darwin code reads the commpage at its fixed address (e.g. libsystem_malloc divides by
++	// _COMM_PAGE_PHYSICAL_CPUS during start-up). A plain mmap() hint lets the kernel put it anywhere
++	// when the randomized initial process stack sits over that address or less than the 1 MiB stack
++	// guard gap above it; the guest then reads zeros there and dies with an integer divide-by-zero.
++	// Map it at exactly that address, or hand over to mldr_commpage_busy() (re-exec / named error).
++	void* want = (void*)(_64bit ? _COMM_PAGE64_BASE_ADDRESS : _COMM_PAGE32_BASE_ADDRESS);
++	size_t length = _64bit ? _COMM_PAGE64_AREA_LENGTH : _COMM_PAGE32_AREA_LENGTH;
++	if (mldr_commpage_test_busy())
++		commpage = (uint8_t*) MAP_FAILED, errno = EEXIST;
++	else
++		commpage = (uint8_t*) mmap(want, length, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0);
++	if (commpage != MAP_FAILED && (void*)commpage != want)
++	{
++		// Kernels older than 4.17 do not know MAP_FIXED_NOREPLACE and treat the address as a hint.
++		munmap(commpage, length);
++		commpage = (uint8_t*) MAP_FAILED;
++		errno = EEXIST;
++	}
+ 	if (commpage == MAP_FAILED)
+ 	{
++		if (errno == EEXIST)
++			mldr_commpage_busy(want, length);   // does not return
+ 		fprintf(stderr, "Cannot mmap commpage: %s\n", strerror(errno));
+ 		exit(1);
+ 	}
+diff --git a/src/startup/mldr/commpage.h b/src/startup/mldr/commpage.h
+index 4d9558c7..8f4800de 100644
+--- a/src/startup/mldr/commpage.h
++++ b/src/startup/mldr/commpage.h
+@@ -1,6 +1,7 @@
+ #ifndef _COMMPAGE_H
+ #define _COMMPAGE_H
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -9,6 +10,12 @@ extern "C" {
+ 
+ void commpage_setup(bool _64bit);
+ unsigned long commpage_address(bool _64bit);
++// S2Arm (mldr.c): the commpage address is already mapped (the initial stack). Re-executes mldr for a
++// fresh address-space layout, at most MLDR_COMMPAGE_TRIES times in all; then exits with a named error.
++#define MLDR_COMMPAGE_TRIES 3
++void mldr_commpage_busy(void* want, size_t length) __attribute__((noreturn));
++// Test hook: __mldr_test_commpage_busy=<n> makes the first n attempts behave as if the address were taken.
++int mldr_commpage_test_busy(void);
+ 
+ union cpu_flags1 {
+   struct {
+diff --git a/src/startup/mldr/mldr.c b/src/startup/mldr/mldr.c
+index 6617ef82..85947a1f 100644
+--- a/src/startup/mldr/mldr.c
++++ b/src/startup/mldr/mldr.c
+@@ -21,6 +21,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/stat.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#include <sys/personality.h>
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -541,8 +542,44 @@ static void unset_special_env() {
+ 	unsetenv("__mldr_bprefs");
+ 	unsetenv("__mldr_sockpath");
+ 	unsetenv("__mldr_lifetime_pipe");
++	unsetenv("__mldr_commpage_try");
++	unsetenv("__mldr_test_commpage_busy");
+ };
+ 
++// S2Arm: attempts so far (this one included) to get the commpage at its fixed address.
++static int commpage_try(void) {
++	const char* str = getenv("__mldr_commpage_try");
++	int n = str ? atoi(str) : 0;
++	return (n > 0 ? n : 0) + 1;
++}
++
++int mldr_commpage_test_busy(void) {
++	const char* str = getenv("__mldr_test_commpage_busy");
++	return str != NULL && commpage_try() <= atoi(str);
++}
++
++void mldr_commpage_busy(void* want, size_t length) {
++	int tries = commpage_try();
++	int fixed_layout = (personality(0xffffffff) & ADDR_NO_RANDOMIZE) != 0;
++	if (tries < MLDR_COMMPAGE_TRIES && !fixed_layout) {
++		char selfpath[1024], value[16];
++		ssize_t len = readlink("/proc/self/exe", selfpath, sizeof(selfpath) - 1);
++		if (len > 0) {
++			selfpath[len] = '\0';
++			snprintf(value, sizeof(value), "%d", tries);
++			setenv("__mldr_commpage_try", value, 1);
++			// argv is still the one the kernel gave us (load() runs before argv is rewritten).
++			execv(selfpath, mldr_load_results.argv);
++		}
++		fprintf(stderr, "mldr: commpage address %p is taken and re-executing mldr failed: %s\n", want, strerror(errno));
++		exit(71);
++	}
++	fprintf(stderr, "mldr: commpage address %p (+0x%zx) is taken by the initial stack after %d attempt(s)%s; "
++		"Darwin programs cannot run without it\n", want, length, tries,
++		fixed_layout ? " (address randomization is off, so a retry would land in the same place)" : "");
++	exit(71);
++}
++
+ typedef struct socket_bitmap {
+ 	pthread_mutex_t mutex;
+ 	/**

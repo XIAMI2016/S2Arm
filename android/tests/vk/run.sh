@@ -12,6 +12,7 @@
 #   bash android/tests/vk/run.sh --clear-capacity  # 48/60 个清除管线键、段完成/放弃与后续绘制
 #   bash android/tests/vk/run.sh --pipe-creation-feedback  # 管线创建反馈三形态
 #   bash android/tests/vk/run.sh --compute-warm-core # 计算预热缺省、显式关闭及直接/间接派发读回
+#   bash android/tests/vk/run.sh --alias-sync        # #3515 别名纹素视图先写后读：同步校验（含着色器访存启发）0 冒险；-neg 撤屏障须报
 #   bash android/tests/vk/run.sh --pipe-call-lifetime  # 在途管线调用阻止 close 拆资源，并允许超时后重试
 #   bash android/tests/vk/run.sh --feedback-core    # 附件反馈快照、VVL 与同包负控（独立夹具，见 standalone/）
 #   bash android/tests/vk/run.sh --<名>            # android/tests/vk/standalone/<名>.sh 里的任一独立夹具
@@ -134,7 +135,7 @@ if { [ "$mode" = "--tbuf-compiler-core" ] || { [ -z "$mode" ] && part_main; }; }
      [ ! -f "$repo/build/tbuf-real-red/profile.json" ] || [ ! -f "$tbuf_cli" ]; }; then
     python3 "$repo/android/tests/tbuf_compiler_chain_test.py"
 fi
-if { [ "$mode" = "--shown-only" ] || [ "$mode" = "--descriptor-indexing" ] || standalone_mode || [ "$mode" = "--compute-warm-core" ] || [ "$mode" = "--compute-read-core" ] || [[ "$mode" == --feedback-read* ]] || [ "$mode" = "--compute-workgroup" ] || [[ "$mode" == --pool-table* ]] || [ -z "$mode" ] || [[ "$mode" == --tbuf-* ]]; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ]; then
+if { [ "$mode" = "--shown-only" ] || [ "$mode" = "--descriptor-indexing" ] || standalone_mode || [ "$mode" = "--compute-warm-core" ] || [[ "$mode" == --alias-sync* ]] || [ "$mode" = "--compute-read-core" ] || [[ "$mode" == --feedback-read* ]] || [ "$mode" = "--compute-workgroup" ] || [[ "$mode" == --pool-table* ]] || [ -z "$mode" ] || [[ "$mode" == --tbuf-* ]]; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ]; then
     . "$repo/android/tools/ndk_toolchain.sh"
     ndk=$(s2a_ndk_resolve) || { echo 'NDK 29 missing' >&2; exit 2; }
     grep -q '^Pkg.Revision = 29\.0\.14206865$' "$ndk/source.properties" || { echo 'NDK 29.0.14206865 required' >&2; exit 2; }
@@ -551,7 +552,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--host-size-only|--fb-pool-only) ;;
+    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--alias-sync|--alias-sync-neg|--cmdpool-only|--cmdpool-neg|--clear-att-only|--host-size-only|--fb-pool-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -802,6 +803,35 @@ if [[ "$mode" == --pipe-creation-feedback* ]]; then
     exit "$rc"
 fi
 
+if [ "$mode" = "--alias-sync" ] || [ "$mode" = "--alias-sync-neg" ]; then
+    # 默认档的 VK_LAYER_ENABLES 不开 syncval_shader_accesses_heuristic，纹素视图上的写后读报不出来；这里改用设置文件（与 ENABLES 互斥）
+    unset VK_LAYER_ENABLES
+    printf "%s\n" "khronos_validation.validate_sync = true" "khronos_validation.syncval_shader_accesses_heuristic = true" > "$out/alias_sync_layer.txt"
+    for dq in 0 1; do
+        log="$out/alias-sync-${mode#--alias-sync}dq$dq.log"
+        neg_begin
+        set +e
+        VK_LAYER_SETTINGS_PATH="$out/alias_sync_layer.txt" S2A_TEST_NVK_DQ="$dq" timeout 120 "$out/t_backend_vk" "$out/shaders" "$mode" > "$log" 2>&1
+        rc=$?
+        set -e
+        cat "$log"
+        neg_end
+        hz=$(grep -a "hazard detected" "$log" | grep -ac "previously written by vkCmdFillBuffer" || true)
+        other=$(grep -aE "Validation Error|VUID-|SYNC-HAZARD-" "$log" | grep -avc "SYNC-HAZARD-READ-AFTER-WRITE" || true)
+        if [ "$mode" = "--alias-sync" ]; then
+            if [ "$rc" -ne 0 ] || ! grep -qx "C59w alias sync failures=0" "$log" || grep -qaE "Validation Error|VUID-|SYNC-HAZARD-" "$log"; then
+                echo "【红】别名纹素视图先写后读 DQ=${dq}：rc=$rc 或读回不对或校验层有报错" >&2; exit 1
+            fi
+            echo "【绿】别名纹素视图先写后读 DQ=${dq}：读回新值，同步校验（含着色器访存启发）0 条"
+        else
+            if [ "$hz" -lt 1 ] || [ "$other" -ne 0 ]; then
+                echo "【红】别名同步负对照 DQ=${dq}：撤掉传输屏障后填充写→派发读冒险 $hz 条、其余报错 $other 条（期望 ≥1 / 0）" >&2; exit 1
+            fi
+            echo "【绿】别名同步负对照 DQ=${dq}：撤掉传输屏障，校验层报填充写→别名视图读 $hz 条"
+        fi
+    done
+    exit 0
+fi
 if [ "$mode" = "--compute-warm-core" ]; then
     for dq in 0 1; do
         log="$out/compute-warm-dq$dq.log"
@@ -1289,6 +1319,7 @@ fi
 if [ "$mode" = "" ]; then bash "$repo/android/tests/vk/run.sh" --gs-core; fi
 if [ "$mode" = "" ]; then bash "$repo/android/tests/vk/run.sh" --separate-core; fi
 if [ "$mode" = "" ]; then bash "$repo/android/tests/vk/run.sh" --tbuf-core; fi
+if [ "$mode" = "" ]; then bash "$repo/android/tests/vk/run.sh" --alias-sync; bash "$repo/android/tests/vk/run.sh" --alias-sync-neg; fi
 # 默认档上面已在宿主出过 TBUF 料（同一检出、同一次运行），递归进 --tbuf-compiler-core 复用它，不再重出一遍（12-02：一次默认档出两遍、各约 68 秒）；
 #   复用仍按三样产物都在才复用，缺一样照样重出。
 if [ "$mode" = "" ]; then S2A_TBUF_REUSE=1 bash "$repo/android/tests/vk/run.sh" --tbuf-compiler-core; fi

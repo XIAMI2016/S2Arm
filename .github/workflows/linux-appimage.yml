@@ -467,6 +467,15 @@ jobs:
           sudo rm -rf build/linux/darling-src
           echo "DARLING_PREFIX=$PREFIX" >> "$GITHUB_ENV"
 
+      - name: Darling 守卫单测（commpage 固定地址、致命信号只杀客体自己）
+        # 二进制里写死了 /opt/s2arm-darling：绑到那里再跑。缓存 / S2A_DARLING_URL 来的前缀同样要过：没带补丁的 Darling 这里就红。
+        run: |
+          set -euxo pipefail
+          sudo mkdir -p /opt/s2arm-darling
+          sudo mount --bind "$(realpath "$DARLING_PREFIX")" /opt/s2arm-darling
+          trap 'sudo umount /opt/s2arm-darling' EXIT
+          S2A_DARLING_TEST_INSTALL=/opt/s2arm-darling python3 tests/darling_guard_test.py
+
       - name: 生成 Runtime/（python + 静态 zstd + s2arm_env.sh）
         run: |
           set -euxo pipefail

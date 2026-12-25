@@ -165,6 +165,8 @@ s2a_gate_step bash "$android_dir/tests/caps_shape/run.sh"
 s2a_gate_step bash "$android_dir/tests/devprofiles/lint_test.sh"
 # 调试开关读数的线程内缓存（宿主，确定性）：命中 / 过期 / 缺省 / 名字比较 / 名字上限，7 个负对照。
 s2a_gate_step bash "$android_dir/tests/nvk_flag_cache_test.sh"
+# 稀疏显存账（宿主，假 Vulkan 句柄）：名义大小、物理页去重、释放和分配失败。
+s2a_gate_step bash "$android_dir/tests/nvk_memacct_test.sh"
 # 自定义边框色就近取内置三档（宿主，确定性）：没有 VK_EXT_custom_border_color 时浮点 / 整数各取最近一档。
 s2a_gate_step bash "$android_dir/tests/nvk_border_nearest_test.sh"
 s2a_gate_step bash "$android_dir/tests/nvk_pass_dep_test.sh"
@@ -189,6 +191,8 @@ s2a_gate_step "$PY" "$android_dir/tests/run_game_tmp_cleanup_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_game_mode_test.py"
 # 宽画布：TextureBuilder 的 Size1D / 2D / 3D 与 SetWidth 同口径（取真实 hle_nvn.c 函数体，宿主编译运行）
 s2a_gate_step "$PY" "$android_dir/tests/nvn_wide_builder_test.py"
+# Switch 2 短控制段：src_diag 按 nctl 守卫边界，不得对 NVN2 短控制段越界读 +0x700（保护页探针）
+s2a_gate_step "$PY" "$android_dir/tests/nvn_src_diag_bounds_test.py"
 # 程序创建信号接线（宿主，只预处理）：ProgramSetShaders 在安卓 / 鸿蒙 / 苹果都调 nvn_be_pair_prefetch（规范预热按程序创建提前建）。
 s2a_gate_step "$PY" "$android_dir/tests/pair_prefetch_signal_test.py"
 # 通用模式编译事件：原生文件生成、丢弃负控及读取器完整性校验。
@@ -430,6 +434,12 @@ s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/tests/vkhost" -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
     "$android_dir/tests/nvn_vk_format_test.c" "$android_dir/native/nvn/nvn_vk_format.c" -o "$out/nvn-vk-format-test"
 s2a_gate_step "$out/nvn-vk-format-test"
+# 原生压缩贴图直拷 / 单端贴边中转，按整块核对行距、深度和越界拒绝。
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
+    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" \
+    -I "$android_dir/tests/vkhost" -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
+    "$android_dir/tests/nvn_vk_copy_blocks_test.c" -o "$out/nvn-vk-copy-blocks-test"
+s2a_gate_step "$out/nvn-vk-copy-blocks-test"
 # GPL 4 段局部缓存统计与回收：lookup / hit / miss / build_ns / evict / temp_fallback 与收工摘要/归零。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \

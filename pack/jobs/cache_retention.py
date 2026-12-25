@@ -393,6 +393,8 @@ def engine_installed_at(engine):
 #   工作树越开越多）一起算总量：两处原来都没有上限（11-16 一台开发机上一次清出 122 份 49.6 GB）。取用时两个脚本都 touch 条目目录，最久没用的先删
 BUILD_CACHES = ('cache/aoc', 'cache/unpack', 'cache/bake', 'cache/srcver', 'cache/nxaot', 'shell_src')
 BUILD_CACHE_SHARE = 0.25
+# 12-24 再加固定上限：只按比例时大盘上很宽（空 1 TB 能长到约 250 GB），玩家看不出它会占多少。上限取两者小的：比例 ×（盘剩余 + 总量）与 BUILD_CACHE_CAP_BYTES
+BUILD_CACHE_CAP_BYTES = 30 * 1024**3
 
 
 def _tree_bytes(path):
@@ -408,7 +410,7 @@ def _tree_bytes(path):
     return total
 
 
-def trim_build_caches(run_s2arm, *, current_gid=None, share=None, now=None, free_bytes=None, roots=None):
+def trim_build_caches(run_s2arm, *, current_gid=None, share=None, now=None, free_bytes=None, roots=None, cap_bytes=None):
     """run_s2arm = <运行根>/s2arm。→ 结果字典（上限、清前 / 清后总量、删了几份、释放字节）。只删完整条目（不带 .tmp、不以 . 开头的目录：.lock-* 是取用锁），不跟随链接。
     roots = 要算的缓存目录（缺省 run_s2arm 下 BUILD_CACHES 各项；起局方另指的缓存，如门禁共用的 S2A_CS_CACHE，传它自己）"""
     run_s2arm = Path(run_s2arm)
@@ -438,7 +440,10 @@ def trim_build_caches(run_s2arm, *, current_gid=None, share=None, now=None, free
         free = free_bytes() if free_bytes else shutil.disk_usage(run_s2arm).free
     except OSError:
         return dict(capBytes=None, totalBytes=total, removedEntries=0, freedBytes=0, error='disk_usage')
-    cap = int(share * (free + total))
+    if cap_bytes is None:   # 出包机 / 开发机要留更多份解包缓存时用 S2A_BUILD_CACHE_CAP_GB 放宽（同 S2A_BUILD_CACHE_SHARE；玩家端不设）
+        gb = os.environ.get('S2A_BUILD_CACHE_CAP_GB')
+        cap_bytes = int(float(gb) * 1024**3) if gb else BUILD_CACHE_CAP_BYTES
+    cap = min(int(share * (free + total)), cap_bytes)
     removed = freed = 0
     cur = (current_gid or '').lower()
     for mtime, d, size in sorted(entries, key=lambda e: e[0]):

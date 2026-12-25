@@ -823,10 +823,39 @@ static class T
             // 11-06 B 几何判据：收缩只给两侧贴画布边的整画布层（宿主按位置切片在 CPU 求 NDC x，WidenCApi.Geom）
             uint FC = WidenSession.TexFlatKnown | WidenSession.TexFlatContent | WidenSession.TexRowConst;
             s.GeomCovers = () => 1; Check("几何铺满（NDC 两侧到 ±1）+ 内容行内不变 → 收缩外推", shrunk, D(shP, new[] { T(25, 128, 72, FC) }));
+            s.GeomCovers = () => 2; Check("几何仅 Y 铺满、X 不铺满（mask 2）→ 不收缩", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => 0; Check("几何只盖一部分（八方2 小地图程序画的细环：贴图均匀、部件不铺满画布）→ 不收缩", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => -1; Check("几何判不出 → 不收缩（保守）", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => -2; Check("没有位置切片（11-06 前的库）→ 照旧收缩", shrunk, D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = null;
+            // Frostpunk (Tall 1920x1350, 3-buffer swapchain): mid-frame partial-Y blit from widened scene+UI target (976) onto presented swapchain buffer (2) must use CenterNative, while full-XY present copy stays ScaleK.
+            {
+                var st = new WidenSession(1920, 1350, false, true, false);
+                st.Texture(1, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(2, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(3, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(976, 1280, 720, 1, WidenSession.UseRt);
+                int shT = st.Shader("0:0", true);
+                int[] shTA = new[] { shT, 0, 0, 0, 0, 0 };
+                float[] pT = new float[4];
+                // Present swapchain buffers 1, 2, 3 (each copying from upstream target 976 -> _out = 976, presented = {1,2,3})
+                foreach (uint sb in new uint[] { 1, 2, 3 })
+                {
+                    st.Targets(sb, 0);
+                    st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _);
+                    int pl = 0, pr = 1280; float pax = 16; st.Present(sb, ref pl, ref pr, ref pax, 9);
+                }
+                st.Targets(2, 0);
+                st.GeomCovers = () => 1;   // Full X, partial Y (e.g. top HUD / bottom speech bubble snapshot)
+                Check("Frostpunk Tall: 3-buffer swapchain partial-Y blit (mask 1) onto presented buffer -> CenterNative", "CenterNative", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => 0;   // Partial X & Y
+                Check("Frostpunk Tall: 3-buffer swapchain partial-XY blit (mask 0) onto presented buffer -> CenterNative", "CenterNative", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => 3;   // Full X & Y (end-of-frame present copy)
+                Check("Frostpunk Tall: 3-buffer swapchain full-XY present copy (mask 3) -> ScaleK", "ScaleK", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => -1;  // Unknown -> conservative ScaleK
+                Check("Frostpunk Tall: unknown geometry (mask -1) on presented buffer -> ScaleK", "ScaleK", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = null;
+            }
             Check("八方2 小地图底盘型：叠加层整画布视口、采 256×256 圆盘、量过有细节 → 原尺寸居中、不收缩不推", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(23, 256, 256, WidenSession.TexFlatKnown) }));
             Check("同一层子视口 640×360（不铺满画布）→ 照旧原尺寸居中、不推", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(20, 128, 72) }, 640, 360));
             Check("铺满画布但采 512×256（放大 2.5 倍，有细节）→ 照旧原尺寸居中", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(21, 512, 256) }));
@@ -3451,6 +3480,65 @@ static class T
             Check("按更新段绑：改深度项后两会话出数处数与字节相同、按更新段比了 1 次、没退回", $"{m1} True 1 0", $"{m2} {e1.AsSpan().SequenceEqual(e2)} {s2.Frame.RangeBinds} {s2.Frame.RangeFallbacks}");
             Check("按更新段绑：改深度项后仍改写 P00 = P00 / K（手算 1.3579951 / 1.221875）、[10] 是新值 −1.0004", $"{P00 / K:F5} -1.00040", $"{Fl(e2)[0]:F5} {Fl(e2)[10]:F5}");
             Check("按更新段绑：改前两会话出数相同且有改写", true, n1 == n2 && n1 > 0);
+        }
+        // Stencil-only UI mask on _out (colorOut == false, e.g. Frostpunk 0100B1C0249B4000 speech-bubble mask 4deddbbd03a37da7_b with chmask=0):
+        // must stay CenterNative (y + pad) like the UI text it masks, never ScaleK (y * ky) via FirstToOut or DrawsOutPost.
+        {
+            var s = new WidenSession(1920, 1350, false, true, false);
+            int[] sh = { 0, 0, 0, 0, 0, 0 }; Span<float> pu = stackalloc float[4];
+            s.Texture(1, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(951, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(1029, 4096, 176, 1, 0);
+            int l = 0, r = 1280, t = 0, b = 720; float ax = 0;
+            s.Present(1, ref l, ref r, ref t, ref b, ref ax, 1f);   // register target 1 as _out
+            s.Targets(1, 946);
+            var wideTex = new[] { new WidenSession.Tex { Id = 951, W = 1280, H = 720, Scale = 1 } };
+            var fontTex = new[] { new WidenSession.Tex { Id = 1029, W = 4096, H = 176, Scale = 1 } };
+            // 1) Stencil-only draw before first color draw: must stay CenterNative and must not consume _outFresh
+            ViewportMode mStencilFirst = s.Draw(0, 1280, 720, 1, sh, 0, wideTex, pu, out _);
+            ViewportMode mFirstColor = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 2) Stencil-only UI mask after first color draw, declaring a widened texture: must stay CenterNative, not ScaleK
+            ViewportMode mStencilUi = s.Draw(0, 1280, 720, 1, sh, 0, wideTex, pu, out _);
+            // 3) UI text draw sampling font atlas: CenterNative
+            ViewportMode mTextUi = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, fontTex, pu, out _);
+            // 4) Real color post-process sampling widened texture: still ScaleK (DrawsOutPost)
+            ViewportMode mPostColor = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            Check("stencil-only UI mask on _out (before FirstToOut): CenterNative and preserves FirstToOut", "CenterNative ScaleK", $"{mStencilFirst} {mFirstColor}");
+            Check("stencil-only UI mask on _out (sampling wide tex): CenterNative aligned with UI text, color post still ScaleK", "CenterNative CenterNative ScaleK", $"{mStencilUi} {mTextUi} {mPostColor}");
+        }
+        // Partial-canvas UI text draw on _out with depth/stencil buffer bound (d != 0, depthWrite == false, e.g. Frostpunk citizen subtitles
+        // fs ffe0bd054ed48368 sampling font atlas + widened mask c967 on c976 d4): GeomCovers must run and route partial-Y UI to CenterNative,
+        // while full-canvas post-process (mask 3) and depth-writing 3D draws (DrawDepthWrite) stay ScaleK.
+        {
+            var s = new WidenSession(1920, 1350, false, true, false);
+            int[] sh = { 0, 0, 0, 0, 0, 0 }; Span<float> pu = stackalloc float[4];
+            s.Texture(976, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(967, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(4, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(1095, 4096, 2648, 1, 0);
+            int l = 0, r = 1280, t = 0, b = 720; float ax = 0;
+            s.Present(976, ref l, ref r, ref t, ref b, ref ax, 1f);   // register target 976 as _out
+            s.Targets(976, 4);
+            var wideTex = new[] { new WidenSession.Tex { Id = 967, W = 1280, H = 720, Scale = 1 } };
+            var subTex = new[]
+            {
+                new WidenSession.Tex { Id = 1095, W = 4096, H = 2648, Scale = 1 },
+                new WidenSession.Tex { Id = 967, W = 1280, H = 720, Scale = 1 },
+            };
+            // Consume _outFresh with full-canvas first composite
+            s.GeomCovers = () => 3;
+            ViewportMode mFirst = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 1) Partial-Y masked UI text on _out with d=4 (no DrawDepthWrite): must stay CenterNative
+            s.GeomCovers = () => 0;
+            ViewportMode mSubText = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, subTex, pu, out _);
+            // 2) Full-canvas post-process on _out with d=4 (no DrawDepthWrite): must stay ScaleK
+            s.GeomCovers = () => 3;
+            ViewportMode mFullPost = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 3) Depth-writing 3D draw on _out with d=4 (DrawDepthWrite): must stay ScaleK
+            s.GeomCovers = () => 0;
+            ViewportMode mDepthWrite = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor | WidenSession.DrawDepthWrite, wideTex, pu, out _);
+            Check("partial-Y masked UI text on _out with depth/stencil bound (no depthWrite): CenterNative; full post & depth-write stay ScaleK",
+                "ScaleK CenterNative ScaleK ScaleK", $"{mFirst} {mSubText} {mFullPost} {mDepthWrite}");
         }
         Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         return fails;

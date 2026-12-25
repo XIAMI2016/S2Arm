@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: S2Arm <noreply@s2arm>
+Date: Wed, 24 Dec 2026 03:40:00 +0800
+Subject: [PATCH] anisette: local provider failure logs cause then falls back
+
+本机 provider（StoreServicesCore / 系统框架）不可用时，上游 get_anisette_headers_provider
+用 `if let Ok` 把错误静默吞掉、无声回落到共享的公共 anisette 源——这是 -29004
+（SRP environment mismatch）的根因之一。改成 match：选用本机 provider 时记一条 info，
+失败时把具体原因记 warn 再回落，用户与日志都能看到到底用了哪种源、为什么回落。
+
+---
+diff --git a/3rdparty/omnisette/src/lib.rs b/3rdparty/omnisette/src/lib.rs
+index 29f5ff5..8afd67d 100755
+--- a/3rdparty/omnisette/src/lib.rs
++++ b/3rdparty/omnisette/src/lib.rs
+@@ -177,11 +177,18 @@ impl AnisetteHeaders {
+     pub fn get_anisette_headers_provider(
+         configuration: AnisetteConfiguration,
+     ) -> Result<AnisetteHeadersProviderRes, AnisetteError> {
+-        // TODO: handle Err because it will just go to remote anisette and not tell the user anything
+-        if let Ok(ssc_anisette_headers_provider) =
+-            AnisetteHeaders::get_ssc_anisette_headers_provider(configuration.clone())
+-        {
+-            return Ok(ssc_anisette_headers_provider);
++        // 先试本机 provider（独立 machine ID）；失败时把原因写日志再回落远端源，
++        // 不再静默吞错（-29004 的根因之一：本机 provider 不可用时无声回落到共享的公共源）。
++        match AnisetteHeaders::get_ssc_anisette_headers_provider(configuration.clone()) {
++            Ok(ssc_anisette_headers_provider) => {
++                log::info!(
++                    "anisette：选用本机 provider（machine ID 来自本机 provisioning）"
++                );
++                return Ok(ssc_anisette_headers_provider);
++            }
++            Err(e) => {
++                log::warn!("anisette：本机 provider 不可用（{e}），回落远端源");
++            }
+         }
+ 
+         #[cfg(feature = "remote-anisette-v3")]

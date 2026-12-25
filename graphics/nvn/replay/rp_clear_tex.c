@@ -57,6 +57,7 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
     if (!(o->mask & 15) || !o->r.width || !o->r.height) return;
     const tex_t *t = o->tex;
     if (!t || !c) { if (c) nvn_unimpl("tex", "clear_no_texture", rec); return; }
+    if (rp_sparse_blocked(t)) { nvn_unimpl_count_only("sparse", "clear"); return; }
     nvn_texdesc d = t->d;
     rp_fold_1d_desc(&d);
     const int volume = d.target == NVN_TEXTURE_TARGET_3D;

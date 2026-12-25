@@ -11,6 +11,18 @@ extern "C" {
 // cls：类别（"op" = 录制命令，"be" = 前端入口，"gpu" = 后端能力，"fmt" = 格式 …）；name：命令名 / 入口名 / 能力名；
 // site：调用点（命令记录地址或返回地址），只进首次出现的那行日志。线程：任意。返回这一项累计次数。
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site);
+// 调用方已按资源身份具名报红，只加汇总账，避免首次命中时再打一条通用日志。
+void nvn_unimpl_add_reported(const char *cls, const char *name);
+#ifndef S2A_REPLAY_LINKED
+#pragma weak nvn_unimpl_add_reported
+#endif
+static inline void nvn_unimpl_count_only(const char *cls, const char *name) {
+#ifndef S2A_REPLAY_LINKED
+    // 独立拷贝 / 清除夹具只提供原来的 nvn_unimpl 替身。
+    if (!nvn_unimpl_add_reported) { nvn_unimpl(cls, name, NULL); return; }
+#endif
+    nvn_unimpl_add_reported(cls, name);
+}
 // 这一项累计次数（没出现过 0）。
 uint64_t nvn_unimpl_count(const char *cls, const char *name);
 // 汇总表：每行 "类别\t名字\t次数\n"，按首次出现的先后。返回写入的字节数（不含结尾 0）；装不下的行不写半行。

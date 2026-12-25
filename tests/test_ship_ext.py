@@ -532,5 +532,38 @@ class ShellBgTaskIds(unittest.TestCase):
             self.assertEqual((got["CFBundleExecutable"], got["CFBundleDisplayName"]), ("S2Arm", "S2Arm"))
 
 
+class CaseInsensitivePackGuardTest(unittest.TestCase):
+    """macOS 大小写不敏感卷上，sys.path[0] 会被规范成磁盘上的大小写，而 __file__ 保留调用时的大小写。
+    ship_ext / app_bundle / pack 三个直接跑的脚本必须仍能 import 仓库的 pack 命名空间包（不是 pack/pack.py）。"""
+
+    def setUp(self):
+        self.alt = REPO / "PACK"
+        if not self.alt.is_dir():
+            self.skipTest("需要大小写不敏感的文件系统（macOS 默认 APFS）")
+
+    def run_help(self, script):
+        r = subprocess.run([sys.executable, str(self.alt / script), "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("usage:", r.stdout)
+
+    def test_ship_ext(self):
+        self.run_help("ship_ext.py")
+
+    def test_app_bundle(self):
+        self.run_help("app_bundle.py")
+
+    def test_pack_roots_copy(self):
+        # 直接跑 pack.py 时 sys.path[0] 里的目录大小写可能与 __file__ 不同，roots_copy_file 必须仍能载入 pack.orch.roots
+        code = (
+            "import importlib.util, sys\n"
+            f"sys.path.insert(0, {str(REPO / 'pack')!r})\n"
+            f"spec = importlib.util.spec_from_file_location('pack_under_test', {str(self.alt / 'pack.py')!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "assert callable(m.roots_copy_file())\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

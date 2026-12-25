@@ -7,6 +7,7 @@
 #   ③ build_portable.sh 的 RUSTC_WANT / RUSTC_PLUMESIGN 取自 rust_pin.py 的 linux 钉值（不另写一份）
 #   ⑤ 钉值 = 0.8.5 发版件里各组件实际的编译器（手写：发版件 Rust 程序里 /rustc/<提交> 路径认的版本，
 #      Mac s2a-devpush / s2a-selfsign 0ef1bc386 = 1.100.0、Mac plumesign 4a4ef493e = 1.94.0、Windows 三件与 Linux 58cf8f9c3 = 1.99.1）
+#   ⑥ Mac 作业层 c.run 起 cargo：env 以 c.env() 为底（带 DEVELOPER_DIR），见文末
 #   ④ 全仓库扫：.py（测试除外）/ .sh 里每个起 cargo build / run / vendor / install 的文件都引用 rust_pin（新加编 Rust 的地方忘了钉 → 红）；
 #      负对照：造一个起 cargo build 却不引用 rust_pin 的文件，扫描要认出它
 set -u; cd "$(dirname "$0")/.." || exit 1
@@ -52,5 +53,15 @@ for row in "engine darwin 1.100.0" "engine win32 1.99.1" "engine linux 1.99.1" "
     read -r cp pl real <<< "$row"; g=$(python3 tools/rust_pin.py "$cp" "$pl")
     ck "⑤ $cp / ${pl}：钉 ${g}，0.8.5 发版实际 ${real}" '[ "$g" = "$real" ]'
 done
+
+# ⑥ Mac 作业层：c.run 起 cargo 的环境以 c.env() 为底（12-24 Mac 发版构建 KeyError DEVELOPER_DIR：进程环境只有 S2A_DEVELOPER_DIR）。
+#   期望手写：假作业层 env() 给 DEVELOPER_DIR=/假/Xcode、JOBONLY=1；进程环境去掉 DEVELOPER_DIR → 结果两者都在、RUSTUP_TOOLCHAIN = 钉值
+o=$(env -u DEVELOPER_DIR S2A_DEVELOPER_DIR=/假/Xcode python3 -c 'import sys; sys.path[:0] = ["launchers/macos", "tools"]
+import bundle_engine, rust_pin
+class C:
+    def env(self): return {"DEVELOPER_DIR": "/假/Xcode", "S2A_DEVELOPER_DIR": "/假/Xcode", "JOBONLY": "1"}
+e = bundle_engine.rust_job_env(C(), rust_pin); print(e.get("DEVELOPER_DIR"), e.get("JOBONLY"), e.get("RUSTUP_TOOLCHAIN"))' 2>&1 | tail -1)
+ck "⑥ Mac 编 devpush / selfsign 的 env 带作业层 DEVELOPER_DIR 与钉值（读到：${o}）" '[ "$o" = "/假/Xcode 1 $PIN" ]'
+ck "⑥ bundle_engine.py 不再用以进程环境为底的 rust_pin.env()" '! grep -q "rust_pin\.env()" launchers/macos/bundle_engine.py'
 
 [ $bad = 0 ] && echo "Rust 钉版：全通" || { echo "Rust 钉版：有不通"; exit 1; }

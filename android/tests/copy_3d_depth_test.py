@@ -48,6 +48,7 @@ preamble = r'''
 #include <vulkan/vulkan.h>
 #include "nvn_backend.h"
 #include "nvn_fmt_info.h"
+#include "nvn_vk_copy_blocks.h"
 #define REF_TEX 1
 #define REF_BUF 2
 struct nvn_gpu_tex_s { uint32_t w,h,depth,levels,target,layers,samples,format,nvn_format,aspect; VkImage image; int bc_decoded; };   /* bc_decoded：压缩贴图现解；本测试的贴图都不是 */
@@ -58,7 +59,7 @@ static struct mock_device { VkPhysicalDeviceFeatures core_features; int transfor
 static struct { int barrier_opt, tex_upload_pool, xfer_general, cold_enabled, pd_occl_defer, cs_publish_split; struct mock_device *dev; } g = {.barrier_opt=1,.xfer_general=1,.cold_enabled=1,.dev=&dev};
 enum { TP_UPLOADS = 0, TP_FULL_BAR = 1, TP_IMG_BAR = 2, TP_COPY_CMD = 3, TP_STAT_N = 4 };
 static uint64_t g_tp_stat[TP_STAT_N];
-static int copies, bc_calls, bc_upload_calls, xfer_batch_flushes, tex_batch_flushes, tex_batch_records; static VkBufferImageCopy last;
+static int copies, bc_calls, bc_upload_calls, xfer_batch_flushes, tex_batch_flushes, tex_batch_records; static VkBufferImageCopy last, staged_read;
 static unsigned cold_writes;
 static struct {
     nvn_gpu_cmd cmd;
@@ -106,8 +107,29 @@ static unsigned dispatches;
 #define mem_barrier_raw mem_barrier
 static void open_att_flush(nvn_gpu_cmd c,int reason) { (void)c; (void)reason; }
 enum { PO_STAT_FLUSH_OTHER=0 };
-static int nvn_vk_format_is_compressed(uint32_t f) { (void)f; return 0; }
+static int nvn_vk_format_is_compressed(uint32_t f) { return f == VK_FORMAT_ASTC_8x8_UNORM_BLOCK; }
 static int nvn_vk_format_is_depth(uint32_t f) { (void)f; return 0; }
+static unsigned edge_barriers;
+static int arena_fail;
+static struct nvn_gpu_buf_s scratch={.buffer=(VkBuffer)(uintptr_t)3,.size=32+92160};
+nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nvn_gpu_slice *sl, nvn_gpu_err *err) {
+    (void)c;
+    if (arena_fail || bytes!=92160 || align!=16) {
+        *err=(nvn_gpu_err){.rc={NVN_GPU_E_OOM}};
+        return err->rc;
+    }
+    *sl=(nvn_gpu_slice){.buf=&scratch,.off=32};
+    return (nvn_gpu_rc){NVN_GPU_OK};
+}
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+    VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b,
+    uint32_t ni, const VkImageMemoryBarrier *i) {
+    (void)cb; (void)m; (void)i;
+    if (copies==1 && src==VK_PIPELINE_STAGE_TRANSFER_BIT && dst==src && !dep && !nm && !ni && nb==1 &&
+        b->srcAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT && b->dstAccessMask==VK_ACCESS_TRANSFER_READ_BIT &&
+        b->srcQueueFamilyIndex==VK_QUEUE_FAMILY_IGNORED && b->dstQueueFamilyIndex==VK_QUEUE_FAMILY_IGNORED &&
+        b->buffer==scratch.buffer && b->offset==32 && b->size==92160) edge_barriers++;
+}
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,
                                           uint32_t n,const VkImageCopy *r) {
     (void)cb;
@@ -125,7 +147,7 @@ static struct { int batch_on; } g_deswizzle;   /* 批量去交织开关（backen
 static void desw_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
 static void bc_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout layout, uint32_t n, const VkBufferImageCopy *r) { (void)cb; (void)b; (void)i; (void)layout; (void)n; copies++; last=*r; }
-VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage i, VkImageLayout layout, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { (void)cb; (void)i; (void)layout; (void)b; (void)n; copies++; last=*r; }
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage i, VkImageLayout layout, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { (void)cb; (void)i; (void)layout; (void)b; (void)n; copies++; last=staged_read=*r; }
 '''
 # This test does not implement BC shadow readback; fail closed if it is reached.
 bc_stub = bc_signature + r''' {
@@ -178,7 +200,8 @@ production = masks + face_enum + '\n' + src_enum + '\n' + '\n'.join(function(x) 
     'static VkPipelineStageFlags pd_prefrag_stages(', 'static VkPipelineStageFlags pd_src_stages(',
     'static void prefrag_order(', 'void nvn_gpu_compute_to_graphics(', 'static void pd_vertex_barrier(', 'static void pd_pass_begin(', 'static int pd_draw_check(',
     'static VkImageLayout xfer_layout(', 'static void xfer_images_begin(', 'static void xfer_images_end(',
-    'static int copy_block_region_ok(', 'static void copy_tex_region(', 'void nvn_gpu_copy_tex(',
+    'static VkExtent2D copy_mip_size(', 'static int copy_edge_region_matches(', 'static void copy_tex_blocks(',
+    'static void copy_tex_region(', 'void nvn_gpu_copy_tex(',
     'int nvn_gpu_tex_copy_storage(',
     'static void copy_buf_tex_impl(', 'void nvn_gpu_copy_buf_tex(', 'void nvn_gpu_copy_tex_buf('))   # copy_buf_tex_impl：#422 起 nvn_gpu_copy_buf_tex 是它的薄壳
 # 保留派发的空操作检查、批次刷新和派发前的生产屏障，仅略去管线绑定和时间戳等录制细节。
@@ -407,6 +430,75 @@ static int check_storage(int volume) {
     }
     return 0;
 }
+static int check_edge(void) {
+    struct nvn_gpu_tex_s a={.w=1020,.h=358,.depth=1,.levels=1,.layers=4,.samples=1,
+        .target=NVN_TEXTURE_TARGET_2D_ARRAY,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,.nvn_format=NVN_FORMAT_RGBA_ASTC_8x8,
+        .format=VK_FORMAT_ASTC_8x8_UNORM_BLOCK,.image=(VkImage)(uintptr_t)1};
+    struct nvn_gpu_tex_s b=a;
+    b.w=b.h=8192; b.levels=4; b.image=(VkImage)(uintptr_t)2;
+    struct nvn_gpu_cmd_s c={.recording=1};
+    NVNcopyRegion r={0,0,0,1020,358,1};
+    barriers=copies=images=refs=0;
+    nvn_gpu_copy_tex(&c,&a,0,1,NULL,&b,3,2,&r);
+    if (c.sticky || images || copies!=2 || refs!=2 || edge_barriers!=1 || barriers!=2 ||
+        staged_read.bufferOffset!=32 || last.bufferOffset!=32 || staged_read.bufferRowLength!=1024 ||
+        last.bufferRowLength!=1024 || staged_read.bufferImageHeight!=360 || last.bufferImageHeight!=360 ||
+        staged_read.imageExtent.width!=1020 ||
+        staged_read.imageExtent.height!=358 || staged_read.imageSubresource.baseArrayLayer!=1 ||
+        last.imageExtent.width!=1024 || last.imageExtent.height!=360 ||
+        last.imageSubresource.mipLevel!=3 || last.imageSubresource.baseArrayLayer!=2) {
+        fprintf(stderr,"FAIL ASTC edge 1020x358 -> mip 3: sticky=%d image=%u buffer=%d\n",c.sticky,images,copies);
+        return 1;
+    }
+    barriers=copies=refs=edge_barriers=0;
+    nvn_gpu_copy_tex(&c,&b,3,2,&r,&a,0,1,NULL);
+    if (c.sticky || images || copies!=2 || refs!=2 || edge_barriers!=1 || barriers!=2 ||
+        staged_read.imageExtent.width!=1024 || staged_read.imageExtent.height!=360 ||
+        last.imageExtent.width!=1020 || last.imageExtent.height!=358) {
+        fprintf(stderr,"FAIL ASTC reverse edge\n"); return 1;
+    }
+    // 同样 128×45 块：3D 一次搬 3 片，每片高 15 块；cube 的面号仍是数组层。
+    struct nvn_gpu_tex_s vol=a, out=b;
+    vol.target=out.target=NVN_TEXTURE_TARGET_3D;
+    vol.layers=out.layers=1; vol.depth=4; vol.h=118; out.depth=5;
+    NVNcopyRegion slice={.zoffset=1,.depth=3}, target={0,0,2,1020,118,3};
+    barriers=copies=refs=edge_barriers=0;
+    nvn_gpu_copy_tex(&c,&vol,0,0,&slice,&out,0,0,&target);
+    if (c.sticky || copies!=2 || edge_barriers!=1 || staged_read.imageOffset.z!=1 ||
+        staged_read.imageExtent.depth!=3 || last.imageOffset.z!=2 || last.imageExtent.depth!=3 ||
+        last.bufferImageHeight!=120 || last.imageExtent.height!=120 || last.imageSubresource.layerCount!=1) {
+        fprintf(stderr,"FAIL ASTC volume edge\n"); return 1;
+    }
+    vol.target=out.target=NVN_TEXTURE_TARGET_CUBEMAP;
+    vol.layers=out.layers=6; vol.depth=out.depth=1; vol.h=vol.w;
+    NVNcopyRegion face={0,0,0,1020,360,1};
+    barriers=copies=refs=edge_barriers=0;
+    nvn_gpu_copy_tex(&c,&vol,0,5,&face,&out,3,4,&face);
+    if (c.sticky || copies!=2 || edge_barriers!=1 || staged_read.imageSubresource.baseArrayLayer!=5 ||
+        last.imageSubresource.baseArrayLayer!=4 || last.imageExtent.depth!=1 || last.imageSubresource.layerCount!=1) {
+        fprintf(stderr,"FAIL ASTC cube edge\n"); return 1;
+    }
+    for (int k=0;k<7;k++) {
+        struct nvn_gpu_tex_s dst=b;
+        NVNcopyRegion src_region=r;
+        if (k==0) dst.format=VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
+        if (k==1) dst.layers=2;
+        if (k==2) src_region.depth=2;
+        if (k==3) src_region.width=1024;  // 不能把裁边后的源当成单端贴边
+        if (k==4) scratch.size--;
+        arena_fail=k==5;
+        if (k==6) dst.samples=4;
+        barriers=copies=refs=edge_barriers=0; c.sticky=NVN_GPU_OK;
+        nvn_gpu_copy_tex(&c,&a,0,1,&src_region,&dst,3,2,&r);
+        if (k==4) scratch.size++;
+        if (c.sticky!=(arena_fail?NVN_GPU_E_OOM:NVN_GPU_E_ARG) || copies || images || refs || barriers || edge_barriers) {
+            fprintf(stderr,"FAIL ASTC reject %d sticky=%d\n",k,c.sticky); return 1;
+        }
+    }
+    arena_fail=0;
+    puts("PASS ASTC edge 1020x358 <-> mip 3: 92160 bytes, transfer barrier, array, 3D, cube and rejects");
+    return 0;
+}
 static int check_case(int direction, unsigned layer, const NVNcopyRegion *region, int expected, const char *name) {
     struct nvn_gpu_tex_s t = {.w=4,.h=4,.depth=4,.levels=3,.target=NVN_TEXTURE_TARGET_3D,.layers=1};
     struct nvn_gpu_buf_s b = {.size=128}; struct nvn_gpu_cmd_s c = {0};
@@ -457,6 +549,7 @@ int main(void) {
     errors += check_order(1,0); errors += check_order(0,1); errors += check_order(0,0);
     errors += check_storage(0); errors += check_storage(1);
     g.barrier_opt=0; errors += check_storage(0); errors += check_storage(1); g.barrier_opt=1;
+    errors += check_edge();
     if (errors) return 1;
     puts("PASS barrier scopes, dispatch, opt=0, VS/XFB WAR and read-only VS control");
     puts("Storage mip/layer regions and 3D copy mip depth bounds: both directions, valid controls and BC boundaries passed"); return 0;
@@ -506,6 +599,8 @@ with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
         'FAIL storage subresource 0')
     # 每个跟踪器独立误清，以及省略结账/误收只读路径，都必须各自触发行为断言。
     mutations = [
+        ('edge-wrong-extent', 'plan->round_src ? ic->extent : plan->padded', 'ic->extent', 'FAIL ASTC edge'),
+        ('edge-wrong-range', '.size = plan->bytes', '.size = plan->bytes - 1', 'FAIL ASTC edge'),
         ('overclaim-epoch', 'if (all && g.cold_enabled)', 'if (g.cold_enabled)', 'FAIL scope mode=1'),
         ('clear-pending-xfer', 'if (had_xfer_bar) c->xfer_dirty = 0;', 'if (had_xfer_bar) {c->xfer_dirty=0; pd_clear_bits(c->cb,NVK_PD_W_XFER);}', 'FAIL transfer dispatch opt=1 store=0'),
         ('miss-mixed-store', 'if (c->gstore_cs_dirty) {', 'if (!had_xfer_bar && c->gstore_cs_dirty) {', 'FAIL transfer dispatch opt=1 store=1'),

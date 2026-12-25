@@ -153,7 +153,7 @@ static class T {
         var s2 = ProgramPick.Source(null, "p1", () => false, 1);
         Check(s2.Prog == "p1" && s2.Patch == null && s2.Err == null, "子程序来源：本体没有、更新里是完整一份 → 单用更新、不叠");
         var s3 = ProgramPick.Source(null, "p1", () => true, 1);
-        Check(s3.Prog == null && s3.Err != null && s3.Err.Contains("缺本体"), "子程序来源：本体没有、更新里是差分段 → 缺本体报红");
+        Check(s3.Prog == null && s3.Err != null && s3.Err.Contains("缺本体") && s3.Err.Contains("差分段") && s3.Err.Contains("放进游戏库"), "子程序来源：本体没有、更新里是差分段 → 缺本体报红，且点名序号 + 说清怎么补（把含它本体的文件放进游戏库再出包）");
         var s4 = ProgramPick.Source(null, null, () => false, 2);
         Check(s4.Prog == null && s4.Err != null, "子程序来源：两边都没有 → 报红");
         // 支数按本体 ∪ 更新算：本体 {0}、更新 {0,1} → 2（#3254 1.1.3）；本体 {0}、更新 {0}（1.0.8 单程序）→ 1

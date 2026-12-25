@@ -57,6 +57,7 @@ rule	shader-misc	android/tests/spirv_lit_word_test.c
 rule	shader-misc	android/tests/spirv_mesh_stage_test.py
 rule	shader-misc	$out/spirv-lit-word-test
 rule	shader-misc	android/tests/nvk_flag_cache_test.sh
+rule	shader-misc	android/tests/nvk_memacct_test.sh
 rule	shader-misc	android/tests/nvk_border_nearest_test.sh
 rule	shader-misc	android/tests/nvk_pass_dep_test.sh
 rule	shader-misc	android/tests/nvk_pass_dep_wrap_test.sh
@@ -101,6 +102,7 @@ rule	runtime-host	$out/s2a-test-log-test
 rule	runtime-host	$out/s2a-test-log-neg
 rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
+rule	runtime-host	$out/nvn-vk-copy-blocks-test
 rule	runtime-host	android/tests/vk_gpl_stats_test.c
 rule	runtime-host	$out/vk-gpl-stats-test
 rule	runtime-host	android/tests/nvk_gpl_warm_test.c

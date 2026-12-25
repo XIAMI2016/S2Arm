@@ -25,7 +25,7 @@ static class ProgramPick {
     public static (string Prog, string Patch, string Err) Source(string baseId, string patId, Func<bool> patchIsDelta, int want) {
         if (baseId != null) return (baseId, patId, null);
         if (patId == null) return (null, null, $"本体与更新清单里都没有序号 {want} 的程序");
-        if (patchIsDelta()) return (null, null, $"序号 {want} 的程序本体里没有、更新里这份是差分段（要叠在本体上），缺本体");
+        if (patchIsDelta()) return (null, null, $"序号 {want} 这支程序缺本体：它的更新只是差分段（必须叠在本体上才能解），而给的文件里没有它的本体。把包含序号 {want} 本体的那份文件（这款合集的本体可能分成几个文件）一起放进游戏库再出一次包");
         return (patId, null, null);
     }
     // 包里几支程序：各 Program 内容的序号从 0 起连续的个数（同 Ryujinx RegisterProgramMapInfo 的 hasIndex 连续段）

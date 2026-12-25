@@ -14,7 +14,7 @@ static int un_find(const char *cls, const char *name) {
     return -1;
 }
 
-uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
+static uint64_t record(const char *cls, const char *name, const void *site, int log_first) {
     if (!cls) cls = "?";
     if (!name) name = "?";
     char line[160]; int first = 0, full = 0; uint64_t n = 0;
@@ -27,9 +27,17 @@ uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
     }
     if (i >= 0) n = ++g_un[i].n; else if (!g_un_full) { g_un_full = full = 1; }
     pthread_mutex_unlock(&g_un_mu);
-    if (first) { snprintf(line, sizeof line, "未接：%s %s（首次，位置 %p）", cls, name, site); nvn_plat_log(NVN_PLAT_LOG_RED, "unimpl", line); }
+    if (first && log_first) { snprintf(line, sizeof line, "未接：%s %s（首次，位置 %p）", cls, name, site); nvn_plat_log(NVN_PLAT_LOG_RED, "unimpl", line); }
     if (full) nvn_plat_log(NVN_PLAT_LOG_RED, "unimpl", "未接项超过 256 种，之后的新项不再计数");
     return n;
+}
+
+uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
+    return record(cls, name, site, 1);
+}
+
+void nvn_unimpl_add_reported(const char *cls, const char *name) {
+    record(cls, name, NULL, 0);
 }
 
 uint64_t nvn_unimpl_count(const char *cls, const char *name) {

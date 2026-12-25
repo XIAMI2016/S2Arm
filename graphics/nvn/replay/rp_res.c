@@ -117,6 +117,7 @@ struct rp_res_tls {
     int res_volatile, res_cpu;   // 取视图是否避开备忘、是否依赖 CPU 写代号
     int vm_slot_plus_one;   // 0 编码未入视图表，等价于旧格号 -1
     int res_frec_gpu, vtag, in_pool_build, attach_intent, gland_in_sync;
+    uint64_t sparse_epoch;
     int pool_full;   // 下一张图像组表给不带已读标记的程序：整表全建（rp_pool_unmarked_note 置、rp_pool_table 入口取走）
     int decl_stage_not, decl_slot_not;   // 按位取反存储：全零还原为 -1
     uint8_t decl_key[8];
@@ -1117,6 +1118,7 @@ void nvn_be_set_tex_pool_n(int n) {
     __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST); rev_all();   // 取视图备忘：池容量变（鸿蒙 nvk_view_memo 的作废点，照鸿蒙原样每次都作废）
     res_unlock();
 }
+static void sparse_reregister_locked(const tex_t *t);
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20) || !t) return;
     res_mu_lock();
@@ -1137,6 +1139,7 @@ void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
 #endif
         memset(nr + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *nr);
         treg_w_begin(); __atomic_store_n(&g_treg, nr, __ATOMIC_RELAXED); __atomic_store_n(&g_ntreg, n, __ATOMIC_RELAXED); treg_w_end(); }
+    sparse_reregister_locked(t);
     treg_t *r = &g_treg[id];
     int same = r->ok && r->t.serial == t->serial && r->has_v == (v != NULL) && (!v || !memcmp(&r->v, v, sizeof *v));
     if (!same || memcmp(&r->t, t, sizeof *t)) { rev_id(id); g_reg_changes++; }   // 原样重登记：取到的视图不变，不作废   // 负对照锚点：frec-regchg
@@ -1598,7 +1601,67 @@ void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) __attribute__(
 uint64_t nvn_sparse_log_seq(const void *pool) __attribute__((weak));  // 本池映射日志的当前序号
 int nvn_sparse_log_hit(const void *pool, uint64_t *seq, uint64_t a, uint64_t n) __attribute__((weak));   // 序号以来有没有和 [a, a+n) 重叠的映射请求（1 = 有 / 说不清）
 int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) __attribute__((weak));   // [a, a+n) 背后连续物理页的段；多于 max → -1
-enum { SPARSE_TEX_MAX = 256 << 20, SPARSE_CHUNK = 1 << 20, SPARSE_RUNS_MAX = 16384 };
+enum { SPARSE_CHUNK = 1 << 20, SPARSE_RUNS_MAX = 16384 };
+void nvn_sparse_pool_gen(const void *pool, uint64_t *gen, uint64_t *id) __attribute__((weak));
+
+// 负缓存独立于存储、别名与视图表，不留下可误用的空句柄。持 g_rmu。
+// 单纯改映射不改变名义大小，不能让同一张图反复报红。建池序号区分同址新池。
+typedef struct {
+    const pool_t *pool;
+    uint64_t id, size;
+    int64_t off;
+    nvn_texdesc desc;
+} sparse_denial;
+static nvn_hmap g_sparse_denied = {.klen = sizeof(uint64_t)};
+
+static int sparse_same(const sparse_denial *d, const tex_t *t) {
+    return d->pool == t->pool && d->off == t->off && d->size == t->L.size && !memcmp(&d->desc, &t->d, sizeof t->d);
+}
+static void sparse_reregister_locked(const tex_t *t) {
+    if (!g_sparse_denied.n) return;
+    const sparse_denial *d = nvn_hm_get(&g_sparse_denied, &t->serial);
+    if (d && !sparse_same(d, t)) free(nvn_hm_del(&g_sparse_denied, &t->serial));
+}
+static void sparse_drop_pool(const void *pool) {
+    for (uint32_t i = 0; i < g_sparse_denied.cap;) {
+        sparse_denial *d = nvn_hm_val_at(&g_sparse_denied, i);
+        if (d && (!pool || d->pool == pool)) free(nvn_hm_del(&g_sparse_denied, nvn_hm_key_at(&g_sparse_denied, i)));
+        else i++;
+    }
+}
+static int sparse_reject_locked(const tex_t *t) {
+    if (!rp_sparse_candidate(t)) return 0;
+    uint64_t gen = 0, id = 0;
+    if (nvn_sparse_pool_gen) nvn_sparse_pool_gen(t->pool, &gen, &id);
+    else if (nvn_sparse_pool) id = nvn_sparse_pool(t->pool) != 0;
+    if (!id && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return 0;
+    g_rtls.sparse_epoch++;
+    sparse_denial *d = nvn_hm_get(&g_sparse_denied, &t->serial);
+    if (d && d->id == id && sparse_same(d, t)) return 1;
+    if (!d) {
+        d = malloc(sizeof *d);
+        if (!d) { nvn_unimpl("oom", "sparse_denial_cache", t); return 1; }
+        nvn_hm_put(&g_sparse_denied, &t->serial, d);
+    }
+    *d = (sparse_denial){t->pool, id, t->L.size, t->off, t->d};
+    nvn_unimpl_count_only("limit", "tex_sparse_cap");
+    char b[384];
+    snprintf(b, sizeof b, "tex_sparse_cap 稀疏贴图超限，拒绝稠密分配 ser=%llu %ux%ux%u L%u fmt=%#x flags=%#x "
+             "nominal=%llu pool=%p id=%llu gen=%llu off=%#llx",
+             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.levels, (unsigned)t->d.format,
+             (unsigned)t->d.flags, (unsigned long long)t->L.size, (void *)t->pool, (unsigned long long)id,
+             (unsigned long long)gen, (unsigned long long)t->off);
+    nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b);
+    return 1;
+}
+int rp_sparse_reject(const tex_t *t) {
+    res_mu_lock();
+    int blocked = sparse_reject_locked(t);
+    res_unlock();
+    return blocked;
+}
+uint64_t rp_sparse_epoch(void) { return g_rtls.sparse_epoch; }
+
 // 开关 nvk_sparse_tex（缺省开）：关了照旧（虚拟池里的压缩贴图没有内容来源）。创建贴图时读一次；调试 / A/B 用，正式包恒缺省
 static int sparse_tex_on(void) {
     static int v = -1; static unsigned k;
@@ -1612,7 +1675,11 @@ static int sparse_cpu_tex(const tex_t *t) {
     if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE |
                       NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) return 0;
     if (!t->L.size || !sparse_tex_on() || !nvn_sparse_pool(t->pool)) return 0;
-    if (t->L.size > SPARSE_TEX_MAX) { nvn_unimpl("limit", "tex_sparse_pool_too_large", t); return 0; }   // 整张读成一份副本放不下：照旧没有内容来源，报红
+    if (t->L.size > SPARSE_TEX_MAX) {
+        // 带 SPARSE 的超限图统一在解析入口按身份报红。别名探测也会询问内容来源，不重复报。
+        if (!(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE)) nvn_unimpl("limit", "tex_sparse_pool_too_large", t);
+        return 0;
+    }
     return 1;
 }
 // 整段存储的副本：按页表读，没映射的页按 0；分块读，不在前端的页表锁里一口气拷几十兆。*miss = 没映射的字节数。NULL = 副本分配失败
@@ -2750,6 +2817,8 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
     struct rp_res_tls *const tl = res_tls();
     const int tm_ = rp_tm();
     const uint64_t r1_ = tm_ ? res_now() : 0;
+    // 先于 CPU 来源猜测、同址接管、BC 冷建与稠密建图，普通解析 / 拷贝 / 预上传 / 录像恢复共用。
+    if (sparse_reject_locked(t)) return NULL;
     struct rp_tex *x = by_serial_fast(tl, t->serial);
     int cold_uploaded = 0;
     if (!x) {
@@ -3024,6 +3093,7 @@ static void storage_fail_log(const tex_t *t, const char *why) {
     nvn_plat_log(NVN_PLAT_LOG_RED, "draw", b);
 }
 int rp_tex_ensure_storage(const tex_t *t, nvn_gpu_cmd c) {
+    if (rp_sparse_blocked(t)) return 0;
     const int noflag = !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
     if (!c) return !noflag;
     if (!afbc_rt_supported()) {   // 没有换底能力：带图像标志的建图时就有存储用途；没带的写不了
@@ -3077,6 +3147,7 @@ static int afbc_view_ready(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int a
 }
 
 int rp_tex_ensure_view_format(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int pass_closed) {
+    if (rp_sparse_blocked(t)) return 0;
     if (!v || !v->set_format || v->format == t->d.format || !afbc_rt_supported() || !afbc_candidate(t)) return 1;
     return tex_resolve(t, pass_closed ? NULL : c, 0) && afbc_view_ready(t, v, c, 1, pass_closed);
 }
@@ -3503,6 +3574,7 @@ void rp_res_tex_gone(uint64_t serial) {
     nvn_hm_del(&g_cpu_ser, &serial);
     nvn_hm_del(&g_bc1_cold_defer, &serial);
     nvn_hm_del(&g_evicted, &serial);
+    free(nvn_hm_del(&g_sparse_denied, &serial));
     if (x) {   // 序号不再指向它：经这个序号取到它的组表槽按图像唤醒重取（同 tex_free）
         sers_remove(x, serial);
         if (g_pool_delta_on == 1) { if (x->g) pool_image_wake_locked(x->g); }
@@ -3521,6 +3593,7 @@ void nvn_be_alias_drop_pool(const void *pool) {
     for (unsigned i = 0; i < g_nlinear_wb;) { if (g_linear_wb[i].pool == pool) linear_wb_remove(i); else i++; }
     gland_drop_pool(pool);   // 池 Finalize：这段内存不再属于游戏，按需落回的项一并丢（下面放存储时不再接管）
     nvn_hm_del(&g_pool_gpu, &pk);
+    sparse_drop_pool(pool);
     for (unsigned i = 0; i < g_afbc_key_count;) {
         if (g_afbc_keys[i].key.pool == pk) g_afbc_keys[i] = g_afbc_keys[--g_afbc_key_count];
         else i++;
@@ -3860,9 +3933,11 @@ nvn_gpu_view rp_view_by_id_decl_ctx(struct rp_res_tls *tl, int id, uint8_t dtt, 
 }
 static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
     if (!dtt) return rp_view_by_id(id, c, t_out);
+    const uint64_t before = g_rtls.sparse_epoch;
     if (elem) {
         tex_t t; view_t v; int has_v;
         if (rp_tex_snap_by_id(id, &t, &v, &has_v)) {
+            if (rp_sparse_blocked(&t)) return NULL;
             int depth = 0;
             int cls = sampled_view_class(&t, &v, has_v, &depth);
             if (cls > 0 && cls != dcls) {
@@ -3888,6 +3963,7 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
         }
     }
     nvn_gpu_view out = view_by_id_decl(id, dtt, dcls, elem, c, t_out);
+    if (before != g_rtls.sparse_epoch) return NULL;   // 禁止数组补零掩盖拒绝
     if (g_decl_probe && g_decl_unbridged) return NULL;   // 核对中且声明桥接不了：不往下补零贴图，交调用方换现编版
     // 贴图数组里取不到的元素：描述符数组每项都要有效，用声明类型的零贴图顶上（类型与声明一致，不再拿别的元素凑）
     if (!out && elem) out = decl_zero(dtt, dcls, c);
@@ -3911,8 +3987,9 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
 static _Atomic uint64_t g_ubo_zero;   // 常量缓冲句柄指向没登记的号、绑了零贴图的次数（信息计数；换局清零）
 uint64_t rp_ubo_zero_count(void) { return atomic_load(&g_ubo_zero); }
 nvn_gpu_view rp_view_by_ubo_handle_decl(int id, uint8_t dtt, uint8_t dcls, nvn_gpu_cmd c, tex_t *t_out) {
+    const uint64_t before = g_rtls.sparse_epoch;
     nvn_gpu_view out = rp_view_by_id_decl(id, dtt, dcls, 0, c, t_out);
-    if (out || !dtt || (g_decl_probe && g_decl_unbridged)) return out;
+    if (before != g_rtls.sparse_epoch || out || !dtt || (g_decl_probe && g_decl_unbridged)) return out;
     res_mu_lock();
     const int unregistered = id < 0 || id >= g_ntreg || !g_treg[id].ok;
     const int cap = g_tpool_n;
@@ -3934,6 +4011,7 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
     }
     tex_t t = g_treg[id].t; view_t v = g_treg[id].v; int has_v = g_treg[id].has_v;
     if (t_out) *t_out = t;
+    if (sparse_reject_locked(&t)) { res_unlock(); return NULL; }
     res_unlock();
     if (!elem && g_decl_probe) {
         int depth = 0;
@@ -3977,10 +4055,13 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
             nvn_unimpl("tex", "cube_view_of_2d_array", NULL);
             return decl_zero(dtt, dcls, c);
         }
-        const int new_pair = mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
-        if (nvn_unimpl("tex", "decl_type_mismatch", NULL) == 1 || new_pair) {
+        // 全量建表和增量补槽都会解析着色器未必读到的贴图，分开记账，也不占直接取槽的首次组合日志。
+        const int pool = g_rtls.in_pool_build;
+        const int new_pair = !pool && mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
+        if (nvn_unimpl("tex", pool ? "pool_decl_type_mismatch" : "decl_type_mismatch", NULL) == 1 || new_pair) {
             char m[320], at[96];
-            decl_where_text(at, sizeof at);
+            if (pool) snprintf(at, sizeof at, "贴图池建表或补槽");
+            else decl_where_text(at, sizeof at);
             snprintf(m, sizeof m, "贴图类型不符：着色器声明目标 %d，贴图是 %d（%ux%ux%u，贴图号 %d；%s）：按 iOS / Ryujinx 绑声明类型的零贴图", want, have,
                      (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth, id, at);
             // 红行：玩家包只有红行进宿主日志（plat_nvn.c nvn_plat_log），这行原是黄行，玩家诊断里只剩计数、看不到是哪种组合（D-GGPT 4 局都缺）。
@@ -4459,7 +4540,15 @@ static nvn_gpu_pool_item pool_resolve_item(const struct rp_pool_cache *p, uint32
     }
     res_mu_lock(); const int build = p->full || pool_gate_build_locked(id); res_unlock();
     if (!build) return (nvn_gpu_pool_item){.state = NVN_GPU_POOL_EMPTY};   // 读到才建：没读过的号给空项（后端放同类型零资源）
+    // 只在实际解析这一槽时判超限。取视图已按贴图身份报红；这次拒绝止于本槽，
+    // 保留进入前的直接引用拒绝记录。EMPTY 由后端绑声明类型的零贴图，UNAVAILABLE 会拒绝整表。
+    const uint64_t before = g_rtls.sparse_epoch;
     nvn_gpu_view v = rp_view_by_id_decl(id, p->dtt, p->dcls, 0, c, NULL);
+    if (g_rtls.sparse_epoch != before) {
+        g_rtls.sparse_epoch = before;
+        nvn_unimpl_count_only("sparse", "pool_slot");
+        return (nvn_gpu_pool_item){.state = NVN_GPU_POOL_EMPTY};
+    }
     return (nvn_gpu_pool_item){.state = v ? NVN_GPU_POOL_READY : NVN_GPU_POOL_UNAVAILABLE, .resource.view = v};
 }
 
@@ -5026,17 +5115,12 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     } else {
         d.dummy.view = decl_zero(dtt, dcls, c);
         if (!d.dummy.view) { free(items); *why = "pool_dummy_texture_failed"; return NULL; }
+        const struct rp_pool_cache key = {.base = base, .full = full, .dtt = dtt, .dcls = dcls};
         uint64_t before;
         g_rtls.in_pool_build = 1;
         do {
             before = rp_tex_afbc_generation();
-            for (uint32_t i = 0; i < n; i++) {
-                res_mu_lock(); const int build = full || pool_gate_build_locked(base + (int)i); res_unlock();
-                if (!build) { items[i].state = NVN_GPU_POOL_EMPTY; items[i].resource.view = NULL; continue; }   // 读到才建（pool_gate_build_locked）
-                nvn_gpu_view v = rp_view_by_id_decl(base + (int)i, dtt, dcls, 0, c, NULL);
-                items[i].state = v ? NVN_GPU_POOL_READY : NVN_GPU_POOL_UNAVAILABLE;
-                items[i].resource.view = v;
-            }
+            for (uint32_t i = 0; i < n; i++) items[i] = pool_resolve_item(&key, i, c);
         } while (rp_tex_afbc_generation() != before);
         g_rtls.in_pool_build = 0;
         rs_pool_note(base, n);   // 内部分辨率：池里有缩放图就排进待退回队列（下一个安全点换回原尺寸）
@@ -5143,6 +5227,7 @@ void rp_res_reset(void) {
     rp_tex_pre_stop_flush();
     pool_cache_reset();   // 池快照先放（引用着零贴图 / 视图 / 采样器）
     res_mu_lock();
+    sparse_drop_pool(NULL);
     g_afbc_key_count = 0;
     atomic_store(&g_afbc_created, 0);
     atomic_store(&g_afbc_storage, 0);
@@ -5180,7 +5265,7 @@ void rp_res_reset(void) {
     for (int j = 0; j < n; j++) { if (all[j]->g) nvn_gpu_tex_release(all[j]->g); tex_heap_free(all[j]); }
     free(all);
     tex_limbo_drain(g_limbo); g_limbo = NULL; memset(g_hold_on, 0, sizeof g_hold_on); g_hold_over = 0;   // 收尾：没配上 end 的窗口一并关，里面延后的后端贴图也放掉
-    nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_alias_pools, &g_cpu_ser, &g_bc1_cold_defer, &g_pool_gpu, &g_live, &g_evicted};
+    nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_alias_pools, &g_cpu_ser, &g_bc1_cold_defer, &g_pool_gpu, &g_live, &g_evicted, &g_sparse_denied};
     for (size_t k = 0; k < sizeof clr / sizeof clr[0]; k++) { uint32_t kl = clr[k]->klen; free(clr[k]->slots); nvn_hm_init(clr[k], kl); }
     if (g_texdiag_on == 1 && g_texdiag_events) {
         char line[256]; snprintf(line, sizeof line, "events=%llu first=%llu repeat=%llu initial=%llu same=%llu changed=%llu unknown=%llu",

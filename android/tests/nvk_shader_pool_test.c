@@ -200,7 +200,7 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "常量缓冲句柄指向没登记的贴图")) {
         ubo_default_lines++; snprintf(last_ubo_default_line, sizeof last_ubo_default_line, "%s", text);
     }
-    if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && (strstr(text, "texture_pool_reject_program") || strstr(text, "image_fact_reject") || strstr(text, "sep_fact_reject"))) {
+    if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && (strstr(text, "texture_pool_reject_program") || strstr(text, "image_fact_reject") || strstr(text, "sep_fact_reject") || strstr(text, "combo_fact_reject"))) {
         size_t n = strlen(reject_lines);
         snprintf(reject_lines + n, sizeof reject_lines - n, "%s\n", text);
     }
@@ -2307,6 +2307,72 @@ static void graphics_sep_reject_context_test(void) {
         CHECK(rp_shader_resolve(&q, &p) != 0, "%s: rejected", other[i].label);
         unsigned long long sum = 0; for (unsigned k = 0; k < sizeof sep_counters / sizeof sep_counters[0]; k++) sum += nvn_unimpl_count("shader", sep_counters[k]);
         CHECK(!strstr(reject_lines, "sep_fact_reject") && sum == 0, "%s: no separate-fact line or counter (sum=%llu): %s", other[i].label, sum, reject_lines);
+    }
+    fake_compile_error = fe0; separate_fixture = sf0; fake_gs_success = gs0; rp_shader_reset(); memset(rp_S.tex, 0, sizeof rp_S.tex);
+}
+// #3515 真机（一款游戏，fs）：组合贴图槽缺事实——编译器报 MISSING_FACT QueryTextureIsBuffer (stage=fs,handle=44,cbufSlot=-1)，
+//   宿主组合槽循环（字 8 + 2×槽，槽 18 = 字 44）对「登记了但出不了事实」静默跳过，诊断里看不出是哪种格式：combo_fact_reject 要说清原因（见 nvk_shader.c combo_reject_context）。
+//   期望手算：字 44 → 槽 (44-8)/2 = 18、读 rp_S.tex[阶段][18]；夹具 4 = 贴图 78 登记成 RGBA8_UI2F（0x63），texture_facts 的原因是「UI2F / I2F 格式不出事实（整数按浮点读）」，
+//   宿主先按这个号查过一次（结果进缓存），拒收时再查要拿回同一句原因，不是笼统的「已缓存」。号没登记（99）时组合槽给池缺省事实：given_default，不打格式。
+static const char *combo_missing_error(const char *stage, long word, long cbuf) {
+    static char b[256];
+    snprintf(b, sizeof b, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"QueryTextureIsBuffer has no source (stage=%s,handle=%ld,cbufSlot=%ld)\"}", stage, word, cbuf);
+    return b;
+}
+static const char *const combo_counters[] = {"combo_fact_no_fact", "combo_fact_given", "combo_fact_given_default", "combo_fact_stage_unexpected"};
+static void graphics_combo_reject_context_test(void) {
+    const int sf0 = separate_fixture, gs0 = fake_gs_success; const char *fe0 = fake_compile_error;
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
+    memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G');
+    gs_program.serial = 962; gs_program.nstage = 2;
+    memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
+    for (unsigned st = 0; st < 2; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], keys[st], 8); }
+    gs_keys_ok = 3; p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
+    CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "combo-reject program binds");
+    bind_pools(100); fake_reg_changes = 0;
+    struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+    static const char ui2f_why[] = "why=UI2F / I2F 格式不出事实（整数按浮点读）";
+    struct { const char *label; int st, slot; uint64_t tex; int fixture; const char *stage; long word, cbuf; int want; const char *at, *tail; } cases[] = {
+        {"handle 44 = slot 18, registered UI2F texture has no fact", 1, 18, 78, 4, "fs", 44, -1, 0, "reason=no_fact stage=fs word=44 cbuf=-1 slot=18", "handle=0x4e texture=78 format=0x63"},
+        {"slot 18 registered, fact given, compiler still asks", 1, 18, 78, 1, "fs", 44, -1, 1, "reason=given stage=fs word=44 cbuf=-1 slot=18", "handle=0x4e texture=78 format="},
+        {"slot 18 texture not registered: pool default fact", 1, 18, 99, 1, "fs", 44, -1, 2, "reason=given_default stage=fs word=44 cbuf=-1 slot=18", "handle=0x63 texture=99"},
+        {"cbuf 2 coordinate, first slot (word 8)", 1, 0, 78, 4, "fs", 8, 2, 0, "reason=no_fact stage=fs word=8 cbuf=2 slot=0", "texture=78 format=0x63"},
+        {"last slot 31 (word 70), vertex stage", 0, 31, 78, 4, "vs", 70, -1, 0, "reason=no_fact stage=vs word=70 cbuf=-1 slot=31", "texture=78 format=0x63"},
+        {"stage the program does not have", 1, 18, 78, 4, "gs", 44, -1, 3, "reason=stage_unexpected stage=gs word=44 cbuf=-1 slot=18", ""},
+    };
+    fake_gs_success = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *L = cases[i].label;
+        rp_shader_reset(); memset(rp_S.tex, 0, sizeof rp_S.tex); memset(rp_S.img, 0, sizeof rp_S.img);
+        rp_S.tex[cases[i].st][cases[i].slot] = cases[i].tex;
+        separate_fixture = cases[i].fixture; fake_compile_error = combo_missing_error(cases[i].stage, cases[i].word, cases[i].cbuf); reject_log_reset();
+        CHECK(rp_shader_resolve(&q, &p) != 0 && compiler_calls == 1, "%s: the compiler rejection reaches the host once (calls=%d)", L, compiler_calls);
+        for (unsigned k = 0; k < sizeof combo_counters / sizeof combo_counters[0]; k++)
+            CHECK(nvn_unimpl_count("shader", combo_counters[k]) == (k == (unsigned)cases[i].want ? 1u : 0u), "%s: counter %s = %llu", L, combo_counters[k],
+                  (unsigned long long)nvn_unimpl_count("shader", combo_counters[k]));
+        CHECK(count_substr(reject_lines, "combo_fact_reject") == 1 && strstr(reject_lines, cases[i].at) && strstr(reject_lines, cases[i].tail),
+              "%s: one combined-fact line that says why: %s", L, reject_lines);
+        CHECK(!strstr(reject_lines, "sep_fact_reject"), "%s: not a separate-table line: %s", L, reject_lines);
+        if (cases[i].want == 0) CHECK(strstr(reject_lines, ui2f_why) != NULL, "%s: the line carries the texture-facts reason, not the cached placeholder: %s", L, reject_lines);
+        else CHECK(!strstr(reject_lines, "why="), "%s: fact was given, no reason printed: %s", L, reject_lines);
+        if (cases[i].want == 2) CHECK(!strstr(reject_lines, "format="), "%s: default fact, no format printed: %s", L, reject_lines);
+    }
+    // 不是组合槽的坐标：不出这一行、不记计数（奇数字、表下 / 表上、别的常量缓冲槽、别的 MISSING_FACT）
+    struct { const char *label; const char *err; } other[] = {
+        {"odd word 45", NULL}, {"word 6 below the table", NULL}, {"word 72 above the table", NULL}, {"cbuf slot 1", NULL},
+        {"other missing fact", "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"control section for stage fs is missing\"}"},
+    };
+    char e0[256], e1[256], e2[256], e3[256];
+    snprintf(e0, sizeof e0, "%s", combo_missing_error("fs", 45, -1)); snprintf(e1, sizeof e1, "%s", combo_missing_error("fs", 6, -1));
+    snprintf(e2, sizeof e2, "%s", combo_missing_error("fs", 72, -1)); snprintf(e3, sizeof e3, "%s", combo_missing_error("fs", 44, 1));
+    other[0].err = e0; other[1].err = e1; other[2].err = e2; other[3].err = e3;
+    for (unsigned i = 0; i < sizeof other / sizeof other[0]; i++) {
+        rp_shader_reset(); memset(rp_S.tex, 0, sizeof rp_S.tex); rp_S.tex[1][18] = 78; separate_fixture = 4;
+        fake_compile_error = other[i].err; reject_log_reset();
+        CHECK(rp_shader_resolve(&q, &p) != 0, "%s: rejected", other[i].label);
+        unsigned long long sum = 0; for (unsigned k = 0; k < sizeof combo_counters / sizeof combo_counters[0]; k++) sum += nvn_unimpl_count("shader", combo_counters[k]);
+        CHECK(!strstr(reject_lines, "combo_fact_reject") && sum == 0, "%s: no combined-fact line or counter (sum=%llu): %s", other[i].label, sum, reject_lines);
     }
     fake_compile_error = fe0; separate_fixture = sf0; fake_gs_success = gs0; rp_shader_reset(); memset(rp_S.tex, 0, sizeof rp_S.tex);
 }
@@ -4881,6 +4947,7 @@ int main(int argc, char **argv) {
     graphics_ubo_len_learn_test();
     graphics_reject_context_test();
     graphics_sep_reject_context_test();
+    graphics_combo_reject_context_test();
     query_sampler_test();
     compute_pool_test();
     compute_ubo_const_sampler_test();

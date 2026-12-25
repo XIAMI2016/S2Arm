@@ -23,8 +23,17 @@ import zlib
 if __package__ in (None, ''):
     # A normal script launch adds pack/ to sys.path: its pack.py would shadow
     # the repository's namespace package. Isolated (-I) launches omit it.
-    if sys.path and Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
-        sys.path.pop(0)
+    # macOS 大小写不敏感：字符串比较会漏掉同一目录的另一种大小写，用 samefile 比 inode。
+    _here = Path(__file__).resolve().parent
+    def _s2a_is_here(p):
+        try:
+            return os.path.samefile(p or '.', _here)
+        except OSError:
+            try:
+                return Path(p).resolve() == _here
+            except OSError:
+                return False
+    sys.path[:] = [p for p in sys.path if not _s2a_is_here(p)]
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pack.shell.manifest import validate_download_paths
 from pack import widget_ext
