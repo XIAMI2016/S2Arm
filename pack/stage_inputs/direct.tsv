@@ -199,6 +199,7 @@
 入	graphics/third_party/spirv_cross/spirv_reflect.cpp	spvc_inproc.py 运行时编成进程内 spirv-cross 库（库身份进工具指纹，改了即变）；静态扫描扫不出
 入	graphics/third_party/spirv_cross/spirv_reflect.hpp	spvc_inproc.py 运行时编成进程内 spirv-cross 库（库身份进工具指纹，改了即变）；静态扫描扫不出
 
+入	pack/hdd_mode.py	外接机械盘模式（默认关）：resource_input_key 导入；打开后才改散文件路数并给读盘记账
 入	pack/resource_input_key.py	抽取/直连共用资源内容抽样键（P2-53）
 入	translator/rt_dump_merge.py	真机转储着色器（产物根 rt_shaders/）并进直连库（direct_lib.py 合并两边抽取之后调用）
 外	pack/jobs/space_rule.py	开工前空间复核（direct_lib.py 抽取后调 direct-check）：只决定开不开编，不改直连产物

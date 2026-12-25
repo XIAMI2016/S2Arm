@@ -113,6 +113,11 @@ class StderrGuard:
         return getattr(self._stream, name)
 
 
+def hdd_mode_job(c):
+    import core
+    return core._hdd_module(c).job(c)
+
+
 def run_request(request_path, *, context_class=Context, operation_overrides=None):
     saved = sys.stderr   # 下面换成 StderrGuard；同一进程里连跑几单（单测）时每单用自己的那份，跑完换回
     try:
@@ -175,7 +180,8 @@ def _run_request(request_path, *, context_class=Context, operation_overrides=Non
                   "layoutSet": install.layout_set,   # 出法：通用 S2Arm / 独立 App（一 App 一游戏，0.6.3）
                   "saveStatus": saves.status, "saveBackup": saves.backup, "saveInspect": saves.inspect, "saveRestore": saves.restore, "savePrevious": save_previous.status, "saveRestorePrevious": save_previous.restore, "saveDiscardSeed": saves.discard_seed,
                   "community": community.listing, "communitySave": community.save, "patchMatch": patches.match, "sgradeScan": sgrade.scan, "sgradeUpgradeGame": sgrade.upgrade_one, "sgradeUpgradeBatch": sgrade.upgrade_batch, "sgradeUpgradeStop": sgrade.upgrade_stop, "sgradeUpgradeStatus": sgrade.upgrade_status, "updateHints": host_update.update_hints, "phoneOverview": host_update.phone_overview, "sgradeMac": sgrade.mac_all, "sgradeReenable": sgrade.reenable, "devCert": devcert.operation, "diagCode": diagcode.operation, "export": export_plan.export,
-                  "android": android_export.build_job, "androidDevices": android_export.devices_job}
+                  "android": android_export.build_job, "androidDevices": android_export.devices_job,
+                  "hddMode": hdd_mode_job}
     if operation_overrides:
         operations.update(operation_overrides)
     try:

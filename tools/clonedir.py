@@ -182,7 +182,12 @@ def copy_one(source_root_fd, source_name, target_root_fd, target_name, _depth, f
                         out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_parent)
                         try:
                             with os.fdopen(os.dup(inp), 'rb') as f, os.fdopen(os.dup(out), 'wb') as g:
-                                shutil.copyfileobj(f, g, length=1024 * 1024)
+                                if os.environ.get('S2A_HDD_MODE') == '1':
+                                    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pack'))
+                                    import hdd_mode
+                                    hdd_mode.copyfileobj(f, g, 1024 * 1024)
+                                else:
+                                    shutil.copyfileobj(f, g, length=1024 * 1024)
                             copy_xattrs(inp, out)
                             os.fchmod(out, stat.S_IMODE(actual.st_mode))
                             os.utime(out, ns=(actual.st_atime_ns, actual.st_mtime_ns))

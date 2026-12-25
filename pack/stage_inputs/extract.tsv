@@ -68,5 +68,6 @@
 外	tools/progress.sh	进度打印
 外	pack/stage_keyfiles.sh	算键脚本本身（只读本表算键，不改产物）
 
+入	pack/hdd_mode.py	外接机械盘模式（默认关）：resource_input_key 导入；打开后才改散文件路数并给读盘记账
 入	pack/resource_input_key.py	抽取/直连共用资源内容抽样键（P2-53）
 外	tools/machine.sh	只按名取开发机声明的 S2A_PY（解释器路径；解释器版本另按 Python / 解包库版本进键），不改产物

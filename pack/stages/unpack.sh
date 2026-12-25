@@ -129,6 +129,7 @@ if [ -n "$UCE" ] && [ -f "$UCE/exefs/main" ] && python3 "$R/tools/clonedir.py" "
 else
   rm -rf "$TMP"
   # S2A_HDD_READ：本机读原件的锁前缀（我方机器设成 run/s2arm/bin/hdd_read.sh：机械盘只扛得住一个读者，普查拷贝在拷时先等）；没设为空、原样直跑
+  [ "${S2A_HDD_MODE:-}" = 1 ] && echo "外接机械盘模式：nx_unpack 未限流" >&2
   if [ -n "$NUPF" ]; then S2A_NX_UNPACK=$SRC_N ${S2A_HDD_READ:-} python3 "$R/pack/ns2_nup.py" --to-extract "$NUPF" "$TMP" > "$LOG" 2>&1; rc=$?   # ZBIC 压缩的 NSO 由 ns2_dump 交 nx_unpack 解
   else ${S2A_HDD_READ:-} "$SRC_N" "$SRC_K" "$TMP" --aoc-index --title-id="$TID" "${sel[@]}" > "$LOG" 2>&1; rc=$?; fi
   if [ $rc != 0 ]; then

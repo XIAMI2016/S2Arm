@@ -1329,10 +1329,10 @@ class Context:
         if os.name == "nt" and (runtime / "s2arm_env.cmd").is_file():   # Windows 随包运行时（launchers/windows/bundle_runtime_win.py）
             env.update(win_runtime_env(runtime, self.engine, env.get("SystemRoot") or r"C:\Windows"))
             env["S2A_METAL_BIN"] = win_metal_dir(os.environ)
-            return env
+            return _hdd_env(self, env)
         if sys.platform.startswith("linux") and (runtime / "s2arm_env.sh").is_file():   # Linux 随包运行时（launchers/linux/bundle_runtime_linux.py）
             env.update(linux_runtime_env(runtime, self.engine))
-            return env
+            return _hdd_env(self, env)
         # 3、4、5 都是「作业 PATH 只有 Runtime + 系统目录」的便携运行环境。4 起不再带 oead / GNU timeout；5 起不再带 .NET 运行时；
         # 旧 schema 3 仍走这条 PATH（构建侧 build_app 会因 schema / runtimeDeps 不符而重打，不在这里改 PATH）。
         schema = read(runtime / "versions.json", {}).get("runtimeSchema")
@@ -1373,7 +1373,8 @@ class Context:
                 env["S2A_PREBUILT_TOOLS"] = str(prebuilt_tools)
             paths = [str(Path(os.sys.executable).parent), str(runtime / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", env.get("PATH", "")]
         env["PATH"] = os.pathsep.join(dict.fromkeys(paths))
-        return env
+        return _hdd_env(self, env)
+
 
     def reap(self, process, out):
         try:
@@ -1437,6 +1438,10 @@ class Context:
 
     def stop(self):
         self.cancelled = True
+        try:
+            _hdd_module(self).request_cancel(self.private)
+        except (OSError, AttributeError, ImportError):
+            pass
 
     def _on_windows(self):
         return os.name == "nt"
@@ -1652,6 +1657,32 @@ class Context:
             os.replace(tmp, path)
         except (OSError, ValueError):
             pass
+
+
+def _hdd_module(ctx):
+    # 按文件加载，不把 pack/ 插到 sys.path 最前：插到最前会让 `import pack` 撞上 pack/pack.py
+    import importlib.util
+    engine = getattr(ctx, "engine", None)
+    path = Path(engine) / "pack" / "hdd_mode.py" if engine else None
+    if path is None or not path.is_file():
+        path = Path(__file__).resolve().parents[1] / "hdd_mode.py"
+    spec = importlib.util.spec_from_file_location("s2arm_hdd_mode", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _hdd_env(ctx, env):
+    # 外接机械盘模式默认关；打开时由 pack/hdd_mode.py 在清掉外部 S2A_* 之后写入本库参数
+    # 单测常用 Context.env(假对象)。没有 library 就当模式关
+    library = getattr(ctx, "library", None)
+    private = getattr(ctx, "private", None)
+    if not library or not private:
+        return env
+    hdd_mode = _hdd_module(ctx)
+    if not getattr(ctx, "cancelled", False):
+        hdd_mode.clear_cancel(private)
+    return hdd_mode.apply_env(library, private, env)
 
 
 # ---- Journal readers and the job control plane (J10 / #186) ---------------------------------------------------------------------------------

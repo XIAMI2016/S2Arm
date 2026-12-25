@@ -725,7 +725,7 @@ class StageTest(unittest.TestCase):
         rows = (current / '.stage_romfsidx.deps').read_text(encoding='utf-8').splitlines()
         names = [line.split('\t')[1] for line in rows if not line.split('\t')[1].startswith('R:pack/orch/')]
         self.assertEqual(names, [
-            'R:graphics/nvn/tools/romfs_list.py', 'R:pack/resource_input_key.py',
+            'R:graphics/nvn/tools/romfs_list.py', 'R:pack/hdd_mode.py', 'R:pack/resource_input_key.py',
             'R:pack/stage_keyfiles.sh', 'R:pack/stages/romfsidx.sh',
             'R:tools/clonedir.py', 'R:tools/direct_shards.py', 'R:tools/pool_workers.py', 'R:tools/progress.py', 'R:tools/stage_deps.py',
             'R:tools/stage_deps_hook/sitecustomize.py', 'hook'])   # 末行钩子标记（tools/stage_deps.py HOOKED，#2883）
