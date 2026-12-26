@@ -27,6 +27,7 @@ from core import Failure, make_dirs, packed_by
 BF_GEN = 1   # 1：#1152（d34f14298）片元自算 NDC→uv、_bf 输出上限 8、容样本掩码成员、认单行块 return
 WIN = os.name == "nt"   # Windows 重出走 Windows 出包的直连库那一步（_rebuild_win），Mac 走 bash 阶段脚本链（STAGES）
 STAGES = (("direct_profile", ["--require-consumer"]), ("extract", []), ("direct", []), ("direct_seed", []), ("direct_cpso", []))
+SEED_MANIFEST = "shaders/direct/pso_manifest.tsv"   # 库目录里的管线种子表（pack/stage_direct_seed.sh 出）：重编时旧的一份并进新表来源（seed_extra）
 
 
 def stale(gen):
@@ -62,11 +63,31 @@ def _clone(c, src, dst):
         layout.share_std(c).share(str(std), str(Path(dst) / "romfs.std"))
 
 
-def rebuild(c, gid, src_root, plat, work):
+def seed_extra(c, gid, old_manifest, work):
+    """重编时交种子阶段的额外来源（S2A_PSO_SOURCES_EXTRA）：同出包的 patches.seed_sources，另加两样，重编后的种子表只多不少（12-25 普查：
+    「更新这款」后一款开放世界游戏 iPad 52066 → 0 行、另一款 iPhone 10037 → 0，开局边玩边编、长帧）：
+    ① 先刷新这款的云端管线种子（patches.pso_refresh）：原先这条路不取，缓存里没有就没有；取不到照常重编（附加来源，不挡更新）
+    ② 被换掉的那份库里的种子表 old_manifest（拷进 work 留快照：后台重编期间资源包可能被别的作业换掉）"""
+    import patches
+    try:
+        patches.pso_refresh(c, gid)
+    except Exception as e:
+        print(f"【黄】{gid} 云端管线种子没刷新，按本机已有的：{type(e).__name__}: {str(e)[:160]}", file=sys.stderr)  # 非玩家句
+    keep = None
+    if old_manifest and Path(old_manifest).is_file():
+        keep = Path(work) / "old-seed" / "pso_manifest.tsv"
+        make_dirs(keep.parent)
+        shutil.copyfile(old_manifest, keep)
+    return patches.seed_sources(c, {"id": gid}, keep)
+
+
+def rebuild(c, gid, src_root, plat, work, old_manifest=None):
     """src_root（产物根形态的目录）克隆进临时产物根，按出包同一套阶段重出直连库 → 新的 shaders/direct 目录（在 work 里）。
-    plat：macos / ios（S2A_PACK_PLAT：Mac 版只出 Mac 库、iPhone 只出 iOS 库）。Windows：_rebuild_win（这台电脑没装 Metal 开发工具 → None）"""
+    plat：macos / ios（S2A_PACK_PLAT：Mac 版只出 Mac 库、iPhone 只出 iOS 库）。Windows：_rebuild_win（这台电脑没装 Metal 开发工具 → None）。
+    old_manifest：要被换掉的那份库里的种子表（pso_manifest.tsv），并进新种子表的来源（seed_extra）"""
+    seed = seed_extra(c, gid, old_manifest, work)
     if WIN:
-        new = _rebuild_win(c, gid, src_root, work)
+        new = _rebuild_win(c, gid, src_root, work, seed)
         if new is not None and plat == "ios":
             pipelines(c, gid, new, Path(work) / "pipe")
         return new
@@ -90,10 +111,8 @@ def rebuild(c, gid, src_root, plat, work):
         import ipa
         for k, v in ipa.pso_env(ipa.pso_targets(c, None)[0]).items():
             env.setdefault(k, v)
-    # 管线种子的额外来源同出包（patches.seed_sources：玩家 iPhone 上真跑见过的 + 云端统一包里这款的种子，交 S2A_PSO_SOURCES_EXTRA）：原先只有出包作业经
+    # 管线种子的额外来源（seed_extra：同出包的 patches.seed_sources + 刷新的云端种子 + 旧种子表，交 S2A_PSO_SOURCES_EXTRA）：原先只有出包作业经
     #   patches 设它，重编时种子阶段没有来源、出空表，随包基础管线只剩配对表那部分（12-06 一款开放世界游戏：种子 28129 行 → 0，基础管线 13403 → 12708 对）
-    import patches
-    seed = patches.seed_sources(c, {"id": gid})
     if seed:
         env.setdefault("S2A_PSO_SOURCES_EXTRA", seed)
     logs = Path(c.logs) / c.task; make_dirs(logs)
@@ -198,7 +217,7 @@ out = ow.direct(run, root, "ios", os.cpu_count() or 4, tid)
 """
 
 
-def _rebuild_win(c, gid, src_root, work):
+def _rebuild_win(c, gid, src_root, work, seed=None):
     """Windows 重出直连库：同 Windows 出 iOS 包的直连库那一步（oneclick_win.direct：原生 Python 跑 graphics/tools/direct/direct_lib.py，没有现成抽取就当场抽，
     Metal for Windows 编）。照出包作业那样另起进程、用作业层的环境（c.env：随包预编件 S2A_PREBUILT_TOOLS 等；作业进程自己的环境里没有）＋ iOS 平台。
     输入是 ios_inputs 建的产物根形态目录（临时目录，就地补配置档）。直连缓存用这款出包时那份（library.direct_cache_dir：Metal 编译结果按内容寻址，
@@ -213,6 +232,8 @@ def _rebuild_win(c, gid, src_root, work):
     _win_profile(c, root)
     env = c.env()
     env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
+    if seed:   # 管线种子额外来源（seed_extra）：同 Mac 重编；原先这条路不设，Windows「更新这款」重编出的种子表只有本机 pso_seed/ 那份
+        env["S2A_PSO_SOURCES_EXTRA"] = seed
     logs = Path(c.logs) / c.task; make_dirs(logs)
     cmd = _watched(c, STALL_S, (work, work / "direct_lib.log", root), [sys.executable, "-X", "utf8", "-c", WIN_DIRECT, root, work, gid.upper()])
     def go(log):
@@ -314,7 +335,7 @@ def _upgrade_mac(c, gid, runtime, hold, tmp):
     """upgrade_mac 的重出与换库（tmp：重出用的临时目录）"""
     import contextlib
     from core import atomic, read
-    new = rebuild(c, gid, runtime, "macos", tmp)
+    new = rebuild(c, gid, runtime, "macos", tmp, old_manifest=runtime / SEED_MANIFEST)
     stage = runtime / "shaders/direct.sgbf"; old = runtime / "shaders/direct.sgbf-old"
     for p in (stage, old):
         shutil.rmtree(p, ignore_errors=True)
@@ -526,7 +547,7 @@ def upgrade_ios(c, gid):
         if src is None:
             return "unavailable"
         c.emit("message", f"{gid}：正在重出着色器库补上片上读取用的着色器（原料取自 {where}；首次要几分钟到几十分钟，资源只推新增的）")  # 非玩家句
-        new = rebuild(c, gid, src, "ios", Path(tmp) / "w")
+        new = rebuild(c, gid, src, "ios", Path(tmp) / "w", old_manifest=Path(pack) / SEED_MANIFEST)
         if new is None:   # Windows 没装 Metal 开发工具：这次不补、不记代数，装好后下次再补（调用方接住 Failure 照常装机）
             raise Failure("这台电脑没装 Metal 开发工具，片上读取用的着色器这次没补上")  # 非玩家句
         nl = lib_dir(new)
@@ -745,7 +766,7 @@ def rechain_ios(c, gid, mode="now"):
                 c.emit("message", f"{gid}：着色器链更新了，但游戏库里没有 game.img 或散文件形态的资源、也没有 Mac 版可借：这次没重编着色器库")  # 非玩家句
                 return "no_source"
             c.emit("message", f"{gid}：着色器链更新了，正在用{where}重编这款的着色器库（不重出整款；首次要几分钟到几十分钟）")  # 非玩家句
-            new = rebuild(c, gid, src, "ios", Path(tmp) / "w")
+            new = rebuild(c, gid, src, "ios", Path(tmp) / "w", old_manifest=pack / SEED_MANIFEST)
             if new is None:   # Windows 没装 Metal 开发工具（同 Windows 出包不带着色器库）：照推旧库，游戏里首次遇到的画面现编
                 c.emit("message", f"{gid}：着色器链更新了，但这台电脑没装 Metal 开发工具：这次没重编着色器库（在「准备这台电脑」装好后再推一次就换上新库）")  # 非玩家句
                 return "no_tools"

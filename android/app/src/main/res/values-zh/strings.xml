@@ -430,7 +430,8 @@
     <string name="library_already_installed">%1$s 已经装好了。</string>
     <string name="library_registered_in_place">%1$s 可以玩了：游戏文件留在手机原处，没有另拷一份。</string>
     <string name="in_place_progress">正在核对游戏文件：%1$s / %2$s</string>
-    <string name="mods_err_io">mod 文件读写没成功。请确认手机还有空间，再重新导入。</string>
+    <string name="mods_err_io">mod 文件读写没成功。请重新导入一次；还不行就先在手机上把 zip 解压，改用「导入 mod 文件夹…」。</string>
+    <string name="mods_err_space">手机空间不够，mod 没导进去。导入时要临时占用 zip 本身加解开后的空间，腾出空间再重新导入。</string>
     <string name="export_save_write_failed">备份没能写到选的位置。请换个位置再试一次。</string>
     <string name="export_save_other">请关闭正在运行的游戏后再试一次；还是不行，请导出诊断包发给我们。</string>
     <string name="storage_write_retry">请确认手机还有空间，再试一次。</string>

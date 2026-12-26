@@ -433,7 +433,8 @@
     <string name="library_already_installed">%1$s is already installed.</string>
     <string name="library_registered_in_place">%1$s is ready to play. Its files stay where they are on this phone; nothing was copied.</string>
     <string name="in_place_progress">Checking game files: %1$s / %2$s</string>
-    <string name="mods_err_io">the mod files couldn\'t be read or written. Check the free space on this phone, then import the mod again.</string>
+    <string name="mods_err_io">the mod files couldn\'t be read or written. Import the mod again; if it still fails, unzip it on the phone and use “Import mod folder…” instead.</string>
+    <string name="mods_err_space">this phone is out of space, so the mod wasn\'t imported. Importing briefly needs room for the zip plus its unpacked files; free up space, then import the mod again.</string>
     <string name="export_save_write_failed">Couldn\'t write the backup to the chosen place. Choose another place, then try again.</string>
     <string name="export_save_other">Close the game if it is running, then try again. If it still fails, export diagnostics and send them to us.</string>
     <string name="storage_write_retry">Check the free space on this phone, then try again.</string>

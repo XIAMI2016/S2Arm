@@ -365,10 +365,25 @@ def pso_dir(c, game):
     return str(d) if d.is_dir() and any(d.glob("*.tsv")) else None
 
 
-def seed_sources(c, game):
+def pso_refresh(c, gid):
+    """只刷新这款的云端管线种子缓存（pso_dir；同 index_dirs 里 pso_text → pso_write 那一步，不取别的补丁）→ 取到并写了 = True。
+    「更新这款」重编着色器库前调（sgrade_bf.rebuild）：原先只有出包 / 推送前补表（seed_refresh 经 fetch）才写这个缓存，这台电脑没出过这款、
+    清过缓存时重编出的种子表没有云端那份（12-25 普查：一款开放世界游戏 iPad 52066 行 → 0）。取不到（离线、下载站没有这款）不动已有缓存"""
+    text = pso_text(c, gid)
+    if not text:
+        return False
+    pso_write(Path(c.private) / "community-cache" / "games" / gid.upper() / "pso", text)
+    return True
+
+
+def seed_sources(c, game, old=None):
     """交给管线种子阶段的额外来源（S2A_PSO_SOURCES_EXTRA，系统分隔符，graphics/tools/direct/run_knowledge.py 排在本机 pso_seed/ 之后、按这里的先后）：
     ① 玩家自己 iPhone 上真跑见过的（装机前 install.pull_seen 拉回的 games/<程序号>/seen/*.tsv，同 pso_user.tsv 格式；11-20：原先只给两段式热键用，
-       重新出包时这些管线不进种子，玩过的场景照旧首遇现编）② 云端统一包里这款的管线种子（pso_dir）。都没有 = None"""
+       重新出包时这些管线不进种子，玩过的场景照旧首遇现编）② 云端统一包里这款的管线种子（pso_dir）
+    ③ old：重出种子表时被换掉的那张旧表（pso_manifest.tsv 文件；不存在就不带），排最后。重出（「更新这款」重编库、推送前补表）要带上它，
+       种子表才只多不少：旧表的行多来自当时的云端种子 / 别的机器，这台电脑未必还有那些来源；设备上的 pso_user.tsv 又不记随包表里已有的行
+       （graphics/nvn/gfx/nvn/nvn_mtl.m pso_user_seen_load 把随包表算进已见），旧表不带过来，这些管线就哪儿都没有了。
+       对不上新库键的行由 pso_seed.py 照常滤掉。都没有 = None"""
     import layout
     out = []
     seen = layout.path(c, game["id"].upper(), "seen", create=False)
@@ -377,6 +392,8 @@ def seed_sources(c, game):
     cloud = pso_dir(c, game)
     if cloud:
         out.append(cloud)
+    if old and Path(old).is_file():
+        out.append(str(old))
     return os.pathsep.join(out) or None
 
 

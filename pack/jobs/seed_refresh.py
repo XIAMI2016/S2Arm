@@ -100,7 +100,8 @@ def refresh(c, gid: str, pack: Path) -> bool:
             patches.fetch(c, game, str(root / "exefs"), "ios")   # 落云端管线种子缓存（同出包）；没联网 / 查库出错只记日志，用已有缓存
         except Exception as e:
             print(f"【黄】预热表补跑：{gid} 云端补丁包没取到，按本机已有种子：{type(e).__name__}: {str(e)[:160]}", file=sys.stderr)  # 非玩家句
-        data = generate(Path(c.engine), root, patches.seed_sources(c, game), c.env() if hasattr(c, "env") else dict(os.environ))
+        # 资源包里现有这张也当来源（patches.seed_sources old）：补表只多不少。原先只按本机来源重出，这台电脑没有云端种子缓存时整张换成空表
+        data = generate(Path(c.engine), root, patches.seed_sources(c, game, Path(pack) / MANIFEST), c.env() if hasattr(c, "env") else dict(os.environ))
         if not data:
             return False
         old = (Path(pack) / MANIFEST).read_bytes() if (Path(pack) / MANIFEST).is_file() else b""

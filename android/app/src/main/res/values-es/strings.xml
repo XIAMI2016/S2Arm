@@ -402,7 +402,8 @@
     <string name="library_already_installed">%1$s ya está instalado.</string>
     <string name="library_registered_in_place">%1$s está listo para jugar. Sus archivos se quedan donde están en este teléfono; no se copió nada.</string>
     <string name="in_place_progress">Comprobando archivos del juego: %1$s / %2$s</string>
-    <string name="mods_err_io">no se pudieron leer o escribir los archivos del mod. Comprueba el espacio libre del teléfono y vuelve a importar el mod.</string>
+    <string name="mods_err_io">no se pudieron leer o escribir los archivos del mod. Vuelve a importarlo; si sigue fallando, descomprime el zip en el teléfono y usa «Importar carpeta de mod…».</string>
+    <string name="mods_err_space">el teléfono no tiene espacio suficiente y el mod no se importó. Al importar se necesita espacio temporal para el zip y sus archivos descomprimidos; libera espacio y vuelve a importar el mod.</string>
     <string name="export_save_write_failed">No se pudo escribir la copia de seguridad en el lugar elegido. Elige otro lugar y vuelve a intentarlo.</string>
     <string name="export_save_other">Cierra el juego si está en marcha y vuelve a intentarlo. Si sigue fallando, exporta el diagnóstico y envíanoslo.</string>
     <string name="storage_write_retry">Comprueba el espacio libre del teléfono y vuelve a intentarlo.</string>

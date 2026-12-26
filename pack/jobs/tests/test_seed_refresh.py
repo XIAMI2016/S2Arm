@@ -64,7 +64,7 @@ class Refresh(unittest.TestCase):
         with patch.object(layout, "ios_work", lambda c, g, create=True: self.work), \
              patch.object(layout, "current_root", lambda c, ptr: self.ver), \
              patch.object(patches, "fetch", fetch or (lambda *a, **k: [])), \
-             patch.object(patches, "seed_sources", lambda c, g: None), \
+             patch.object(patches, "seed_sources", lambda c, g, old=None: None), \
              patch.object(seed_refresh, "generate", lambda *a, **k: gen):
             return seed_refresh.refresh(self.c, G, self.pack)
 
@@ -73,6 +73,18 @@ class Refresh(unittest.TestCase):
         self.assertTrue(self.run_refresh(new))
         self.assertEqual((self.pack / REL).read_bytes(), new)
         self.assertEqual((self.ver / REL).read_bytes(), new)
+
+    def test_current_pack_table_is_a_source(self):
+        """12-25：补表把资源包里现有那张（shaders/direct/pso_manifest.tsv）也交种子阶段当来源，补完只多不少。
+        原先只按本机来源重出：这台电脑没有云端种子缓存时，整张换成只有表头的空表"""
+        got = []
+        with patch.object(layout, "ios_work", lambda c, g, create=True: self.work), \
+             patch.object(layout, "current_root", lambda c, ptr: self.ver), \
+             patch.object(patches, "fetch", lambda *a, **k: []), \
+             patch.object(patches, "seed_sources", lambda c, g, old=None: got.append(old) or "src"), \
+             patch.object(seed_refresh, "generate", lambda *a, **k: None):
+            seed_refresh.refresh(self.c, G, self.pack)
+        self.assertEqual(got, [self.pack / REL])
 
     def test_same_table_noop(self):
         self.assertFalse(self.run_refresh(b"#h\n"))

@@ -402,7 +402,8 @@
     <string name="library_already_installed">%1$s 已經裝好了。</string>
     <string name="library_registered_in_place">%1$s 可以玩了：遊戲檔案留在手機原處，沒有另外複製一份。</string>
     <string name="in_place_progress">正在核對遊戲檔案：%1$s / %2$s</string>
-    <string name="mods_err_io">mod 檔案讀寫沒成功。請確認手機還有空間，再重新匯入。</string>
+    <string name="mods_err_io">mod 檔案讀寫沒成功。請重新匯入一次；還不行就先在手機上把 zip 解壓縮，改用「匯入 mod 資料夾…」。</string>
+    <string name="mods_err_space">手機空間不夠，mod 沒匯入。匯入時要暫時佔用 zip 本身加解開後的空間，騰出空間再重新匯入。</string>
     <string name="export_save_write_failed">備份沒能寫到選的位置。請換個位置再試一次。</string>
     <string name="export_save_other">請關閉正在執行的遊戲後再試一次；還是不行，請匯出診斷包傳給我們。</string>
     <string name="storage_write_retry">請確認手機還有空間，再試一次。</string>

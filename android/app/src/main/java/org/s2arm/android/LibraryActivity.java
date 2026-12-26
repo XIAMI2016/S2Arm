@@ -775,7 +775,7 @@ public final class LibraryActivity extends Activity {
                 line = getString(R.string.mods_failed, modsText(f.message));
             } catch (IOException | RuntimeException e) {
                 android.util.Log.w("S2Arm", "Mod action failed for " + titleId, e);   // 原始串只进日志，玩家看原因 + 下一步
-                line = getString(R.string.mods_failed, getString(R.string.mods_err_io));
+                line = getString(R.string.mods_failed, getString(GameMods.noSpace(e) ? R.string.mods_err_space : R.string.mods_err_io));
             }
             if (list == null) {
                 try { list = GameMods.listing(GameMods.modsDir(files, titleId)); } catch (IOException | RuntimeException ignored) { }
@@ -837,24 +837,13 @@ public final class LibraryActivity extends Activity {
         }
     }
 
-    /** zip：能定位的普通文件直接按路径读（/proc/self/fd），读不了定位的（网盘之类给的是管道）先拷进 Work。 */
+    /** zip：按流整份拷进 Work 再解（GameMods.importZip，不按 /proc/self/fd 重开，#3549）。 */
     private GameMods.Result importModZip(android.net.Uri uri, File home, String titleId) throws IOException, GameMods.Failure {
         android.content.ContentResolver cr = getContentResolver();
         String shown = displayName(cr, uri);
-        try (GameMods.Work work = new GameMods.Work(home);
-             android.os.ParcelFileDescriptor fd = cr.openFileDescriptor(uri, "r")) {
-            if (fd == null) throw new IOException("cannot open the picked file");
-            File zip = new File("/proc/self/fd/" + fd.getFd());
-            if (fd.getStatSize() < 0) {
-                zip = new File(work.dir, "picked.zip");
-                try (java.io.InputStream in = cr.openInputStream(uri)) {
-                    if (in == null) throw new IOException("cannot open the picked file");
-                    java.nio.file.Files.copy(in, zip.toPath());
-                }
-            }
-            File root = new File(work.dir, "z");
-            GameMods.unpackZip(zip, shown, root);
-            return GameMods.importRoot(home, root, shown, GameMods.baseName(shown, true), titleId);
+        try (java.io.InputStream in = cr.openInputStream(uri)) {
+            if (in == null) throw new IOException("cannot open the picked file");
+            return GameMods.importZip(in, home, shown, titleId);
         }
     }
 

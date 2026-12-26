@@ -304,6 +304,30 @@ final class GameMods {
      * 解开 / 拷来的 root（在 Work 里，会被搬走）里每个找到的 romfs 存成 home/&lt;名字&gt;/romfs（同名整份替换，开着关着的都换成新的、开着）。
      * 一个都没找到 = Failure（说清要什么结构）。shown 是玩家选的那个东西的名字，base 是 baseName 起的名字。
      */
+    /**
+     * 选中的 zip：一律按流整份拷进 Work 再解（与 GpuDriverImport 同）。不按 /proc/self/fd/<n> 重开选择器给的文件：
+     * 按路径重开要重新过一遍这个文件的路径权限，有的系统回 EACCES（#3549）；网盘之类给的是管道，本来也只能按流读。
+     */
+    static Result importZip(InputStream picked, File home, String shown, String gid) throws IOException, Failure {
+        try (Work work = new Work(home)) {
+            File zip = new File(work.dir, "picked.zip");
+            Files.copy(picked, zip.toPath());
+            File root = new File(work.dir, "z");
+            unpackZip(zip, shown, root);
+            return importRoot(home, root, shown, baseName(shown, true), gid);
+        }
+    }
+
+    /** 这次读写失败是不是手机空间满了（ENOSPC）：玩家提示按它分「腾空间」和「换个方式导入」两种。只看异常链上的系统错误串，不看剩余空间（剩余空间是失败之后的读数，删了半成品又会变）。 */
+    static boolean noSpace(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            String m = t.getMessage();
+            if (m != null && (m.contains("ENOSPC") || m.contains("No space left on device"))) return true;
+            if (t.getCause() == t) break;
+        }
+        return false;
+    }
+
     static Result importRoot(File home, File root, String shown, String base, String gid) throws IOException, Failure {
         Result r = new Result();
         List<Found> found = find(root, gid, r.notes);

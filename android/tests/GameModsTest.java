@@ -78,11 +78,10 @@ public final class GameModsTest {
         return home;
     }
 
+    /** zip 用例一律走生产入口 GameMods.importZip（选择器给的是流，#3549）。 */
     private static GameMods.Result importZip(Path home, File zip) throws Exception {
-        try (GameMods.Work work = new GameMods.Work(home.toFile())) {
-            File root = new File(work.dir, "z");
-            GameMods.unpackZip(zip, zip.getName(), root);
-            return GameMods.importRoot(home.toFile(), root, zip.getName(), GameMods.baseName(zip.getName(), true), GID);
+        try (java.io.InputStream in = new java.io.FileInputStream(zip)) {
+            return GameMods.importZip(in, home.toFile(), zip.getName(), GID);
         }
     }
 
@@ -142,6 +141,26 @@ public final class GameModsTest {
         demand(r.notes.equals(List.of(msg(GameMods.Kind.EXEFS_SKIPPED))), "exefs note " + r.notes);
         demand(tree(home).equals(set("Cool Pack", "Cool Pack/romfs", "Cool Pack/romfs/Data", "Cool Pack/romfs/Data/a.bin")), "atmosphere layout " + tree(home));
         demand(new String(Files.readAllBytes(home.resolve("Cool Pack/romfs/Data/a.bin")), StandardCharsets.UTF_8).equals("abc"), "content");
+
+        // #3549：选择器给的是不能定位的流（管道）也照样导：整份拷进 Work 再解，Work 用完删掉；期望同上一条手写
+        home = freshHome("pipe");
+        File piped = zip("Piped.zip", entries("atmosphere/contents/" + GID + "/romfs/Data/p.bin", "pipe"));
+        java.io.PipedOutputStream feed = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pipe = new java.io.PipedInputStream(feed, 4096);
+        Thread writer = new Thread(() -> {
+            try (feed) { feed.write(Files.readAllBytes(piped.toPath())); } catch (IOException ignored) { }
+        });
+        writer.start();
+        try (pipe) { r = GameMods.importZip(pipe, home.toFile(), "Piped.zip", GID); }
+        writer.join();
+        demand(r.imported.equals(List.of("Piped")), "pipe imported " + r.imported);
+        demand(tree(home).equals(set("Piped", "Piped/romfs", "Piped/romfs/Data", "Piped/romfs/Data/p.bin")), "pipe layout (no .work left) " + tree(home));
+
+        // 玩家提示分两种：异常链上有 ENOSPC 才说「空间不够」（Android 写盘失败的原串 / NIO 的原因串），权限之类其它错误不说空间
+        demand(GameMods.noSpace(new IOException("write failed: ENOSPC (No space left on device)")), "ENOSPC is no space");
+        demand(GameMods.noSpace(new IOException("copy failed", new java.nio.file.FileSystemException("/x/picked.zip", null, "No space left on device"))), "NIO cause is no space");
+        demand(!GameMods.noSpace(new IOException("/proc/self/fd/5: open failed: EACCES (Permission denied)")), "EACCES is not space");
+        demand(!GameMods.noSpace(new IOException((String) null)), "no message is not space");
 
         // Ryujinx 结构，多份 + 别的程序号不收（程序号大小写都认）
         home = freshHome("ryu");
