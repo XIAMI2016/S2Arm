@@ -2004,6 +2004,42 @@ public final class S2ArmLauncherModel: ObservableObject {
         do { try provider.settings.setLaunchFullscreen(on) } catch { launchFullscreenError = error.localizedDescription }
     }
 
+    // ---- 机械硬盘模式（默认关；开关是游戏库旁的 .s2arm-hdd-mode，作业 hddMode 写）----
+
+    @Published private(set) var hddMode = false
+    @Published private(set) var hddModeError: String?
+    @Published private(set) var hddModeBusy = false
+
+    func refreshHddMode() {
+        hddMode = Self.hddMarkerOn(provider.client.environment.library)
+    }
+
+    func setHddMode(_ on: Bool) {
+        guard !hddModeBusy else { return }
+        hddModeError = nil
+        hddModeBusy = true
+        hddMode = on
+        Task {
+            do {
+                let outcome = try await provider.client.perform("hddMode", extra: ["on": on])
+                hddMode = outcome.result["hddMode"] as? Bool ?? Self.hddMarkerOn(provider.client.environment.library)
+            } catch {
+                hddModeError = error.localizedDescription
+                refreshHddMode()
+            }
+            hddModeBusy = false
+        }
+    }
+
+    /// 与 pack/hdd_mode.py enabled_for 同一条：文件第一行去掉空白后是 on。
+    private static func hddMarkerOn(_ library: String) -> Bool {
+        guard !library.isEmpty,
+              let text = try? String(contentsOfFile: (library as NSString).appendingPathComponent(".s2arm-hdd-mode"), encoding: .utf8)
+        else { return false }
+        let first = text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
+        return first == "on"
+    }
+
     // ---- 允许 AI 操作 S2Arm（本机控制口，见 S2ArmControl）----
 
     /// 开关状态（--control / S2ARM_CONTROL=1 启动时恒为开）。

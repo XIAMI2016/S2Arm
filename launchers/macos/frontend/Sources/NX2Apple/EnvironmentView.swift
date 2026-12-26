@@ -88,7 +88,7 @@ struct EnvironmentView: View {
                     .controllerID("settings.done").controllerShortcut(.rightTrigger, .back)
             }
         }
-        .onAppear { if model.checks.isEmpty { model.checkEnvironment() } }
+        .onAppear { model.refreshHddMode(); if model.checks.isEmpty { model.checkEnvironment() } }
         .appleLoginSheet(model, host: "settings")
         .onDisappear {
             model.settingsFocus = nil
@@ -130,6 +130,14 @@ struct EnvironmentView: View {
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(model.busy)
                         .controllerID("settings.library.change")
                 }
+            }
+            CardDivider()
+            CardRow(s("settings.hddMode"), detail: model.hddModeError.map(loc.backend) ?? (library.isEmpty ? s("settings.hddMode.needLibrary") : s("settings.hddMode.detail"))) {
+                Toggle("", isOn: Binding(get: { model.hddMode }, set: { model.setHddMode($0) }))
+                    .toggleStyle(LauncherSwitchStyle()).labelsHidden()
+                    .disabled(library.isEmpty || model.hddModeBusy)
+                    .accessibilityLabel(s("settings.hddMode"))
+                    .controllerID("settings.hddMode")
             }
             CardDivider()
             let ipa = (library as NSString).appendingPathComponent("S2Arm.ipa")   // 出 iPhone 包时组在游戏库根

@@ -112,6 +112,20 @@ class HddMode(unittest.TestCase):
         self.assertFalse(hdd_mode.enabled_for(self.lib))
         self.assertFalse(hdd_mode.marker_path(self.lib).exists())
 
+    def test_job_without_on_reports_and_keeps_marker(self):
+        # 期望手写：请求不带 on 只回报当前开关，不改文件。界面打开设置页时读这一下。
+        hdd_mode.set_enabled(self.lib, True)
+
+        class Ctx:
+            library = self.lib
+            private = self.private
+            r = {}
+
+        result = hdd_mode.job(Ctx())
+        self.assertTrue(result["hddMode"])
+        self.assertTrue(hdd_mode.enabled_for(self.lib))
+        self.assertTrue(hdd_mode.marker_path(self.lib).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

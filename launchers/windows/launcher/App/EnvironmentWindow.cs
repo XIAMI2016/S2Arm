@@ -428,6 +428,38 @@ public sealed partial class EnvironmentWindow : Window
 
     /// <summary>设置页（入口整理）：界面语言 → 存放位置（游戏库 / iPhone 包 / 磁盘空间）→ 密钥 → 装机方式 → AI 操作 → 出包环境检查 → 运行路径（开发用）</summary>
     private string settingsFrom = "library";
+    private string hddModeError = "";
+    private bool hddModeBusy;
+
+    /// <summary>与 pack/hdd_mode.py enabled_for 同一条：文件第一行去掉空白后是 on。</summary>
+    private static bool HddModeOn(string? library)
+    {
+        if (string.IsNullOrEmpty(library)) return false;
+        try
+        {
+            var path = Path.Combine(library, ".s2arm-hdd-mode");
+            if (!File.Exists(path)) return false;
+            foreach (var line in File.ReadLines(path)) return line.Trim() == "on";
+            return false;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private async Task SetHddModeAsync(bool on)
+    {
+        if (hddModeBusy) return;
+        hddModeError = "";
+        if (connectedFolder is null || libraryId is null) { hddModeError = T("settings.hddMode.needLibrary"); Render(); return; }
+        hddModeBusy = true; Render();
+        try
+        {
+            var job = await LibraryJobClient.RunAsync(paths, privateRoot, connectedFolder, libraryId, "hddMode", null, CancellationToken.None,
+                fields: new Dictionary<string, object?> { ["on"] = on });
+            if (!job.Report.Succeeded) hddModeError = job.Report.Message;
+        }
+        catch (Exception error) { hddModeError = error.Message; }
+        finally { hddModeBusy = false; Render(); }
+    }
     private void RenderSettings(StackPanel body)
     {
         var back = Action("nav.back", () => Navigate(settingsFrom == "settings" ? "library" : settingsFrom));   // 返回进来前那一页（11-16：原先只能再点一次顶栏设置图标、回不到出包页）
@@ -470,6 +502,19 @@ public sealed partial class EnvironmentWindow : Window
         if (libraryFailure.Length > 0)
             locations.Children.Add(new Border { Background = Brush.Parse("#2A1F14"), CornerRadius = new CornerRadius(12), Padding = new Thickness(16, 12),
                 Child = new TextBlock { Text = B(libraryFailure), FontSize = 13, Foreground = Ink, TextWrapping = TextWrapping.Wrap } });
+        // 机械硬盘模式（默认关）：开关在游戏库旁的 .s2arm-hdd-mode，由作业 hddMode 写入
+        var hddOn = HddModeOn(connectedFolder);
+        var hddRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var hddText = new StackPanel { Spacing = 4 };
+        hddText.Children.Add(Label(T("settings.hddMode"), 16));
+        hddText.Children.Add(hddModeError.Length > 0 ? Label(hddModeError) : Muted(connectedFolder is null ? T("settings.hddMode.needLibrary") : T("settings.hddMode.detail"), 12.5));
+        hddRow.Children.Add(hddText);
+        var hddToggle = new ToggleSwitch { IsChecked = hddOn, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = connectedFolder is not null && libraryId is not null && !hddModeBusy && !libraryBusy };
+        Avalonia.Automation.AutomationProperties.SetAutomationId(hddToggle, "settings.hddMode");
+        hddToggle.IsCheckedChanged += (_, _) => { if (hddToggle.IsChecked != hddOn) _ = SetHddModeAsync(hddToggle.IsChecked == true); };
+        Grid.SetColumn(hddToggle, 1); hddRow.Children.Add(hddToggle);
+        locations.Children.Add(hddRow);
         // 「安装 S2Arm」装壳后放在游戏库根的通用 S2Arm.ipa（pack/jobs/install.py install_shell → ipa.commit_phone_ipa）
         var ipa = connectedFolder is null ? null : Path.Combine(connectedFolder, "S2Arm.ipa");
         var ipaReady = ipa is not null && File.Exists(ipa);

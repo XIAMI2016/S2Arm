@@ -233,7 +233,10 @@ def note_scan(kind, nbytes, seconds):
 
 
 def job(c):
-    """作业 hddMode：请求 on=true 打开，否则关闭。只改本库开关文件。"""
+    """作业 hddMode：请求带 on 时打开或关闭；不带 on 只回报当前开关，不改文件。只动本库开关文件。"""
+    if "on" not in c.r:
+        on = enabled_for(c.library)
+        return {"hddMode": on, "params": params_line() if on else "外接机械盘模式：关"}
     on = c.r.get("on") is True
     set_enabled(c.library, on)
     line = params_line(apply_env(c.library, c.private, {})) if on else "外接机械盘模式：关"
