@@ -22,14 +22,16 @@ public enum S2ArmGameSettings {
     public static let audioDevice = "audioDevice", vsSpeakers = "vsSpeakers", vsHeadphones = "vsHeadphones"
     /// S4「SDR 转 HDR」（#625 第二阶段 PR-B 评审终稿；定义表 game_settings.v1.json 的同 id 项，iOS 独有、只放每款游戏的设置页——Mac v1 只有环境开关 S2A_HDR_SDR_MAP）
     public static let hdrSdrMap = "hdrSdrMap"
+    public static let widescreenMode = "widescreenMode"
+    private static let fullscreenChoices = ["off", "generic", "community"]
 
     /// 宿主给的这款画面与金手指选项（ios/game_options.m 的 JSON）
     public struct Options: Equatable, Sendable {
         /// title：宿主给了就用它当这一行的名字（补丁接管时「帧率」），没给用缺省（「60 FPS」/「Full screen」）
         /// hidden：这款没有对应的社区补丁（11-13 起只用补丁，没有补丁 = 原生游戏），这一行不出
         /// levels / pick / levelsTitle：帧率档位（11-13：60 / 120 帧补丁都带进去，玩家自选；两档以上宿主才给，第一项「自动」值 "0"）
-        public struct Level: Equatable, Sendable { public var value: String; public var label: String }
-        public struct Switch: Equatable, Sendable { public var on: Bool; public var enabled = true; public var note = ""; public var title = ""; public var hidden = false; public var levels: [Level] = []; public var pick = "0"; public var levelsTitle = "" }
+        public struct Level: Equatable, Sendable { public var value: String; public var label: String; public var enabled = true }
+        public struct Switch: Equatable, Sendable { public var on: Bool; public var enabled = true; public var note = ""; public var title = ""; public var hidden = false; public var levels: [Level] = []; public var pick = "0"; public var levelsTitle = ""; public var levelsNote = "" }
         public struct Item: Equatable, Sendable { public var id: String; public var title: String; public var note = ""; public var on: Bool }
         public var fps: Switch; public var fullscreen: Switch; public var patches: [Item] = []; public var cheats: [Item] = []
         /// 游戏音量 0–100（#1186，同齿轮菜单「声音」）；宿主没给 = nil，不出这一行
@@ -49,9 +51,9 @@ public enum S2ArmGameSettings {
             guard let o = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
             func sw(_ v: Any?) -> Switch {
                 let d = v as? [String: Any] ?? [:]
-                let lv = (d["levels"] as? [[String: Any]] ?? []).compactMap { e in (e["value"] as? String).map { Level(value: $0, label: e["label"] as? String ?? $0) } }
+                let lv = (d["levels"] as? [[String: Any]] ?? []).compactMap { e in (e["value"] as? String).map { Level(value: $0, label: e["label"] as? String ?? $0, enabled: e["enabled"] as? Bool ?? true) } }
                 return Switch(on: d["on"] as? Bool ?? false, enabled: d["enabled"] as? Bool ?? true, note: d["note"] as? String ?? "", title: d["title"] as? String ?? "", hidden: d["hidden"] as? Bool ?? false,
-                              levels: lv, pick: d["pick"] as? String ?? "0", levelsTitle: d["levelsTitle"] as? String ?? "")
+                              levels: lv, pick: d["pick"] as? String ?? "0", levelsTitle: d["levelsTitle"] as? String ?? "", levelsNote: d["levelsNote"] as? String ?? "")
             }
             func items(_ v: Any?, _ idKey: String, _ titleKey: String) -> [Item] {
                 (v as? [[String: Any]] ?? []).compactMap { d in (d[idKey] as? String).map { Item(id: $0, title: d[titleKey] as? String ?? $0, note: d["note"] as? String ?? "", on: d["on"] as? Bool ?? false) } }
@@ -148,7 +150,29 @@ public enum S2ArmGameSettings {
                 picture.append(SettingRow(id: fpsPick, label: o.fps.levelsTitle.isEmpty ? "Frame rate level" : o.fps.levelsTitle, note: "",
                                           kind: .choice(o.fps.levels.map { SettingOption($0.value, $0.label) }), value: o.fps.levels.contains { $0.value == o.fps.pick } ? o.fps.pick : "0"))
             }
-            if !o.fullscreen.hidden { picture.append(toggle(fullscreen, o.fullscreen.title.isEmpty ? "Full screen" : o.fullscreen.title, o.fullscreen)) }
+            if !o.fullscreen.hidden && o.fullscreen.levels.isEmpty { picture.append(toggle(fullscreen, o.fullscreen.title.isEmpty ? "Full screen" : o.fullscreen.title, o.fullscreen)) }
+            if !o.fullscreen.hidden && !o.fullscreen.levels.isEmpty {
+                let method = o.fullscreen
+                let choices = method.levels.filter { fullscreenChoices.contains($0.value) }.map { level in
+                    var option = SettingOption(level.value, level.label)
+                    option.enabled = level.enabled
+                    return option
+                }
+                // Current hosts supply the effective route. Accept the old four-option payload without
+                // exposing its automatic entry or sending it back as an explicit user choice.
+                let selection: String
+                if !method.on {
+                    selection = "off"
+                } else if choices.contains(where: { $0.id == method.pick && $0.enabled }) {
+                    selection = method.pick
+                } else if method.pick == "auto" {
+                    selection = choices.contains(where: { $0.id == "community" && $0.enabled }) ? "community" : "generic"
+                } else {
+                    selection = "off"
+                }
+                picture.append(SettingRow(id: widescreenMode, label: method.levelsTitle, note: method.levelsNote,
+                    kind: .choice(choices), value: selection, enabled: method.enabled))
+            }
             // S4「SDR 转 HDR」（#625 第二阶段 PR-B 评审终稿：只放每款游戏的设置页）：宿主给了才出（老宿主 / 这款读不到不给，不拿猜的缺省冒充实际状态）；标题 / 说明宿主已按语言给好
             if let h = o.hdrSdrMap { picture.append(toggle(hdrSdrMap, h.title.isEmpty ? "SDR to HDR" : h.title, h)) }
         }
@@ -225,6 +249,10 @@ public enum S2ArmGameSettings {
         case vsHeadphones: _ = stores.setOption(id, "audiovs", "headphones", value == "on")
         case gameLanguage: _ = stores.setOption(id, "language", value, true)
         case fullscreen: _ = stores.setOption(id, "fullscreen", "", value == "on")
+        case widescreenMode:
+            if fullscreenChoices.contains(value) {
+                _ = stores.setOption(id, "widescreenMode", value, value != "off")
+            }
         case hdrSdrMap: _ = stores.setOption(id, "hdrsdrmap", "", value == "on")   // S4「SDR 转 HDR」（#625 第二阶段 PR-B 评审终稿）：按款布尔行，下次起局生效
         case _ where setting.hasPrefix(patchPrefix): _ = stores.setOption(id, "patch", String(setting.dropFirst(patchPrefix.count)), value == "on")
         case _ where setting.hasPrefix(cheatPrefix): _ = stores.setOption(id, "cheat", String(setting.dropFirst(cheatPrefix.count)), value == "on")

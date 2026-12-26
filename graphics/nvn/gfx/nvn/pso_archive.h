@@ -354,9 +354,11 @@ static void par_open_dir(void) {
 }
 static id<MTLBinaryArchive> par_bundle_for(NSString *key) {   // the package's file for this key, or nil (kept open like the device's)
     par_open_dir();
-    if (!key || ![g_par_bhave containsObject:key]) return nil;
-    NSString *k = [@"b/" stringByAppendingString:key];
+    if (!key) return nil;
     pthread_mutex_lock(&g_par_mu);
+    // Shader loading and pipeline lookup can both reach this set. Failed opens also remove keys.
+    if (![g_par_bhave containsObject:key]) { pthread_mutex_unlock(&g_par_mu); return nil; }
+    NSString *k = [@"b/" stringByAppendingString:key];
     id<MTLBinaryArchive> a = g_par_open[k];
     if (!a) {
         MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new]; d.url = [NSURL fileURLWithPath:[g_par_bdir stringByAppendingFormat:@"/%@.metalarchive", key]];

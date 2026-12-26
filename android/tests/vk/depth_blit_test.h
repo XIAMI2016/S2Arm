@@ -97,7 +97,121 @@ static const uint32_t depth_state_frag_spv[] = {
     0x0003003eu, 0x00000009u, 0x00000011u, 0x000100fdu, 0x00010038u,
 };
 
+// 读所选子资源左上 4×4，深度和模板交错输出，末尾四个字留作越界哨兵。
+static nvn_gpu_buf depth_blit_read(nvn_gpu_cmd cmd, nvn_gpu_tex dst, view_t selected, nvn_gpu_view dv, int has_st) {
+    nvn_gpu_view stencil = NULL;
+    nvn_gpu_tex dummy=NULL;   // 只有深度：读回着色器的 usampler2D 绑定位挂一张整数贴图占位，模板值不比
+    if (has_st) { view_t vd=selected;vd.set_dsmode=1;vd.dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL;GPU(nvn_gpu_view_create(dst,&vd,&stencil,&err)); }
+    else { nvn_gpu_tex_desc ud={0};ud.d.target=NVN_TEXTURE_TARGET_2D;ud.d.format=NVN_FORMAT_R8UI;ud.d.width=ud.d.height=4;ud.d.depth=1;ud.d.samples=1;ud.d.levels=1;ud.usage=NVN_GPU_TEX_SAMPLED;
+           GPU(nvn_gpu_tex_create(&ud,&dummy,&err));view_t uv={0};GPU(nvn_gpu_view_create(dummy,&uv,&stencil,&err)); }
+    nvn_gpu_layout_ent entries[3]={
+        {.set=0,.binding=0,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
+        {.set=0,.binding=1,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
+        {.set=0,.binding=2,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_SSBO,.access=NVN_GPU_ACC_RW}};
+    nvn_gpu_layout layout={.ent=entries,.nent=3};
+    nvn_gpu_shader_src shader_src={.stage=NVN_GPU_SH_CS,.kind=NVN_GPU_BLOB_SPIRV,.entry="main",.layout=&layout,.blob=depth_blit_spv,.bytes=sizeof depth_blit_spv};
+    nvn_gpu_shader shader=NULL;GPU(nvn_gpu_shader_load(&shader_src,&shader,&err));
+    nvn_gpu_stage_desc stage={.sh=shader};nvn_gpu_pipe pipe=NULL;GPU(nvn_gpu_cpipe_get(&stage,NVN_GPU_PIPE_SYNC,&pipe,&err));
+    samp_par sd={0};sd.minf=NVN_MIN_FILTER_NEAREST;sd.magf=NVN_MAG_FILTER_NEAREST;sd.ws=sd.wt=sd.wr=NVN_WRAP_MODE_CLAMP_TO_EDGE;sd.aniso=1;
+    nvn_gpu_samp sampler=NULL;GPU(nvn_gpu_samp_create(&sd,&sampler,&err));
+    uint32_t initial[36];memset(initial,0xcc,sizeof initial);nvn_gpu_buf output=buffer(sizeof initial,initial);
+    nvn_gpu_binding bindings[3]={
+        {.ent=0,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={dv,sampler}},
+        {.ent=1,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={stencil,sampler}},
+        {.ent=2,.cls=NVN_GPU_RES_SSBO,.u.b={.buf=output,.len=sizeof initial}}};
+    nvn_gpu_set_pipe(cmd,pipe);nvn_gpu_bind(cmd,NVN_GPU_SH_CS,bindings,3);nvn_gpu_dispatch(cmd,pipe,1,1,1,NULL,0);
+    nvn_gpu_samp_release(sampler); nvn_gpu_shader_release(shader);
+    nvn_gpu_view_release(stencil);
+    if (dummy) nvn_gpu_tex_release(dummy);
+    return output;
+}
+
+uint64_t nvn_vk_dbg_view_stat(int which);
+
+enum depth_self_case { DEPTH_MIP, DEPTH_LAYER, DEPTH_OVERLAP };
+
+static void check_depth_pattern(nvn_gpu_buf output, uint32_t fmt, int has_st, const uint8_t indices[16]) {
+    const uint32_t *actual = (const uint32_t *)nvn_gpu_buf_cpu(output); CHECK(actual);
+    const float tol = fmt == NVN_FORMAT_DEPTH16 ? 1.f/65535 : .000001f;
+    for (unsigned i = 0; i < 16; i++) {
+        float got; memcpy(&got, actual + 2*i, sizeof got);
+        CHECK(fabsf(got - (indices[i]+1)/32.f) < tol);
+        if (has_st) CHECK(actual[2*i+1] == indices[i]*17u);
+    }
+    for (unsigned i = 32; i < 36; i++) CHECK(actual[i] == 0xccccccccu);
+    nvn_gpu_buf_release(output, NULL, NULL);
+}
+
+static void test_depth_self_blit(uint32_t fmt, enum depth_self_case mode, uint64_t signal) {
+    const int has_st = fmt == NVN_FORMAT_DEPTH24_STENCIL8 || fmt == NVN_FORMAT_DEPTH32F_STENCIL8;
+    const int mip = mode == DEPTH_MIP, layer = mode == DEPTH_LAYER, overlap = mode == DEPTH_OVERLAP;
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = layer ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
+    td.d.format = fmt; td.d.samples = 1; td.d.depth = layer ? 2 : 1;
+    td.d.width = td.d.height = overlap ? 4 : 8; td.d.levels = overlap ? 1 : 2;
+    td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_RENDER;
+    nvn_gpu_tex tex = NULL; GPU(nvn_gpu_tex_create(&td, &tex, &err));
+    view_t src = {.set_target=1, .target=NVN_TEXTURE_TARGET_2D, .set_levels=1, .base_level=layer, .nlevels=1, .set_layers=1, .nlayers=1};
+    view_t dst = src; dst.base_level += mip; dst.min_layer = layer;
+    nvn_gpu_view sv = NULL, dv = NULL;
+    GPU(nvn_gpu_view_create(tex, &src, &sv, &err));
+    GPU(nvn_gpu_view_create(tex, &dst, &dv, &err));
+    nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    const unsigned block = mip ? 2 : 1;
+    nvn_gpu_pass_desc pass = {.w=4*block, .h=4*block, .layers=1, .clear_depth=1, .clear_stencil=0xa5};
+    pass.depth.view = sv; pass.depth.load = NVN_GPU_LOAD_CLEAR; pass.depth.store = NVN_GPU_STORE_STORE;
+    if (has_st) pass.stencil = pass.depth;
+    nvn_gpu_pass_begin(cmd, &pass);
+    // 4×4 个不同的值。重叠缩小时若只按象限填色，目标四个像素原本就对，漏画也会过。
+    for (unsigned i = 0; i < 16; i++) {
+        nvn_gpu_clear clear = {.color=-1, .depth=1, .stencil=has_st, .stencil_mask=255};
+        clear.depth_value = (i+1)/32.f; clear.stencil_value = i*17;
+        clear.x = block*(i%4); clear.y = block*(i/4); clear.w = clear.h = block;
+        nvn_gpu_clear_rect(cmd, &clear);
+    }
+    nvn_gpu_pass_end(cmd);
+    if (!overlap) {
+        pass.w = pass.h = 4; pass.depth.view = dv; if (has_st) pass.stencil.view = dv;
+        nvn_gpu_pass_begin(cmd, &pass); nvn_gpu_pass_end(cmd);
+    }
+    NVNcopyRegion a = {0,0,0,8,8,1}, b = {0,0,0,4,4,1};
+    if (layer) a = (NVNcopyRegion){1,1,0,2,2,1};   // 第一级，层 0 中心放大到层 1，源偏移只加一次
+    if (overlap) { a = b; b = (NVNcopyRegion){1,1,0,2,2,1}; }
+    nvn_gpu_blit(cmd, sv, &a, dv, &b, 0);
+    nvn_gpu_buf output = depth_blit_read(cmd, tex, dst, dv, has_st);
+    nvn_gpu_buf source = overlap ? NULL : depth_blit_read(cmd, tex, src, sv, has_st);
+    nvn_gpu_view_release(sv); nvn_gpu_view_release(dv); nvn_gpu_tex_release(tex);
+    GPU(nvn_gpu_cmd_commit(cmd, signal, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err));
+    static const uint8_t original[] = {0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15};
+    static const uint8_t corner[] = {0,0,1,1, 0,0,1,1, 4,4,5,5, 4,4,5,5};
+    static const uint8_t enlarged[] = {5,5,6,6, 5,5,6,6, 9,9,10,10, 9,9,10,10};
+    // 最近点取 (1,1)、(3,1)、(1,3)、(3,3)，其余 12 个像素原样保留。
+    static const uint8_t inset[] = {0,1,2,3, 4,5,7,7, 8,13,15,11, 12,13,14,15};
+    check_depth_pattern(output, fmt, has_st, mip ? original : layer ? enlarged : inset);
+    if (source) check_depth_pattern(source, fmt, has_st, mip ? corner : original);
+}
+
+static void test_depth_self_abort(void) {
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_DEPTH32F_STENCIL8;
+    td.d.width = td.d.height = 4; td.d.depth = td.d.levels = td.d.samples = 1;
+    td.usage = NVN_GPU_TEX_RENDER;   // 同图只有快照需要能采样
+    nvn_gpu_tex tex = NULL; nvn_gpu_view view = NULL; nvn_gpu_cmd cmd = NULL;
+    GPU(nvn_gpu_tex_create(&td, &tex, &err)); GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
+    nvn_gpu_tex_release(tex);   // 视图仍有效，源存储由它持有
+    NVNcopyRegion a = {0,0,0,4,4,1}, b = {1,1,0,2,2,1};
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    nvn_gpu_blit(cmd, view, &a, view, &b, 0);
+    CHECK(nvn_gpu_cmd_record_ok(cmd));
+    nvn_gpu_blit(cmd, view, &a, view, &b, 1);
+    CHECK(!nvn_gpu_cmd_record_ok(cmd));   // 线性仍须拒绝，丢弃带错的段也必须释放快照
+    nvn_gpu_view_release(view);
+    nvn_gpu_cmd_abort(cmd);
+}
+
 static void test_depth_blit(void) {
+    const uint64_t views = nvn_vk_dbg_view_stat(0);
     // 0–3：带模板（D24S8 / D32FS8 × 单层 / 子资源）；4–5：只有深度（D32F / D16，内部分辨率缩深度目标会走到，#3329）
     for (unsigned round=0;round<6;round++) {
         int subresource = round == 2 || round == 3, has_st = round < 4; const unsigned st[4] = {0, 255, 85, 170};
@@ -108,11 +222,7 @@ static void test_depth_blit(void) {
         td.usage=NVN_GPU_TEX_SAMPLED|NVN_GPU_TEX_RENDER;
         nvn_gpu_tex src=NULL,dst=NULL;GPU(nvn_gpu_tex_create(&td,&src,&err));GPU(nvn_gpu_tex_create(&td,&dst,&err));
         view_t selected={0};selected.set_target=1;selected.target=NVN_TEXTURE_TARGET_2D;selected.set_levels=1;selected.base_level=subresource ? 1 : 0;selected.nlevels=1;selected.set_layers=1;selected.min_layer=subresource ? 2 : 0;selected.nlayers=1;
-        nvn_gpu_view sv=NULL,dv=NULL,stencil=NULL;GPU(nvn_gpu_view_create(src,&selected,&sv,&err));GPU(nvn_gpu_view_create(dst,&selected,&dv,&err));
-        nvn_gpu_tex dummy=NULL;   // 只有深度：读回着色器的 usampler2D 绑定位挂一张整数贴图占位，模板值不比
-        if (has_st) { view_t vd=selected;vd.set_dsmode=1;vd.dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL;GPU(nvn_gpu_view_create(dst,&vd,&stencil,&err)); }
-        else { nvn_gpu_tex_desc ud={0};ud.d.target=NVN_TEXTURE_TARGET_2D;ud.d.format=NVN_FORMAT_R8UI;ud.d.width=ud.d.height=4;ud.d.depth=1;ud.d.samples=1;ud.d.levels=1;ud.usage=NVN_GPU_TEX_SAMPLED;
-               GPU(nvn_gpu_tex_create(&ud,&dummy,&err));view_t uv={0};GPU(nvn_gpu_view_create(dummy,&uv,&stencil,&err)); }
+        nvn_gpu_view sv=NULL,dv=NULL;GPU(nvn_gpu_view_create(src,&selected,&sv,&err));GPU(nvn_gpu_view_create(dst,&selected,&dv,&err));
         nvn_gpu_cmd cmd=NULL;GPU(nvn_gpu_cmd_begin(NULL,&cmd,&err));
         nvn_gpu_pass_desc pass={0};pass.w=pass.h=4;pass.layers=1;
         pass.depth.view=sv;pass.depth.load=NVN_GPU_LOAD_CLEAR;pass.depth.store=NVN_GPU_STORE_STORE;
@@ -128,22 +238,7 @@ static void test_depth_blit(void) {
         pass.depth.view=dv;if (has_st) pass.stencil.view=dv;pass.clear_depth=.9375f;pass.clear_stencil=0xa5;
         nvn_gpu_pass_begin(cmd,&pass);nvn_gpu_pass_end(cmd);
         NVNcopyRegion a={0,0,0,4,4,1},b={1,1,0,2,2,1};nvn_gpu_blit(cmd,sv,&a,dv,&b,0);
-        nvn_gpu_layout_ent entries[3]={
-            {.set=0,.binding=0,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
-            {.set=0,.binding=1,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_TEX_SAMP},
-            {.set=0,.binding=2,.count=1,.stages=1u<<NVN_GPU_SH_CS,.cls=NVN_GPU_RES_SSBO,.access=NVN_GPU_ACC_RW}};
-        nvn_gpu_layout layout={.ent=entries,.nent=3};
-        nvn_gpu_shader_src shader_src={.stage=NVN_GPU_SH_CS,.kind=NVN_GPU_BLOB_SPIRV,.entry="main",.layout=&layout,.blob=depth_blit_spv,.bytes=sizeof depth_blit_spv};
-        nvn_gpu_shader shader=NULL;GPU(nvn_gpu_shader_load(&shader_src,&shader,&err));
-        nvn_gpu_stage_desc stage={.sh=shader};nvn_gpu_pipe pipe=NULL;GPU(nvn_gpu_cpipe_get(&stage,NVN_GPU_PIPE_SYNC,&pipe,&err));
-        samp_par sd={0};sd.minf=NVN_MIN_FILTER_NEAREST;sd.magf=NVN_MAG_FILTER_NEAREST;sd.ws=sd.wt=sd.wr=NVN_WRAP_MODE_CLAMP_TO_EDGE;sd.aniso=1;
-        nvn_gpu_samp sampler=NULL;GPU(nvn_gpu_samp_create(&sd,&sampler,&err));
-        uint32_t initial[36];memset(initial,0xcc,sizeof initial);nvn_gpu_buf output=buffer(sizeof initial,initial);
-        nvn_gpu_binding bindings[3]={
-            {.ent=0,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={dv,sampler}},
-            {.ent=1,.cls=NVN_GPU_RES_TEX_SAMP,.u.ts={stencil,sampler}},
-            {.ent=2,.cls=NVN_GPU_RES_SSBO,.u.b={output,0,sizeof initial}}};
-        nvn_gpu_set_pipe(cmd,pipe);nvn_gpu_bind(cmd,NVN_GPU_SH_CS,bindings,3);nvn_gpu_dispatch(cmd,pipe,1,1,1,NULL,0);
+        nvn_gpu_buf output=depth_blit_read(cmd,dst,selected,dv,has_st);
         GPU(nvn_gpu_cmd_commit(cmd,200+round,done,NULL,&err));GPU(nvn_gpu_fence_wait(200+round,S2A_TEST_FENCE_NS,&err));
         const uint32_t *actual=(const uint32_t *)nvn_gpu_buf_cpu(output);CHECK(actual);
         for (unsigned y=0;y<4;y++)for(unsigned x=0;x<4;x++) {
@@ -152,8 +247,22 @@ static void test_depth_blit(void) {
             CHECK(fabsf(got-expected)<tol);if (has_st) CHECK(actual[2*(y*4+x)+1]==(inside ? st[q] : 0xa5));
         }
         for (unsigned i=32;i<36;i++)CHECK(actual[i]==0xccccccccu);
-        nvn_gpu_buf_release(output,NULL,NULL);nvn_gpu_samp_release(sampler);nvn_gpu_shader_release(shader);
-        nvn_gpu_view_release(stencil);nvn_gpu_view_release(dv);nvn_gpu_view_release(sv);nvn_gpu_tex_release(dst);nvn_gpu_tex_release(src);if (dummy) nvn_gpu_tex_release(dummy);
+        nvn_gpu_buf_release(output,NULL,NULL);
+        nvn_gpu_view_release(dv);nvn_gpu_view_release(sv);nvn_gpu_tex_release(dst);nvn_gpu_tex_release(src);
     }
+    const uint32_t formats[] = {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F_STENCIL8, NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH16};
+    uint64_t signal = 206;
+    for (unsigned i = 0; i < 4; i++) {
+        test_depth_self_blit(formats[i], DEPTH_MIP, signal++);
+        test_depth_self_blit(formats[i], DEPTH_LAYER, signal++);
+        test_depth_self_blit(formats[i], DEPTH_OVERLAP, signal++);
+    }
+    // 完成线程先发布栅栏、后归还段引用；等下一段完成再查上一段是否已清干净。
+    nvn_gpu_cmd tail = NULL; GPU(nvn_gpu_cmd_begin(NULL, &tail, &err));
+    GPU(nvn_gpu_cmd_commit(tail, signal, done, NULL, &err)); GPU(nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err));
+    CHECK(nvn_vk_dbg_view_stat(0) == views);
+    test_depth_self_abort();
+    CHECK(nvn_vk_dbg_view_stat(0) == views);
+    puts("PASS: same-image depth blit, 4 formats x mip/layer/overlap, 320 depth + 160 stencil samples, abort and view retirement");
     puts("PASS: depth-stencil nearest blit, 2 formats x 2 subresources, 64 depth + 64 stencil samples (all 8 bits), 64 sentinel bytes; depth-only D32F + D16, 32 depth samples");
 }

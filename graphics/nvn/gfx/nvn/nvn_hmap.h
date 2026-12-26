@@ -17,10 +17,24 @@ static inline uint32_t nvn_hm_stride(uint32_t klen) {
     const uint32_t a = (uint32_t)sizeof(void *);
     return (klen + a - 1) / a * a + a;
 }
+static inline uint64_t nvn_hm_mix(uint64_t h, const uint8_t *p) {
+    uint64_t w; memcpy(&w, p, 8);
+    h = (h ^ w) * 0xff51afd7ed558ccdull;
+    return h ^ (h >> 32);
+}
 static inline uint64_t nvn_hm_hash(const void *k, uint32_t len) {
     const uint8_t *p = k; uint64_t h = 0x9e3779b97f4a7c15ull ^ len;
-    for (; len >= 8; p += 8, len -= 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
-    if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * 0xff51afd7ed558ccdull; }
+    if (len == 8) {
+        // 8 字节键（序号、地址）直接混一个字。16 字节走下面的循环：结果相同，
+        // 而且不把 p + 8 写成常量偏移——GCC 13 在 8 字节键的调用点会把它当越界读报 -Warray-bounds。
+        h = nvn_hm_mix(h, p);
+    } else {
+        // 长键按组读数，仍逐个 64 位字按原顺序混合，尾部不越过键的末端。
+        for (; len >= 64; p += 64, len -= 64)
+            for (unsigned i = 0; i < 64; i += 8) h = nvn_hm_mix(h, p + i);
+        for (; len >= 8; p += 8, len -= 8) h = nvn_hm_mix(h, p);
+        if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * 0xff51afd7ed558ccdull; }
+    }
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 33;
     return h;
 }

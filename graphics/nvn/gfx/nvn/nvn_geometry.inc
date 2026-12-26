@@ -623,6 +623,30 @@ static int mesh_stage_reads_images(NvShader *sh) {
         default: break; }
     return 0;
 }
+static int binding_samples_rt_since(__unsafe_unretained NvShader *sh, int i) {   // 0 no; else the g_mesh_wait slot of why: 3 same serial, 4 overlapping storage only, 5 more than fit
+    rt_id t; int why = 0;
+    if (g_rt_since_n > 64) return 5;
+    if (g_rt_since_n && binding_tex_id(sh, i, &t)) for (int j = 0; j < g_rt_since_n; j++) if (rt_id_same(&g_rt_since[j], &t)) { if (g_rt_since[j].ser == t.ser) return 3; why = 4; }
+    return why;
+}
+// Whether the stage reads a texture that was an attachment since the last full consumer barrier (g_rt_since). Only plain slots are compared, any other way to a texture counts as reading one.
+//   What it reads through buffers and the raw pool table is g_mem_since's
+static int mesh_stage_samples_rt(__unsafe_unretained NvShader *sh) {   // 0 no; else why, as binding_samples_rt_since
+    if (sh) for (int i = 0; i < sh->rf.nb; i++) switch (sh->rf.b[i].kind) {
+        case NVN_RB_TEX: case NVN_RB_TBUF: case NVN_RB_IMG: { int why = binding_samples_rt_since(sh, i); if (why) return why; break; }
+        case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXP: case NVN_RB_IMGU: case NVN_RB_IMGA: case NVN_RB_TBUFU: return 5;
+        default: break; }
+    return 0;
+}
+static void mesh_wait_before(id en, __unsafe_unretained NvShader *ts, __unsafe_unretained NvShader *ms) {   // the wait the passes before left out of their end barrier (mesh_wait_late)
+    if (!mesh_wait_late() || !g_pass_relaxed) return;
+    int why = g_mem_since ? 2 : mesh_stage_samples_rt(ts);
+    if (!why) why = mesh_stage_samples_rt(ms);
+    if (!why) { g_mesh_wait[1]++; return; }
+    g_mesh_wait[why]++;
+    enc_r_wait_mesh(en);
+    g_pass_relaxed = 0; g_mem_since = 0;   // once a pass: it covers every pass before this one
+}
 static int geo_fs_writes(NvShader *fs);
 static int mesh_run_ok(NvShader *ts, NvShader *ms) {
     __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil;
@@ -1412,6 +1436,7 @@ static void mtk_encode(id en_) {
         enc_r_draw_indexed_indirect(en, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt32, g_mtk.emu + g_mtk.emu_ibo, g_mtk.emu_iblen, g_mtk.emu + 13 * 4);
         return;
     }
+    mesh_wait_before(en, ts, ms);
     if (fault_enc_on()) fault_enc_mark(en, [NSString stringWithFormat:@"task / mesh draw: task %s mesh %s, %s", ts ? ts->key : "-", ms->key, g_mtk.ind ? "indirect" : [NSString stringWithFormat:@"%llu workgroups", (unsigned long long)g_mtk.count].UTF8String]);
     uint64_t first = g_mtk.ind ? g_mtk.ind + 16 : 0;   // indirect: the converted arguments carry it at word 4 (ixc_arrays)
     if (!first) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); memcpy((uint8_t *)b.contents + o, &g_mtk.first, 4); first = b.gpuAddress + o; }
@@ -1686,7 +1711,7 @@ static void geo_run_flush(void) {
     gp_lane_end(g_gr.gs, g_gr.gpk, (uint32_t)g_gr.draws); enc_full_barrier_end(g_gr.gs); [g_gr.gs endEncoding]; rec_lane(0);
     geo_runset_gsr(&g_gr.rs); memset(&g_gr.hz, 0, sizeof g_gr.hz); memset(&g_gr.rs, 0, sizeof g_gr.rs);
     rec_lane_splice();
-    g_gr.cap = g_gr.gs = g_gr.cap_pso = nil; g_vt_valid = 0; args_dirty_all();
+    g_gr.cap = g_gr.gs = g_gr.cap_pso = nil; render_addresses_reset(); args_dirty_all();
     if (g_gr.runs == 1 || g_gr.runs % 2000 == 0) MLOG("geometry run: %llu runs, %llu geometry draws in them, barriers before %llu of %llu geometry kernels, %llu runs ended to cut the segment for scratch, %llu ended for a read / write across the run's reordering (a run: captures, geometry kernels and main-pass draws each in one encoder)",
         (unsigned long long)g_gr.runs, (unsigned long long)g_gr.draws, (unsigned long long)g_gr.barriers, (unsigned long long)g_gr.kernels, (unsigned long long)g_gr.cut, (unsigned long long)g_gr.hazard);
     if (g_gr.runs == 1 || g_gr.runs % 2000 == 0) {
@@ -1735,7 +1760,7 @@ static int geo_run_keeps(uint32_t op) {
         default: return 0;
     }
 }
-static void geo_lane(int k) { rec_lane(k); g_vt_valid = 0; args_dirty_all(); }
+static void geo_lane(int k) { rec_lane(k); render_addresses_reset(); args_dirty_all(); }
 // 网格绘制入几何连段的三个助手（mtk_emu_run / mesh_tasks_draw 用，见 mesh_run_ok）
 static int mesh_run_enter(int run) {
     if (run && g_gr.active && (g_gr.rs.nw || g_gr.rs.wall)) { g_gr_why = GEO_END_HAZARD; geo_run_flush(); }   // a geometry kernel of the run wrote memory: the host stages could read it

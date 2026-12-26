@@ -84,6 +84,52 @@ static void blend(uint32_t eq, uint32_t sr, uint32_t dr, uint32_t ea, uint32_t s
     S.blend[0] = (blend_st){.target=0, .src_rgb=sr, .dst_rgb=dr, .src_a=sa, .dst_a=da, .eq_rgb=eq, .eq_a=ea};
 }
 
+// 27 号槽为整段只读常量。只在同一段里复用，切换位图模式后仍须把地址绑回来。
+static void slot_reuse(void) {
+    uint32_t b[8][2][4] = {0}; b[7][1][3] = 5;
+    nvn_be_sub_begin(); state_reset();
+    memset(S.blend_color, 0, sizeof S.blend_color);
+    uint64_t start = g_arena_seg;
+    enc_r_slot27(nil, 17, 128, b);
+    REQUIRE(g_cur_arena && g_cur_arena->used >= 512);
+    size_t off = g_cur_arena->used - 512;
+    const s2a_pblend_t *first = (const void *)(g_cur_arena->cpu + off);
+    uint64_t gpu = g_cur_arena->gpu + off;
+    CHECK(g_arena_seg == start + 512 && first->mask == 17 && first->f[7][1][3] == 5, "⑫ 首次写入 288 字节，按 256 对齐");
+    enc_r_slot27(nil, 17, 128, b);
+    CHECK(g_arena_seg == start + 512, "⑫ 连续相同参数只占一份");
+    enc_r_slot27(nil, 17, 0, b);
+    CHECK(g_half_mask_sent == 17, "⑫ 不混合时恢复位图");
+    enc_r_slot27(nil, 17, 128, b);
+    CHECK(g_half_mask_sent == -1 && g_arena_seg == start + 512 &&
+          (g_m3 || g_ft_addr[NVN_HALF_SLOT] == gpu), "⑫ 再开时重新绑定已有状态");
+    S.blend_color[3] = -0.0f;
+    enc_r_slot27(nil, 17, 128, b);
+    CHECK(g_arena_seg == start + 1024 && !signbit(first->k[3]), "⑫ 常量色按位比较，保留旧状态");
+    b[7][1][3] = 3;
+    enc_r_slot27(nil, 17, 128, b);
+    CHECK(g_arena_seg == start + 1536 && first->f[7][1][3] == 5, "⑫ 最后一个分量变化也须换副本");
+    enc_r_slot27(nil, 16, 128, b);
+    CHECK(g_arena_seg == start + 2048 && first->mask == 17, "⑫ 位图变化另存");
+    s2a_pblend_t want = { .mask = 16 }; want.k[3] = -0.0f; want.f[7][1][3] = 3;
+    CHECK(!memcmp(g_cur_arena->cpu + g_cur_arena->used - 512, &want, sizeof want), "⑫ 新副本全部 288 字节与预期一致");
+    render_addresses_reset();
+    enc_r_slot27(nil, 16, 128, b);
+    CHECK(g_arena_seg == start + 2048 && (g_m3 || (g_ft_valid & (1u << NVN_HALF_SLOT))),
+          "⑫ 换编码器可复用数据，仍须重新设置片元地址");
+    // 模拟切段后块地址恰好相同，只有代数不同。
+    g_arena_gen++;
+    enc_r_slot27(nil, 16, 128, b);
+    CHECK(g_arena_seg == start + 2560, "⑫ 即使地址相同也不能跨代复用");
+    finish();
+    nvn_be_sub_begin();
+    start = g_arena_seg;
+    S.blend_color[3] = -0.0f;
+    enc_r_slot27(nil, 16, 128, b);
+    CHECK(g_arena_seg == start + 512, "⑫ 新提交不能沿用已回收的地址");
+    finish();
+}
+
 int main(void) { @autoreleasepool {
     char map[]="/tmp/t_pblend_map_XXXXXX",user[]="/tmp/t_pblend_user_XXXXXX";
     int fd=mkstemp(map); REQUIRE(fd>=0); close(fd); fd=mkstemp(user); REQUIRE(fd>=0); close(fd);
@@ -91,6 +137,7 @@ int main(void) { @autoreleasepool {
     setenv("DM_NVN_SHMAP",map,1); setenv("DM_PSO_USER",user,1); setenv("DM_PSO_ARCHIVE","0",1);
     setenv("DM_NVN_TBDR","0",1); mtl_init(); printf("BACKEND Metal%d\n",g_m3?3:4);
     const op_hdr empty={OP_END,sizeof(op_hdr)}; nvn_be_exec((const uint8_t *)&empty);
+    slot_reuse();
     char why[256]; char *msl = gal_color_round_pb_msl(k_frag, "main0", why); REQUIRE(msl);
     NSError *error=nil; MTLCompileOptions *co=[MTLCompileOptions new]; co.mathMode=MTLMathModeRelaxed; co.preserveInvariance=YES;
     id<MTLLibrary> flib=[g_dev newLibraryWithSource:@(msl) options:co error:&error]; if(!flib) fprintf(stderr,"MSL %s\n",error.localizedDescription.UTF8String); REQUIRE(flib);

@@ -24,33 +24,51 @@ static inline int rp_lser_env_moved(uint64_t map_at_read, _Atomic uint64_t *n_mo
     return 1;
 }
 
-// 当前后端无原生稀疏驻留。只有超限且带 SPARSE 标志的图才需核对虚拟池。
+// 不能原生驻留时，限制虚拟池稠密副本的大小。
 enum { SPARSE_TEX_MAX = 256 << 20 };
 static inline int rp_sparse_candidate(const tex_t *t) {
     return t && (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && t->L.size > SPARSE_TEX_MAX && t->pool;
 }
-int rp_sparse_reject(const tex_t *t);
+int rp_sparse_reject(const tex_t *t, int attachment);
 #ifndef S2A_REPLAY_LINKED
 // 独立绘制 / 缓冲夹具可能不链接资源层。缺实现时同样禁止超限候选进入后端。
 #pragma weak rp_sparse_reject
 #endif
-static inline int rp_sparse_blocked(const tex_t *t) {
-    if (!rp_sparse_candidate(t)) return 0;
+static inline int rp_sparse_check(const tex_t *t, int attachment) {
+    if (!rp_sparse_candidate(t) && !(attachment && t && (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && t->pool &&
+                                    (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL))) return 0;
 #ifndef S2A_REPLAY_LINKED
     if (!rp_sparse_reject) {
+        if (!rp_sparse_candidate(t)) return 0;
         nvn_plat_log(NVN_PLAT_LOG_RED, "tex", "超限稀疏贴图缺资源解析器");
         return 1;
     }
 #endif
-    return rp_sparse_reject(t);
+    return rp_sparse_reject(t, attachment);
 }
+static inline int rp_sparse_blocked(const tex_t *t) { return rp_sparse_check(t, 0); }
+static inline int rp_sparse_rt_blocked(const tex_t *t) { return rp_sparse_check(t, 1); }
 // 当前线程拒绝次数，取视图前后比较，区分「未绑的空槽」与「明确不能用的贴图」。
 uint64_t rp_sparse_epoch(void);
+void rp_sparse_phys_drop(uint64_t lo, uint64_t hi);
+#ifndef S2A_REPLAY_LINKED
+#pragma weak rp_sparse_phys_drop
+#endif
 
 // 贴图对象 → 后端贴图。首次使用时建；内容来自游戏内存的，在 c 这一段里上传 / 脏了重传。NULL = 取不到（已经 nvn_unimpl 记账）。线程：[提交]。
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c);
 // 拷贝端点必须保留源格式语义，调用方已结束通道。
 nvn_gpu_tex rp_tex_resolve_plain(const tex_t *t, nvn_gpu_cmd c);
+nvn_gpu_tex rp_tex_resolve_copy(const tex_t *t, nvn_gpu_cmd c, uint32_t level, uint32_t base, const NVNcopyRegion *r, int write);
+#ifndef S2A_REPLAY_LINKED
+#pragma weak rp_tex_resolve_copy
+#endif
+static inline int rp_copy_sparse(const tex_t *t) {
+#ifndef S2A_REPLAY_LINKED
+    if (!rp_tex_resolve_copy) return 0;
+#endif
+    return (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+}
 int rp_tex_ensure_storage(const tex_t *t, nvn_gpu_cmd c);
 int rp_tex_ensure_view_format(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int pass_closed);
 uint64_t rp_tex_afbc_generation(void);
@@ -237,6 +255,7 @@ nvn_gpu_samp rp_sampler_for_query(void);
 // 整笔取表、查依赖与绑定须在同一提交线程的资源借用窗口内；窗口结束后由命令段持有已绑的表。
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why);
 // 这张贴图的内容从此以 GPU 为准（当了渲染目标 / 被拷贝写 / 被着色器写）：不再从游戏内存重传。
+void rp_tex_copy_written(nvn_gpu_cmd c, const tex_t *t, uint32_t level, uint32_t base, const NVNcopyRegion *r);
 void rp_tex_mark_gpu_written(const tex_t *t);
 // 提交末尾（这次提交里的 GPU 写都录完之后，rp_exec.c 交主段前）：GPU 写进「CPU 可见」贴图的内容要落回游戏内存的，各级拷进暂存缓冲（rp_res.c gland_*）。线程：[提交]
 void rp_tex_gland_flush(nvn_gpu_cmd c);

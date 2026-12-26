@@ -514,6 +514,58 @@ static void test_retarget_and_calm(void) {
     CHECK(!sim_run(&s, 20, 20) && s.st.latched);
 }
 
+static int sim_tick_gpu(struct sim *s, double fps, uint64_t gpu_ns) {
+    if (gpu_ns && fps > 0) {
+        s->in.gpu_work_ns += gpu_ns;
+        s->in.gpu_samples += 1;
+    }
+    return sim_tick(s, fps);
+}
+
+static int sim_run_gpu(struct sim *s, double fps, uint64_t gpu_ns, unsigned ticks) {
+    int out = 0;
+    for (unsigned i = 0; i < ticks; i++) out = sim_tick_gpu(s, fps, gpu_ns);
+    return out;
+}
+
+static void test_not_gpu_bound(void) {
+    struct sim s;
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 10) == 0);
+    CHECK(s.st.block == S2A_TURBO_BLOCK_NOT_GPU && s.st.gpu_permille >= 449 && s.st.gpu_permille <= 451);
+
+    sim_init(&s, S2A_TURBO_AUTO, 100 * MS);
+    CHECK(sim_run_gpu(&s, 8.0, 74900000ull, 4 * 5) == 0 && s.st.block == S2A_TURBO_BLOCK_NOT_GPU && s.st.gpu_permille == 749);
+    sim_init(&s, S2A_TURBO_AUTO, 100 * MS);
+    CHECK(sim_run_gpu(&s, 8.0, 75000000ull, 13) == 1 && s.st.gpu_permille == 750);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_first_on(&s, 20.0, 40) == 13 && s.st.gpu_permille == -1);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 28 * MS, 13) == 1);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 4) == 1 && s.st.not_gpu_run == 4);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4) == 0 && s.st.why == S2A_TURBO_WHY_NOT_GPU && !s.st.latched && s.st.released_ns == 0);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 28 * MS, 13) == 1);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 4) == 1 && s.st.not_gpu_run == 4);
+    CHECK(sim_run_gpu(&s, 20.0, 28 * MS, 4) == 1 && s.st.not_gpu_run == 0);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 4) == 1 && s.st.not_gpu_run == 4);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4) == 0 && s.st.why == S2A_TURBO_WHY_NOT_GPU);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 28 * MS, 13) == 1);
+    CHECK(sim_run_gpu(&s, 30.0, 15 * MS, 4 * 8) == 1 && s.st.not_gpu_run == 0 && s.st.why != S2A_TURBO_WHY_NOT_GPU);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 28 * MS, 13) == 1);
+    CHECK(sim_run_gpu(&s, 24.0, 24 * MS, 4 * 8) == 1 && s.st.not_gpu_run == 0);
+
+    sim_init(&s, S2A_TURBO_ALWAYS, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 10) == 1);
+}
+
 int main(void) {
     test_retarget_and_calm();
     test_hist();
@@ -527,6 +579,7 @@ int main(void) {
     test_ceiling();
     test_cap_drop();
     test_no_gain();
+    test_not_gpu_bound();
     if (failed) { fprintf(stderr, "gpu turbo policy: %d checks failed\n", failed); return 1; }
     printf("gpu turbo policy: passed (%d assertions)\n", checks);
     return 0;

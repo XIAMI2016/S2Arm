@@ -6,8 +6,9 @@
 #include <stdint.h>
 
 // off/len 是镜像持有的完整区间；copy_len 是从 off 起需要回写到客体的字节数。只在同次提交、同一镜像内合并。
+// seq / first：最近 / 最早一次登记（含并进来的）的先后号，池表按它判「上次同步之后又写过」「上次同步时已登记」。
 // st/lg：nvk_land_check 开时登记那刻的脏页代号与池落地代号（合并登记取最早的）；sources：登记来源（安卓诊断，见 rp_buf_gpu_write_note_source）
-struct gpu_write { uint64_t off, len, id; uint8_t mi, landing, sources, compute_only; uint64_t sub, copy_len; uint64_t st; uint32_t lg; };
+struct gpu_write { uint64_t off, len, id; uint8_t mi, landing, sources, compute_only; uint64_t sub, copy_len; uint64_t st; uint32_t lg; uint64_t seq, first; };
 
 // 有效前提：仅在持 g_bmu 的同一次解析内、针对同一份镜像、期间登记表不变、且按页地址递增查询。
 // end 之前已走过的覆盖段可以跳过；若 next > end，则 [end,next) 没有登记。

@@ -268,6 +268,32 @@ static void test_present_period(void) {
     s2a_gpu_turbo_stop();
 }
 
+static void paced_gpu(unsigned seconds, unsigned fps, uint64_t period, uint64_t gpu_ns) {
+    uint64_t start = atomic_load(&fake_now);
+    s2a_android_present_note(period);
+    unsigned frame = 0;
+    for (unsigned tick = 1; tick <= 4 * seconds; ++tick) {
+        while ((frame + 1) * 4 <= fps * tick) {
+            atomic_store(&fake_now, start + ++frame * SEC / fps);
+            s2a_gpu_turbo_present(period);
+            if (gpu_ns) s2a_gpu_turbo_gpu_time(gpu_ns);
+        }
+        advance(start + tick * (SEC / 4) - atomic_load(&fake_now));
+    }
+}
+
+static void test_not_gpu_bound_runtime(void) {
+    world_reset(); atomic_store(&prop_gpu, "auto");
+    start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    paced_gpu(6, 18, PERIOD30, 15000000ull);
+    CHECK(atomic_load(&turbo_state) == 0 && atomic_load(&turbo_calls) == 0);
+    paced_gpu(5, 18, PERIOD30, 28000000ull);
+    CHECK(atomic_load(&turbo_state) == 1);
+    paced_gpu(6, 18, PERIOD30, 15000000ull);
+    CHECK(atomic_load(&turbo_state) == 0 && log_has("瓶颈不在 GPU"));
+    s2a_gpu_turbo_stop();
+}
+
 int main(void) {
     test_present_period();
     test_gpu_turbo();
@@ -276,6 +302,7 @@ int main(void) {
     test_debug_gate();
     test_frame_stats();
     test_freq_denied();
+    test_not_gpu_bound_runtime();
     CHECK(atomic_load(&unexpected_reads) == 0);
     if (failed) { fprintf(stderr, "gpu turbo runtime: %d checks failed\n", failed); return 1; }
     printf("gpu turbo runtime: passed (%d assertions)\n", checks);

@@ -9,8 +9,41 @@
 #   shell.tsv 只决定重出壳，不算冷。
 #   ④ 宿主 ↔ 库接口号：translator/dmsh_chain.py 的 `ABI = N` 合并前后不同（按该文件头的约定，宿主读库方式一变就只升它）→ 冷且 ABI，
 #      列车强制归三级（ABI）、只在手动 cold-open 时合（11-06 维护者 批：冷窗口分级）
+#   ⑤ 安卓直连编译器身份（translatorClosure）：graphics/tools/direct/compiler/DirectClosure.targets 里 DirectClosureSource 圈定的文件（含该 targets 本身）
+#      合并前后有改动 → 冷。手机按它认离线库：身份变了，所有旧安卓包的离线库整份丢弃、退回现场编（12-25 #3497 改 DirectShaderCompiler.cs，原先判不冷）。
+#      圈定范围直接读 targets 的 Include / Remove（单一来源），不另抄一份清单
 # 输出一行：「🧊 冷改动：…」或「不冷（…）」；退出码 10 = 冷、11 = 冷且宿主 ↔ 库接口号（ABI）变、0 = 不冷、2 = 核不了（合并冲突等，列车照热处理并在说明里写原因）
-import os, re, sys, subprocess, tempfile, fnmatch, tarfile, io, hashlib
+import os, re, sys, subprocess, tempfile, fnmatch, tarfile, io, hashlib, posixpath
+
+CLOSURE_TARGETS = 'graphics/tools/direct/compiler/DirectClosure.targets'
+CLOSURE_VARS = {'$(MSBuildThisFileDirectory)': 'graphics/tools/direct/compiler/', '$(DirectRyuSrc)': 'compat/tree/src/', '$(DirectRyuRoot)': 'compat/tree/'}
+
+def msb_glob(pat):
+    """MSBuild 通配 → 正则（仓库相对 POSIX 路径）：**/ = 任意层目录（含零层）、* = 段内任意、? = 段内一个字符"""
+    out, i = '', 0
+    while i < len(pat):
+        if pat.startswith('**/', i): out += '(?:.*/)?'; i += 3
+        elif pat.startswith('**', i): out += '.*'; i += 2
+        elif pat[i] == '*': out += '[^/]*'; i += 1
+        elif pat[i] == '?': out += '[^/]'; i += 1
+        else: out += re.escape(pat[i]); i += 1
+    return re.compile(out + r'\Z')
+
+def closure_rules(text):
+    """读 DirectClosure.targets：(收的正则, 剔的正则)。Include 里的变量按 CLOSURE_VARS 换成仓库相对路径、.. 归一；Remove 是相对任意目录的通配"""
+    inc, rem = [], []
+    for kind, val in re.findall(r'<DirectClosureSource\s+(Include|Remove)="([^"]*)"', text):
+        for part in (x.strip() for x in val.split(';')):
+            if not part: continue
+            if kind == 'Remove': rem.append(msb_glob(part if part.startswith('**/') else '**/' + part)); continue
+            for k, v in CLOSURE_VARS.items(): part = part.replace(k, v)
+            if '$(' in part: continue   # 认不出的变量：不猜
+            inc.append(msb_glob(posixpath.normpath(part)))
+    return inc, rem
+
+def closure_hits(files, text):
+    inc, rem = closure_rules(text)
+    return [f for f in files if f == CLOSURE_TARGETS or (any(r.match(f) for r in inc) and not any(r.match(f) for r in rem))]
 
 def main(git, base, br):
     run = lambda *a: subprocess.run(['git', '-C', git] + list(a), capture_output=True, check=True).stdout
@@ -56,6 +89,11 @@ def main(git, base, br):
     eqd = sorted({h.split(' ', 1)[1] for h in stage if same(h)}); stage = [h for h in stage if not same(h)]
     libs = [f for f in files if f.startswith(('graphics/metal/', 'graphics/third_party/spirv_cross/'))]
     hits = ([f'翻译指纹 {a} → {b}'] if a != b else []) + stage + ([f'库源码（libnxgal / spirv-cross，内容变则翻译缓存键变）{len(libs)} 个：{" ".join(libs[:4])}'] if libs else [])
+    cl = []
+    for tree in (merged, base):   # 圈定范围取合并后的 targets（改 targets 本身也算）；合并后没有就看 main 的
+        try: cl = closure_hits(files, run('show', f'{tree}:{CLOSURE_TARGETS}').decode('utf-8')); break
+        except subprocess.CalledProcessError: continue
+    if cl: hits.append(f'安卓直连编译器身份（translatorClosure，旧安卓包离线库整份失效）{len(cl)} 个：{" ".join(cl[:4])}')
     def abi(tree):
         try: src = run('show', f'{tree}:translator/dmsh_chain.py').decode('utf-8', 'replace')
         except subprocess.CalledProcessError: return None

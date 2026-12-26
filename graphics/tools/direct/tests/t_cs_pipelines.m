@@ -18,6 +18,18 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLLibrary> lib = seg ? [dev newLibraryWithData:dispatch_data_create(seg.bytes, seg.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&e] : nil;
     id<MTLFunction> fn = [lib newFunctionWithName:@(argv[3])];
     if (!fn) { fprintf(stderr, "function %s not in %s\n", argv[3], argv[2]); return 2; }
+    if (fn.functionConstantsDictionary.count) {
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        if (getenv("S2A_TEST_NATIVE_LOD")) {
+            bool yes = true;
+            [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:106];
+        }
+        MTLFunctionDescriptor *fd = [MTLFunctionDescriptor new];
+        fd.name = fn.name; fd.constantValues = cv; fd.binaryArchives = @[ar];
+        fd.options = MTLFunctionOptionFailOnBinaryArchiveMiss;
+        fn = [lib newFunctionWithDescriptor:fd error:nil];
+        if (!fn) { printf("hit=0 run=-\n"); return 0; }
+    }
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new]; d.computeFunction = fn; d.binaryArchives = @[ar];
     id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&e];
     if (!ps) { printf("hit=0 run=-\n"); return 0; }

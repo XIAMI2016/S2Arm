@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nvn_hmap 槽位 AoS（key 与 value 同一 stride）+ 控制字节（ctrl）的负对照：值读在键上 / 8 字节快路不比键 /
 扩容丢值 / 通用路径不比键 / 删除不减项数 / 槽位访问器读错位置 / 删除回移不搬 ctrl / 扩容不重建 ctrl /
-val_set 写 NULL 不清 ctrl / put 新槽不写 ctrl / 标签不带占用位，各改一处 t_hmap 必须红。
+val_set 写 NULL 不清 ctrl / put 新槽不写 ctrl / 长键漏一个字 / 标签不带占用位，各改一处 t_hmap 必须红。
 源码树不动：变异体复制到临时目录重编。
 用法：python3 graphics/nvn/tests/hmap_aos_mutation_test.py
 """
@@ -52,6 +52,9 @@ MUTANTS = [
     ('put 新槽不写控制字节',
      'm->ctrl[i] = tag; m->n++; return NULL;',
      'm->n++; return NULL;'),
+    ('长键每组漏掉最后一个字',
+     'for (unsigned i = 0; i < 64; i += 8) h = nvn_hm_mix(h, p + i);',
+     'for (unsigned i = 0; i < 56; i += 8) h = nvn_hm_mix(h, p + i);'),
     ('标签不带占用位（哈希高位为 0 的键被当空槽）',
      'return (uint8_t)(0x80u | (uint32_t)(h >> 57));',
      'return (uint8_t)(uint32_t)(h >> 57);'),

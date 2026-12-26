@@ -1127,6 +1127,17 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     // 上屏补帧（repeat_last，契约 v31）：安卓后端不留底，照实报不支持（补帧开关 nvk_present_pump 安卓缺省关，走不到这里）
     if (d->repeat_last) { s->held = idx; s->held_sem = sem; out = fail(err, NVN_GPU_E_UNSUPPORTED, "补帧：安卓后端没有留底"); goto done; }
     struct nvn_gpu_tex_s *st = d->src->tex;
+    if (st->sparse) {
+        // 上屏自身不能初始化稀疏源；已由普通段初始化的图仍可上屏。
+        pthread_mutex_lock(&g_mu);
+        int pending = 0;
+        for (uint32_t i = 0; i < g_newimg_n; i++) if (g_newimg[i] == st) { pending = 1; break; }
+        pthread_mutex_unlock(&g_mu);
+        if (pending) {
+            s->held = idx; s->held_sem = sem;
+            out = fail(err, NVN_GPU_E_ORDER, "稀疏上屏源尚未提交初始化段"); goto done;
+        }
+    }
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, st->format, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || st->samples > 1) {
         s->held = idx; s->held_sem = sem;
@@ -1220,7 +1231,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         if (!single && (upscaled || rotate)) wait_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si; memset(&si, 0, sizeof si);
         VkCommandBuffer cbs[2];
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = submit_cbs(c, cbs); si.pCommandBuffers = cbs;
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = submit_cbs(c, cbs, INIT_PRESENT); si.pCommandBuffers = cbs;
         VkSemaphore waits[2] = {s->acquire[sem], VK_NULL_HANDLE}, sigs[2] = {s->rendered[idx], VK_NULL_HANDLE};
         VkPipelineStageFlags wstages[2] = {wait_stage, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = waits; si.pWaitDstStageMask = wstages;

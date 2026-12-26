@@ -77,6 +77,28 @@ def main():
         if result.returncode or sys.argv[1:]:
             return result.returncode
 
+    if sys.argv[1:] in ([], ['--mark-bad-dedup']):
+        # 「不可用」计数按程序身份：多线程同时标同一份程序只算 1 次。负对照：去掉「已在坏表就不计」，8 条线程算 8 次。
+        result = run('mark-bad-dedup', original, args=('--mark-bad-dedup',), extra_flags=['-DS2A_TEST_MARK_BAD'])
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        if result.returncode:
+            return result.returncode
+        src = original.read_text()
+        guard = '    if (!fresh) return;\n'
+        if src.count(guard) != 1:
+            print('FAIL: mark-bad-dedup 变异锚点不唯一', file=sys.stderr)
+            return 1
+        mutant = out/'nvk_shader_mark_bad_every_call.c'
+        mutant.write_text(src.replace(guard, '    (void)fresh;\n'))
+        neg = run('mark-bad-every-call', mutant, args=('--mark-bad-dedup',), extra_flags=['-DS2A_TEST_MARK_BAD'])
+        if neg.returncode != 1 or 'FAIL: 8 threads marking one program count once' not in neg.stderr:
+            print(f'FAIL: mark-bad-dedup 负对照没命中断言 rc={neg.returncode}\n{neg.stdout}{neg.stderr}', file=sys.stderr)
+            return 1
+        print('负对照命中：每次调用都计数时，8 条线程标同一份程序算 8 次')
+        if sys.argv[1:]:
+            return 0
+
     if len(sys.argv) >= 2 and sys.argv[1] == '--input-sig':
         mode = sys.argv[2:]
         if mode not in ([], ['address'], ['thread'], ['mutants']):

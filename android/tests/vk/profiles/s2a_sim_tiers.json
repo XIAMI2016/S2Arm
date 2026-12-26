@@ -169,6 +169,14 @@
                 }
             }
         },
+        "no_sparse": {
+            "features": {
+                "VkPhysicalDeviceFeatures": {
+                    "sparseResidencyImage2D": false,
+                    "sparseResidencyAliased": false
+                }
+            }
+        },
         "no_depth_clamp": {
             "features": {
                 "VkPhysicalDeviceFeatures": {
@@ -339,6 +347,24 @@
             ],
             "capabilities": [
                 "no_dual_src_blend"
+            ]
+        },
+        "VP_S2A_SIM_no_sparse": {
+            "version": 1,
+            "api-version": "1.1.0",
+            "label": "无稀疏二维驻留",
+            "description": "隐藏 sparseResidencyImage2D 与 sparseResidencyAliased，仍可打开设备，稀疏图预检和创建都须拒绝。",
+            "contributors": {},
+            "history": [
+                {
+                    "revision": 1,
+                    "date": "2026-12-24",
+                    "author": "S2Arm",
+                    "comment": "仅使用标准 Vulkan 特性位"
+                }
+            ],
+            "capabilities": [
+                "no_sparse"
             ]
         },
         "VP_S2A_SIM_no_depth_clamp": {

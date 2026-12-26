@@ -122,6 +122,10 @@
 "settings.fps.pick.level" = "%ld fps";
 "settings.patchNote" = "Parche de la comunidad";
 "settings.fullscreen.patchNote" = "Parche de pantalla completa de la comunidad";
+"settings.fullscreen.generic" = "Integrado";
+"settings.fullscreen.community" = "Comunidad";
+"settings.fullscreen.methodNote" = "Solo para este juego. Reinícialo para aplicar el cambio.";
+"settings.fullscreen.missing" = "Esta versión no incluye un parche de pantalla completa de la comunidad. Elige Integrado y reinicia el juego.";
 "game.fps.note" = "Se ejecuta a 60 FPS cuando el juego lo admite y regresa a la velocidad original cuando no puede mantenerlo. Tiene efecto la próxima vez que inicies el juego";
 "game.hdrSdrMap.note" = "Aclara la imagen normal con un efecto HDR; necesita una pantalla HDR; el texto blanco de la imagen también se ve más brillante; surte efecto la próxima vez que inicies el juego. Se aplica a todos los juegos como aclarado de imagen normal; para usar el HDR propio del juego, desactiva esta opción";
 "game.fullscreen.note" = "Llena la pantalla de este dispositivo en su propia relación de aspecto, y regresa a 16:9 si la imagen se estira. Tiene efecto la próxima vez que inicies el juego";

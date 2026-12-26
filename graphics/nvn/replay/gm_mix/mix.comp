@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+// 按位图把 CPU 改过的字补进池表槽（rp_gm_mix.inc）。一个调用管一个 4 字节字：位图里这一位是 1 才写，是 0 的字不读也不写——
+//   里面可能是更早的派发刚写进槽、CPU 还没看到的值。
+//   src：先是紧排的数据，从第 bits 个字起是位图（第 i 位对应第 i 个字）。at：目标在 dst 里的起始字。
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint w[]; } src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint w[]; } dst;
+layout(push_constant) uniform Job { uint at, bits, words; } job;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < job.words && (src.w[job.bits + (i >> 5)] >> (i & 31u) & 1u) != 0u) dst.w[job.at + i] = src.w[i];
+}

@@ -705,7 +705,11 @@ static void t_sp_cap_bindings(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh();
 }
 
+#ifdef S2A_TEST_SPARSE_CORE
+int sparse_tex_fixture_main(void) {
+#else
 int main(void) {
+#endif
     t_sp_cap();
     t_sp_cap_ops();
     t_sp_cap_pool(1, 0);

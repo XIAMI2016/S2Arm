@@ -85,6 +85,13 @@ int main(void) {
     CHECK(ma_tex_sparse_page(b, &shared, page, 0) && g_mt_sparse_bound == page);
     CHECK(ma_tex_sparse_page(b, &own, page, 0) && !g_mt_sparse_bound);
     CHECK(!ma_tex_sparse_page(b, &own, page, 0));
+    // 页堆按自己的 sp_page.bound 计首绑 / 末解，走 ma_sparse_delta：须和 ma_tex_sparse_page 记进同一本账（桶内已绑 + 全局稀疏合计），多解不下溢。
+    ma_sparse_delta(b, (int64_t)page);
+    CHECK(g_mt[b].bytes == page && g_mt_sparse_bound == page);
+    ma_sparse_delta(b, -(int64_t)page);
+    CHECK(!g_mt[b].bytes && !g_mt_sparse_bound);
+    ma_sparse_delta(b, -(int64_t)page);
+    CHECK(!g_mt[b].bytes && !g_mt_sparse_bound);
     ma_tex_del(b, 1024 * mb, 0);
     dump();
     CHECK(!strstr(logs, "sparse nominal=") && strstr(logs, "live=1 2.0MiB"));

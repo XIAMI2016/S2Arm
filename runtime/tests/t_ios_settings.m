@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "../../ios/settings.h"
+#import "../../ios/cpatch_model.h"
 #include "../include/caps.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -796,11 +797,53 @@ int main(int argc, char **argv) {
             [tsv writeToFile:[gdir stringByAppendingPathComponent:@"cpatch.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [g9 removeObjectForKey:@"S2AWidescreen"];
             r = s2a_ios_fullscreen_state(@"G9", &on); check(r == 0 && on, @"满屏：有表里缺省开的自适应满屏补丁、没选过 → 开");
+            check([s2a_ios_fullscreen_plan(@"G9").selection isEqual:@"community"] &&
+                  ![g9 objectForKey:S2AFullscreenModeKey] && ![g9 objectForKey:@"S2AWidescreen"],
+                  @"未选过的游戏按包内能力显示社区，读设置不固化偏好");
+            [g9 setObject:@"auto" forKey:S2AFullscreenModeKey];
+            [g9 setBool:YES forKey:@"S2AWidescreen"];
+            NSString *table = [gdir stringByAppendingPathComponent:@"cpatch.tsv"];
+            [NSFileManager.defaultManager removeItemAtPath:table error:nil];
+            check([s2a_ios_fullscreen_plan(@"G9").selection isEqual:@"generic"] &&
+                  [[g9 stringForKey:S2AFullscreenModeKey] isEqual:@"auto"], @"已开启的旧自动记录无模板时显示通用");
+            [tsv writeToFile:table atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            check([s2a_ios_fullscreen_plan(@"G9").selection isEqual:@"community"] &&
+                  [[g9 stringForKey:S2AFullscreenModeKey] isEqual:@"auto"], @"补丁入包后旧自动记录再次匹配");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"community"), @"明确选择当前匹配的社区方式");
+            [NSFileManager.defaultManager removeItemAtPath:table error:nil];
+            check([s2a_ios_fullscreen_plan(@"G9").selection isEqual:@"off"] &&
+                  [[g9 stringForKey:S2AFullscreenModeKey] isEqual:@"community"], @"明确选社区后缺模板，显示关闭且保留社区偏好");
+            [tsv writeToFile:table atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [g9 removeObjectForKey:S2AFullscreenModeKey];
             s2a_ios_set_fullscreen(@"G9", NO); r = s2a_ios_fullscreen_state(@"G9", &on);
-            NSArray *cp = [g9 arrayForKey:@"S2ACommunityPatches"];
-            check(!on && cp && ![cp containsObject:@"wsauto:fam"], [NSString stringWithFormat:@"满屏关 → 自适应满屏补丁一起关（社区补丁选择 %@）", cp]);
-            s2a_ios_set_fullscreen(@"G9", YES); cp = [g9 arrayForKey:@"S2ACommunityPatches"];
-            check([cp containsObject:@"wsauto:fam"] && ![cp containsObject:@"gfx:dof"], [NSString stringWithFormat:@"满屏开 → 自适应满屏补丁一起开、别的补丁不动（%@）", cp]);
+            check(!on && [s2a_ios_fullscreen_plan(@"G9").route isEqual:@"off"] &&
+                  ![s2a_ios_fullscreen_plan(@"G9").patchList containsString:@"wsauto:"], @"关满屏不应用画幅补丁");
+            s2a_ios_set_fullscreen(@"G9", YES);
+            check([s2a_ios_fullscreen_plan(@"G9").patchID isEqual:@"wsauto:fam"], @"旧设置自动采用包内自适应补丁");
+            NSArray *prefs = @[@"wsauto:fam", @"gfx:dof", @"other:test"];
+            [g9 setObject:prefs forKey:S2ACPatchDefaultsKey];
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"generic"), @"可单独选择通用满屏");
+            S2AFullscreenPlan *p9 = s2a_ios_fullscreen_plan(@"G9");
+            check([p9.route isEqual:@"generic"] && [p9.patchList isEqual:@"gfx:dof,other:test"], @"通用仅过滤画幅，保留其余编号");
+            check([[p9.methods valueForKey:@"value"] isEqual:@[@"off", @"generic", @"community"]], @"满屏只列关闭、通用、社区");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"off") &&
+                  [s2a_ios_fullscreen_plan(@"G9").route isEqual:@"off"] &&
+                  [[g9 stringForKey:S2AFullscreenModeKey] isEqual:@"generic"] &&
+                  [s2a_ios_fullscreen_plan(@"G9").selection isEqual:@"off"] && ![g9 boolForKey:@"S2AWidescreen"], @"关闭只清满屏启用位，不抹掉本款保存的方式");
+            check(!s2a_ios_set_fullscreen_mode(@"G9", @"invalid") && ![g9 boolForKey:@"S2AWidescreen"], @"非法选项不能从关闭切到满屏");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"generic") && [g9 boolForKey:@"S2AWidescreen"] &&
+                  [s2a_ios_fullscreen_plan(@"G9").route isEqual:@"generic"], @"从关闭直接选回上次使用的通用方式");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"off") && s2a_ios_set_fullscreen_mode(@"G9", @"auto") &&
+                  [s2a_ios_fullscreen_plan(@"G9").route isEqual:@"community"], @"旧调用方仍可交回自动判断，有自适应模板走社区");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"off") && s2a_ios_set_fullscreen_mode(@"G9", @"community") &&
+                  [s2a_ios_fullscreen_plan(@"G9").route isEqual:@"community"], @"从关闭直接选社区");
+            check(s2a_ios_set_fullscreen_mode(@"G9", @"generic"), @"按游戏切回通用");
+
+            s2a_ios_set_fullscreen(@"G9", NO); s2a_ios_set_fullscreen(@"G9", YES);
+            check([s2a_ios_fullscreen_plan(@"G9").mode isEqual:@"generic"] && [[g9 arrayForKey:S2ACPatchDefaultsKey] isEqual:prefs], @"总开关不抹掉方式与社区偏好");
+            check([s2a_ios_fullscreen_plan(@"G8").mode isEqual:@"auto"] && !s2a_ios_set_fullscreen_mode(@"G8", @"community"), @"不串款，无包拒选社区");
+            check(!s2a_ios_set_fullscreen_mode(@"G9", @"foo") && s2a_ios_set_fullscreen_mode(@"G9", @"community"), @"拒绝未知方式，可切回社区");
+            check([s2a_ios_fullscreen_plan(@"G9").route isEqual:@"community"] && [[g9 arrayForKey:S2ACPatchDefaultsKey] isEqual:prefs], @"切回社区不破坏偏好");
             [g9 removePersistentDomainForName:@"S2AGame.G9"];
             [NSFileManager.defaultManager removeItemAtPath:[bundle stringByAppendingPathComponent:@"Games"] error:nil];
 
@@ -834,6 +877,25 @@ int main(int argc, char **argv) {
                       [NSString stringWithFormat:@"起局满屏%@：期望 %@、显示与起局一致 → 真结果 %@、显示 %@", k == 1 ? @"（有自适应满屏补丁）" : k == 2 ? @"（旧键宽屏强制启用，旧口径）" : k == 3 ? @"（清单 widen 1 + 已验证名单、没选过，#2205）" : k == 4 ? @"（单款壳 App 级明确开）" : @"（旧键宽屏强制启用，没设旧口径径不强开）", want, got, shown ? @"开" : @"关"]);
                 if (k == 4) { [NSUserDefaults.standardUserDefaults removeObjectForKey:@"S2AWidescreen"]; setenv("S2A_LAUNCH_GAME_ID", "G9", 1); }
             }
+            [tsv writeToFile:ctsv atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [g9 setObject:@[@"gfx:dof", @"wsauto:fam", @"widescreen:auto"] forKey:S2ACPatchDefaultsKey];
+            unsetenv("S2A_WIDEN_DIRECT");
+            for (NSString *mode in @[@"generic", @"community", @"auto", @"off", @"generic"]) {
+                BOOL off = [mode isEqual:@"off"], generic = [mode isEqual:@"generic"];
+                clear_environment(); unsetenv("S2A_WIDEN_VERIFIED");
+                check(s2a_ios_set_fullscreen_mode(nil, mode), @"单行按款保存画幅方式（含关闭）");
+                s2a_ios_reapply_graphics_settings(s2a_ios_settings_defaults());
+                const char *cp = getenv("S2A_CPATCH_ON"), *full = getenv("S2A_WIDESCREEN"), *force = getenv("S2A_WIDEN_VERIFIED");
+                check(cp && !strcmp(cp, generic || off ? "gfx:dof" : "gfx:dof,wsauto:fam") &&
+                      full && !strcmp(full, generic ? "1" : "0") && (generic ? force && !strcmp(force,"1") : !force),
+                      [NSString stringWithFormat:@"切换 %@ 后按实际起局环境检查，不叠两种画幅", mode]);
+                const char *direct = getenv("S2A_WIDEN_DIRECT");
+                NSString *visible = off ? @"off" : generic ? @"generic" : @"community";
+                check([s2a_ios_fullscreen_plan(nil).selection isEqual:visible], @"显示下一局实际采用的方式");
+                check(!direct,
+                      [NSString stringWithFormat:@"切换 %@ 后保留主线直连画布，不额外禁止窄屏高度适配", mode]);
+            }
+            clear_environment(); unsetenv("S2A_WIDEN_DIRECT");
             [NSFileManager.defaultManager removeItemAtPath:wv error:nil];
             [g9 removePersistentDomainForName:@"S2AGame.G9"]; unsetenv("S2A_LAUNCH_GAME_ID"); unsetenv("S2A_WIDEN_VERIFIED"); unsetenv("S2A_WIDEN_CAPS");
             [NSFileManager.defaultManager removeItemAtPath:caps error:nil]; [NSFileManager.defaultManager removeItemAtPath:ctsv error:nil];

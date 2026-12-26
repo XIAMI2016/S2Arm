@@ -136,6 +136,25 @@ def prebuilt_xfp():  # 启动器内置的 dsh_batch 在用（与 prebuilt() 同�
     return x if re.fullmatch(r"[0-9a-f]{16}", x) else None
 
 
+_BUILD_ERR = re.compile(r'^\s*(?P<src>.*?)\s*:\s*(?P<err>(?:fatal )?error [A-Z]{2,}\d+:.*?)(?:\s+\[[^\]]*\])?\s*$')
+
+
+def build_fail_line(text, n=4):
+    """dotnet build 失败输出 → 一行原因（12-25 direct_profile_test：报红只截末尾 800 字、再被取最后一行，NU1301 原文丢了，只剩「Time Elapsed」）。
+    取 MSBuild / NuGet / 编译器的「error XX1234:」行，源文件只留文件名（玩家诊断脱敏会把路径一直抹到行尾）、去掉行尾「[工程路径]」与重复（失败汇总会再列一遍），
+    至多 n 条、行间「 ⏎ 」；一条都没有 → 原样末尾 800 字压成一行"""
+    seen, out = set(), []
+    for l in (text or '').splitlines():
+        m = _BUILD_ERR.match(l)
+        if not m: continue
+        src = os.path.basename(m['src'].replace('\\', '/'))
+        err = re.sub(r'(error [A-Z]{2,}\d+:)\s+', r'\1 ', m['err'].strip())
+        x = f'{src}: {err}' if src else err
+        if x not in seen: seen.add(x); out.append(x)
+    if out: return ' ⏎ '.join(out[:n]) + (f' ⏎ …另 {len(out) - n} 条' if len(out) > n else '')
+    return ' ⏎ '.join(l.strip() for l in (text or '').strip()[-800:].splitlines() if l.strip())
+
+
 def build():
     proj = os.path.join(DSH, "batch", "dsh_batch.csproj")
     dg = src_digest(proj)
@@ -163,7 +182,7 @@ def build():
                                capture_output=True, text=True)   # 源内容和上次编出这份产物时不同 → 全量重编（含引用工程）
             if not r.returncode: open(stamp, 'w').write(dg + '\n')
         if r.returncode:
-            sys.exit("[RED] dsh_batch does not build: " + (r.stdout + r.stderr).strip()[-800:])
+            sys.exit("[RED] dsh_batch does not build: " + build_fail_line(r.stdout + r.stderr))
         cmd = [dn, os.path.join(out, "dsh_batch.dll")]
     else:   # 发版件（Mac / Windows）都是 NativeAOT 单文件，直接执行
         cmd = [out]

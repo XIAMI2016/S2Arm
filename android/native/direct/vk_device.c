@@ -271,6 +271,7 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     for (uint32_t i = 0; i < family_count; i++)
         if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
             families[i].queueCount > 0) { out->queue_family = i; found = 1; break; }
+    const VkQueueFlags queue_flags = found ? families[out->queue_family].queueFlags : 0;
     free(families);
     if (!found) return fail(why, why_size, "no graphics+compute queue family");
 
@@ -343,9 +344,13 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     enabled_features.variableMultisampleRate = features.variableMultisampleRate;
     enabled_features.shaderFloat64 = VK_FALSE;
     enabled_features.shaderInt64 = VK_FALSE;
-    enabled_features.sparseBinding = VK_FALSE;
-    enabled_features.sparseResidencyBuffer = VK_FALSE;
-    enabled_features.sparseResidencyImage2D = VK_FALSE;
+    const VkBool32 strict = out->properties.sparseProperties.residencyNonResidentStrict;
+    s2a_vk_sparse_features(&enabled_features, &features, queue_flags, strict);
+    // 实例申请 1.1。不创建临时图就取得精确对齐、地址空间与尾部，须经 KHR_maintenance4。
+    const int sparse_query = enabled_features.sparseBinding && has_device_extension(out->physical, "VK_KHR_maintenance4");
+    S2A_DLOG("[s2a] vk sparse: binding=%u image2D=%u strict=%u queue=%u aliased=%u enabled=%u alias_enabled=%u maintenance4=%d\n",
+             features.sparseBinding, features.sparseResidencyImage2D, strict, !!(queue_flags & VK_QUEUE_SPARSE_BINDING_BIT),
+             features.sparseResidencyAliased, enabled_features.sparseBinding, enabled_features.sparseResidencyAliased, sparse_query);
     // #3033：设备支持几何着色器就启用。capprobe 判的是「几何 + 遮挡查询」组合会不会丢设备（#1456 G710 r32p1），
     //   不是几何着色器能不能用：原先组合判不过（或没判定）就整个关掉，而直连没有计算替代，带几何阶段的程序一律拒编、绘制全丢。
     //   现在组合只决定 gs_occlusion_ok：不安全时后端在带几何阶段的绘制前结束遮挡查询、按可见处理（backend_vulkan.c）。
@@ -641,6 +646,7 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     out->robust_image_access = robust_image2 ? 2 : robust_image1 ? 1 : 0;
     const char *device_ext[56];   // 追加点 41 处（含互斥分支），留余量
     uint32_t device_ext_count = 0;
+    if (sparse_query) device_ext[device_ext_count++] = VK_KHR_MAINTENANCE_4_EXTENSION_NAME;
     if (robust_image2) device_ext[device_ext_count++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
     if (robust_image1) device_ext[device_ext_count++] = VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME;
     if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
@@ -863,6 +869,11 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     // VK_EXT_memory_budget：只读 heap usage/budget 监控（暂存预触只读余量，不参与淘汰）。
     out->memory_budget_enabled = has_device_extension(out->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (out->memory_budget_enabled) device_ext[device_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    // VK_EXT_shader_viewport_index_layer：让预编库里声明 ShaderViewportIndexLayerEXT (5254) 的着色器通过合规检查，不再退回现编。
+    out->shader_viewport_index_layer_enabled =
+        has_device_extension(out->physical, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+    if (out->shader_viewport_index_layer_enabled)
+        device_ext[device_ext_count++] = VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME;
     // VK_KHR_pipeline_executable_properties：诊断用，扩展列出且特性 pipelineExecutableInfo 为真才开（开了本身不改建管线；
     //   带不带 CAPTURE_STATISTICS 由后端 nvk_pipe_stats 定）。真机 12-17：缺口约 2.8 GB 读码只剩每条管线的私有内存，要驱动自报来对账
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexec = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
@@ -1062,6 +1073,12 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         device_result = VK_ERROR_INITIALIZATION_FAILED;
     }
     if (device_result != VK_SUCCESS) return fail(why, why_size, "vkCreateDevice failed");
+    if (sparse_query) {
+        out->sparse_memory_req = (PFN_vkGetDeviceImageMemoryRequirementsKHR)
+            vkGetDeviceProcAddr(out->device, "vkGetDeviceImageMemoryRequirementsKHR");
+        out->sparse_image_req = (PFN_vkGetDeviceImageSparseMemoryRequirementsKHR)
+            vkGetDeviceProcAddr(out->device, "vkGetDeviceImageSparseMemoryRequirementsKHR");
+    }
     if (fault.deviceFault) {
         out->get_device_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(out->device, "vkGetDeviceFaultInfoEXT");
         if (!out->get_device_fault_info) S2A_DLOG("【红】VK_EXT_device_fault 已启用但缺少 vkGetDeviceFaultInfoEXT 入口\n");

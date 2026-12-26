@@ -304,8 +304,9 @@ static void tex_batch_flush(struct nvn_gpu_cmd_s *c) {
     }
 }
 
-static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, struct nvn_gpu_tex_s *t,
-                             const VkBufferImageCopy *bc) {
+// 解排批次已持有目标贴图，普通上传由 tex_batch_record 补取。两条路径都要持有源缓冲。
+static void tex_batch_record_kept_tex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, struct nvn_gpu_tex_s *t,
+                                      const VkBufferImageCopy *bc) {
     __atomic_fetch_add(&g_tp_stat[TP_UPLOADS], 1, __ATOMIC_RELAXED);
     if (c->tb_active && c->tb_dst != t) tex_batch_flush(c);
     const uint32_t aspect = (uint32_t)bc->imageSubresource.aspectMask;
@@ -345,6 +346,11 @@ static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, s
     c->tb_ranges[c->tb_nranges].z1 = bc->imageOffset.z + (int32_t)bc->imageExtent.depth;
     c->tb_nranges++;
     cmd_ref(c, b, REF_BUF);
+}
+
+static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, struct nvn_gpu_tex_s *t,
+                             const VkBufferImageCopy *bc) {
+    tex_batch_record_kept_tex(c, b, t, bc);
     cmd_ref(c, t, REF_TEX);
 }
 

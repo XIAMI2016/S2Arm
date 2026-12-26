@@ -102,6 +102,7 @@ seg-cmd-prereset	39	51
 seg-prewarm	4	28
 sg-inline	2	2
 shuffle-guard	2	2
+sparse	5	61
 split-cut	9	50
 stage-watchdog	17	46
 subgroup-stage	4	5

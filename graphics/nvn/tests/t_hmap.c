@@ -122,7 +122,29 @@ static void shared_probe(void) {
     nvn_hm_clear(&collide, NULL);
 }
 
+// 按原定义逐字节组装，独立核对长键的每个完整字和不足八字节的尾部。
+static uint64_t reference_words(const uint8_t *p, uint32_t n) {
+    uint64_t h = UINT64_C(0x9e3779b97f4a7c15) ^ n;
+    for (uint32_t i = 0; i < n; i += 8) {
+        uint64_t w = 0;
+        unsigned count = n - i < 8 ? n - i : 8;
+        for (unsigned j = 0; j < count; j++) ((uint8_t *)&w)[j] = p[i + j];
+        h = (h ^ w) * UINT64_C(0xff51afd7ed558ccd);
+        if (count == 8) h ^= h >> 32;
+    }
+    h ^= h >> 33; h *= UINT64_C(0xc4ceb9fe1a85ec53); return h ^ (h >> 33);
+}
+static void hash_lengths(void) {
+    uint8_t src[1024 + 16];
+    for (unsigned i = 0; i < sizeof src; i++) src[i] = (uint8_t)(31 * i + i / 7 + i / 43);
+    for (unsigned a = 0; a < 16; a++) for (uint32_t n = 0; n <= 1024; n++) {
+        uint64_t want = reference_words(src + a, n);
+        CHECK(nvn_hm_hash(src + a, n) == want, "散列不符：长度 %u，起点偏移 %u", n, a);
+    }
+}
+
 int main(void) {
+    hash_lengths();
     shared_probe();
     run(8); run(20); run(32);
     nvn_hmap s; nvn_hm_init(&s, 8);

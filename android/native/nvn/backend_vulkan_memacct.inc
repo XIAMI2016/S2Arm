@@ -140,6 +140,16 @@ static uint32_t ma_tex_add(const mt_key *key, uint64_t bytes, uint64_t req, uint
     ma_tex_dump_maybe();   // 台阶在这张图的 vkAllocateMemory 里越过时，表里要带上它：登记完再补报
     return i;
 }
+// 稀疏图建图实付为零。共享物理页只在首次绑定 / 最后解除时进出一次账，按首个持有桶归属。
+// 页堆按自己的 sp_page.bound 计首绑 / 末解：与 ma_tex_sparse_page 记进同一本账（桶内已绑 + 全局稀疏合计），多解不下溢。
+static void ma_sparse_delta(uint32_t bucket, int64_t delta) {
+    pthread_mutex_lock(&g_ma_mu);
+    if (bucket < MT_TOTAL && (delta >= 0 || (g_mt[bucket].bytes >= (uint64_t)-delta && g_mt_sparse_bound >= (uint64_t)-delta))) {
+        g_mt[bucket].bytes += (uint64_t)delta;
+        g_mt_sparse_bound += (uint64_t)delta;
+    }
+    pthread_mutex_unlock(&g_ma_mu);
+}
 static void ma_tex_dangle(uint32_t b, uint64_t bytes) {   // release 时还被引用：悬着（段 / 视图还拿着）
     pthread_mutex_lock(&g_ma_mu);
     if (b < MT_TOTAL) g_mt[b].dangling++;

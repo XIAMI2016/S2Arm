@@ -135,6 +135,7 @@ static UILabel *textLabel(UIFontTextStyle style) {
 
 @implementation S2ASettingsController {
     NSDictionary *_entryGraphics;
+    NSString *_entryFullscreenMode;
     NSArray<S2ACPatchGroup *> *_patchGroups;
     NSSet<NSString *> *_entryPatches;
     S2ASettingsRuntime *_runtime;
@@ -148,6 +149,7 @@ static UILabel *textLabel(UIFontTextStyle style) {
     if (!(self = [super init])) return nil;
     _runtime = g_runtime;
     _entryGraphics = s2a_ios_graphics_snapshot(s2a_ios_settings_defaults());
+    _entryFullscreenMode = s2a_ios_fullscreen_plan(nil).selection;
     _patchGroups = s2a_cpatch_bundled_groups();
     _entryPatches = S2ACPatchEnabled(_patchGroups, s2a_ios_settings_defaults());
     self.title = S2AL(@"common.settings"); return self;
@@ -408,7 +410,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
         if ([key isEqualToString:@"S2AFps60"] && fpsP) {
             pTitle = S2AL(@"settings.fps.patchTitle");
             pNote = target > 0 ? [NSString stringWithFormat:S2AL(@"settings.fps.patchNote"), (long)target] : S2AL(@"settings.patchNote");
-        } else if ([key isEqualToString:@"S2AWidescreen"] && wsP) pNote = S2AL(@"settings.fullscreen.patchNote");
+        } else if ([key isEqualToString:@"S2AWidescreen"] && wsP && s2a_ios_fullscreen_plan(nil).patchID) pNote = S2AL(@"settings.fullscreen.patchNote");
         // S 级状态句（三端同一句，三端状态与文案对照定稿）：在用哪一份 / 已自动关（何时、为什么；打开开关就是重新打开）/
         //   版本不对写版本号 / 补丁库里没有 / 出包时没打入；没有可说的（pending 以外的未知）照旧上面那句
         if ([key isEqualToString:@"S2AFps60"] || [key isEqualToString:@"S2AWidescreen"]) {
@@ -496,8 +498,8 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     if (group == 11) return 1;   // 资源 Mod 入口（vpad_mods.m）
     return group == 0 ? (NSInteger)[self graphicsRows].count : 0;
 }
-// 画面组的行（11-13 维护者撤掉我方 60 帧与通用满屏，只用社区补丁）：画质四项 → 满屏（这款有宽屏补丁才列）→ 帧率（有帧率补丁才列）→ 运行模式；
-//   值 0–3 = 画质选项序号，6 / 7 / 9 = toggleKeys 序号（满屏 / 帧率 / 运行模式）
+// 画面组：画质、亮度、满屏、帧率（有补丁时）和运行模式。
+// 0–3 为画质，22 为满屏选择，6 / 7 / 9 为原有开关行（6 仅显示禁用原因）。
 // 这款帧率补丁的档位（目标帧率去重升序，取不到目标的当 60；11-13 维护者：60 / 120 都带进去，玩家自己切）
 - (NSArray<NSNumber *> *)fpsLevels {
     NSMutableOrderedSet *s = [NSMutableOrderedSet orderedSet];
@@ -509,7 +511,9 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     for (S2ACPatchGroup *g in _patchGroups) for (S2ACPatchItem *it in g.items) if (it.followsFps60) fpsP = YES;
     NSMutableArray *rows = [@[@0, @1, @2, @3] mutableCopy];
     [rows addObject:@21];   // 游戏内亮度（按款，所有游戏都有；跟随系统 / 50 / 65 / 80 / 100%）
-    [rows addObject:@6];   // 满屏：没有宽屏补丁也列（11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」，#2205），缺省关；有补丁时副标题写补丁接管
+    // 已知无法启用时沿用禁用行和原因，其余情况只显示一行四选一。
+    BOOL fsOn = NO;
+    [rows addObject:s2a_ios_fullscreen_state(nil, &fsOn) ? @6 : @22];
     if (fpsP) [rows addObject:@7];
     if (fpsP && [self fpsLevels].count > 1) [rows addObject:@20];   // 帧率档位（两档以上才列）
     [rows addObject:@9];
@@ -593,6 +597,17 @@ static NSString *recommended_note(NSString *key, NSString *note) {
     if (group == 0) {
         NSInteger kind = [self graphicsRows][row].integerValue;
         if (kind == 21) return [self brightnessCell];   // 游戏内亮度：拖动即时生效、按款记住
+        if (kind == 22) {
+            S2AFullscreenPlan *plan = s2a_ios_fullscreen_plan(nil);
+            NSArray *choices = plan.methods;
+            NSUInteger selected = [[choices valueForKey:@"value"] indexOfObject:plan.selection];
+            return [self dropdown:S2AL(@"cpatch.group.widescreen") note:plan.selectionNote
+                labels:[choices valueForKey:@"label"] selected:selected == NSNotFound ? 0 : (NSInteger)selected
+                enabled:^BOOL(NSInteger i) { return plan.available || ![choices[i][@"value"] isEqual:@"community"]; }
+                choose:^(NSInteger i) {
+                    if (s2a_ios_set_fullscreen_mode(nil, choices[i][@"value"])) [weakSelf refresh];
+                } identifier:@"settings.widescreenMode"];
+        }
         if (kind == 20) {   // 帧率档位：自动（不超过 60 帧的最高一档，120 档要玩家自己选，11-16 #1285）/ 各档；选了存 S2AFpsPick，游戏里当场切（s2a_cpatch_fps_pick），否则下次进游戏生效
             NSArray<NSNumber *> *lv = [self fpsLevels]; NSMutableArray *labels = [NSMutableArray arrayWithObject:S2AL(@"settings.fps.pick.auto")];
             for (NSNumber *n in lv) [labels addObject:[NSString stringWithFormat:S2AL(@"settings.fps.pick.level"), n.longValue]];
@@ -675,7 +690,7 @@ static NSString *recommended_note(NSString *key, NSString *note) {
         if (s2a_console_mode_set) s2a_console_mode_set((int)docked);
         _entryGraphics = [s2a_ios_graphics_snapshot(s2a_ios_settings_defaults()) copy];
     }
-    BOOL changed = graphicsRestart ||
+    BOOL changed = graphicsRestart || ![_entryFullscreenMode isEqual:s2a_ios_fullscreen_plan(nil).selection] ||
         ![_entryPatches isEqual:S2ACPatchEnabled(_patchGroups, s2a_ios_settings_defaults())];
     if (!changed) { [self close]; return; }
     BOOL canRestart = _runtime.restart && _runtime.canRestart && _runtime.canRestart();

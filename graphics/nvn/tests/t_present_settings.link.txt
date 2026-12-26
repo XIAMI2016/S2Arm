@@ -303,6 +303,7 @@ lib graphics/nvn/gfx/nvn/nvn_mtl.m
 lib graphics/nvn/gfx/nvn/nvn_nvx.h
 lib graphics/nvn/gfx/nvn/nvn_obj.h
 lib graphics/nvn/gfx/nvn/nvn_pace.h
+lib graphics/nvn/gfx/nvn/nvn_panel_math.h
 lib graphics/nvn/gfx/nvn/nvn_pass_clears.h
 lib graphics/nvn/gfx/nvn/nvn_pfkind.h
 lib graphics/nvn/gfx/nvn/nvn_pfview.h

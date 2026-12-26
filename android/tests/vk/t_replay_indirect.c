@@ -81,7 +81,9 @@ uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unr
 const void *nvn_dirty_span(const void *a,size_t n){(void)a;(void)n;return g_track?(const void *)guest:NULL;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(!g_track)return -1;for(size_t i=0;i<n;i++)g[i]=g_gen;return (long)n;}
 #include "replay_single_page_fixture.h"
-void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
+// 写保护按真实写跟踪建模：加保护时记下当时的页代号，之后改游戏内存会推 g_gen，页就不再算已武装（真实实现里写会解保护）。
+static uint64_t g_prot_gen;
+void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;if(g_track)g_prot_gen=g_gen;}
 void rp_view_pin_begin(void){}void rp_view_pin_end(void){}
 nvn_gpu_view rp_view_by_id(int i,nvn_gpu_cmd c,tex_t *t){(void)i;(void)c;if (t) memset(t, 0, sizeof *t);return NULL;}
 uint32_t rp_storage_srgb_alias(uint32_t f) { (void)f; return 0; }
@@ -289,7 +291,7 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
  for(unsigned i=0;i<6;i++)((uint32_t*)(void*)(guest+2052))[i]=i;
  nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=64;td.d.depth=td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER;nvn_gpu_tex tex=NULL;GPU(nvn_gpu_tex_create(&td,&tex,&err));GPU(nvn_gpu_view_create(tex,NULL,&target_view,&err));nvn_gpu_buf rb=buffer(16384,NULL);
  memset(&target_tex,0,sizeof target_tex);target_tex.d=td.d;target_tex.serial=1;memset(&target,0,sizeof target);target.n=1;target.color[0]=&target_tex;
- hz_flag=mode==3?0:mode==4?1:2;g_track=1;g_gen=g_now=1;
+ hz_flag=mode==3?0:mode==4?1:2;g_track=1;g_gen=g_now=1;g_prot_gen=0;
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();rp_S.nattr=1;rp_S.nstream=1;rp_S.attr[0].fmt=NVN_FORMAT_RGBA32F;rp_S.stream[0].stride=32;rp_S.vbuf[0].address=(uint64_t)(uintptr_t)(guest+256);rp_S.vbuf[0].size=192;rp_S.color.logic_op=3;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
  GPU(nvn_gpu_cmd_begin(NULL,&active,&err));serial++;
  nvn_gpu_buf mirror=NULL;uint64_t off=0,key=0,id=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,192,&mirror,&off));
@@ -482,4 +484,4 @@ int main(int argc,char **argv) {
 // 本夹具不模拟真实块代号；返回未知，让回放沿用逐页保守路径。
 int nvn_dirty_log_open(const void *s, uint64_t *i, uint64_t *c) { (void)s; (void)i; (void)c; return 0; }   // 本夹具没有脏页追加日志：回放核心走原路径
 int nvn_dirty_log_read(const void *s, uint64_t i, uint64_t *c, void (*f)(void *, uintptr_t, uintptr_t), void *u) { (void)s; (void)i; (void)c; (void)f; (void)u; return 0; }
-int nvn_dirty_page_armed(const void *s, const void *a) { (void)s; (void)a; return 0; }
+int nvn_dirty_page_armed(const void *s, const void *a) { (void)a; return s && g_track && g_prot_gen == g_gen; }

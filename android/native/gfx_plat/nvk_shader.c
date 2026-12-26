@@ -2999,16 +2999,29 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     return 1;
 }
 // 库件取用失败：记住，下次直接走现编（不再取一遍、拼一遍）。
+// 「不可用」按程序身份计：首遇并行时几条线程会各标同一份程序，只有第一次进坏表的那次计数和打印。
 static void libpack_mark_bad(const uint8_t identity[32], const uint8_t *ckey) {
-    uint64_t n = atomic_fetch_add(&g_n_libpack_bad, 1) + 1;
+    int fresh = 0;
     pthread_mutex_lock(&g_lp_mu);
     if (!g_lp_bad_init) { nvn_hm_init(&g_lp_bad, 32); g_lp_bad_init = 1; }
-    if (!nvn_hm_get(&g_lp_bad, identity)) nvn_hm_put(&g_lp_bad, identity, (void *)(uintptr_t)LPBAD_BUILD);
+    if (!nvn_hm_get(&g_lp_bad, identity)) { nvn_hm_put(&g_lp_bad, identity, (void *)(uintptr_t)LPBAD_BUILD); fresh = 1; }
     pthread_mutex_unlock(&g_lp_mu);
     if (ckey) cs_note_set(ckey, CSN_BUILD);   // 计算：当场写进备忘（调用方知道阶段键）；不知道键的路径由下一次取库命中记坏表时补
+    if (!fresh) return;
+    uint64_t n = atomic_fetch_add(&g_n_libpack_bad, 1) + 1;
     if (n <= 4) { char b[200]; snprintf(b, sizeof b, "出包预编程序不可用、退回现编（第 %llu 个，身份 %02x%02x%02x%02x…）", (unsigned long long)n,
         identity[0], identity[1], identity[2], identity[3]); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
 }
+#ifdef S2A_TEST_MARK_BAD
+void nvk_test_libpack_mark_bad(const uint8_t identity[32]) { libpack_mark_bad(identity, NULL); }
+uint64_t nvk_test_libpack_bad_count(void) { return atomic_load(&g_n_libpack_bad); }
+int nvk_test_libpack_is_bad(const uint8_t identity[32]) {
+    pthread_mutex_lock(&g_lp_mu);
+    const int bad = g_lp_bad_init && (uintptr_t)nvn_hm_get(&g_lp_bad, identity) == LPBAD_BUILD;
+    pthread_mutex_unlock(&g_lp_mu);
+    return bad;
+}
+#endif
 static void libpack_note_hit(const uint8_t identity[32], const char *route, enum libpack_state state) {
     atomic_fetch_add(&g_n_libpack, 1);
     if (!lp_state_window(state) || !nvn_plat_flag("nvk_hitch_log", 0)) return;

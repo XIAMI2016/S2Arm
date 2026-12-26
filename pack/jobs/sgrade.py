@@ -498,14 +498,19 @@ def state(c, game, match=None):
 
     out = {"platform": "mac"}
     # 满屏：社区补丁（自适应一族 wsauto: 跟满屏开关；定画幅变体 widescreen:auto；其余 widescreen: 单列）→ 我方通用满屏 → 没有
-    fams, _ = community.adaptive_patches(c, gid)
+    switch, _, fams = community.fullscreen_state(c, gid, picked=sset)
     ws_ids = sorted({(r.get("编号") or "") for r in rows if (r.get("编号") or "").startswith("widescreen:")})   # 非玩家句（表列名 / 运行时状态值）
     fixed = any(float(r.get("画幅") or 0) > 0 for r in rows if (r.get("编号") or "").startswith("widescreen:") and (r.get("画幅") or "").replace(".", "", 1).isdigit())   # 非玩家句（表列名 / 运行时状态值）
     # 11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」：没有社区满屏补丁的款一律可开我方通用满屏（第三层整套放宽，不看已验证名单），缺省关
     src = "patch" if fams or ws_ids else "own" if exported else "none"
-    switch = sset.get("widescreen", True) is not False if src == "patch" else sset.get("widescreen") is True
+    mode = sset.get("widescreenMode")
+    route, _, _ = community.fullscreen_plan(switch, mode, fams, community.packed_patches(c, gid) if ws_ids else [], pset)
     keys = [("fs", "fullscreen")] + [("patch", k) for k in ws_ids] + ([("patch", "widescreen:auto")] if fixed else [])
     ws_st = next((st[k] for k in [*(fams or []), "widescreen:auto", *ws_ids] if k in st), None)
+    if route == "generic" or mode == "generic":
+        src, ws_st, fams, fixed = ("own" if exported else "none"), None, [], False
+    elif mode == "community" and not fams and not ws_ids:
+        src, ws_st = "none", None
     if opted: s = "opted_out"
     elif src == "none": s = missing("widescreen")
     elif auto(keys) and not switch: s = "off_auto"

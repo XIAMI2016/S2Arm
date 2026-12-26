@@ -68,7 +68,7 @@ void s2a_ios_apply_overlay_settings(NSUserDefaults *defaults) {
 // 画面类、会因游戏而异的键：分辨率 / 抗锯齿 / 缩放滤镜 / 帧率上限 / 宽屏 / 60 帧（含手动开）/ 主机模式 / 社区补丁，
 //   以及撑不住就问玩家的「问过」与「本款原生 60 帧」记号——原先全在 App 级，一款游戏自动退回 16:9、关 60 帧会串到所有游戏
 NSArray *s2a_ios_per_game_keys(void) {
-    return @[@"S2AResolutionScale", @"S2AAntiAliasing", @"S2AScalingFilter", @"S2AFrameRateLimit", @"S2AWidescreen", @"S2AFps60",
+    return @[@"S2AResolutionScale", @"S2AAntiAliasing", @"S2AScalingFilter", @"S2AFrameRateLimit", @"S2AWidescreen", S2AFullscreenModeKey, @"S2AFps60",
              @"S2AFps60Manual", @"S2ADockedMode", @"S2ACommunityPatches", @"S2AWidescreenAsked", @"S2AFps60Asked", @"S2AFpsNative60", @"S2AFpsPick", S2AGameLanguageKey, @"S2AFrameInterp", @"S2AGameVolume",
              @"S2AAudioDevice", @"S2AAudioVsSpeakers", @"S2AAudioVsHeadphones",   // 输出设备类型 + 两个虚拟环绕开关（#189 后续，5.1 虚拟环绕第二片，按游戏存）
              @"S2AKeyboardMap",   // 外接键盘键位（ios/keyboard_settings.m，#1869）：按款存，同 Mac 启动器每款一份 input.json
@@ -266,14 +266,12 @@ void s2a_ios_set_fps60(BOOL on) { s2a_ios_set_fps60_for(current_gid(), on); }
 // 满屏（自适应：按这台设备的屏幕比例铺满，11-13 合并原「宽屏」与「宽屏强制启用」两个开关）：
 //   这款明确选了开 = 没进已验证名单也铺满（满屏自检照样兜底：拉伸 / 收窄连续两窗自动退回 16:9）；明确选了关 = 16:9；
 //   没选过 = 已验证的款开、其余 16:9（App 级「所有游戏的默认」选了关的，没选过的款也关）。包内清单判满屏坏（caps widen=0）= 改不动、如实显示关
-// 这款的自适应满屏补丁一族（cpatch.tsv 编号 wsauto:，pack/cpatch.py adapt_families）：有就由满屏开关一并开关（游戏自己按屏幕比例画宽，S2Arm 的满屏让开）
-static NSArray<S2ACPatchItem *> *adaptive_items(NSString *dir, NSArray<S2ACPatchGroup *> **groups) {
-    NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"cpatch.tsv"] encoding:NSUTF8StringEncoding error:nil];
-    NSArray<S2ACPatchGroup *> *g = text ? S2ACPatchGroupsFromTSV(text) : @[]; if (groups) *groups = g;
-    NSMutableArray *out = [NSMutableArray array];
-    for (S2ACPatchGroup *x in g) for (S2ACPatchItem *it in x.items) if (it.followsFullscreen) [out addObject:it];
-    return out;
+static NSArray<S2ACPatchGroup *> *fullscreen_groups(NSString *gid) {
+    NSString *file = [s2a_ios_game_dir(gid) stringByAppendingPathComponent:@"cpatch.tsv"];
+    NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    return text ? S2ACPatchGroupsFromTSV(text) : @[];
 }
+
 int s2a_ios_fullscreen_state(NSString *gid, BOOL *on) {
     if (!gid.length) gid = current_gid();
     NSString *dir = s2a_ios_game_dir(gid);
@@ -281,25 +279,48 @@ int s2a_ios_fullscreen_state(NSString *gid, BOOL *on) {
     NSString *caps = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"s2a_caps.tsv"] encoding:NSUTF8StringEncoding error:nil];
     for (NSString *l in [caps componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"widen\t0"] && [l containsString:@"强信号"]) { *on = NO; return 1; }
     NSUserDefaults *g = game_suite(gid), *app = NSUserDefaults.standardUserDefaults;
+    if ([g boolForKey:@"S2AWidenForce"]) { *on = YES; return 0; }
     if (g && [g objectForKey:@"S2AWidescreen"]) { *on = [g boolForKey:@"S2AWidescreen"]; return 0; }
     if (!g && [app objectForKey:@"S2AWidescreen"]) { *on = [app boolForKey:@"S2AWidescreen"]; return 0; }   // 单款壳：App 级就是这款
     if ([app objectForKey:@"S2AWidescreen"] && ![app boolForKey:@"S2AWidescreen"]) { *on = NO; return 0; }
     // 没选过：只有带自适应满屏补丁的款开（11-13 起命中就默认开，补丁铺满）。清单 widen 1 / widen_verified.tsv 不算：
     //   我方通用满屏缺省不开（11-15 维护者「手动打开满屏走通用方案」，runtime/src/widen.c 名单门），这里显示的必须是起局真生效的（#2205：原先显示开、实际 16:9）
-    *on = adaptive_items(dir, NULL).count > 0;
+    // Preserve both the prior adaptive default and an enabled fixed-ratio patch in older packages.
+    *on = [S2AFullscreenPlan planForGroups:fullscreen_groups(gid)
+                                    defaults:s2a_ios_settings_defaults_for(gid) enabled:YES mode:@"auto"].patchID != nil;
     return 0;
 }
 void s2a_ios_set_fullscreen(NSString *gid, BOOL on) {
     if (!gid.length) gid = current_gid();
     NSUserDefaults *g = game_suite(gid) ?: NSUserDefaults.standardUserDefaults;
     [g setBool:on forKey:@"S2AWidescreen"]; [g removeObjectForKey:@"S2AWidenForce"];
-    NSArray<S2ACPatchGroup *> *groups = nil;   // 自适应满屏补丁跟着开关（写进这款的社区补丁选择 S2ACommunityPatches）
-    for (S2ACPatchItem *it in adaptive_items(s2a_ios_game_dir(gid), &groups)) S2ACPatchSetEnabled(groups, s2a_ios_settings_defaults_for(gid), it.ident, on);
+    // Keep the chosen method and patch preferences even when the master switch is off.
 }
 
-// 画质提升「锐利放大（MetalFX）」这款用得了吗：要走直连渲染（能力清单 direct 1「直连可用」；通用渲染路径按双线性，services GraphicsSettings.cs）。
-//   同 Mac（pack/jobs/community.py mac_settings）：读得到清单、direct 不是 1（含没这一行）= 用不了；读不到清单不挡（拿不准不停）。
-//   设备不支持、画面不比屏小等只能运行时知道，回退双线性、不提前提示
+static S2AFullscreenPlan *fullscreen_plan_in(NSString *gid, NSUserDefaults *defaults) {
+    BOOL enabled = NO;
+    s2a_ios_fullscreen_state(gid, &enabled);
+    NSString *mode = [(game_suite(gid) ?: defaults) stringForKey:S2AFullscreenModeKey];
+    return [S2AFullscreenPlan planForGroups:fullscreen_groups(gid) defaults:defaults enabled:enabled mode:mode];
+}
+
+S2AFullscreenPlan *s2a_ios_fullscreen_plan(NSString *gid) {
+    if (!gid.length) gid = current_gid();
+    return fullscreen_plan_in(gid, s2a_ios_settings_defaults_for(gid));
+}
+
+BOOL s2a_ios_set_fullscreen_mode(NSString *gid, NSString *mode) {
+    if (!gid.length) gid = current_gid();
+    if (![@[@"off", @"auto", @"generic", @"community"] containsObject:mode]) return NO;
+    BOOL on = NO;
+    if (s2a_ios_fullscreen_state(gid, &on) || ([mode isEqual:@"community"] && !s2a_ios_fullscreen_plan(gid).available)) return NO;
+    // The picker is one operation, but keep the legacy pair for old installs and auto-off.
+    BOOL enable = ![mode isEqual:@"off"];
+    if (enable) [(game_suite(gid) ?: NSUserDefaults.standardUserDefaults) setObject:mode forKey:S2AFullscreenModeKey];
+    s2a_ios_set_fullscreen(gid, enable);
+    return YES;
+}
+
 BOOL s2a_ios_metalfx_blocked(NSString *gid) {
     NSString *dir = s2a_ios_game_dir(gid ?: current_gid());
     if (![NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"s2a_caps.tsv"]]) return NO;
@@ -500,17 +521,25 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
         if ([game boolForKey:@"S2AWidenForce"]) [game setBool:YES forKey:@"S2AWidescreen"];
         [game removeObjectForKey:@"S2AWidenForce"];
     }
-    // 满屏：起局与设置页读同一个生效值（s2a_ios_fullscreen_state），不另判（#2205：两处各判一套，显示开、实际 16:9）。
-    //   生效值开、又没有自适应满屏补丁 = 玩家明确开了 → 我方通用满屏（11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」：第三层整套放宽，不看已验证名单）；
-    //   有自适应满屏补丁的款由补丁铺满（下面社区补丁那段让 S2Arm 满屏让开），这里不强开，免得拉宽两次。单款壳（没有游戏号）同样走这里
-    {
-        NSString *g = game ? @(gid) : nil; BOOL fs = NO;
-        if (s2a_ios_fullscreen_state(g, &fs) == 0 && fs && !adaptive_items(s2a_ios_game_dir(g), NULL).count) {
-            if (!getenv("S2A_WIDEN_VERIFIED")) apply_environment("S2A_WIDEN_VERIFIED", @"1");
-            if (!getenv("S2A_WIDESCREEN")) apply_environment("S2A_WIDESCREEN", @"1");
-            fprintf(stderr, "[S2A 画面设置] 满屏：这款明确开（没进已验证名单也铺满，自检兜底）\n");
-        }
+    // Resolve the full-screen path once at launch. Keep explicit launch overrides for QA.
+    // There is no per-draw preference lookup and no change to second-layer site selection.
+    S2AFullscreenPlan *fullPlan = fullscreen_plan_in(game ? @(gid) : nil, defaults);
+    if (!getenv("S2A_CPATCH_ON") && fullPlan.patchList)
+        apply_environment("S2A_CPATCH_ON", fullPlan.patchList);
+    const char *cp = getenv("S2A_CPATCH_ON");
+    BOOL hasAspect = NO;
+    if (cp) for (NSString *token in [@(cp) componentsSeparatedByString:@","])
+        if (S2AIsAspectPatch(token)) { hasAspect = YES; break; }
+    // Only select the aspect patch here. On taller screens main still uses the direct
+    // canvas for UI geometry. Forcing S2A_WIDEN_DIRECT off would stretch the HUD.
+    if (hasAspect || ([fullPlan.route isEqual:@"off"] && (fullPlan.listedAspect || [fullPlan.mode isEqual:@"community"]))) {
+        if (!getenv("S2A_WIDESCREEN")) apply_environment("S2A_WIDESCREEN", @"0");
+    } else if ([fullPlan.route isEqual:@"generic"]) {
+        if (!getenv("S2A_WIDEN_VERIFIED") && !getenv("S2A_WIDESCREEN")) apply_environment("S2A_WIDEN_VERIFIED", @"1");
+        if (!getenv("S2A_WIDESCREEN")) apply_environment("S2A_WIDESCREEN", @"1");
     }
+    fprintf(stderr, "[S2A 画面设置] 满屏方式=%s，启动路径=%s，社区画幅=%d\n",
+            fullPlan.mode.UTF8String, fullPlan.route.UTF8String, (int)hasAspect);
     // 宽屏（runtime/src/widen.c widen_setting_on）：设置关了 = S2A_WIDESCREEN=0，下次启动整局 16:9；没设过 / 开着不设（缺省开）；启动环境显式给的优先
     // 一次性清记忆（11-06 满屏自检改「两次启动都触发才记住」）：之前单次触发就写下的「宽屏关 + 问过」清掉，下次起局重新试满屏、重新自检。
     //   只清一次（S2AWidenAutoMigrated1106）；之后玩家在设置页自己关的照常记住
@@ -571,13 +600,6 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
     // 开发浮层 / Metal 性能浮层：建视图之前 app.m prepareGameView 已先调 s2a_ios_apply_overlay_settings 落环境变量，
     //   这里再调一次兜底（host_run 起局、建 Metal 设备之前）；启动环境显式给的优先（#153）。
     s2a_ios_apply_overlay_settings(defaults);
-    // 社区补丁（runtime/src/cpatch.c）：设置里开着的补丁编号 S2ACommunityPatches（字符串数组或逗号分隔串）→ S2A_CPATCH_ON；没设过不设（按包里表的缺省开），
-    //   空数组 = 全关（none）；启动环境显式给的优先。下次启动生效
-    if (!getenv("S2A_CPATCH_ON")) {
-        id v = [defaults objectForKey:@"S2ACommunityPatches"];
-        NSString *on = [v isKindOfClass:NSArray.class] ? ([(NSArray *)v count] ? [(NSArray *)v componentsJoinedByString:@","] : @"none") : [v isKindOfClass:NSString.class] ? v : nil;
-        if (on) { apply_environment("S2A_CPATCH_ON", on); fprintf(stderr, "[S2A 画面设置] S2A_CPATCH_ON=%s（本 App 设置：社区补丁）\n", on.UTF8String); }
-    }
     // 游戏音量（#1186，按游戏存的 S2AGameVolume 0–100；没设过 / 100 不设，输出层整段跳过）→ S2A_AUDIO_VOLUME（runtime/src/game_volume.c）；
     //   局中改走齿轮菜单 S2A_AudioSetVolume，当场生效。启动环境显式给的优先
     if (!getenv("S2A_AUDIO_VOLUME")) {
@@ -607,13 +629,7 @@ void s2a_ios_apply_graphics_settings(NSUserDefaults *defaults) {
         apply_environment("S2A_AUDIO_VS_HEADPHONES", [vsHeadphones boolValue] ? @"1" : @"0");
         fprintf(stderr, "[S2A 声音设置] S2A_AUDIO_VS_HEADPHONES=%d（本款设置：耳机虚拟环绕）\n", [vsHeadphones boolValue]);
     }
-    // 开着社区宽屏 / 自适应满屏补丁（编号 widescreen: / wsauto:）：游戏自己按屏幕比例画宽画面，S2Arm 的满屏让开、不拉宽两次（同 Mac pack/jobs/community.py launch_env）；
-    //   启动环境显式给了 S2A_WIDESCREEN 的照它
-    const char *cp = getenv("S2A_CPATCH_ON");
-    if (cp && (strstr(cp, "widescreen:") || strstr(cp, "wsauto:")) && !getenv("S2A_WIDESCREEN")) {
-        apply_environment("S2A_WIDESCREEN", @"0");
-        fprintf(stderr, "[S2A 画面设置] S2A_WIDESCREEN=0（开着社区宽屏补丁，S2Arm 满屏让开）\n");
-    }
+
 }
 
 void s2a_ios_reapply_graphics_settings(NSUserDefaults *defaults) {

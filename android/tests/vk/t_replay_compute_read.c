@@ -109,12 +109,14 @@ uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unr
 const void *nvn_dirty_span(const void *a,size_t n){(void)n;return untracked?NULL:a;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(untracked){return -1;}for(size_t i=0;i<n;i++){g[i]=1;}return (long)n;}
 #include "replay_single_page_fixture.h"
-void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
-// 本夹具只模拟逐页代号，没有追加日志或真实写保护；返回不可用，不能
-// 假报日志为空/页面已武装。resources 夹具 include 本文件，使用同一套语义。
+// 写保护按真实写跟踪建模：受跟踪的池加过保护之后页就是只读（PG_PROT），直到下一次写；本夹具只在首次解析之前写游戏内存，
+//   所以加过保护即一直已武装。不受跟踪时 nvn_dirty_span 为空，回放不会来问。
+static int g_protected;
+void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;if(!untracked)g_protected=1;}
+// 本夹具没有追加日志：返回不可用，不能假报日志为空。resources 夹具 include 本文件，使用同一套语义。
 int nvn_dirty_log_open(const void *s,uint64_t *id,uint64_t *cursor){(void)s;(void)id;(void)cursor;return 0;}
 int nvn_dirty_log_read(const void *s,uint64_t id,uint64_t *cursor,void (*fn)(void *,uintptr_t,uintptr_t),void *user){(void)s;(void)id;(void)cursor;(void)fn;(void)user;return 0;}
-int nvn_dirty_page_armed(const void *s,const void *a){(void)s;(void)a;return 0;}
+int nvn_dirty_page_armed(const void *s,const void *a){(void)a;return s&&g_protected&&!untracked;}
 void rp_view_pin_begin(void){}void rp_view_pin_end(void){}
 static struct { tex_t tex; view_t desc; nvn_gpu_view view; int valid, has_view; } resources[4];
 static nvn_gpu_samp resource_sampler;

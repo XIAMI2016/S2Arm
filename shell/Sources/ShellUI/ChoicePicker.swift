@@ -146,10 +146,12 @@ struct ChoicePickerView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
+                .disabled(!option.enabled)
+                .opacity(option.enabled ? 1 : 0.45)
                 .accessibilityLabel(option.label)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
                 .accessibilityIdentifier("choice.option.\(option.id)")
-                .shellTarget("pick.\(option.id)", radius: 10) { pick(option.id) }
+                .shellTarget("pick.\(option.id)", enabled: option.enabled, radius: 10) { pick(option.id) }
             }
         }
         .padding(10)

@@ -39,6 +39,9 @@ DRIVER = r"""
 #include <stdlib.h>
 struct rp_pool_range { uint64_t guest, cpu, bytes; };
 typedef struct buf_s *nvn_gpu_buf; typedef void *nvn_gpu_cmd;
+#include <pthread.h>
+struct rp_gm_span { uint64_t lo, hi, seq, reg; nvn_gpu_buf buf; int unaligned; };
+struct rp_gm_spans { struct rp_gm_span *v; int n, cap; };
 static int nflush, ncp; static uint64_t cps[16][3];
 static void rp_pass_flush(nvn_gpu_cmd c) { (void)c; nflush++; }
 static void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf s, uint64_t so, nvn_gpu_buf d, uint64_t dof, uint64_t n) { (void)c; (void)s; (void)d; cps[ncp][0] = so; cps[ncp][1] = dof; cps[ncp][2] = n; ncp++; }

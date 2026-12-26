@@ -82,29 +82,9 @@ def bkey(vs, fs, entry):
 
 
 def declares_constants(b):
-    """metallib 每个函数声不声明函数常量 → {函数名: bool}。公开元数据区（头偏移 0x28 / 0x30）逐函数一段：u32 长度 + 标签串，CNST 标签 = u16 个数 + 各常量；
-    顺序同函数表。设备按 functionConstantsDictionary.count 判（spec_probe_fn），这里按 CNST 个数判。读不了 → ValueError"""
-    if len(b) < 88 or b[:4] != b'MTLB':
-        raise ValueError('不是 metallib')
-    flo, _, po, ps = struct.unpack_from('<4Q', b, 24)
-    n = struct.unpack_from('<I', b, flo)[0]; p = flo + 4; names = []
-
-    def tags(q, end):
-        t = {}
-        while q + 4 <= end:
-            tag = b[q:q + 4]; q += 4
-            if tag == b'ENDT': return t
-            ln = struct.unpack_from('<H', b, q)[0]; t[tag] = b[q + 2:q + 2 + ln]; q += 2 + ln
-        raise ValueError('标签串没有 ENDT')
-    for _ in range(n):
-        sz = struct.unpack_from('<I', b, p)[0]; names.append(tags(p + 4, p + sz)[b'NAME'].rstrip(b'\0').decode('utf-8', 'replace')); p += sz
-    out, p = {}, po
-    for nm in names:
-        sz = struct.unpack_from('<I', b, p)[0]; t = tags(p + 4, p + 4 + sz)
-        out[nm] = bool(t.get(b'CNST')) and struct.unpack_from('<H', t[b'CNST'], 0)[0] > 0; p += 4 + sz
-    if p != po + ps:
-        raise ValueError('公开元数据与函数表对不上')
-    return out
+    """和设备的 spec_probe_fn 一样，只判原函数有没有声明常量。"""
+    return {name: bool(raw) and struct.unpack_from('<H', raw)[0] > 0
+            for name, raw in cs_pipelines.function_constant_tags(b).items()}
 
 
 # 单阶段程序的来源标记：同 translator/shader_split.py SINGLE_STAGE 与 pack/onphone/native_extract/split/Readers2.cs SINGLE_STAGE（单测 t_base_pipelines ⓪b 核三处一致）

@@ -48,7 +48,7 @@ void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec) {
     const p_set_rt *rt = rp_pass_target();
     if (!rt || rt->n < 1 || !rt->color[0]) { nvn_unimpl("draw_tex", "no_color0_target", rec); return; }
     // DrawTexture 只写颜色 0，深度仍随通道绑定。先拒绝目标，避免白建源视图。
-    if (rp_sparse_blocked(rt->color[0]) || rp_sparse_blocked(rt->depth)) {
+    if (rp_sparse_rt_blocked(rt->color[0]) || rp_sparse_rt_blocked(rt->depth)) {
         nvn_unimpl_count_only("sparse", "attachment");
         nvn_unimpl_count_only("sparse", "draw");
         return;

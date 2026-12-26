@@ -35,7 +35,9 @@ static int arr_len(NSString *ty, NSString **el) {
 // Whether a storage buffer binding may be written: "rw" says so, or SPIRV-Cross typed it without const (it types a buffer the shader never writes const device). Route B's
 //   "rw" was false for every storage buffer until 10-27 (dmsh_build.py tested BufferUsageFlags bit 1, Write is bit 0): Xenoblade 3's skinning vertex shaders, which write theirs,
 //   read as writing nothing, and their discarded draws were dropped (sx_draw); a package built before still carries that "rw", so a non-const type counts on its own
-static int sbuf_rw(NSDictionary *b) { id rw = b[@"rw"], ty = b[@"msl_type"]; return (rw && [rw boolValue]) || ([ty isKindOfClass:[NSString class]] && ![ty hasPrefix:@"const "]) || (!rw && ![ty isKindOfClass:[NSString class]]); }
+// The type says nothing once the shader has a raw pool table: its lookups leave the host an "entry used" bit (an atomic through a pointer made from an address), and with that in the
+//   source SPIRV-Cross drops const from every storage buffer. The table's own "rw" came after the 10-27 fix, so where it is present (sure) "rw" is right for the others too
+static int sbuf_rw(NSDictionary *b, int sure) { id rw = b[@"rw"], ty = b[@"msl_type"]; if (sure && rw) return [rw boolValue]; return (rw && [rw boolValue]) || ([ty isKindOfClass:[NSString class]] && ![ty hasPrefix:@"const "]) || (!rw && ![ty isKindOfClass:[NSString class]]); }
 // The other half of a single handle read from uniform buffers (nvn_refl.h pair), from the binding's name as Ryujinx's TextureHandle packs it (the translator's Dsh.cs DecodeUboTex reads
 //   the same name): <stage>_<t|i>…_cb<slots>_<HEX>, slots = texture buffer | (sampler buffer + 1) << 16, HEX = texture word | sampler word << 14 | type << 28 (word offsets; buffers
 //   c3..c16 = uniform slots 0..13). Types 1 (SeparateSamplerHandle) and 2 (SeparateSamplerId, the sampler word shifted by 20) read a second word, which Ryujinx ReadPackedId ORs in
@@ -65,6 +67,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         if (!(o->b = calloc(bs.count ? bs.count : 1, sizeof *o->b))) FAIL("allocation of %lu bindings failed", (unsigned long)bs.count);
         o->route_b = 1; o->abi = 0;   // spirv-cross set 0 → [[buffer(0)]]
         NSMutableDictionary<NSString *, NSNumber *> *by_name = [NSMutableDictionary dictionary]; NSMutableDictionary<NSNumber *, NSString *> *lead_for = [NSMutableDictionary dictionary];   // #798 TBLEAD：成员名 → 下标；前导项下标 → 它所属的成员名
+        int rw_sure = 0; for (NSDictionary *b in bs) if ([b isKindOfClass:[NSDictionary class]] && [b[@"kind"] isEqual:@"gmem_map"] && b[@"rw"]) rw_sure = 1;   // sbuf_rw
         for (NSDictionary *b in bs) {
             NSString *k = b[@"kind"]; nvn_rbind *r = &o->b[o->nb];
             id rg = b[@"reg"]; int reg = [rg isKindOfClass:[NSNumber class]] ? [rg intValue] : -1, aid = [b[@"arg_id"] intValue];
@@ -131,14 +134,14 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                     FAIL("B binding %s: unsupported native image atomic type %s", nm.UTF8String, ty.UTF8String); }
             else if ([k isEqualToString:@"tbuf"]) { r->kind = NVN_RB_TBUF; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); }
             else if ([k isEqualToString:@"tbuf_ubo"]) { r->kind = NVN_RB_TBUFU; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1; }   // its handle in a uniform buffer (Civilization VI, 11-05)
-            else if ([k isEqualToString:@"sbuf"]) { r->kind = NVN_RB_SBUFP; r->rw = sbuf_rw(b); }
+            else if ([k isEqualToString:@"sbuf"]) { r->kind = NVN_RB_SBUFP; r->rw = sbuf_rw(b, rw_sure); }
             else if ([k isEqualToString:@"ubo_ptr"]) r->kind = NVN_RB_UBOP;
             else if ([k isEqualToString:@"gmem_map"]) { r->kind = NVN_RB_GMEM; r->rw = !b[@"rw"] || [b[@"rw"] boolValue]; }   // raw memory pool table (nvn_refl.h GMEM); no rw = may write (as sbuf_rw): a read-only one gets no barrier between dispatches (disp_ranges)
             else if ([k isEqualToString:@"gmem_log"]) { r->kind = NVN_RB_GMEML; r->rw = 1; }
-            else if ([k isEqualToString:@"sbuf_ubo"]) { r->kind = NVN_RB_SBUFU; r->rw = sbuf_rw(b); r->off = (uint16_t)[b[@"off"] intValue]; }
+            else if ([k isEqualToString:@"sbuf_ubo"]) { r->kind = NVN_RB_SBUFU; r->rw = sbuf_rw(b, rw_sure); r->off = (uint16_t)[b[@"off"] intValue]; }
             else if ([k isEqualToString:@"sbuf_push"]) { int off = [b[@"off"] intValue];   // its address pushed into NVN2 push slot reg (Dsh.cs sbuf_push; nvn_refl.h SBUFQ)
                 if (reg < 0 || reg >= NVN_REFL_PUSH_SLOTS || off < 0 || off + 8 > NVN_REFL_PUSH_BYTES) FAIL("B binding %s: push slot %d + %d outside the %d slots of %d bytes", [nm description].UTF8String, reg, off, NVN_REFL_PUSH_SLOTS, NVN_REFL_PUSH_BYTES);
-                r->kind = NVN_RB_SBUFQ; r->rw = sbuf_rw(b); r->off = (uint16_t)off; }
+                r->kind = NVN_RB_SBUFQ; r->rw = sbuf_rw(b, rw_sure); r->off = (uint16_t)off; }
             else if ([k isEqualToString:@"geometry"]) { if (reg < 0 || reg > 4) FAIL("invalid geometry helper slot"); r->kind = NVN_RB_GEOMETRY; }
             else if ([k isEqualToString:@"support"]) r->kind = NVN_RB_SUPPORT;
             else if ([k isEqualToString:@"uvx"]) r->kind = NVN_RB_UVX;

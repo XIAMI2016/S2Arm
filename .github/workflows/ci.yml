@@ -66,7 +66,19 @@ jobs:
         run: python3 tools/nuget_prefetch.py launchers/windows/launcher
       - name: 钉版时区源码（服务层单测生成 tzdata 用）
         run: bash services/systemdata/make_tzdata.sh --prepare-sources
+      # 字体源（google/fonts、unicode.org）不每次现下：下载缓存按 make_open_fonts.py 里钉的 8 个 sha256 做键——源没换就命中，
+      #   改生成逻辑不作废下载。raw.githubusercontent.com 对托管机会限流（HTTP 429），没命中时下载按 Retry-After 退避重试（见 fetch）
+      - name: 字体源缓存键（make_open_fonts.py 里钉的 sha256）
+        id: fontsrc
+        run: echo "key=openfonts-src-$(grep -oE '"[0-9a-f]{64}"' pack/fonts/make_open_fonts.py | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: 恢复字体源下载缓存
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openfonts-cache
+          key: ${{ steps.fontsrc.outputs.key }}
       - name: 共享字体（开源替代 7 个 .bfttf；字体版本与 sha256 在 make_open_fonts.py 里核）
+        env:
+          S2A_OPENFONTS_CACHE: ${{ runner.temp }}/openfonts-cache
         run: python3 pack/fonts/make_open_fonts.py "$RUNNER_TEMP/openfonts"
       - name: 安卓链接核对前置（钉版 NDK / CMake；版本单一来源 android/docker/Dockerfile 的 ARG SDK_PACKAGES）
         run: |

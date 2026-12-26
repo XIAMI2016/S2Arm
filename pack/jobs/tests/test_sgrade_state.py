@@ -45,6 +45,20 @@ class SgradeStateTests(unittest.TestCase):
     def st(self):
         return sgrade.state(self.c, self.game, match=self.m)
 
+    def test_legacy_fullscreen_summary_follows_the_effective_mode(self):
+        self.tsv("widescreen:fixed\tmain\t0\twidescreen\tWide\tMIT\to/r\t\t1\t\t2.3\tboth")
+        path = community.launch_path(self.c, GID)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for full, mode, visible, source in ((True, "auto", "generic", "own"),
+                                            (True, "community", "community", "patch"),
+                                            (False, "generic", "off", "own")):
+            data = {"schema": 1, "settings": {"widescreen": full, "widescreenMode": mode},
+                    "patches": {"widescreen:auto": False}}
+            path.write_text(json.dumps(data))
+            self.assertEqual(community.mac_settings(self.c, GID)["widescreenMode"]["value"], visible)
+            self.assertEqual(self.st()["widescreen"]["source"], source)
+            self.assertEqual(json.loads(path.read_text()), data)
+
     def test_patch_on_then_auto_off_then_user_then_reenable(self):
         # 包里有自适应满屏 + 帧率 + 画面：缺省 on（满屏来源 patch、自适应）；崩溃自动关 → off_auto（原因 crash）；玩家自己关 → off_user（自动关记录清掉）；一键重开 → on
         self.ws_pack()

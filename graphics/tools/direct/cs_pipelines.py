@@ -50,7 +50,7 @@ sys.path.insert(0, str(ROOT / 'graphics/tools'))
 from spirv_msl import win_args   # Windows 版 Metal 工具的参数改相对路径，全仓一份
 from progress import Ticker   # 出包进度（S2A_PROGRESS）：这段原先没有计数，界面停在「刷新各阶段 n/11 · 剩 0 秒」
 
-FORMAT = 'cs-pipelines 1'   # 改了产物形状（描述、文件名、脚本格式）就加一，旧缓存全部不中
+FORMAT = 'cs-pipelines 2'   # 改了产物形状（描述、文件名、脚本格式）就加一，旧缓存全部不中
 REPO = Path(__file__).resolve().parents[3]
 # Windows 出包机（pack/orch/oneclick_win.py）：没有 xcrun，Metal 工具在 S2A_METAL_BIN（Windows 版 Metal Developer Tools 的 bin，metal / metallib / metal-tt.exe，
 #   与直连库同一套安装）；没有 posix_spawn / 进程组 / clonefile，按普通子进程起、超时杀这一个、普通拷贝（12-02：Windows 出的包原先一份随包管线都没有）
@@ -85,6 +85,68 @@ def compute_keys(direct, lib):
             want.add(c[3])
     have = [k for k in sorted(want) if (int(k, 16), 0) in lib.records and (int(k, 16), 1) in lib.records]
     return have, len(want) - len(have)
+
+
+def function_constant_tags(b):
+    """metallib 每个函数的常量表 → {函数名: CNST 字节}。公开元数据区（头偏移 0x28 / 0x30）逐函数一段：u32 长度 + 标签串，CNST 标签 = u16 个数 + 各常量；
+    顺序同函数表。设备按 functionConstantsDictionary.count 判（spec_probe_fn），这里按 CNST 个数判。读不了 → ValueError"""
+    if len(b) < 88 or b[:4] != b'MTLB':
+        raise ValueError('不是 metallib')
+    flo, _, po, ps = struct.unpack_from('<4Q', b, 24)
+    n = struct.unpack_from('<I', b, flo)[0]; p = flo + 4; names = []
+
+    def tags(q, end):
+        t = {}
+        while q + 4 <= end:
+            tag = b[q:q + 4]; q += 4
+            if tag == b'ENDT': return t
+            ln = struct.unpack_from('<H', b, q)[0]; t[tag] = b[q + 2:q + 2 + ln]; q += 2 + ln
+        raise ValueError('标签串没有 ENDT')
+    for _ in range(n):
+        sz = struct.unpack_from('<I', b, p)[0]; names.append(tags(p + 4, p + sz)[b'NAME'].rstrip(b'\0').decode('utf-8', 'replace')); p += sz
+    out, p = {}, po
+    for nm in names:
+        sz = struct.unpack_from('<I', b, p)[0]; t = tags(p + 4, p + 4 + sz)
+        out[nm] = t.get(b'CNST', b''); p += 4 + sz
+    if p != po + ps:
+        raise ValueError('公开元数据与函数表对不上')
+    return out
+
+
+# 与 nvn_mtl.m 的 LBN_FC / set_native_lod 一致。设备有原生偏置且本函数声明了
+# 这个布尔常量时，默认计算入口有两种状态。其他常量仍按着色器默认值特化。
+LBN_FC = 106
+
+
+def compute_mode(cnst):
+    """0 无常量，1 缺省特化，2 另有原生采样偏置。CNST 每条为 NUL 结尾的名字、类型、索引和必填位。"""
+    if not cnst: return 0
+    count = struct.unpack_from('<H', cnst)[0]
+    if not count: return 0
+    pos = 2
+    for _ in range(count):
+        pos = cnst.index(b'\0', pos) + 1
+        ty, idx, _required = struct.unpack_from('<BHB', cnst, pos)
+        if ty == 53 and idx == LBN_FC: return 2   # MTLDataTypeBool
+        pos += 4
+    return 1
+
+
+def compute_script(path, name, mode):
+    """有常量的入口必须先特化。归档里分别放未赋值、显式开启两条，设备按它实际使用的常量查。"""
+    alias = 'alias:L#' + name
+    libs = {'paths': [{'label': 'L', 'path': path}]}
+    refs = [alias]
+    if mode:
+        items = [{'label': 'defaults', 'function': alias, 'constant_values': []}]
+        if mode == 2:
+            cv = {'id_type': 'FunctionConstantIndex', 'id': {'data': LBN_FC},
+                  'value_type': 'ConstantBool', 'value': {'data': True}}
+            items.append({'label': 'native', 'function': alias, 'constant_values': [cv]})
+        libs['specialized_functions'] = items
+        refs = ['alias:' + it['label'] + '#' + name for it in items]
+    return {'generator': 'MetalFramework', 'version': [0, 1, 0], 'libraries': libs,
+            'pipelines': {'render_pipelines': [], 'compute_pipelines': [{'compute_function': r} for r in refs]}}
 
 
 def lib_functions(b):
@@ -559,7 +621,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix='cs_pipelines.', dir=a.out.parent))
     try:
         # 每支：函数名、它在段里的位码模块（能取出且 sha256 = 函数表 HASH 才算），取不出的整段按内容去重写一次
-        jobs, segs, fntab = [], {}, {}
+        jobs, segs, fntab, modes = [], {}, {}, {}
         for k in keys:
             data = lib.read(int(k, 16), 0)
             sh = hashlib.sha256(data).hexdigest()
@@ -567,13 +629,16 @@ def main():
             if sh not in fntab:
                 try: fntab[sh] = lib_functions(data)
                 except (ValueError, struct.error): fntab[sh] = {}
+                try: modes[sh] = {name: compute_mode(v) for name, v in function_constant_tags(data).items()}
+                except (KeyError, ValueError, struct.error): modes[sh] = {}   # 未知库格式仍交原来的脚本尝试
+            mode = modes[sh].get(fn, 0)
             h, o, sz = fntab[sh].get(fn, ('', 0, 0))
             mod = data[o:o + sz] if sz else b''
             if mod and hashlib.sha256(mod).hexdigest() == h:
-                jobs.append((k, 'm' + h, fn, mod))
+                jobs.append((k, 'm' + h, fn, mod, mode))
             else:
                 if sh not in segs: segs[sh] = work / f'{sh}.metallib'; segs[sh].write_bytes(data)
-                jobs.append((k, 's' + sh, fn, None))
+                jobs.append((k, 's' + sh, fn, None, mode))
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
         stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': [], 'skip': []}, threading.Lock()
@@ -598,9 +663,9 @@ def main():
             tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); put_same(tmp, ml); return ml
 
         def one(job):
-            k, ident, fn, mod = job
+            k, ident, fn, mod, mode = job
             dst = a.out / f'{ckey(k)}.metalarchive'
-            ck = hashlib.sha256('\n'.join([FORMAT, ident, fn, a.plat, str(a.os), ' '.join(archs), ttver]).encode()).hexdigest()
+            ck = hashlib.sha256('\n'.join([FORMAT, ident, fn, str(mode), a.plat, str(a.os), ' '.join(archs), ttver]).encode()).hexdigest()
             cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             if cf and cf.is_file() and cf.stat().st_size:
                 clone(cf, dst); os.utime(cf); note('hit', 1); return
@@ -610,14 +675,12 @@ def main():
                 with mu:
                     if sh not in segs: segs[sh] = work / f'{sh}.metallib'; segs[sh].write_bytes(lib.read(int(k, 16), 0))
                 libf = segs[sh]; note('whole', 1)
-                ck = hashlib.sha256('\n'.join([FORMAT, 's' + sh, fn, a.plat, str(a.os), ' '.join(archs), ttver]).encode()).hexdigest()
+                ck = hashlib.sha256('\n'.join([FORMAT, 's' + sh, fn, str(mode), a.plat, str(a.os), ' '.join(archs), ttver]).encode()).hexdigest()
                 cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             if tt_timed_out(cf):
                 os.utime(cf.with_suffix('.t')); note('skip', k); return
             script = work / f'{k}.mtlp-json'
-            script.write_text(json.dumps({'generator': 'MetalFramework', 'version': [0, 1, 0],
-                                          'libraries': {'paths': [{'label': 'L', 'path': libf.name if WIN else str(libf)}]},
-                                          'pipelines': {'render_pipelines': [], 'compute_pipelines': [{'compute_function': f'alias:L#{fn}'}]}}))
+            script.write_text(json.dumps(compute_script(libf.name if WIN else str(libf), fn, mode)))
             tmp = work / f'{k}.bin'
             for n in range(6):
                 rc, text = gate.run(libf.stat().st_size, lambda: run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{k}.log'))

@@ -18,6 +18,10 @@ extern uint64_t s2a_hle_test_call_slow(void);
 extern uint64_t s2a_hle_test_call_device(uint64_t handle);
 extern void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end);
 extern void s2a_hle_test_shl_shutdown(void);
+extern uint64_t s2a_hle_test_control_publish(uint64_t, uint64_t, uint64_t);
+extern void s2a_hle_test_control_forget(uint64_t);
+extern uint64_t s2a_hle_test_control_slow(void);
+extern uint64_t s2a_hle_test_control_target(uint64_t, uint64_t *);
 extern int hle_snap_save(FILE *);
 extern int hle_snap_restore(FILE *);
 extern int hle_snap_ft_restore(const void *(*lookup)(uint64_t));
@@ -274,6 +278,102 @@ static void call_cache_stress(const uint64_t dev[CACHE_TEST_KEYS]) {
     s2a_hle_test_shl_shutdown();
 }
 
+// The control handle remains the same when a descriptor is reused. Its
+// device can change, and the recording at each device changes independently.
+static void control_lifetime(const uint64_t dev[CACHE_TEST_KEYS]) {
+    phase = "控制描述复用、地址换录与清空";
+    const uint64_t base = 0x20000, a = 0x8100, b = 0x8200, c = 0x8300;
+    uint64_t d;
+    s2a_hle_test_shl_record(dev[0], a, 1);
+    uint64_t h = s2a_hle_test_control_publish(base, a, dev[0]);
+    CHECK(h & 1);
+    call_expect(h, 0, 2, a);
+    uint64_t before = s2a_hle_test_control_slow();
+    for (int i = 0; i < 10000; ++i)
+        CHECK(s2a_hle_test_control_target(h, &d) == a && d == dev[0]);
+    CHECK(s2a_hle_test_control_slow() == before);
+    s2a_hle_test_shl_record(dev[0], b, 1);
+    s2a_hle_test_shl_record(dev[0], a, 0);
+    CHECK(s2a_hle_test_control_target(h, &d) == b && d == dev[0]);
+
+    FILE *f = tmpfile();
+    CHECK(f && !s2a_hle_frame_commands_save(f, no_chunks, NULL));
+    s2a_hle_test_shl_record(dev[1], c, 1);
+    CHECK(h == s2a_hle_test_control_publish(base, c, dev[1]));
+    CHECK(s2a_hle_test_control_target(h, &d) == c && d == dev[1]);
+    rewind(f);
+    CHECK(!s2a_hle_frame_commands_load(f) && !fclose(f));
+    CHECK(s2a_hle_test_control_target(h, &d) == b && d == dev[0]);
+    s2a_hle_test_shl_record(0, c, 1);
+    CHECK(h == s2a_hle_test_control_publish(base, c, 0));
+    CHECK(s2a_hle_test_control_target(h, &d) == c && !d);
+    CHECK(h == s2a_hle_test_control_publish(base, b, dev[0]));
+    CHECK(s2a_hle_test_control_target(h, &d) == b && d == dev[0]);
+    s2a_hle_test_control_forget(h);
+    CHECK(!s2a_hle_test_control_target(h, &d) && !d);
+    CHECK(h == s2a_hle_test_control_publish(base, b, dev[0]));
+    s2a_hle_test_shl_shutdown();
+    CHECK(!s2a_hle_test_control_target(h, &d) && !d);
+}
+
+struct control_lane {
+    struct cache_race *race;
+    uint64_t h, current, overlap, error;
+};
+static void *control_reader(void *arg) {
+    struct control_lane *lane = arg;
+    struct cache_race *race = lane->race;
+    atomic_fetch_add(&race->ready, 1);
+    while (!atomic_load(&race->stop)) {
+        uint64_t step = atomic_load(&race->step), d;
+        uint64_t target = s2a_hle_test_control_target(lane->h, &d);
+        uint64_t end = atomic_load(&race->step);
+        if (target ? d != race->dev[(target >> 16) & 1] : d != 0) lane->error++;
+        if (step != end || (step & 1)) { lane->overlap++; continue; }
+        lane->current++;
+        uint64_t round = step >> 1;
+        uint64_t want = round % CLEAR_PERIOD ? race_handle(round, round & 1) : 0;
+        if (target != want) lane->error++;
+    }
+    return NULL;
+}
+static void control_stress(const uint64_t dev[CACHE_TEST_KEYS]) {
+    phase = "控制描述发布、撤销、同地址重录并发";
+    const uint64_t base = 0x18000;
+    struct cache_race race = {.dev = dev};
+    pthread_t threads[READERS];
+    struct control_lane lane[READERS];
+    uint64_t h = s2a_hle_test_control_publish(base, 8, 0);
+    s2a_hle_test_control_forget(h);
+    for (unsigned i = 0; i < READERS; i++) {
+        lane[i] = (struct control_lane){.race = &race, .h = h};
+        CHECK(!pthread_create(&threads[i], NULL, control_reader, &lane[i]));
+    }
+    while (atomic_load(&race.ready) < READERS) sched_yield();
+    for (uint64_t round = 1; round <= WRITES; round++) {
+        atomic_store(&race.step, 2 * round - 1);
+        unsigned idx = round & 1;
+        uint64_t raw = race_handle(round, idx);
+        if (round % CLEAR_PERIOD) {
+            s2a_hle_test_shl_record(dev[idx], raw, 1);
+            CHECK(s2a_hle_test_control_publish(base, raw, dev[idx]) == h);
+        } else s2a_hle_test_control_forget(h);
+        atomic_store(&race.step, 2 * round);
+        if (!(round & 31)) sched_yield();
+    }
+    atomic_store(&race.stop, 1);
+    uint64_t current = 0, overlap = 0;
+    for (unsigned i = 0; i < READERS; i++) {
+        CHECK(!pthread_join(threads[i], NULL));
+        CHECK(!lane[i].error);
+        current += lane[i].current; overlap += lane[i].overlap;
+    }
+    CHECK(current && overlap);
+    printf("控制描述并发 %u 轮 / %u 读者，稳定 %llu 次、跨写 %llu 次\n", WRITES, READERS,
+           (unsigned long long)current, (unsigned long long)overlap);
+    s2a_hle_test_shl_shutdown();
+}
+
 extern void s2a_hle_test_index_span(uintptr_t lo, uintptr_t hi);
 extern int s2a_hle_test_span_probe(uintptr_t lo, uintptr_t hi);
 extern void s2a_hle_test_span_write(uintptr_t lo, uintptr_t hi);
@@ -346,6 +446,45 @@ static void span_sequence(void) {
     s2a_hle_test_shl_shutdown();
 }
 
+// 同一批命令的公开控制描述与原始录制块共用正向缓存。交错读取两种引用后，
+// 覆写其中一部分设备位置，检查还指向活录制，失效后不能靠旧缓存继续命中。
+static void control_working_set(void) {
+    phase = "多批命令交错，控制描述、活录制和重用";
+    enum { N = 4096 };
+    uint64_t h[N];
+    for (unsigned i = 0; i < N; i++) {
+        uint64_t dev = 0x1800000 + 176 * i, raw = 0x2000000 + 128 * i;
+        s2a_hle_test_shl_record(dev, raw, 1);
+        h[i] = s2a_hle_test_control_publish(0x3000000 + 256 * i, raw, dev);
+        CHECK(h[i] & 1);
+    }
+    uint64_t c0 = s2a_hle_test_control_slow(), r0 = s2a_hle_test_shl_slow();
+    for (unsigned i = 0; i < N; i++) {
+        uint64_t dev = 0x1800000 + 176 * i, raw = 0x2000000 + 128 * i, d;
+        CHECK(s2a_hle_test_control_target(h[i], &d) == raw && d == dev);
+        call_expect(raw, dev, 0, raw);
+    }
+    uint64_t slow = s2a_hle_test_control_slow() - c0, record = s2a_hle_test_shl_slow() - r0;
+    printf("工作集 %u，控制描述慢查 %llu，活录制慢查 %llu\n", N, (unsigned long long)slow, (unsigned long long)record);
+    for (unsigned i = 0; i < N; i += 3) {
+        uint64_t dev = 0x1800000 + 176 * i, raw = 0x2000000 + 128 * i;
+        s2a_hle_test_shl_record(dev, raw + 64, 1);
+        s2a_hle_test_shl_record(dev, raw, 0);
+    }
+    for (unsigned i = 0; i < N; i++) {
+        uint64_t dev = 0x1800000 + 176 * i, raw = 0x2000000 + 128 * i, d;
+        uint64_t now = i % 3 ? raw : raw + 64;
+        CHECK(s2a_hle_test_control_target(h[i], &d) == now && d == dev);
+        call_expect(raw, dev, i % 3 ? 0 : 2, now);
+        s2a_hle_test_control_forget(h[i]);
+        CHECK(!s2a_hle_test_control_target(h[i], &d));
+    }
+    s2a_hle_test_shl_shutdown();
+    // 这组输入在两张缓存中都应有九成以上直接命中。
+    CHECK(slow < N / 10 && record < N / 10);
+}
+
+
 int main(void) {
     uint64_t dev[CACHE_TEST_KEYS];
     phase = "同组地址夹具";
@@ -356,6 +495,9 @@ int main(void) {
     call_cache_snapshot(dev[0]);
     frame_commands(dev);
     call_cache_stress(dev);
+    control_lifetime(dev);
+    control_stress(dev);
+    control_working_set();
     span_lifetime();
     span_sequence();
     printf("✓ t_nvn_shl_cache：%u 项，0 不符\n", checks);

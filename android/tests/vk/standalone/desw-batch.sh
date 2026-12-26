@@ -51,7 +51,7 @@ build_bin "$repo/android/native/nvn" "$repo/android/native/nvn/backend_vulkan.c"
 
 failed=0
 run_cfg() {
-    local bin=$1 dq=$2 mode=$3 tag=$4
+    local bin=$1 dq=$2 mode=$3 tag=$4 cases=${5:-5}
     local log="$out/${tag}.log"
     set +e
     S2A_TEST_NVK_DQ="$dq" timeout 180 "$bin" "$mode" 2>&1 | tee "$log"
@@ -59,7 +59,7 @@ run_cfg() {
     set -e
     if [ "$rc" -ne 0 ] || ! grep -q '^device: llvmpipe' "$log" ||
        grep -qE "$validation_diagnostic" "$log" ||
-       ! grep -q "desw-batch mode=${mode} dq=${dq} cases=5 failures=0" "$log"; then
+       ! grep -q "desw-batch mode=${mode} dq=${dq} cases=${cases} failures=0" "$log"; then
         echo "【红】desw-batch ${tag}: rc=${rc} or validation/assertion failure" >&2
         failed=1
     fi
@@ -69,6 +69,11 @@ run_cfg "$out/test" 0 default "dq0-default"
 run_cfg "$out/test" 1 default "dq1-default"
 run_cfg "$out/test" 1 0 "dq1-off"
 run_cfg "$out/test" 1 1 "dq1-on"
+for dq in 0 1; do
+    for pool in 0 1; do
+        run_cfg "$out/test" "$dq" "release-$pool" "dq$dq-release-pool$pool" 3
+    done
+done
 
 if [ "${S2A_DESW_BATCH_SKIP_MUTATIONS:-0}" != 1 ]; then
     # Mutation 1: drop COMPUTE->TRANSFER barrier in desw_batch_flush -> SyncVal RAW hazard must fire
@@ -130,7 +135,7 @@ PY
     python3 - "$repo/android/native/nvn/backend_vulkan.c" "$m3/backend_vulkan.c" <<'PY'
 import sys
 src = open(sys.argv[1], 'r', encoding='utf-8').read()
-old = 'if (source_ready != COPY_SRC_DESWIZZLE && c->desw_n) desw_batch_flush(c);'
+old = 'if (!desw && c->desw_n) desw_batch_flush(c);'
 assert src.count(old) == 1, 'mut3 anchor missing'
 open(sys.argv[2], 'w', encoding='utf-8').write(src.replace(old, '/* mut3 dropped flush */', 1))
 PY

@@ -89,7 +89,7 @@ def build():
     dn = dotnet(); os.makedirs(os.path.dirname(LOCK), exist_ok=True)
     with xlock.held(LOCK):
         r = subprocess.run([dn, 'build', PROJ, '-c', 'Release', '-o', OUT, '-nodeReuse:false', '-v', 'q', '-p:UseSharedCompilation=false'], capture_output=True, text=True)
-    if r.returncode: red('dsh_vklib does not build: ' + (r.stdout + r.stderr).strip()[-800:])
+    if r.returncode: red('dsh_vklib does not build: ' + dsh_batch.build_fail_line(r.stdout + r.stderr))
     return [dn, os.path.join(OUT, 'dsh_vklib.dll')]
 
 

@@ -153,6 +153,9 @@ def _valid(item, value):
     if item["type"] == "bool":
         return isinstance(value, bool)
     if item["type"] == "choice":
+        # Older launch.json files and clients can still specify the internal automatic policy.
+        if item["id"] == "widescreenMode" and value == "auto":
+            return True
         return isinstance(value, str) and value in [o["value"] for o in item.get("options", [])]
     if item["type"] == "text":
         return isinstance(value, str)
@@ -262,7 +265,7 @@ def mac_settings(c, gid):
     caps = {k: v for k, (v, _) in rows.items()}
     picked = chosen(c, gid, table)
     # 满屏改不动只认强信号（tools/caps_policy.py 原因写「强信号：…」）；「发布缺省关」只是没验证过，玩家可以明确开（同 iPhone settings.m s2a_ios_fullscreen_state）
-    full, strong, _ = fullscreen_state(c, gid, picked, rows)
+    full, strong, fams = fullscreen_state(c, gid, picked, rows)
     per_game = game_defaults(c, gid, caps)
     need = {"fps60": ("fps60" in caps, NO_FPS60), "widescreen": (not strong, NO_WIDEN)}
     out = {}
@@ -282,6 +285,15 @@ def mac_settings(c, gid):
         if key == "language":
             out[key].update(language_state(c, gid, item, out[key]["value"]))
     # 画质提升：标准 / 2D 游戏专用哪款都能用；锐利放大（MetalFX）要走直连。清单明说没走直连的，锐利放大置灰（blocked）、写一句为什么（这一行照样能选另两档）
+    if "widescreenMode" in out:
+        mode = out["widescreenMode"]
+        route, _, available = fullscreen_plan(full, picked.get("widescreenMode"), fams, packed_patches(c, gid),
+                                             load_launch(c, gid)["patches"])
+        mode["value"] = route  # Only the display value changes. Never persist a calculated default.
+        if strong:
+            mode.update(available=False, reason=NO_WIDEN)
+        elif not available:
+            mode.update(blocked=["community"], reason="此版本没有可用的社区满屏补丁。可选通用满屏，重启游戏后生效。")
     if caps and caps.get("direct") != "1" and "quality" in out:
         out["quality"]["blocked"] = ["MetalFX", "Fsr"]   # Fsr（FSR 1）同样只直连上屏有
         out["quality"]["reason"] = NO_DIRECT
@@ -466,7 +478,30 @@ def fullscreen_state(c, gid, picked=None, rows=None):
     fams = adaptive_patches(c, gid)[0]
     if strong:
         return False, True, fams
-    return (picked["widescreen"] if isinstance(picked.get("widescreen"), bool) else bool(fams)), False, fams
+    if isinstance(picked.get("widescreen"), bool):
+        return picked["widescreen"], False, fams
+    # An old install may have an enabled fixed-ratio patch but no master preference.
+    if not fams:
+        patches = load_launch(c, gid)["patches"]
+        if any(it["id"].startswith("widescreen:") and patch_on(patches, it) for it in packed_patches(c, gid)):
+            return True, False, fams
+    return bool(fams), False, fams
+
+
+def fullscreen_plan(full, mode, fams, packed, choices):
+    """Derive this launch without changing any saved patch or FPS setting."""
+    fixed = [p for p in packed if p["id"].startswith("widescreen:")]
+    enabled = next((p["id"] for p in fixed if patch_on(choices, p)), None)
+    fallback = next((p["id"] for p in fixed if p["id"] == "widescreen:auto"), fixed[0]["id"] if fixed else None)
+    available = bool(fams or fixed)
+    if not full:
+        return "off", None, available
+    if mode == "generic":
+        return "generic", None, available
+    selected = (fams[0] if fams else enabled) or (fallback if mode == "community" else None)
+    if selected:
+        return "community", selected, available
+    return ("off" if mode == "community" else "generic"), None, available
 
 
 def patch_status(c, gid):
@@ -590,6 +625,15 @@ def save(c):
     want = c.r.get("settings") or {}
     if not isinstance(want, dict):
         raise Failure("启动设置格式不对。", code="job_failed")
+    # Keep reading and writing the legacy pair so existing per-game choices survive an upgrade.
+    mode = want.get("widescreenMode")
+    if mode in ("off", "auto", "generic", "community"):
+        want = dict(want)
+        if mode == "off":
+            want.pop("widescreenMode")
+            want["widescreen"] = False
+        else:
+            want.setdefault("widescreen", True)
     shared = load_app(c)
     for key, value in want.items():
         item = table.get(key)
@@ -719,20 +763,19 @@ def launch_env(c, gid, existing=None):
     full, strong, fams = fullscreen_state(c, gid, s)   # 与设置页同一个生效值（#2205）
     # 11-15 维护者「没补丁的游戏手动打开满屏就走咱们通用方案」：生效值开、又没有自适应满屏补丁 = 玩家明确开了 → 我方通用满屏（第三层整套放宽，不看已验证名单）。
     #   原先这里还要 S2A_CAPS_OWN=1（v0.4.0 撤通用满屏时加的），手动开也不生效。没选过照旧不开（宿主缺省关，runtime/src/widen.c）
-    if full and not fams:
-        env["S2A_WIDEN_VERIFIED"] = "1"
-        env["S2A_WIDESCREEN"] = "1"
-    elif s.get("widescreen") is False:
-        env["S2A_WIDESCREEN"] = "0"       # 满屏关：宿主满屏开关（不用判定局专用的 S2A_WIDEN_VERIFIED，它会盖掉名单门）
-    # 社区补丁（11-12，全部缺省关）：包里有才设；只开玩家开着的（自适应满屏一族跟满屏开关），一条都没开写 none，盖掉表里的「缺省开」列（runtime/src/cpatch.c；帧率类另跟 60 帧开关）
     packed = packed_patches(c, gid)
+    chosen_p = load_launch(c, gid)["patches"]
+    route, aspect, _ = fullscreen_plan(full, s.get("widescreenMode"), fams, packed, chosen_p)
+    if route == "generic":
+        env.update(S2A_WIDEN_VERIFIED="1", S2A_WIDESCREEN="1")
+    elif aspect or s.get("widescreen") is False or (full and route == "off"):
+        env["S2A_WIDESCREEN"] = "0"
     if packed or fams:
-        chosen_p = load_launch(c, gid)["patches"]
-        # 玩家选过的照选的；没选过按 patch_on 缺省（other 与降负载画面补丁关，其余开）
-        on = sorted([it["id"] for it in packed if patch_on(chosen_p, it)] + (fams if full else []))
-        env["S2A_CPATCH_ON"] = ",".join(on) or "none"
-        if any(k.startswith(("widescreen:", "wsauto:")) for k in on):
-            env["S2A_WIDESCREEN"] = "0"   # 开着社区宽屏 / 画幅补丁：游戏自己画宽画面，S2Arm 的满屏（图形层加宽渲染目标）让开，不拉宽两次；关掉补丁恢复
+        on = [it["id"] for it in packed if not it["id"].startswith(("widescreen:", "wsauto:")) and patch_on(chosen_p, it)]
+        if aspect:
+            # Match iOS and main: the patch selects the scene aspect, not the direct UI canvas.
+            on.append(aspect)
+        env["S2A_CPATCH_ON"] = ",".join(sorted(on)) or "none"
     # 画质提升（11-15，同 iPhone S2AScalingFilter）：2D 游戏专用 = 最近邻；锐利放大 = 直连上屏 MetalFX 空间放大（graphics/nvn/gfx/nvn/nvn_present_fx.inc），没走直连不设
     if s.get("quality") in ("Bilinear", "Nearest") or (s.get("quality") in ("MetalFX", "Fsr") and caps.get("direct") == "1"):
         env["S2A_SCALING_FILTER"] = s["quality"]

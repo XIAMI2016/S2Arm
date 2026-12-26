@@ -1,6 +1,6 @@
 // Deferred encoding (DM_NVN_ENC_THREAD=1; included by nvn_mtl.m only): the replay's Metal encoding runs on a worker thread while the submit thread goes on translating.
 // About 40% of the submit thread's time was spent inside Metal itself: encoder creation, draw calls, state setters and argument table writes (Breath of the Wild: about 2.7 of 6.5 ms a frame).
-// With this switch the replay talks to stand-ins for the main command buffer, its encoders and the argument tables it rewrites per draw. Each call becomes a fixed-size record (objects retained);
+// With this switch the replay talks to stand-ins for the main command buffer, its encoders and the argument tables it rewrites per draw. Calls use fixed-size records (objects retained);
 // records go to the encode thread in blocks, and the encode thread makes the same calls in the same order on the real objects. Commits of the main command buffer and of upload batches, and
 // event signals, are records too, so the queue sees work in exactly the order it did before. The submit thread waits for the encode thread to finish (rec_drain) at the end of each submission
 // and before anything that waits for the GPU or uses another queue, so nothing outside the submission can tell the difference.
@@ -98,6 +98,7 @@ enum {
     RO_FX,   // NVN2 EvaluateDlss: a MetalFX temporal scaler encoded into the command buffer itself, its textures and parameters set right before (nvn_dlss.inc dlss_fx_run)
     RO_QWAIT,   // XQ2: a[0] shared event, a[1] value, a[2] queue (0 = g_q4, 1 = g_q4b)
     RO_R_MESH, RO_R_MESH_IND, RO_R_MESH_IND_B,   // NVN2 task / mesh draws (nvn_mtl.m enc_r_mesh / enc_r_mesh_indirect): direct; indirect by GPU address (Metal 4) / buffer + offset (Metal 3)
+    RO_R_IDX_ONE_ADDR, RO_R_IDX_TWO_ADDRS,
 };
 typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj slots hold retained objects (0 for nil), released once the call is made
 enum { REC_BLK = 256 };
@@ -138,8 +139,16 @@ static void m3_commit(id<MTLCommandBuffer> cb, NSArray *fb, id<MTLSharedEvent> e
 static id<MTLCommandBuffer> m3_cb(void);
 static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and open encoder
 static void dlss_fx_run(id cb, const uint64_t *a);   // nvn_dlss.inc: a[0] scaler, a[1..4] color / depth / motion / output (retained by the record), the rest its parameters
+// A separate update and the indexed-draw forms use the same table, address and slot layout.
+static inline void rec_apply_address(const uint64_t *a) {
+    [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]];
+}
+
 static void rec_exec(const rec_t *r) {
-    const uint64_t *a = r->a; id e = g_rx_enc;
+    // The encode thread owns g_rx_enc until RO_END has sent endEncoding.
+    // A session reset drains it before clearing the strong owner.
+    const uint64_t *a = r->a;
+    __unsafe_unretained id e = g_rx_enc;
     switch (r->op) {
     case RO_CB_NEW: g_rx_cb = g_m3 ? m3_cb() : [g_dev newCommandBuffer]; break;   // Metal 3: m3_cb
     case RO_CB_BEGIN: if (!g_m3) [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;   // Metal 3: the old command buffer has no allocator
@@ -180,6 +189,12 @@ static void rec_exec(const rec_t *r) {
     case RO_R_DRAW: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
     case RO_R_DRAW_INST: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
     case RO_R_DRAW_IND: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
+    case RO_R_IDX_TWO_ADDRS:
+        rec_apply_address(a + 11);
+        __attribute__((fallthrough));
+    case RO_R_IDX_ONE_ADDR:
+        rec_apply_address(a + 8);
+        __attribute__((fallthrough));
     case RO_R_DRAW_IDX: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
     case RO_R_DRAW_IDX_IND: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
     case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
@@ -198,7 +213,7 @@ static void rec_exec(const rec_t *r) {
     case RO_C_COPY_TT: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
                            toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])]; break;
     case RO_C_FILL: [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
-    case RO_T_ADDR: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]]; break;
+    case RO_T_ADDR: rec_apply_address(a); break;
     case RO_T_TEX: [(id<MTL4ArgumentTable>)rec_id(a[0]) setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_T_SAMP: [(id<MTL4ArgumentTable>)rec_id(a[0]) setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_LABEL: [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
@@ -326,6 +341,25 @@ static rec_t *rec_put(uint32_t op, uint32_t nobj) {
     }
     rec_t *r = &g_rb_cur->r[g_rb_cur->n++]; r->op = op; r->nobj = nobj; return r;
 }
+// A direct Metal 4 indexed draw uses eight words. Inline up to two
+// immediately preceding table address changes in the other words, saving
+// record traffic while preserving the GPU calls. Only edit the unpublished
+// main block. Table entries borrow their session-owned tables (rec_table_op).
+static inline rec_t *rec_indexed(void) {
+    rec_blk *b = g_rb_cur;
+    if (g_rlane || !b || !b->n || b->n == REC_BLK) return rec_put(RO_R_DRAW_IDX, 0);
+    rec_t *last = &b->r[b->n - 1];
+    if (last->op != RO_T_ADDR || last->nobj) return rec_put(RO_R_DRAW_IDX, 0);
+    rec_t *r = last;
+    if (b->n >= 2 && last[-1].op == RO_T_ADDR && !last[-1].nobj) {
+        r--;
+        memcpy(&r->a[11], r->a, 3 * sizeof(uint64_t));
+        r->op = RO_R_IDX_TWO_ADDRS;
+        b->n--;
+    } else r->op = RO_R_IDX_ONE_ADDR;
+    memcpy(&r->a[8], last->a, 3 * sizeof(uint64_t));
+    return r;
+}
 static void geo_run_flush(void);   // nvn_geometry.inc: a geometry run's lanes go into the stream before anything that commits, signals or waits
 // Hand over what is recorded and wait until the encode thread has made every call
 static void rec_drain(void) {
@@ -410,7 +444,7 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
     rec_t *r = rec_put(RO_R_DRAW_INST, 0); r->a[0] = p; r->a[1] = v; r->a[2] = n; r->a[3] = i; r->a[4] = b; }
 - (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(uint64_t)g { rec_t *r = rec_put(RO_R_DRAW_IND, 0); r->a[0] = p; r->a[1] = g; }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)i baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
-    rec_t *r = rec_put(RO_R_DRAW_IDX, 0); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; }
+    rec_t *r = rec_indexed(); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len indirectBuffer:(uint64_t)ind {
     rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = ot.width; r->a[2] = mt.width; }

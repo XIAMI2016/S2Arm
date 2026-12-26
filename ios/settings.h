@@ -32,6 +32,10 @@ void s2a_ios_set_hdr_sdr_map_for(NSString *gid, BOOL on);
 // 满屏（自适应）此刻生效没有：*on = 实际开关；返回 1 = 包内清单判这款满屏坏、改不动（如实显示关、置灰），0 = 可改
 int s2a_ios_fullscreen_state(NSString *gid, BOOL *on);
 void s2a_ios_set_fullscreen(NSString *gid, BOOL on);
+@class S2AFullscreenPlan;
+S2AFullscreenPlan *s2a_ios_fullscreen_plan(NSString *gid);
+// 玩家可选 off / generic / community。旧调用方的 auto 仍按本款补丁解析。关闭保留原方式。
+BOOL s2a_ios_set_fullscreen_mode(NSString *gid, NSString *mode);
 // 某款的随行目录（能力清单 / 补丁表所在）；nil 或正在跑的这款 = 启动上下文的
 NSString *s2a_ios_game_dir(NSString *gid);
 NSUserDefaults *s2a_ios_settings_defaults_for(NSString *gid);

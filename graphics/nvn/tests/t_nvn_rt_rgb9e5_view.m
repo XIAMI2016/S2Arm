@@ -38,6 +38,8 @@ int main(void) { @autoreleasepool {
 
     uint32_t word = 0;
     if (got == MTLPixelFormatR32Uint) {
+        // 夹具另起队列，不经过后端的上屏提交。先等初始化上传结束。
+        up_flush(); up_wait_zero(&g_up_pending);
         id<MTLDevice> dev = base.device; id<MTLCommandQueue> q = [dev newCommandQueue];
         NSError *e = nil; id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&e]; REQUIRE(lib);
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [lib newFunctionWithName:@"tri"]; pd.fragmentFunction = [lib newFunctionWithName:@"word"];
@@ -45,9 +47,14 @@ int main(void) { @autoreleasepool {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = a.texture; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLBuffer> out = [dev newBufferWithLength:4 * 4 * 4 options:MTLResourceStorageModeShared];
+        // Metal 4 后端的放置堆由使用者同步。视图写与基底读跨编码器，
+        // 不能假定排在同一个命令缓冲里就已经可以读到颜色附件的存储结果。
+        id<MTLFence> rendered = [dev newFence]; REQUIRE(rendered);
         id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
-        [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+        [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [en updateFence:rendered afterStages:MTLRenderStageFragment]; [en endEncoding];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl waitForFence:rendered];
         [bl copyFromTexture:base sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
         [bl endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
         word = ((const uint32_t *)out.contents)[5];   // (1, 1)

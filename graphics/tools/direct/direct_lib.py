@@ -357,6 +357,15 @@ def keep_failed_logs(ms, w, tid):
     return out
 
 
+def probe_why(out, err):
+    """Metal 试编（dsh_batch.py --metal-probe）失败的一句原因：取最后一条「[RED] 」行（dsh_batch 报红的原话，sys.exit 写在标准错误；标准输出、标准错误都找），
+    没有才取最后一行（12-25：原先恒取最后一行，dotnet build 失败时拿到的是「Time Elapsed 00:00:12.51」，NU1301 原文丢了）"""
+    nz = lambda t: [l.strip() for l in (t or '').splitlines() if l.strip()]
+    ls = nz(out) or nz(err)
+    l = next((x for x in reversed(nz(out) + nz(err)) if x.startswith('[RED] ')), ls[-1] if ls else 'Metal 编译工具试编失败（没有输出）')
+    return l.replace('[RED] ', '', 1)
+
+
 # ---- 换进位（原 swap_out 里那段 Python；单测直接调 swap）----
 class SwapError(Exception): pass
 
@@ -762,7 +771,7 @@ class Lib:
         if not VK and not (NOMAC and NOIOS) and os.path.isfile(self.TR + '/dsh_batch.py'):
             pcmd = [PY, self.TR + '/dsh_batch.py', '--metal-probe', '--lock', self.TR + '/dmsh_chain.lock'] + (['--no-mac'] if NOMAC else []) + (['--no-ios'] if NOIOS else [])
             prc, pout = run(pcmd, capture=True)
-            if prc != 0: die('🔴 ' + ((pout.strip() or run.err.strip()).splitlines() or ['Metal 编译工具试编失败（没有输出）'])[-1].replace('[RED] ', ''))   # 起不来（如没 dotnet）的原话在标准错误
+            if prc != 0: die('🔴 ' + probe_why(pout, run.err))
         AOCS = self.aocs()
         T0 = secs()
         if os.path.isfile(ROOT + '/extract/ok'):

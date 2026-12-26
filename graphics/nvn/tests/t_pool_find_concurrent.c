@@ -35,6 +35,11 @@ static _Atomic int start;
 int rp_hot_own(void) { return 0; }
 int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }   // 备忘缺省开，同产品
 void rp_buf_pool_gone(const void *mem) { (void)mem; }
+static unsigned drops;
+void rp_sparse_phys_drop(uint64_t lo, uint64_t hi) {
+    assert(lo == (uintptr_t)outer && hi == lo + sizeof outer);
+    drops++;
+}
 void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; (void)cls; (void)text; }   // [池重叠] 行（rp_entry.c pool_overlap_report）
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
     (void)site;
@@ -103,6 +108,14 @@ int main(void) {
     nvn_be_pool_del(other);
     nvn_be_pool_del(outer);
     assert(!rp_pool_find((uintptr_t)outer, 16, NULL, NULL));
+    assert(!drops);   // 无对象的映射段注销不使物理池失效
+    int a = 1, b = 2;
+    nvn_be_pool_add_obj(&a, outer, sizeof outer);
+    nvn_be_pool_add_obj(&b, outer, sizeof outer);
+    nvn_be_pool_del_obj(&a, outer);
+    assert(!drops);
+    nvn_be_pool_del_obj(&b, outer);
+    assert(drops == 1);
     printf("✓ t_pool_find_concurrent：%d 读线程，%d 次并发查找，%d 次换池，池身份和长度均正确\n",
            READER_COUNT, READER_COUNT * READ_ROUNDS * 4, SWAP_ROUNDS);
     return 0;

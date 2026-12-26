@@ -33,7 +33,30 @@ static void put_half(uint8_t *p, uint16_t h) { memcpy(p, &h, 2); }
 static void put_f(uint8_t *p, float f) { memcpy(p, &f, 4); }
 static void put_s(uint8_t *p, int16_t s) { memcpy(p, &s, 2); }
 
+// Expected component count, width and sign by the NVN format definitions.
+// Unknown, normalized, integer-to-float, 32-bit and RGBX values must miss.
+static void integer_attributes(void) {
+    const int formats[4][4] = {
+        {NVN_FORMAT_R8UI, NVN_FORMAT_R8I, NVN_FORMAT_R16UI, NVN_FORMAT_R16I},
+        {NVN_FORMAT_RG8UI, NVN_FORMAT_RG8I, NVN_FORMAT_RG16UI, NVN_FORMAT_RG16I},
+        {NVN_FORMAT_RGB8UI, NVN_FORMAT_RGB8I, NVN_FORMAT_RGB16UI, NVN_FORMAT_RGB16I},
+        {NVN_FORMAT_RGBA8UI, NVN_FORMAT_RGBA8I, NVN_FORMAT_RGBA16UI, NVN_FORMAT_RGBA16I},
+    };
+    int bad = 0, hits = 0;
+    for (int f = -1; f <= 256; ++f) {
+        int width = -1, sign = -1, expected = 0, bits = -1, s = -1;
+        for (int a = 0; a < 4; ++a) for (int t = 0; t < 4; ++t) if (formats[a][t] == f) {
+            expected = a+1; width = t < 2 ? 8 : 16; sign = t%2;
+        }
+        int count = vconv_int(f, &bits, &s);
+        bad += count != expected || width != bits || sign != s;
+        hits += count != 0;
+    }
+    CHECK(hits == 16 && !bad, "small integer vertex formats: %d hits, %d mismatches", hits, bad);
+}
+
 int main(void) { @autoreleasepool {
+    integer_attributes();
     // 1. 回放收绑定：格式并成 RGB，偏移 / 流原样；同样的绑定再来一次不置脏
     p_bind_vattr r; memset(&r, 0, sizeof r); r.first = 0; r.n = NA;
     for (int i = 0; i < NA; i++) { va_st v = {.fmt = A[i].fmt, .offset = A[i].off, .stream = 0}; memcpy(&r.st[i], &v, 4); }

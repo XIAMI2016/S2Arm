@@ -259,11 +259,15 @@ jobs:
               raise SystemExit(f"::error::取到的壳 {got} 不是本提交的壳 {want}：Mac 上按同一提交跑 pack/shell_build.sh 出壳再传")
           PY
 
-      - name: 恢复字体下载缓存（按生成器与钉版依赖哈希）
+      - name: 字体源缓存键（make_open_fonts.py 里钉的 sha256，同 ci.yml）
+        id: fontsrc
+        run: echo "key=openfonts-src-$(grep -oE '"[0-9a-f]{64}"' pack/fonts/make_open_fonts.py | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复字体下载缓存（按钉的源 sha256：源没换就命中，改生成逻辑不作废下载）
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/openfonts-cache
-          key: openfonts-${{ hashFiles('pack/fonts/make_open_fonts.py', 'pack/fonts/requirements.txt') }}
+          key: ${{ steps.fontsrc.outputs.key }}
 
       - name: 恢复 7 份 .bfttf 产物（生成器没变就复用）
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0

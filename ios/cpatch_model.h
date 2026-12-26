@@ -16,7 +16,7 @@ extern NSString *const S2ACPatchDefaultsKey;   // @"S2ACommunityPatches"
 @property (nonatomic) BOOL loadDir;             // 降负载的画面补丁（表第 14 列方向 load）：没设过时缺省关（11-16，同 runtime/src/cpatch.c）
 @property (nonatomic) NSInteger targetFps;      // 帧率类的目标帧率（表第 10 列，pack/cpatch.py；0 = 没写 / 旧表）。补丁优先：设置页「帧率」行按它写「最高 n 帧」
 @property (nonatomic, readonly) BOOL followsFps60;   // 帧率类：跟 60 帧开关
-@property (nonatomic, readonly) BOOL followsFullscreen;   // 自适应满屏一族（编号 wsauto:）：跟满屏开关（settings.m s2a_ios_set_fullscreen 一并开关），不单列
+@property (nonatomic, readonly) BOOL followsFullscreen;   // 自适应满屏一族（编号 wsauto:）：由本局的满屏选择决定，不单列
 @end
 
 @interface S2ACPatchGroup : NSObject
@@ -35,6 +35,24 @@ NSString *S2ACPatchTitle(NSString *name, NSString *group);
 NSString *S2ACPatchRatioText(double a);
 // 解析 cpatch.tsv 全文（第一行表头）；按显示分组 宽屏 → 60 帧 → 画面 排，没有项的组不出。读不懂的行跳过
 NSArray<S2ACPatchGroup *> *S2ACPatchGroupsFromTSV(NSString *text);
+// Per-title display intent and per-launch patch list. Never change the saved patch set here.
+FOUNDATION_EXPORT NSString *const S2AFullscreenModeKey;
+BOOL S2AIsAspectPatch(NSString *ident);
+@interface S2AFullscreenPlan : NSObject
+@property (nonatomic, readonly, copy) NSString *mode;       // Saved intent. Missing and legacy preferences use auto.
+@property (nonatomic, readonly, copy) NSString *selection;  // Visible choice, resolved without writing the preference.
+@property (nonatomic, readonly, copy) NSString *route;      // off / generic / community
+@property (nonatomic, readonly, copy) NSString *patchList;  // nil lets cpatch.c supply its defaults
+@property (nonatomic, readonly, copy) NSString *patchID;
+@property (nonatomic, readonly) BOOL available;
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)methods;
+- (NSString *)selectionLabel;
+- (NSString *)selectionNote;
+@property (nonatomic, readonly) BOOL listedAspect;   // also recognize obsolete IDs from old packages
++ (instancetype)planForGroups:(NSArray<S2ACPatchGroup *> *)groups
+                     defaults:(NSUserDefaults *)defaults enabled:(BOOL)enabled mode:(NSString *)mode;
+@end
+
 // 当前开着的编号（不含帧率类）
 NSSet<NSString *> *S2ACPatchEnabled(NSArray<S2ACPatchGroup *> *groups, NSUserDefaults *defaults);
 // 崩溃时只关出事的那份（v0.4.1，同 pack/jobs/cheats.py narrow）：嫌疑从小到大取一层，再崩再扩大——

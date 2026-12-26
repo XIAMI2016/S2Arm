@@ -123,6 +123,10 @@
 "settings.fps.pick.level" = "%ld fps";
 "settings.patchNote" = "Community patch";
 "settings.fullscreen.patchNote" = "Community full-screen patch";
+"settings.fullscreen.generic" = "Built-in";
+"settings.fullscreen.community" = "Community";
+"settings.fullscreen.methodNote" = "Saved for this game. Restart the game to apply.";
+"settings.fullscreen.missing" = "This version has no community full screen patch. Select Built-in and restart the game.";
 "game.fps.note" = "Runs at 60 FPS when the game supports it and falls back when it can’t keep up. Takes effect next time you start the game";
 "game.hdrSdrMap.note" = "Brightens the plain picture into an HDR look; needs an HDR screen; white text in the picture also gets brighter; takes effect next time you start the game. Applies this brightening to every game's plain picture; to use a game's own HDR, turn this off";
 "game.fullscreen.note" = "Fills this device’s screen at its own aspect ratio, and falls back to 16:9 if the picture stretches. Takes effect next time you start the game";

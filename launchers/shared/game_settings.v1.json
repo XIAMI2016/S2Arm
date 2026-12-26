@@ -45,6 +45,13 @@
     {"id": "widescreen", "type": "bool", "default": "caps", "scope": "game", "apply": "restart", "platforms": ["ios", "mac"], "group": "display", "ios_key": "S2AWidescreen",
      "label": {"zh-Hans": "满屏", "en": "Full screen"},
      "note": {"zh-Hans": "开启后按屏幕比例铺满，画面拉伸时自动退回 16:9；关闭后保持 16:9", "en": "Fills your screen and falls back to 16:9 if stretched; off keeps the original 16:9 ratio"}},
+    {"id": "widescreenMode", "type": "choice", "default": "off", "scope": "game", "apply": "restart", "platforms": ["ios", "mac"], "group": "display", "ios_key": "S2AWidescreenMode",
+     "label": {"zh-Hans": "满屏", "zh-Hant": "滿螢幕", "en": "Full screen", "ja": "全画面", "es": "Pantalla completa", "fr": "Plein écran"},
+     "options": [
+       {"value": "off", "label": {"zh-Hans": "关闭", "zh-Hant": "關閉", "en": "Off", "ja": "オフ", "es": "Desactivado", "fr": "Désactivé"}},
+       {"value": "generic", "label": {"zh-Hans": "通用", "zh-Hant": "通用", "en": "Built-in", "ja": "汎用", "es": "Integrado", "fr": "Intégré"}},
+       {"value": "community", "label": {"zh-Hans": "社区", "zh-Hant": "社群", "en": "Community", "ja": "コミュニティ", "es": "Comunidad", "fr": "Communauté"}}],
+     "note": {"zh-Hans": "只对这款游戏生效。更改后请重启游戏。", "zh-Hant": "僅套用至此遊戲。變更後請重新啟動遊戲。", "en": "Saved for this game. Restart the game to apply.", "ja": "このゲームにのみ適用されます。変更後はゲームを再起動してください。", "es": "Solo para este juego. Reinícialo para aplicar el cambio.", "fr": "Pour ce jeu uniquement. Redémarrez-le pour appliquer les changements."}},
     {"id": "hdrSdrMap", "type": "bool", "default": false, "scope": "game", "apply": "restart", "platforms": ["ios"], "group": "display", "ios_key": "S2AHdrSdrMap",
      "label": {"zh-Hans": "SDR 转 HDR", "en": "SDR to HDR"},
      "note": {"zh-Hans": "把普通画面提亮成 HDR 效果；需要 HDR 屏幕；画面里的白色文字也会变亮；下次进游戏生效。对所有游戏都按普通画面提亮；想用游戏自带的 HDR，请关掉这一项。", "en": "Brightens the plain picture into an HDR look; needs an HDR screen; white text in the picture also gets brighter; takes effect next time you start the game. Applies this brightening to every game's plain picture; to use a game's own HDR, turn this off."}},

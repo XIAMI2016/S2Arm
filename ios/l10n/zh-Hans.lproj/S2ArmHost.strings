@@ -123,6 +123,10 @@
 "settings.fps.pick.level" = "%ld 帧";
 "settings.patchNote" = "社区补丁接管";
 "settings.fullscreen.patchNote" = "社区满屏补丁接管";
+"settings.fullscreen.generic" = "通用";
+"settings.fullscreen.community" = "社区";
+"settings.fullscreen.methodNote" = "仅对这款游戏生效。更改后请重启游戏。";
+"settings.fullscreen.missing" = "当前游戏版本未内置社区满屏补丁。可选通用满屏，重启游戏后生效。";
 "game.fps.note" = "游戏支持时以 60 帧运行；跑不动会自动降回原帧率。下次进游戏生效";
 "game.hdrSdrMap.note" = "把普通画面提亮成 HDR 效果；需要 HDR 屏幕；画面里的白色文字也会变亮；下次进游戏生效。对所有游戏都按普通画面提亮；想用游戏自带的 HDR，请关掉这一项。";
 "game.fullscreen.note" = "按这台设备的屏幕比例铺满；画面被拉伸会自动退回 16:9。下次进游戏生效";

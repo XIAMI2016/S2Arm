@@ -222,6 +222,72 @@ static void constant_output(void) {
            "⑲ 这笔不需改写时不消耗暂存区");
     uint64_t fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull));
 }
+// A 2346-pixel surface centered on 1920 has a 213-pixel inset. The split
+// is intentionally off center so resampling gives a different answer.
+static void horizontal_readback(const tex_t *src) {
+    id<MTLTexture> image = tex_mtl(src);
+    NVNcopyRegion full = {0, 0, 0, 1920, 1080, 1}, part = {0, 0, 0, 1920, 1079, 1};
+    VERIFY(wd_buffer_inset(src, image, 0, 0, 1, &full) == 213, "横向整张读回，左侧跨过 213 列");
+    VERIFY(!wd_buffer_inset(src, image, 0, 0, 1, &part), "横向部分读回保留原有的坐标换算");
+    fill_split(image, 1365.0f, 1080.0f);
+    const unsigned stride = 1920 * 4 + 256;
+    REQUIRE(g_next + stride * 1080 <= g_pool_t->size);
+    uint8_t *out = g_pool_t->mem + g_next;
+    g_next += (stride * 1080 + 65535) & ~(size_t)65535;
+    memset(out, 0xcc, stride * 1080);
+    p_copy_b2t c = {0}; c.tex = src; c.r = full; c.row_stride = stride; c.src = (uintptr_t)out;
+    nvn_be_sub_begin(); copy_t2b(&c);
+    uint64_t fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+    unsigned errors = 0, beyond = 0;
+    for (unsigned y = 0; y < 1080; y++) {
+        const uint32_t *row = (const uint32_t *)(out + stride * y);
+        for (unsigned x = 0; x < 1920; x++) errors += row[x] != (x < 1152 ? RED : GREEN);
+        for (unsigned x = 1920; x < stride / 4; x++) beyond += row[x] != 0xccccccccu;
+    }
+    VERIFY(!errors && !beyond, "横向逐列读回保留非居中色界，错色 %u，行尾越界 %u", errors, beyond);
+}
+
+// Independently check guest-visible coordinates. The source has 702 rows:
+// 351 red, then 351 green. A 576-row read must start at physical row 63.
+// The transition is between guest rows 287 and 288, even for a subrectangle.
+// A partial copy is also a negative control for resampling the entire surface.
+static void inset_readback(void) {
+    tex_t probe=g_tall_src;
+    id<MTLTexture> image=tex_mtl(&g_tall_src);
+    NVNcopyRegion area={0,0,0,1024,576,1};
+    VERIFY(wd_buffer_inset(&probe,image,0,0,1,&area)==63,"已加高颜色纹理的读回原点");
+    VERIFY(!wd_buffer_inset(&probe,image,1,0,1,&area) && !wd_buffer_inset(&probe,image,0,1,1,&area) &&
+           !wd_buffer_inset(&probe,image,0,0,2,&area),"非首层及多层读回不改坐标");
+    area.yoffset=1;
+    VERIFY(!wd_buffer_inset(&probe,image,0,0,1,&area),"越过原范围的读回不移动");
+    area.yoffset=0;
+    probe.d.samples=4;
+    VERIFY(!wd_buffer_inset(&probe,image,0,0,1,&area),"多采样附件不按普通图片处理");
+    probe.d.samples=1; probe.serial=nvn_new_serial();
+    VERIFY(!wd_buffer_inset(&probe,image,0,0,1,&area),"只有尺寸差但无加高记录的来源不改");
+    probe=g_tall_src;probe.d.height=702;
+    VERIFY(!wd_buffer_inset(&probe,image,0,0,1,&area),"无新增行时原点不动");
+    const unsigned stride=1024*4+256;
+    uint8_t *out=g_pool_t->mem+g_next;
+    REQUIRE(g_next+stride*576<=g_pool_t->size);
+    g_next+=((stride*576+65535)&~(size_t)65535);
+    for (int mode=0;mode<2;mode++) {
+        p_copy_b2t c={0}; c.tex=&g_tall_src; c.src=(uintptr_t)out;
+        c.r=mode?(NVNcopyRegion){17,286,0,64,4,1}:(NVNcopyRegion){0,0,0,1024,576,1};
+        c.row_stride=stride;
+        memset(out,0xcc,stride*c.r.height);
+        nvn_be_sub_begin();copy_t2b(&c);
+        uint64_t f=nvn_be_sub_commit();REQUIRE(nvn_be_wait(f,10000000000ull)); REQUIRE(!mtl_last_commit_error());
+        unsigned errors=0, beyond=0;
+        for (int row=0;row<c.r.height;++row) {
+            uint32_t *p=(uint32_t *)(out+row*stride);
+            for (int x=0;x<c.r.width;++x) errors+=p[x]!=(row+c.r.yoffset<288?RED:GREEN);
+            for (unsigned x=(unsigned)c.r.width;x<stride/4;++x) beyond+=p[x]!=0xccccccccu;
+        }
+        VERIFY(!errors,"原比例读回 %s，中央色界不符像素 %u",mode?"子矩形":"整图",errors);
+        VERIFY(!beyond,"原比例读回，行尾改变 %u",beyond);
+    }
+}
 int main(void) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
@@ -258,6 +324,7 @@ int main(void) {
             uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
             id<MTLTexture> t = tex_mtl(&cd); uint32_t a = t.width > 1300 ? px_at(t, 900, 360) : 0, b = t.width > 1300 ? px_at(t, 1300, 360) : 0;
             VERIFY(t.width == 2346 && a == RED && b == GREEN, "⑪ 同尺寸同矩形拷贝：目的存储宽 %lu（期望随源放宽到 2346），(900, 360) = %08x（期望红）、(1300, 360) = %08x（期望绿）", (unsigned long)t.width, a, b);
+            horizontal_readback(&cs);
         }
         id<MTLTexture> d = resolve(1);
         VERIFY(d.width == 1564 && d.height == 720, "① 源放宽到 1564：解析后目标存储 %lux%lu（期望 1564x720）", (unsigned long)d.width, (unsigned long)d.height);
@@ -433,7 +500,7 @@ int main(void) {
             wd_draw(pr);
             VERIFY(!g_args_dirty[1], "⑳ 连续两笔原比例绘制不重复重建参数");
         }
-        widen_slots(); constant_output();
+        inset_readback(); widen_slots(); constant_output();
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
         return failures != 0;

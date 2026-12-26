@@ -100,6 +100,7 @@ rule	runtime-host	$out/host-fields-test
 rule	runtime-host	android/tests/s2a_test_log_test.c
 rule	runtime-host	$out/s2a-test-log-test
 rule	runtime-host	$out/s2a-test-log-neg
+rule	runtime-host	android/tests/nvn_vk_sparse_heap_test.sh
 rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
 rule	runtime-host	$out/nvn-vk-copy-blocks-test

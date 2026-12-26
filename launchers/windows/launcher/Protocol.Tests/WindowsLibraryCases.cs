@@ -125,7 +125,7 @@ print('request-file='+a.request,file=sys.stderr)
                 check(false, "silent exit 5 must fail");
             }
             catch (LibraryProtocolException error)
-            { check(error.Message.StartsWith("catalog：") && error.Message.Contains("退出码 5") && error.Message.Contains("没有任何输出") && error.Message.Contains("不是 S2Arm 自己退出的"), "silent exit 5: names job, exit code and no output (" + error.Message.Split('\n')[0] + ")"); }
+            { check(error.Message.StartsWith("catalog：") && error.Message.Contains("退出码 5") && error.Message.Contains("没有任何输出") && error.Message.Contains("不是 S2Arm 自己退出的") && error.Message.Contains("主动防御"), "silent exit 5: names job, exit code and no output (" + error.Message.Split('\n')[0] + ")"); }
             var stderrLog = Path.Combine(privateRoot, "logs", "job-stderr.log");
             check(File.Exists(stderrLog) && File.ReadAllText(stderrLog).Contains("catalog（") && File.ReadAllText(stderrLog).Contains("退出码 5"), "silent exit 5 recorded in logs/job-stderr.log");
             using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));

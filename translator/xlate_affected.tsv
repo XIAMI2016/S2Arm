@@ -35546,6 +35546,7 @@ step	cf1f01a4c7e19054	264867feb1e4cf12	1	Maxwell / Ampere 64 位原子 RED / ATO
 step	264867feb1e4cf12	579a14b5ebaf1673	0	Ampere REDUX / MATCH / HMMA / LDSM / MOVM 的跨道读取按任意宿主子组宽度取本 warp 的道（lane & ~31）与活跃字（lane >> 5）：只改宿主子组宽于 32 时的生成（安卓 Adreno 64 宽机上现编的程序）；宿主 32 宽（苹果 Metal、出包库）走原来同一调用、IR 不变，包内键无变化，没扫款（单测 DirectCompiler.Tests 32 宽 64 个常量读源、只取第 0 字不变为证）；宿主小于 32 / 非 32 倍数 / 大于 128 改为具名编译失败。机上旧的现编结果随翻译器身份变化自动不命中、重翻
 release	0.8.4	579a14b5ebaf1673
 release	0.8.5	579a14b5ebaf1673
+release	0.8.6	579a14b5ebaf1673
 step	579a14b5ebaf1673	75e958ddaddc918b	1	BGRA8 家族存储图像按 RGBA8 视图访问（#2662，#3359 接手）：翻译器新增 TextureFormat.Bgra8Unorm 与可选查询 QueryS2AStorageImageFormat（缺省 Unknown，只有安卓直连 DirectGpuAccessor 对 BGRA8 家族事实答 Bgra8Unorm），存储图像声明 Rgba8、imageLoad 后 / imageStore 前互换 R/B。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓影响靠 DirectCompiler 用例、t_nvn_replay、Vulkan 层用例与作者 Adreno 730 真机字节序验证
 step	75e958ddaddc918b	360eb36b6caee56f	1	直连编译 SPIR-V 生成池扩至 8、复用反射 / 档案 / NativeAOT 输入缓冲（#3369 接手）：只改生成调度与缓冲复用，不改译出内容。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓侧靠 DirectCompiler 用例
 step	360eb36b6caee56f	e3755ca325400dc5	7	计算着色器的浮点原子加（RED / ATOM .F32.ADD）在带本仓 spirv_msl.cpp 的 MSL 路（设备 libdsx、出包 libspvc_cli）发 OpAtomicFAddEXT → spvS2AFAddBits：设备内存走原生 atomic_float（Mac：#2436；iOS 随后同改，只动 spirv_msl.cpp，指纹不变），共享内存走单层 CAS 循环。苹果侧 7 款 125304 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 12 键；Vulkan 段不给 fadd_native，安卓照旧 CAS

@@ -20,6 +20,9 @@ static __typeof__(&nvn_gpu_compute_to_graphics) publish_compute;
 - (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
     _after = (NSUInteger)a; _before = (NSUInteger)b; _vis = (NSUInteger)v; _called++;
 }
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    _after = (NSUInteger)a; _before = (NSUInteger)b; _vis = (NSUInteger)v; _called++;
+}
 - (void)endEncoding { _ended++; }
 @end
 
@@ -208,10 +211,76 @@ int main(int argc,char **argv) {
                     TestBarSpy *spy=[TestBarSpy new];
                     enc_r_end_pass(spy);
                     CHECK(spy.called==1 && spy.ended==1,"relaxed draw pass end emits producer barrier and ends encoder");
-                    MTLStages need_before=MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
-                    CHECK((spy.before & need_before)==need_before,"relaxed draw pass end orders Object|Mesh|Fragment|Dispatch|Blit");
+                    MTLStages need_before=MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+                    CHECK((spy.before & need_before)==need_before,"relaxed draw pass end orders Fragment|Dispatch|Blit");
                     CHECK(!(spy.before & MTLStageVertex),"relaxed draw pass end leaves Vertex stage open for overlap");
                     main_barrier_reset();
+                    // Task / mesh stages: ordered by the pass end (DM_NVN_MESH_WAIT_LATE=0, iPhone), or by one wait before the first draw whose stages read what those passes made
+                    MTLStages om=MTLStageObject | MTLStageMesh;
+                    CHECK((spy.before & om)==(mesh_wait_late()?0:om),"pass end orders Object|Mesh only without the late wait");
+                    NvShader *ms=[NvShader new]; ms->stage=0; ms->rf.nb=1; ms->rf.b=calloc(1,sizeof *ms->rf.b);
+                    REQUIRE(ms->rf.b && g_ntreg==0 && !g_treg); g_treg=calloc(8,sizeof *g_treg); REQUIRE(g_treg); g_ntreg=8; g_treg[5].ok=1; g_treg[5].t.serial=77; S.img[0][3]=5;
+                    struct { const char *what; int kind, relaxed, mem, n; uint64_t ser; int wait; } t[]={
+                        {"buffers only, no memory written: no wait",NVN_RB_SBUFP,1,0,1,77,0},
+                        {"memory written by an earlier pass: waits",NVN_RB_SBUFP,1,1,1,77,1},
+                        {"samples an earlier pass's attachment: waits",NVN_RB_IMG,1,0,1,77,1},
+                        {"samples another texture: no wait",NVN_RB_IMG,1,0,1,78,0},
+                        {"more attachments than fit: waits",NVN_RB_IMG,1,0,65,78,1},
+                        {"texture handle from a buffer: waits",NVN_RB_TEXU,1,0,1,78,1},
+                        {"whole texture pool: waits",NVN_RB_TEXP,1,0,1,78,1},
+                        {"pass began with the full barrier: no wait",NVN_RB_IMG,0,1,1,77,0} };
+                    for(unsigned i=0;i<sizeof t/sizeof *t;i++) {
+                        ms->rf.b[0].kind=(uint8_t)t[i].kind; ms->rf.b[0].reg=3; g_pass_relaxed=t[i].relaxed; g_mem_since=t[i].mem; g_rt_since_n=t[i].n; g_rt_since[0]=(rt_id){.ser=t[i].ser};
+                        memset(g_mesh_wait,0,sizeof g_mesh_wait);
+                        TestBarSpy *w=[TestBarSpy new]; mesh_wait_before(w,nil,ms); mesh_wait_before(w,nil,ms);
+                        unsigned want=mesh_wait_late()?(unsigned)t[i].wait:0;
+                        CHECK(w.called==want,t[i].what);   // twice asked, at most one wait a pass
+                        {   // counted: a wait once under its why; a draw without one each time it is asked; nothing outside a relaxed pass or with the late wait off
+                            const int lr=mesh_wait_late() && t[i].relaxed, why=!want?0:t[i].mem?2:t[i].kind==NVN_RB_IMG && t[i].n<=64?3:5;
+                            CHECK(g_mesh_wait[1]==(uint64_t)(lr && !want ? 2 : 0) && g_mesh_wait[2]+g_mesh_wait[3]+g_mesh_wait[4]+g_mesh_wait[5]==(uint64_t)!!want && (!why || g_mesh_wait[why]==1),
+                                  "late-wait counters: draws without a wait, the wait under its why");
+                        }
+                        if(want) CHECK(w.after==(NSUInteger)MTLStageAll && w.before==(NSUInteger)om,"the wait covers every earlier pass, before Object|Mesh");
+                    }
+                    // Two texture objects over one storage with one description are one Metal texture (alias_key_of): drawing through A and sampling through B reads what the pass drew
+                    pool_t *pool=calloc(1,sizeof *pool); void *mem=NULL; REQUIRE(pool && !posix_memalign(&mem,16384,1<<20)); memset(mem,0,1<<20);
+                    *pool=(pool_t){.magic=MAGIC('P','O','O','L'),.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED,.mem=mem,.size=1<<20};
+                    static tex_t o[3];   // A, B over A's storage, C elsewhere in the pool
+                    for(int i=0;i<3;i++) { o[i].magic=MAGIC('T','E','X',0); o[i].serial=nvn_new_serial(); o[i].pool=pool; o[i].off=i==2?1<<19:0; o[i].mem=(uint8_t *)mem+o[i].off;
+                        o[i].d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,.width=64,.height=64,.depth=1,.levels=1,.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE|(i==1?NVN_TEXTURE_FLAGS_IMAGE:0)};
+                        nvn_tex_layout(&o[i].d,&o[i].L); nvn_be_tex_init(&o[i]); }
+                    REQUIRE(tex_mtl(&o[0])); id<MTLTexture> mb=tex_mtl(&o[1]), ma=tex_mtl(&o[0]), mc=tex_mtl(&o[2]);   // B adds the image use: both names move to the upgraded texture
+                    REQUIRE(ma && ma==mb && mc && mc!=ma && o[0].serial!=o[1].serial);
+                    // Which bindings of a pass's fragment shader leave written memory behind for a later mesh stage
+                    const struct { int kind, rw; const char *what; } wr[]={ {NVN_RB_SBUFP,1,"storage slot"}, {NVN_RB_GMEM,1,"raw pool table"}, {NVN_RB_IMG,1,"image slot"},
+                        {NVN_RB_SBUFU,1,"storage buffer whose address is in a uniform buffer"}, {NVN_RB_SBUFQ,1,"storage buffer whose address is a push constant"},
+                        {NVN_RB_TEXP,1,"image pool"}, {NVN_RB_SBUFU,0,"read-only storage buffer"}, {NVN_RB_GMEM,0,"raw pool table only read (its lookup hints are the host's)"} };
+                    for(unsigned i=0;i<sizeof wr/sizeof *wr;i++) {
+                        NvShader *fs=[NvShader new]; fs->stage=1; fs->rf.nb=1; fs->rf.b=calloc(1,sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+                        fs->rf.b[0].kind=(uint8_t)wr[i].kind; fs->rf.b[0].rw=(uint8_t)wr[i].rw; NvProg *wp=[NvProg new]; wp->sh[1]=fs;
+                        g_pass_swrite=g_pass_writes=g_pass_buf_rt=g_mem_since=0; swrite_note(wp); mesh_wait_note_pass();
+                        char say[160]; snprintf(say,sizeof say,"pass with a %s binding, rw %d: memory written for later mesh stages",wr[i].what,wr[i].rw);
+                        CHECK(g_mem_since==(mesh_wait_late() && wr[i].rw),say);
+                    }
+                    g_pass_swrite=g_pass_writes=g_mem_since=0;
+                    ms->rf.b[0].kind=NVN_RB_IMG;
+                    for(int i=0;i<3;i++) {
+                        g_treg[5].t=o[i]; g_pass_relaxed=1; g_mem_since=0; g_rt_since_n=0; rt_since_add(&o[0]);
+                        memset(g_mesh_wait,0,sizeof g_mesh_wait);
+                        TestBarSpy *w=[TestBarSpy new]; mesh_wait_before(w,nil,ms);
+                        CHECK(!mesh_wait_late() || g_mesh_wait[i==0?3:i==1?4:1]==1,"late-wait counter: the same serial, through overlapping storage, or no wait");
+                        CHECK(w.called==(unsigned)(mesh_wait_late() && i<2),i==0?"samples the attachment itself: waits":i==1?"samples the attachment through another texture object over its storage: waits":"samples another storage of the same pool: no wait");
+                    }
+                    // Objects over part of the attachment's storage start at another offset (a mip or a layer of it, another view): they read what the pass drew there; right after its end they do not
+                    for(int i=0;i<2;i++) {
+                        tex_t part={.serial=nvn_new_serial(),.pool=pool,.off=i?o[0].off+(int64_t)o[0].L.size:o[0].off+(int64_t)o[0].L.size/2}; part.L.size=o[0].L.size;
+                        g_treg[5].t=part; g_pass_relaxed=1; g_mem_since=0; g_rt_since_n=0; rt_since_add(&o[0]);
+                        memset(g_mesh_wait,0,sizeof g_mesh_wait);
+                        TestBarSpy *w=[TestBarSpy new]; mesh_wait_before(w,nil,ms);
+                        CHECK(!mesh_wait_late() || g_mesh_wait[i?1:4]==1,"late-wait counter: part of the storage waits under overlapping storage, beside it goes without");
+                        CHECK(w.called==(unsigned)(mesh_wait_late() && !i),i?"samples an object right after the attachment's storage: no wait":"samples an object over part of the attachment's storage at another offset: waits");
+                    }
+                    g_ntreg=0; free(g_treg); g_treg=NULL; S.img[0][3]=0; g_rt_since_n=g_mem_since=g_pass_relaxed=0; free(ms->rf.b); ms->rf.b=NULL; ms->rf.nb=0;
                 }
             }
         }

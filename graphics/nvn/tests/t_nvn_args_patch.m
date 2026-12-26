@@ -25,11 +25,12 @@ static NvShader *cb_shader(int extra_kind) {
     return sh;
 }
 static uint64_t slot(NvShader *sh, int i) { return ((const uint64_t *)((const uint8_t *)sh->ab_buf.contents + sh->ab_off))[i]; }
-static uint32_t table_at(NvShader *sh, int index) {
-    uint64_t g = slot(sh, 1);
+static uint32_t table_word(uint64_t g, int index) {
     for (NSArray *list in @[g_sub_arenas, g_arenas]) for (NvArena *a in list) if (g >= a->gpu && g < a->gpu + a->len) return ((const uint32_t *)(a->cpu + (g - a->gpu)))[index];
     REQUIRE(!"界长表地址不在任何暂存块里"); return 0;
 }
+static uint32_t table_at(NvShader *sh, int index) { return table_word(slot(sh, 1), index); }
+static float bias_at(NvShader *sh) { uint32_t w = table_word(slot(sh, 2), 3); float f; memcpy(&f, &w, 4); return f; }
 static uint32_t table0(NvShader *sh) { return table_at(sh, 0); }
 static void bind_cb0(uint64_t addr, uint64_t size) { p_bind_buf b = {1, 0, addr, size}; state_op(OP_BIND_UBO, &b, sizeof b); }
 static void fixed_records(void) {
@@ -92,6 +93,30 @@ static void fixed_records(void) {
     state_reset(); args_dirty_all();
 }
 
+static void sampler_modes(void) {
+    int old = g_red_emu;
+    const int positions[] = {0, 63, 64, 71};
+    for (int j = 0; j < 4; ++j) {
+        int i = positions[j], sid = 150+j;
+        NvShader *fs = [NvShader new]; fs->stage = 1;
+        fs->rf.nb = i+1; fs->rf.b = calloc(i+1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+        fs->rf.b[i] = (nvn_rbind){.kind=NVN_RB_SAMPI, .reg=sid};
+        samp_par sp = {.minf=1,.magf=1,.reduction=1,.lod_max=10,.aniso=1};
+        nvn_be_reg_samp(sid,&sp);
+        g_red_emu = 0;
+        VERIFY(se_need(fs,1) == 0, "原生归约不模拟，绑定 %d",i);
+        g_red_emu = 1;
+        VERIFY(se_need(fs,1) == SE_RD, "同一描述符需要模拟归约，绑定 %d",i);
+        sp.reduction = 0; sp.ws = 5; sp.border[1] = 0.25f;
+        nvn_be_reg_samp(sid,&sp);
+        g_red_emu = 0;
+        VERIFY(se_need(fs,1) == SE_RD,"同号重登记自定义边框，绑定 %d",i);
+        sp.ws = 1; nvn_be_reg_samp(sid,&sp);
+        VERIFY(!se_need(fs,1),"同号重登记普通采样器，绑定 %d",i);
+    }
+    g_red_emu = old;
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
     setenv("DM_NVN_ENC_THREAD", "0", 0); setenv("DM_PRESENT_LINK", "0", 1);
@@ -103,6 +128,32 @@ int main(void) { @autoreleasepool {
     bind_cb0((uint64_t)(uintptr_t)pool, 4096); args_dirty_all(); encode_args(nil, sh, 1, 0);
     uint64_t A = slot(sh, 0);
     VERIFY(g_stat_args_enc == e0 + 1 && table0(sh) == 256, "① 整块编：整块 +%llu（期望 1）、界长表 %u（期望 256）", (unsigned long long)(g_stat_args_enc - e0), table0(sh));
+    if (rec_on() && !g_m3) {
+        // The encoder thread only sees published blocks. Reading the open block
+        // after these writes measures actual table commands, not a hit counter.
+        rec_publish();
+        enc_r_args(nil, MTLRenderStageFragment, A, 8);
+        REQUIRE(g_rb_cur && g_rb_cur->n == 1);
+        enc_r_args(nil, MTLRenderStageFragment, A, 8);
+        VERIFY(g_rb_cur->n == 1, "⑭ 相同片元表地址只录一次");
+        enc_r_args(nil, MTLRenderStageFragment, A, 9);
+        enc_r_args(nil, MTLRenderStageFragment, A+256, 8);
+        int n = g_rb_cur->n;
+        VERIFY(n == 3 && g_rb_cur->r[n-1].op == RO_T_ADDR &&
+               g_rb_cur->r[n-1].a[1] == A+256 && g_rb_cur->r[n-1].a[2] == 8,
+               "⑭a 槽号、地址各自参与比对");
+        geo_lane(0);
+        enc_r_args(nil, MTLRenderStageFragment, A+256, 8);
+        VERIFY(g_rb_cur->n == n+1, "⑭b 换录制通道后必须重新写入");
+        n = g_rb_cur->n;
+        int cache = g_vbuf_cache; g_vbuf_cache = 0;
+        enc_r_args(nil, MTLRenderStageFragment, A+256, 8);
+        enc_r_args(nil, MTLRenderStageFragment, A, 8);
+        g_vbuf_cache = cache;
+        enc_r_args(nil, MTLRenderStageFragment, A+256, 8);
+        VERIFY(g_rb_cur->n == n+3, "⑭c 禁用缓存的写也要更新或废弃旧记录");
+        args_dirty_all(); encode_args(nil, sh, 1, 0);
+    }
     e0 = g_stat_args_enc; p0 = g_stat_args_patch;
     bind_cb0((uint64_t)(uintptr_t)pool + 8192, 512); encode_args(nil, sh, 1, 0);
     VERIFY(g_stat_args_patch == p0 + 1 && g_stat_args_enc == e0, "② 只换 cb0：打补丁 +%llu、整块 +%llu（期望 1 / 0）", (unsigned long long)(g_stat_args_patch - p0), (unsigned long long)(g_stat_args_enc - e0));
@@ -165,7 +216,7 @@ int main(void) { @autoreleasepool {
         bind_cb0((uint64_t)(uintptr_t)pool + 16384, 256); args_dirty_all();
         encode_args(nil, sh, 1, 0);
     }
-    // ⑫ 只在 UV 变换关闭时复用常驻零表。LOD 偏置表仍重编。
+    // ⑫ 只在 UV 变换关闭时复用常驻零表。只读已绑定采样器的偏置表不随统一缓冲改变。
     {
         NvShader *uv = cb_shader(NVN_RB_UVX);
         for (int mode = 0; mode < 4; mode++) {
@@ -177,13 +228,42 @@ int main(void) { @autoreleasepool {
             e0 = g_stat_args_enc; p0 = g_stat_args_patch;
             bind_cb0((uint64_t)(uintptr_t)pool + 4096, 512);
             encode_args(nil, stage, 1, 0);
-            int fixed = mode == 0;
+            int fixed = mode == 0 || mode == 3;
             VERIFY(g_stat_args_patch == p0 + fixed && g_stat_args_enc == e0 + !fixed &&
                    slot(stage, 0) == A + 4096 && table0(stage) == 32 && old_table && slot(stage, 2) == old_table,
                    "⑫ 辅助表档 %d，补丁期望 %d、实 %llu，整块 %llu", mode, fixed,
                    (unsigned long long)(g_stat_args_patch-p0), (unsigned long long)(g_stat_args_enc-e0));
         }
         g_wd_uvx = 0; g_wd_uvext = 0;
+    }
+    // ⑬ 取非零偏置，验证重用的是本遍的实际表。改采样器、重登记、读统一缓冲里的句柄都不能沿用它。
+    {
+        NvShader *stage = cb_shader(NVN_RB_LB);
+        stage->arg_len = 32; stage->rf.nb = 4;
+        stage->rf.b = realloc(stage->rf.b, 4 * sizeof *stage->rf.b); REQUIRE(stage->rf.b);
+        stage->rf.b[3] = (nvn_rbind){.kind=NVN_RB_SAMP, .aid=3, .reg=6};
+        int old_emu = g_lb_emu; g_lb_emu = 1;
+        samp_par a = {.lod_bias=0.5f}, b = {.lod_bias=1.25f};
+        nvn_be_reg_samp(104,&a); nvn_be_reg_samp(105,&b);
+        p_bind_handles sampler = {.stage=1, .first=6, .n=1};
+        sampler.h[0] = 104ull << 20;
+        state_op(OP_BIND_SAMP, &sampler, sizeof sampler);
+        args_dirty_all(); encode_args(nil,stage,1,0);
+        uint64_t tab = slot(stage,2); VERIFY(bias_at(stage) == 0.5f, "⑬ 前置：实际偏置 0.5");
+        p0 = g_stat_args_patch; e0 = g_stat_args_enc;
+        bind_cb0((uint64_t)(uintptr_t)pool+256,128); encode_args(nil,stage,1,0);
+        VERIFY(g_stat_args_patch == p0+1 && g_stat_args_enc == e0 && slot(stage,2) == tab &&
+               slot(stage,0) == A+256 && table0(stage) == 8, "⑬ 仅换常量，非零偏置表不动");
+        e0 = g_stat_args_enc;
+        sampler.h[0] = 105ull << 20; state_op(OP_BIND_SAMP,&sampler,sizeof sampler);
+        bind_cb0((uint64_t)(uintptr_t)pool,128); encode_args(nil,stage,1,0);
+        VERIFY(slot(stage,2) != tab && bias_at(stage) == 1.25f && g_stat_args_enc == e0+1,"⑬a 换采样器重编");
+        tab = slot(stage,2); e0 = g_stat_args_enc; nvn_be_reg_samp(105,&a);
+        bind_cb0((uint64_t)(uintptr_t)pool+512,128); encode_args(nil,stage,1,0);
+        VERIFY(slot(stage,2) != tab && bias_at(stage) == 0.5f && g_stat_args_enc == e0+1,"⑬b 同号重登记重编");
+        stage->rf.b[3].kind = NVN_RB_SAMPU; stage->ab_patch = 0;
+        VERIFY(!args_ubo_patchable(stage),"⑬c 常量里读采样器不复用");
+        g_lb_emu = old_emu;
     }
     // ⑦ DRV0 / DRV2 驱动常量段按暂存代号缓存：SSBO/句柄未变时强制重编直接复用原 GPU 指针，变更或换暂存代号时立刻失效重建
     NvShader *ds = [NvShader new]; ds->stage = 1; ds->arg_len = 16; strcpy(ds->key, "t_drv_cache");
@@ -275,6 +355,7 @@ int main(void) { @autoreleasepool {
                "⑩ 表要补长 %d / 脏页代号变 %d / 换提交 %d / 渲染写代号变 %d / 挡下的条目换帧 %d（同帧 %d）/ 未写目标有待判 %d（无待判 %d）/ 脏条目 %d / 复原 %d（期望 0/0/0/0/0（1）/0（1）/0/1）",
                grow, seen_dirty, seen_sub, seen_ser, left, left_same_frame, unw, unw_same, dirty, pool_gpu_settled());
     }
+    sampler_modes();
   }
     printf("%s t_nvn_args_patch：%u 项，失败 %u\n", failures ? "✗" : "✓", checks, failures); return failures ? 1 : 0;
 }

@@ -84,6 +84,13 @@ static _Atomic int g_fg, g_surface, g_stop, g_kick;
 static _Atomic uint64_t g_ticks, g_last_tick_ns;
 #endif
 static _Atomic unsigned g_hist[S2A_TURBO_NBUCKET];       // 帧间隔直方图，监控线程每 5 秒取走
+static _Atomic uint64_t g_gpu_work_ns, g_gpu_samples;     // 已完成帧 GPU 渲染耗时累计（ns）与样本数
+
+void s2a_gpu_turbo_gpu_time(uint64_t gpu_ns) {
+    if (!gpu_ns || atomic_load(&g_stop) || !atomic_load(&g_fg) || !atomic_load(&g_surface)) return;
+    atomic_fetch_add_explicit(&g_gpu_work_ns, gpu_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_gpu_samples, 1, memory_order_relaxed);
+}
 
 void s2a_gpu_turbo_present(uint64_t period_ns) {
     if (atomic_load(&g_stop) || !atomic_load(&g_fg) || !atomic_load(&g_surface)) return;
@@ -102,6 +109,7 @@ static const char *why_text(int why) {
     case S2A_TURBO_WHY_IDLE: return "没在出图";
     case S2A_TURBO_WHY_CAP_DROP: return "系统在压上限";
     case S2A_TURBO_WHY_NO_GAIN: return "没有收益";
+    case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU";
     default: return "-";
     }
 }
@@ -264,6 +272,8 @@ static void *gpu_turbo_main(void *arg) {
                 .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
                 .foreground = !idle_now && atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
+                .gpu_work_ns = atomic_load_explicit(&g_gpu_work_ns, memory_order_relaxed),
+                .gpu_samples = atomic_load_explicit(&g_gpu_samples, memory_order_relaxed),
             };
             const int want = s2a_turbo_step(&state, &in);
             if (want != active) {
@@ -384,6 +394,7 @@ void s2a_gpu_turbo_test_reset(void) {
     atomic_store(&g_kick, 0); atomic_store(&g_ticks, 0);
     atomic_store(&g_last_tick_ns, 0);
     for (int i = 0; i < S2A_TURBO_NBUCKET; i++) atomic_store(&g_hist[i], 0);
+    atomic_store(&g_gpu_work_ns, 0); atomic_store(&g_gpu_samples, 0);
     pthread_mutex_unlock(&mu);
 }
 #endif

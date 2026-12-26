@@ -306,9 +306,11 @@ struct SegmentedChoice: View {
                                 .contentShape(RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
+                        .disabled(!option.enabled)
+                        .opacity(option.enabled ? 1 : 0.45)
                         .accessibilityLabel(label + ", " + option.label)
                         .accessibilityAddTraits(chosen ? .isSelected : [])
-                        .shellTarget(targetPrefix + option.id, enabled: enabled, radius: 8) { change(option.id) }
+                        .shellTarget(targetPrefix + option.id, enabled: enabled && option.enabled, radius: 8) { change(option.id) }
                     }
                 }
             }

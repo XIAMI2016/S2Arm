@@ -11584,6 +11584,10 @@
   "en": "Prebuilt pipelines were only partly made this time ({0}); scenes that were not compiled are compiled on the device the first time they appear"
  },
  {
+  "source": "这次有 {0} 支计算管线没编成，用到它们的画面第一次遇到要手机现编",
+  "en": "{0} compute pipelines were not compiled this time; scenes that use them are compiled on the device the first time they appear"
+ },
+ {
   "source": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",
   "en": "The game still works; only the scenes that were not compiled are compiled on the device the first time they appear, so the start stutters a little and uses more power (compiled ones are remembered). Please export diagnostics and send them to us; once fixed, exporting again will include them all."
  },
@@ -11762,5 +11766,9 @@
  {
   "source": "包已经生成、能装上，但这款游戏的着色器没能编出来，装上后画面可能是黑屏（声音照常）。请导出诊断附上反馈给我们，修好后重新出包。",
   "en": "The package was created and can be installed, but this game's shaders could not be built, so the screen may stay black after you install it (sound still plays). Please export a diagnostic report and send it to us; once it is fixed, export the game again."
+ },
+ {
+  "source": "此版本没有可用的社区满屏补丁。可选通用满屏，重启游戏后生效。",
+  "en": "This version has no community full screen patch. Select Built-in and restart the game."
  }
 ]

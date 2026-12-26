@@ -42,11 +42,43 @@ static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int s
     return s;
 }
 
+// 回放和前瞻共用新键，预热读回外部键。两边都必须排除未读的顶点和普通遍禁用的混合；
+// 整数附件不混合，合并遍则按另给的映射读逻辑槽，不裁剪混合状态。
+static void check_key_inputs(void) {
+    static typeof(S) saved; memcpy(&saved, &S, sizeof S);
+    NvShader *vs = [NvShader new], *fs = [NvShader new];
+    vs->rf.nv = 2; vs->rf.v[0].nvn = 2; vs->rf.v[1].nvn = 5;
+    fs->rf.color_known = 1; fs->rf.color_mask = 0xd;
+    uint32_t cf[8] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatR32Uint, MTLPixelFormatRGBA16Float };
+    S.nattr = 6; S.attr[2].stream = 3; S.attr[5].stream = 3; S.attr[1].stream = 4;
+    S.stream[3].stride = 32; S.stream[4].stride = 48;
+    S.color.blend_en = 0x17; S.chmask.mask = 0xfffff;
+    for (int i = 0; i < 8; i++) { S.blend[i].target = i; S.blend[i].src_rgb = 2; S.blend[i].adv_normdst = 1; }
+    for (int merged = 0; merged < 2; merged++) {
+        pso_key a, b;
+        pso_key_fill(&a, vs, fs, cf, 0, 0, 1, merged);
+        VERIFY(a.attr[1].stream == 0 && a.stream[4].stride == 0 && a.attr[2].stream == 3 &&
+               a.attr[5].stream == 3 && a.stream[3].stride == 32, "新键保留共用的流，去掉未读属性和流（合并 %d）", merged);
+        VERIFY(a.blend_en == (merged ? 0x17 : 1) && a.chmask == (merged ? 0xfffff : 0xff0f) &&
+               a.blend[0].src_rgb == 2 && a.blend[0].adv_normdst == 0 &&
+               a.blend[1].src_rgb == (merged ? 2 : 0) && a.blend[2].src_rgb == (merged ? 2 : 0) &&
+               a.blend[3].src_rgb == (merged ? 2 : 0) && a.blend[4].target == (merged ? 4 : 0),
+               "未写附件、整数附件、关闭混合和无附件的槽（合并 %d）", merged);
+        b = a; b.attr[1] = S.attr[1]; b.stream[4] = S.stream[4];
+        b.chmask = S.chmask.mask; b.blend_en = S.color.blend_en;
+        for (int i = 0; i < 8; i++) { b.blend[i] = S.blend[i]; b.blend[i].adv_normdst = 0; }
+        pso_key_norm(&b, vs, fs, merged);
+        VERIFY(!memcmp(&a, &b, sizeof a), "外部记录归一后与新键逐字节相同（合并 %d）", merged);
+    }
+    memcpy(&S, &saved, sizeof S);
+}
+
 int main(void) {
     @autoreleasepool {
         char user[] = "/tmp/t_pso_lookahead_XXXXXX"; int fd = mkstemp(user); REQUIRE(fd >= 0); close(fd); setenv("DM_PSO_USER", user, 1);
         char map[] = "/tmp/t_pso_lookahead_map_XXXXXX"; fd = mkstemp(map); REQUIRE(fd >= 0); close(fd); setenv("DM_NVN_SHMAP", map, 1);
         mtl_init();
+        check_key_inputs();
         NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&e]; REQUIRE(lib);
         NvShader *vs = shader(lib, @"v0", "aaaaaaaaaaaaaaaa_b", 0), *fa = shader(lib, @"fa", "cccccccccccccccc_b", 1), *fb = shader(lib, @"fb", "dddddddddddddddd_b", 1);
         memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;

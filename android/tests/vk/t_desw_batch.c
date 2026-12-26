@@ -19,6 +19,7 @@
 //      b) Large blocklinear followed by host nvn_gpu_tex_upload sub-rect overwrite (flushes before upload)
 //      c) Host nvn_gpu_tex_upload followed by large blocklinear overwrite (blocklinear wins)
 //      d) nvn_gpu_cmd_abort with pending deswizzle batch (0 leaks / 0 VVL errors)
+//   release-0/1: release after enqueue vs before recording, with the texture upload pool off/on.
 #include "nvn_backend.h"
 #include "vk_die.h"
 #include "nvn_plat_vk.h"
@@ -31,12 +32,15 @@
 #include <string.h>
 
 extern void nvn_vk_dbg_desw_stat(uint64_t out[8], int reset) __attribute__((weak));
+extern void nvn_vk_dbg_tex_pool_stat(uint64_t out[8], int reset);
+extern uint32_t nvn_gpu_vk_test_cmd_nrefs(nvn_gpu_cmd cmd);
 extern uint64_t nvn_gpu_vk_test_deswizzle_count(void);
 
 static nvn_gpu_err err;
 static int g_dq_mode = 1;
 static int g_desw_batch_flag = -1;
 static int g_desw_min_kb_flag = -1;
+static int g_tex_upload_pool = -1;
 static unsigned g_failures = 0;
 static uint64_t g_sig = 0;
 
@@ -121,6 +125,7 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_dq")) return g_dq_mode;
     if (!strcmp(n, "nvk_desw_batch") && g_desw_batch_flag >= 0) return g_desw_batch_flag;
     if (!strcmp(n, "nvk_desw_min_kb") && g_desw_min_kb_flag >= 0) return g_desw_min_kb_flag;
+    if (!strcmp(n, "nvk_tex_upload_pool") && g_tex_upload_pool >= 0) return g_tex_upload_pool;
     return d;
 }
 #include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
@@ -470,12 +475,86 @@ static void case_ordering_and_abort(void) {
     nvn_gpu_tex_release(tex);
 }
 
+static void case_release(void) {
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.format = NVN_FORMAT_RGBA8;
+    td.d.width = td.d.height = 128;
+    td.d.depth = td.d.levels = 1;
+    td.usage = NVN_GPU_TEX_SAMPLED;
+    nvn_texlayout L;
+    nvn_tex_layout(&td.d, &L);
+    uint8_t *raw = malloc((size_t)L.size);
+    REQUIRE(raw && nvn_vk_dbg_desw_stat);
+    nvn_gpu_cmd cmd = NULL;
+    nvn_gpu_tex tex = NULL;
+
+    // A view keeps storage alive so this really tests a released handle, never a freed pointer.
+    nvn_gpu_view view = NULL;
+    GPU(nvn_gpu_tex_create(&td, &tex, &err));
+    GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    memset(raw, 0x37, (size_t)L.size);
+    nvn_gpu_tex_release(tex);
+    nvn_gpu_rc rejected = nvn_gpu_tex_upload_blocklinear(cmd, tex, 0, 0, &L, raw, L.size);
+    CHECK(rejected.code == NVN_GPU_E_ARG && !nvn_gpu_cmd_record_ok(cmd),
+          "release before record: expected sticky E_ARG, got %d", rejected.code);
+    nvn_gpu_cmd_abort(cmd);
+    nvn_gpu_view_release(view);
+
+    for (int host = 0; host <= 1; host++) {
+        const char *trigger = host ? "host-upload" : "commit";
+        nvn_gpu_tex live = NULL;
+        GPU(nvn_gpu_tex_create(&td, &tex, &err));
+        GPU(nvn_gpu_tex_create(&td, &live, &err));
+        GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        nvn_vk_dbg_desw_stat(NULL, 1);
+        nvn_vk_dbg_tex_pool_stat(NULL, 1);
+        obs_reset();
+        memset(raw, 0x37, (size_t)L.size);
+        uint32_t refs = nvn_gpu_vk_test_cmd_nrefs(cmd);
+        GPU(nvn_gpu_tex_upload_blocklinear(cmd, tex, 0, 0, &L, raw, L.size));
+        uint64_t st[8], tp[8];
+        nvn_vk_dbg_desw_stat(st, 0);
+        REQUIRE(st[1] == 1 && st[2] == 0);  // 64 KiB > 16 KiB, queued and still pending
+        REQUIRE(nvn_gpu_vk_test_cmd_nrefs(cmd) == refs + 1);
+        nvn_gpu_tex_release(tex);
+
+        // A second blocklinear upload stays pending. A host upload must flush the first now.
+        memset(raw, 0xA9, (size_t)L.size);
+        if (host) nvn_gpu_tex_upload(cmd, live, 0, 0, NULL, raw, 128 * 4, 128 * 128 * 4);
+        else GPU(nvn_gpu_tex_upload_blocklinear(cmd, live, 0, 0, &L, raw, L.size));
+        nvn_vk_dbg_desw_stat(st, 0);
+        CHECK(st[2] == (unsigned)host, "%s: wrong pre-commit flush count %llu", trigger, (unsigned long long)st[2]);
+        // Host flush adds the deswizzle output buffer and both host-copy handles.
+        CHECK(nvn_gpu_vk_test_cmd_nrefs(cmd) == refs + (host ? 4u : 2u),
+              "%s: unexpected reference count %u (base %u)", trigger, nvn_gpu_vk_test_cmd_nrefs(cmd), refs);
+        submit_and_wait(cmd);
+        nvn_vk_dbg_desw_stat(st, 0);
+        nvn_vk_dbg_tex_pool_stat(tp, 0);
+        unsigned dispatches = atomic_load(&obs_dispatches), copies = atomic_load(&obs_copy_b2i);
+        CHECK(st[2] == 1 && dispatches == 2u - host && copies == 2,
+              "%s: expected one wave and both copies, got %llu/%u/%u", trigger,
+              (unsigned long long)st[2], dispatches, copies);
+        CHECK(tp[0] == (g_tex_upload_pool ? 2u : (unsigned)host),
+              "%s: pool=%d unexpected upload count %llu", trigger, g_tex_upload_pool, (unsigned long long)tp[0]);
+        verify_subresource(live, &td.d, raw, 0, 0, trigger);
+        nvn_gpu_tex_release(live);
+        printf("release pool=%d flush=%s copies=%u rejected=%d\n", g_tex_upload_pool, trigger, copies, rejected.code);
+    }
+    free(raw);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "default";
     if (!strcmp(mode, "0")) { g_desw_batch_flag = 0; }
     else if (!strcmp(mode, "1")) { g_desw_batch_flag = 1; g_desw_min_kb_flag = 16; }
     else if (!strcmp(mode, "default")) { g_desw_batch_flag = -1; g_desw_min_kb_flag = -1; }
-    else { fprintf(stderr, "usage: %s [default|0|1]\n", argv[0]); return 64; }
+    else if (!strcmp(mode, "release-0") || !strcmp(mode, "release-1")) {
+        g_tex_upload_pool = !strcmp(mode, "release-1");
+        g_desw_batch_flag = 1;
+        g_desw_min_kb_flag = 16;
+    } else { fprintf(stderr, "usage: %s [default|0|1|release-0|release-1]\n", argv[0]); return 64; }
     if (getenv("S2A_TEST_NVK_DQ")) g_dq_mode = atoi(getenv("S2A_TEST_NVK_DQ")) != 0;
 
     struct s2a_vk_device dev = {0};
@@ -488,15 +567,19 @@ int main(int argc, char **argv) {
     nvn_gpu_open_desc od = { .host_device = &dev, .app_label = "desw-batch" };
     GPU(nvn_gpu_open(&od, &err));
 
-    const int expect_on = strcmp(mode, "0") != 0;
-    case_small_burst(expect_on);
-    case_large_burst(expect_on);
-    case_mixed_and_3d(expect_on);
-    case_cap_autoflush(expect_on);
-    case_ordering_and_abort();
+    if (g_tex_upload_pool >= 0) {
+        case_release();
+    } else {
+        const int expect_on = strcmp(mode, "0") != 0;
+        case_small_burst(expect_on);
+        case_large_burst(expect_on);
+        case_mixed_and_3d(expect_on);
+        case_cap_autoflush(expect_on);
+        case_ordering_and_abort();
+    }
 
     GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev, 1);
-    printf("desw-batch mode=%s dq=%d cases=5 failures=%u\n", mode, g_dq_mode, g_failures);
+    printf("desw-batch mode=%s dq=%d cases=%d failures=%u\n", mode, g_dq_mode, g_tex_upload_pool >= 0 ? 3 : 5, g_failures);
     return g_failures ? 1 : 0;
 }

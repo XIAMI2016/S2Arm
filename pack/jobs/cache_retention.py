@@ -440,9 +440,8 @@ def trim_build_caches(run_s2arm, *, current_gid=None, share=None, now=None, free
         free = free_bytes() if free_bytes else shutil.disk_usage(run_s2arm).free
     except OSError:
         return dict(capBytes=None, totalBytes=total, removedEntries=0, freedBytes=0, error='disk_usage')
-    if cap_bytes is None:   # 出包机 / 开发机要留更多份解包缓存时用 S2A_BUILD_CACHE_CAP_GB 放宽（同 S2A_BUILD_CACHE_SHARE；玩家端不设）
-        gb = os.environ.get('S2A_BUILD_CACHE_CAP_GB')
-        cap_bytes = int(float(gb) * 1024**3) if gb else BUILD_CACHE_CAP_BYTES
+    if cap_bytes is None:   # 固定 30 GiB，不设环境变量开关
+        cap_bytes = BUILD_CACHE_CAP_BYTES
     cap = min(int(share * (free + total)), cap_bytes)
     removed = freed = 0
     cur = (current_gid or '').lower()

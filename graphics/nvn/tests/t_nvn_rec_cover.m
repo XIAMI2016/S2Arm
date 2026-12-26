@@ -69,6 +69,69 @@ static unsigned cover(Protocol *p, Class cls, const SEL *refs, size_t nref, unsi
 - (void)dispatchThreads:(MTLSize)n threadsPerThreadgroup:(MTLSize)t { self.n = n; self.t = t; }
 @end
 
+// 固定参数与事件顺序由探针核对，实际入口和回放都走生产代码。
+// 两张不同的表交替使用。地址、索引缓冲、实例起点都保留高位。
+typedef struct { unsigned next, count, done; } Sequence;
+@interface IndexedProbe : NSObject { @public Sequence *seq; unsigned table; } @end
+@implementation IndexedProbe
+- (void)setAddress:(uint64_t)gpu atIndex:(NSUInteger)i {
+    REQUIRE(!seq->done && seq->next < seq->count && table == seq->next % 2);
+    REQUIRE(gpu == 0x1012345000ull + seq->next * 4096 && i == 17 - seq->next);
+    seq->next++;
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t
+        indexBuffer:(uint64_t)gpu indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)cnt
+        baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
+    REQUIRE(seq->next == seq->count && !seq->done);
+    REQUIRE(p == MTLPrimitiveTypeLineStrip && n == 11 && t == MTLIndexTypeUInt32);
+    REQUIRE(gpu == 0x1abcdef000ull && len == 1024 && cnt == 3 && bv == -17 && bi == 0x100000031ull);
+    seq->done++;
+}
+@end
+static void issue_indexed(DmRecEnc *rec) {
+    enc_r_draw_indexed((id)rec, MTLPrimitiveTypeLineStrip, 11, MTLIndexTypeUInt32, 0x1abcdef000ull, 1024, 3, -17, 0x100000031ull);
+}
+static void indexed_cases(DmRecEnc *rec) {
+    Sequence q;
+    IndexedProbe *a = [IndexedProbe new], *b = [IndexedProbe new];
+    a->seq = b->seq = &q; b->table = 1;
+    DmRecTable *x = [DmRecTable new], *y = [DmRecTable new]; x->real = a; y->real = b;
+    REQUIRE(!g_m3 && g_rb_cur && !g_rb_cur->n);
+    for (unsigned count = 0; count <= 3; count++) {
+        q = (Sequence){.count=count};
+        for (unsigned j = 0; j < count; j++) rec_table_op(RO_T_ADDR, j % 2 ? y : x, 0x1012345000ull + j * 4096, 17 - j);
+        issue_indexed(rec);
+        REQUIRE(g_rb_cur->n == (count == 3 ? 2 : 1));
+        g_rx_enc = a;
+        for (int i = 0; i < g_rb_cur->n; i++) rec_exec(&g_rb_cur->r[i]);
+        g_rx_enc = nil; g_rb_cur->n = 0;
+        REQUIRE(q.done == 1 && q.next == count);
+    }
+    // 不跨状态变化、有引用的记录或几何分道，也不修改已交给编码线程的整块。
+    rec_table_op(RO_T_ADDR, x, 1, 2); rec_put(RO_R_CULL, 0)->a[0] = MTLCullModeNone; issue_indexed(rec);
+    REQUIRE(g_rb_cur->n == 3 && g_rb_cur->r[2].op == RO_R_DRAW_IDX);
+    g_rb_cur->n = 0;
+    rec_t *h = rec_put(RO_T_ADDR, 1); h->a[0] = rec_obj(a); h->a[1] = h->a[2] = 0;
+    issue_indexed(rec);
+    REQUIRE(g_rb_cur->n == 2 && h->nobj == 1 && h->op == RO_T_ADDR);
+    CFRelease((CFTypeRef)(uintptr_t)h->a[0]); g_rb_cur->n = 0;
+    rec_table_op(RO_T_ADDR, x, 1, 2); rec_lane(1);
+    rec_table_op(RO_T_ADDR, y, 1, 2); issue_indexed(rec); rec_lane(0);
+    REQUIRE(g_rb_cur->n == 1 && g_rb_cur->r[0].op == RO_T_ADDR);
+    REQUIRE(g_lane_head[1] && g_lane_head[1]->n == 2 && g_lane_head[1]->r[1].op == RO_R_DRAW_IDX);
+    free(g_lane_head[1]); g_lane_head[1] = g_lane_tail[1] = NULL; g_rb_cur->n = 0;
+    q = (Sequence){.count=1};
+    for (int j = 0; j < REC_BLK - 1; j++) rec_put(RO_R_CULL, 0)->a[0] = MTLCullModeNone;
+    rec_table_op(RO_T_ADDR, x, 0x1012345000ull, 17);
+    issue_indexed(rec);
+    REQUIRE(g_rb_cur->n == 1 && g_rb_cur->r[0].op == RO_R_DRAW_IDX);
+    rec_t draw = g_rb_cur->r[0]; g_rb_cur->n = 0;
+    rec_drain();
+    REQUIRE(q.next == 1 && !q.done);
+    g_rx_enc = a; rec_exec(&draw); g_rx_enc = nil;
+    REQUIRE(q.done == 1);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     REQUIRE(argc == 2);
     int fd = open(argv[1], O_RDONLY); REQUIRE(fd >= 0); struct stat st; REQUIRE(!fstat(fd, &st));
@@ -111,6 +174,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     r = g_rb_cur->r[g_rb_cur->n - 1]; g_rb_cur->n--;
     DispatchProbe *dp = [DispatchProbe new]; g_rx_enc = dp; rec_exec(&r); g_rx_enc = nil;
     REQUIRE(dp.n.width == 37 && dp.n.height == 1 && dp.n.depth == 1); REQUIRE(dp.t.width == 32 && dp.t.height == 1 && dp.t.depth == 1);
-    printf("✓ t_nvn_rec_cover：%zu 个消息里 %u 次落在 Metal 4 编码器 / 命令缓冲 / 参数表协议，替身全有；模板参考值、按线程数派发回放原样（%u 项）\n", nref, seen, checks);
+    indexed_cases(rec);
+    printf("✓ t_nvn_rec_cover：%zu 个消息里 %u 次落在 Metal 4 编码器 / 命令缓冲 / 参数表协议，替身全有；模板参考值、按线程数派发、参数表与索引绘制回放原样（%u 项）\n", nref, seen, checks);
     return 0;
 } }

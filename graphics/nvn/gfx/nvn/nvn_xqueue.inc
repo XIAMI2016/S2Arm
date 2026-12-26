@@ -209,8 +209,10 @@ static void xq_stats(void) {
 }
 // Release parked work now (CPU waits for it, or the watchdog); why = the reason for the red line. Caller holds the submit lock
 static void xq_force(xq_t *e, const char *why) {
-    static int n; if (n++ < 8) MLOG("【红】 cross-queue event waits: queue %p released without its wait (%p, value %u, now %u): %s", e->q, e->val, e->v, e->val ? ev_now(e->val) : 0, why);
-    xq_run(e, 1); xq_drain_ready();
+    // The event may hold already: the CPU wrote it and its thread is still on the way to the submit lock (nvn_be_xq_resume_ready). Then this is that resume, one lock holder early
+    const int met = xq_ready(e);
+    static int n; if (!met && n++ < 8) MLOG("【红】 cross-queue event waits: queue %p released without its wait (%p, value %u, now %u): %s", e->q, e->val, e->v, e->val ? ev_now(e->val) : 0, why);
+    xq_run(e, !met); xq_drain_ready();
 }
 void nvn_be_submit(void *q, const uint64_t *h, int n) {
     g_xq_subs++;
@@ -223,11 +225,24 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
 }
 // QueueFinish / present on q: its parked work goes now
 void nvn_be_xq_flush(void *q, const char *why) { xq_t *e = xq_find(q); if (e && (e->ncont || e->parked)) xq_force(e, why); }
+void nvn_be_xq_finalize(void *q) {
+    // 每一片都可能停在下一道 WAIT，且 xq_drop 会搬动表项。Finalize 返回前必须重新查到排空。
+    xq_t *e;
+    while ((e = xq_find(q)) && (e->ncont || e->parked)) {
+        while (e->parked == 2 && xq_busy_q(e->dep)) e = xq_find(e->dep);
+        xq_force(e, "QueueFinalize");
+    }
+}
 // nvnEventSignal (hle ev_signal): any thread asks first without the submit lock; a park registered after this read is checked by its own submission's xq_drain_ready,
 //   which reads the event under g_evw_mu after this write
 int nvn_be_xq_any(void) { pthread_mutex_lock(&g_xq_mu); int n = g_nxq; pthread_mutex_unlock(&g_xq_mu); return n; }
 // After the CPU wrote an event (caller holds the submit lock): parked queues it satisfies are replayed now, not at the next submission (ev_wait parks on CPU-written events too)
 void nvn_be_xq_resume_ready(void) { if (g_nxq) xq_drain_ready(); }
+// 本后端照旧在打信号的线程上当场接着回放（回放在异步回放线程上、提交锁只护入队，不挡上屏）；
+//   安卓回放层改成只记一笔、留给下一次提交（graphics/nvn/replay/rp_xqueue.inc g_xq_sig），这里没有待放行的信号
+void nvn_hle_submit_lock(void), nvn_hle_submit_unlock(void);
+void nvn_be_xq_note_signal(void) { nvn_hle_submit_lock(); nvn_be_xq_resume_ready(); nvn_hle_submit_unlock(); }
+int nvn_be_xq_signal_pending(void) { return 0; }
 // QueueFenceSync on q: 1 = q has parked work, the fence is owed (published when that work is replayed)
 int nvn_be_xq_fence(void *q, void *sv) {
     sync_t *s = sv; xq_t *e = xq_find(q); if (!e || !(e->ncont || e->parked)) return 0;
@@ -255,7 +270,8 @@ int nvn_be_xq_owed_wait(const void *s, uint64_t ns) {
     pthread_mutex_unlock(&g_xq_mu); return r;
 }
 // QueueWaitSync(q, s) with s owed by owner: q's later submissions go behind owner's parked work
-void nvn_be_xq_wait_queue(void *q, void *owner) {
+void nvn_be_xq_wait_queue(void *q, void *owner, const void *sync) {
+    (void)sync;   // Metal 同一次恢复统一发布 owner 的全部欠账。
     if (q == owner || !xq_busy_q(owner)) return;
     xq_t *e = xq_find(q);
     if (e && (e->ncont || e->parked)) return;   // already behind its own parked work, which is replayed in order

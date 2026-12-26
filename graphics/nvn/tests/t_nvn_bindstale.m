@@ -48,10 +48,46 @@ static void *hold_smu(void *arg) {   // 另一条线程拿住序号表锁，直�
     pthread_mutex_unlock(&g_hold_mu); pthread_mutex_unlock(&g_smu); return NULL;
 }
 
+// Fill a fresh ring, select its oldest entry, then request a new combination.
+// The OP_BIND_PROGRAM path must notice the change even after the cursor wraps.
+static void bind_record(const prog_t *p, int mask) {
+    p_bind_program_id b = { .prog = p, .serial = p->serial, .stages = mask };
+    state_op(OP_BIND_PROGRAM, &b, (uint32_t)(8 + sizeof b));
+}
+static void current_combination(void) {
+    static prog_t vertex, frag[NCMP + 1];
+    NvShader *vs = named("ring-v", 0);
+    NvShader *first = named("ring-f", 1);
+    NvShader *last = named("ring-new", 1);
+    put(&vertex, 11001, vs, first);
+    state_reset();
+    bind_record(&vertex, 3);
+    for (int i = 0; i <= NCMP; ++i)
+        put1(&frag[i], 12000 + i, i == NCMP ? last : first, 1, 2, 0);
+    for (int i = 0; i < NCMP; ++i) bind_record(&frag[i], 2);
+    bind_record(&frag[0], 2);
+    const prog_t *previous = S.prog;
+    VERIFY(g_bind_cache.ncp == NCMP && previous == &g_bind_cache.cp[0], "组合缓存填满后重选最旧槽");
+    if (!previous) return;
+    uint64_t old = previous->serial;
+    g_pso_dirty = 0;
+    memset(g_args_dirty, 0, sizeof g_args_dirty);
+    bind_record(&frag[0], 2);
+    VERIFY(!g_pso_dirty && !g_args_dirty[1] && previous->serial == old, "相同组合重复绑定不重建参数");
+    bind_record(&frag[NCMP], 2);
+    VERIFY(S.prog != previous && previous->serial == old, "当前组合槽未被新组合原地改写");
+    VERIFY(g_pso_dirty && g_args_dirty[0] && g_args_dirty[1], "环绕换绑仍使管线及绘制参数失效");
+    NvProg *after = S.prog ? serial_get(S.prog->serial) : nil;
+    VERIFY(after && after->sh[0] == vs && after->sh[1] == last, "新组合使用本次的两个阶段");
+    state_reset();
+}
+
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--stale-child")) return stale_child();
     @autoreleasepool {
         char map[] = "/tmp/t_bindstale_XXXXXX"; int fd = mkstemp(map); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", map, 1);   // 空映射表：替身程序没有阶段，不查表
+        current_combination();
         static prog_t a, b;
         NvShader *vs_a = named("vs_a", 0), *fs_a = named("fs_a", 1), *fs_b = named("fs_b", 1);
         put(&a, 9001, vs_a, fs_a); put(&b, 9002, nil, fs_b);

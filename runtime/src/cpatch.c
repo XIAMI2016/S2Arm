@@ -223,9 +223,28 @@ static int rel_hit(const struct cp_rel *r, uint64_t off) {
 // 先用 mode 0 核完整份，再允许写入或登记 follow；不截断长 spec、不在部分校验后写前半份。
 int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode);
 static int data_writes(module_t *m, const char *spec, int mode) { return s2a_cpatch_data_writes(m, spec, mode); }
+// 补丁数据里有没有同时按画幅写浮点比例（@a/@w/@n/@i，4 或 8 字节）：与 s2a_cpatch_data_writes 用同一段切词规则
+static int cp_spec_has_aspect_float(const char *spec) {
+    for (const char *t = spec; *t; ) {
+        if (*t == ' ') { t++; continue; }
+        const char *a = strchr(t, ':'), *b = a ? strchr(a + 1, ':') : NULL;
+        if (!a || a == t || !b) return 0;
+        const char *e = strchr(b + 1, ' '); if (!e) e = b + 1 + strlen(b + 1);
+        if (b[1] == '@' && b[2] && strchr("awni", b[2])) {
+            int n = atoi(b + 3);
+            if (n == 4 || n == 8) return 1;
+        }
+        t = e;
+    }
+    return 0;
+}
 // 补丁包 [data] 段（patch_data.c）复用同一写入：范围 = 代码段末页之后到键页前，先 mode 0 全核再 mode 1 写
 int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
     const struct cp_rel *rs = rel_slots(m); size_t onrel = 0;   // 落在重定位槽上的字节数（归重定位，见上）
+    // 窄屏自适应模板若已改写浮点画幅（@a/@w/@n/@i）并由 s2a_cpatch_present_aspect() 按当前画幅 A 呈现，
+    //   再把 @x4/@y4 缩到 16:9 宽以下（如 3:2 下的 1620×1080）会让深度/内部目标窄于固定 1920×1080 的交换链，
+    //   通道范围被钳制导致右侧黑块裁切；仅含 @x4/@y4 的模板仍按 A 计算，不改变 #2546 与纯宽改比例补丁。
+    const int keep_16_9_w = g_aspect < CP_R && cp_spec_has_aspect_float(spec);
     for (const char *t = spec; *t; ) {
         if (*t == ' ') { t++; continue; }
         const char *a = strchr(t, ':'), *b = a ? strchr(a + 1, ':') : NULL;
@@ -237,7 +256,7 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
             int rh = CP_RES_H;   // 「@y4/<高>」：另一档渲染宽 = <高> × 画幅（pack/cpatch.py _fill_other_mode）
             if (f == 'y') { const char *sl = memchr(b + 3, '/', (size_t)(e - (b + 3))); rh = sl ? atoi(sl + 1) : 0; if (rh < 2 || rh > 4096) return -1; }
             v = f == 'a' ? A : f == 'w' ? A / CP_R : f == 'n' ? CP_R / A : (f == 'x' || f == 'y') ? 0 : 1 / A;
-            uint8_t nb[8]; if (f == 'x' || f == 'y') { uint32_t w = cp_res_w_h(A, rh); memcpy(nb, &w, 4); } else if (n == 4) { float x = (float)v; memcpy(nb, &x, 4); } else memcpy(nb, &v, 8);
+            uint8_t nb[8]; if (f == 'x' || f == 'y') { uint32_t w = cp_res_w_h(keep_16_9_w ? CP_R : A, rh); memcpy(nb, &w, 4); } else if (n == 4) { float x = (float)v; memcpy(nb, &x, 4); } else memcpy(nb, &v, 8);
             if (*t == 'k') {
                 char *ke; long s = strtol(t + 1, &ke, 10);
                 if (ke != a || a + 1 != b || s < 16 || s > 2047 || s == CP_SLOT || (uint64_t)(s + 1) * 8 > m->key_page_size) return -1;

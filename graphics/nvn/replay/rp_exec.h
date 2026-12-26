@@ -33,9 +33,19 @@ void nvn_be_read_texels_gpu_stats(uint64_t out[4]);   // rp_entry.c：ReadTexels
 nvn_gpu_buf rp_buf_for_null_storage(void);
 // 取 [addr, addr+len) 在后端的缓冲与偏移；自上次同步后写过的页在 c 这一段的 GPU 顺序里重传。0 = 地址不在任何池里（已记账）。线程：[提交]。
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off);
+// 按 rp_buf_resolve 的顺序取镜像并拷入池表。refresh 仅用于镜像的脏页代号不可信时。
+int rp_buf_copy_gmem(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf dst, uint64_t dst_off, int refresh);
 uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变了就加一（rp_buf.c）
 uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
+// nvk_draw_same 可复用证书（提交线程）：open 之后每次锁内解析都核一遍，close 取结论（1 = 窗口内全部解析可给下一笔沿用）。
+//   diag = 1（比对档 / 测试编译档）：每份镜像记第一个拒因与页（不让首拒盖掉整批），rp_buf_cert_rejects 取。
+//   拒因：拷贝前未证只读 / 逐页路（日志失效、不受跟踪）/ GPU 写登记或落地在途 / 别名或跨对象 / 读范围记不全 / 解析失败。
+enum { RP_CERT_UNPROVEN = 1, RP_CERT_PLAIN, RP_CERT_GW, RP_CERT_ALIAS, RP_CERT_READS, RP_CERT_FAIL };
+struct rp_buf_cert_rej { const void *mirror; uint64_t page; int why; };
+void rp_buf_cert_open(int diag);
+int rp_buf_cert_close(void);
+int rp_buf_cert_rejects(struct rp_buf_cert_rej *out, int n);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
 // [addr, addr+len) 在虚拟池别名表里的落点：0 = 不碰任何别名段（地址就是它自己）；1 = 整段在一个别名段里，*phys = 背后物理页的地址；
 //   -1 = 跨段 / 只有一部分在别名段里（判不出）。取 g_bmu：调用方不持它（同 buf_address）
@@ -71,6 +81,15 @@ int nvn_be_shutdown_session(void);   // 放掉全部后端对象、状态回到 
 
 // ---------- 渲染目标与通道（rp_pass.c）----------
 void rp_pass_set_rt(nvn_gpu_cmd c, const p_set_rt *r);
+// 跨队列停靠只保留逻辑目标，通道、清除与后端资源仍归原段。
+struct rp_pass_binding {
+    p_set_rt rt;
+    tex_t kept[9];
+    int has_rt, tex_bar_pend;
+    uint32_t tgt_w, tgt_h, barrier_bits;
+};
+void rp_pass_binding_save(struct rp_pass_binding *out);
+void rp_pass_binding_load(const struct rp_pass_binding *in);
 void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec);
 void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec);
 void rp_pass_barrier(uint32_t bits);   // 游戏的屏障：记下位，下一个通道前交给后端；带「顺序」位、且开着的通道里已有着色器写的，下一笔绘制前结束该通道（见 rp_pass.c）
@@ -295,6 +314,36 @@ void rp_bind_tm_take2(uint64_t *drv, uint64_t *buf, uint64_t *rest);
 void rp_bind_tm_take3(uint64_t *alloc, uint64_t *copy);   // 暂存：申请 / 内容拷贝  // 其中：驱动段 / 常量缓冲与支持块 / 其它
 // 回放线程要在 CPU 上改游戏内存 [addr, addr+len) 之前调：还没填完、来源与它相交的常量缓冲暂存先填完（代拷或等）（rp_draw.c，见 nvn_gpu_arena_fill）
 void rp_ub_fill_fence(uint64_t addr, uint64_t len);
+// 与 rp_buf_gpu_pending 同一查询。非零版本仅说明本段在途登记仍有效，调用方还须核对布防、映射、脏页和回放自写。版本 0 禁止沿用。
+int rp_buf_gpu_pending_ver(uint64_t addr, uint64_t len, uint64_t *ver);
+// 没有片版本时，单对象按全局代号判；未跟踪池沿用镜像的同提交规则。其余情况每次解析。
+enum { RP_GM_GLOBAL = 1, RP_GM_UNTRACKED };
+int rp_buf_gpu_pending_gmem(uint64_t addr, uint64_t len, uint64_t *ver, int *fallback);
+uintptr_t rp_buf_gmem_pool(const void *mem, int create);   // 池起点的存活代号，0 表示无有效登记
+// 池表逐字核归属用的区间：宿主地址，端点 4 字节对齐。merge 之后按 lo 升序、互不重叠。
+// reg 只在落地日志里用：0 = 客体内存确实被改写过；非 0 = 这段登记撤了却没回写，值是登记时的先后号。
+struct rp_gm_span { uint64_t lo, hi, seq, reg; nvn_gpu_buf buf; int unaligned; };
+struct rp_gm_spans { struct rp_gm_span *v; int n, cap; };
+int rp_gm_span_add(struct rp_gm_spans *x, uint64_t lo, uint64_t hi, uint64_t seq);   // 0 = 内存不足
+void rp_gm_span_merge(struct rp_gm_spans *x);
+// 同一时刻取池表所用各池的两份区间。wr：还没落地的 GPU 写（buf = 持有内容的镜像）。
+// old：since 之后落地的 GPU 写、回放在 CPU 上的改写，以及撤了却没回写、且 since 时已登记的字节（那时槽取的是镜像）。
+// floor 及更早的 old 记录不再有人要，可以丢。*seq 是这一刻的先后号，作下一次的 since。
+// wr 传空 = 接着取：只把 *seq（传入）之后的记录追加到 old 末尾，不清空、不排序。
+// 返回 0 = 取不全，不能逐字判；1 = 齐全；2 = wr 齐全，old 有记录已丢。
+int rp_buf_gmem_spans(struct rp_gm_spans *wr, struct rp_gm_spans *old, uint64_t since, uint64_t floor, uint64_t *seq);
+uint64_t rp_buf_gmem_old_seq(void);   // old 最近一条的先后号
+// 写回一段客体内存，返回从 addr 起写了多少字节：写到 seen 之后的 old 新记录占着的第一个字为止，与本段不相交的新记录不碍事。
+// 返回 0 = 开头的字已被占，或记录有丢；调用方把新记录追上（spans）再从停下的地方接着。
+uint64_t rp_buf_gmem_put(uint64_t addr, const void *src, uint64_t len, uint64_t seen);
+int rp_buf_gmem_aliased(uint64_t addr, uint64_t len);   // 所在池与虚拟映射共用字节：别的地址上的写在这里看不全
+int rp_buf_gmem_own(uint64_t addr, uint64_t len, struct rp_gm_spans *out);   // 追加此刻与本段相交的在途写（含别的对象上的），取不全返回 0
+int rp_buf_gmem_copy(nvn_gpu_cmd c, const struct rp_gm_span *w, nvn_gpu_buf dst, uint64_t dst_off);   // 只拷 [w->lo, w->hi)
+// 往池表槽 [off, off + bytes) 里只补位图点到的字（第 i 位对应第 i 个 4 字节字），别的字不碰（rp_gm_mix.inc）。通道外调；同一批各次的范围互不相交。
+// 返回 0 = 用不了（调用方逐段写）。一批 add 之后必须 end 一次，才真正录上并对后面的命令可见。线程：[提交]。
+int rp_gm_mix_add(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, const void *data, const uint32_t *bits, uint64_t bytes);
+void rp_gm_mix_end(nvn_gpu_cmd c);
+int rp_buf_gpu_changed(uint64_t addr, uint64_t len, uint64_t since);   // since (rp_buf_epoch) 后新增 GPU 写或撤销，与本页相交
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len);   // 这段与还没落地的 GPU 写相交（rp_buf.c）
 // 每笔 resolve 的地址换算 / 序号查存储备忘：宿主用例直接核命中与失效；统计只给用例读。
 void rp_alias_memo_stats(uint64_t *hits, uint64_t *lookups);

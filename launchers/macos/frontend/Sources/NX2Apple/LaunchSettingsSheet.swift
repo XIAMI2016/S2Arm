@@ -239,7 +239,7 @@ struct LaunchSettingsSheet: View {
     }
 
     /// 满屏 / 帧率解锁（连同帧率档位）放进 S 级金卡最上面（11-15 维护者定：三项挪到一级、金色 S、页面更简洁），定义表里仍在 display 组
-    private static let sgradeTop = ["widescreen", "fps60", "fpsPick"]
+    private static let sgradeTop = ["widescreen", "widescreenMode", "fps60", "fpsPick"]
     private func groupOf(_ item: GameSettingItem) -> String { Self.sgradeTop.contains(item.id) ? "sgrade" : item.group }
 
     /// S 级优化组：最上面满屏 / 帧率解锁两行（金字 + 金色 S）、帧率档位；下面金手指（标题带金色 S）与默认收起的社区补丁明细
@@ -267,18 +267,29 @@ struct LaunchSettingsSheet: View {
 
     /// 金卡最上面的满屏 / 帧率解锁：同一个开关（作业层 widescreen / fps60），副标题写现在用的是什么；自动关给「重新打开」；真用不了置灰
     @ViewBuilder private func topRow(_ item: GameSettingItem) -> some View {
-        let option = options[item.id], cat = item.id == "widescreen" ? "widescreen" : "fps"
-        let st = sgrade[cat], on = value(item.id) as? Bool ?? false
+        let picker = item.id == "widescreenMode"
+        let option = options[item.id], cat = picker || item.id == "widescreen" ? "widescreen" : "fps"
+        let st = sgrade[cat], on = picker ? value(item.id) as? String != "off" : value(item.id) as? Bool ?? false
         let note = SGradeStateText.rowNote(cat: cat, st, hasFpsPatch: st?.source == "patch" || (st?.target ?? 0) > 0, fpsOn: on, t: t,
                                            date: { $0.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(Locale(identifier: lang))) },
                                            backend: { loc.backend($0) })
-        let reenable = stateLine(item.id)?.reenable
+        let reenable = stateLine(picker ? "widescreen" : item.id)?.reenable
         SGradeTopRow(cat == "fps" ? t("sgrade.row.fps") : item.text(lang),
-                     note: option?.available == false ? loc.backend(option?.reason ?? "") : note?.text ?? item.detail(lang), dim: note?.disabled == true) {
+                     note: option?.available == false || (picker && option?.blocked.isEmpty == false)
+                         ? loc.backend(option?.reason ?? "") : note?.text ?? item.detail(lang), dim: note?.disabled == true) {
             if let reenable {
                 Button(t("sgrade.state.reenable")) { submit { await self.reenable(reenable) } }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                     .accessibilityIdentifier("launch." + item.id + ".reenable").disabled(held)
-            } else {
+            }
+            if picker {
+                LauncherDropdown(options: item.options.map { ($0.value, $0.label[lang] ?? $0.value) },
+                                 selection: value(item.id) as? String ?? "off", label: item.text(lang),
+                                 disabledOptions: Set(option?.blocked ?? [])) { v in
+                    submit(["opt." + item.id: v]) { await load([item.id: v]) }
+                }
+                .controllerID("launch." + item.id)
+                .disabled(option?.available != true || held)
+            } else if reenable == nil {
                 Toggle("", isOn: Binding(get: { on }, set: { v in submit(["opt." + item.id: v]) { await load([item.id: v]) } }))
                     .toggleStyle(LauncherSwitchStyle()).labelsHidden().accessibilityLabel(item.text(lang))
                     .accessibilityIdentifier("launch." + item.id)
@@ -298,6 +309,8 @@ struct LaunchSettingsSheet: View {
     private func visible(_ item: GameSettingItem) -> Bool {
         // 主玩家四键改在顶栏手柄弹窗设置；共享定义和旧布局值仍供其他平台读取。
         //   玩家以前在这里明确选过 Switch / Xbox 布局（不是缺省「自动」）的照样起作用（community.py → S2A_PAD_FACE），这一行就留着让他看得到、改得回（11-15「玩家自行选择优先」）
+        // The legacy boolean is still stored, but only older engines need a separate switch.
+        if item.id == "widescreen" && options["widescreenMode"] != nil { return false }
         if item.id == "padFace" { return (options[item.id]?.value as? String ?? "auto") != "auto" }
         switch item.type {
         case "patches": return !patches.isEmpty

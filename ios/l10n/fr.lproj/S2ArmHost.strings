@@ -122,6 +122,10 @@
 "settings.fps.pick.level" = "%ld fps";
 "settings.patchNote" = "Correctif de la communauté";
 "settings.fullscreen.patchNote" = "Correctif plein écran de la communauté";
+"settings.fullscreen.generic" = "Intégré";
+"settings.fullscreen.community" = "Communauté";
+"settings.fullscreen.methodNote" = "Pour ce jeu uniquement. Redémarrez-le pour appliquer les changements.";
+"settings.fullscreen.missing" = "Cette version ne contient pas de correctif plein écran. Choisissez le mode intégré et redémarrez le jeu.";
 "game.fps.note" = "Fonctionne à 60 FPS quand le jeu le supporte et revient en arrière si nécessaire. Prend effet au prochain démarrage du jeu";
 "game.hdrSdrMap.note" = "Éclaircit l'image standard en rendu HDR ; nécessite un écran HDR ; le texte blanc de l'image devient aussi plus lumineux ; prend effet au prochain lancement du jeu. S'applique à tous les jeux comme éclaircissement de l'image standard ; pour utiliser le HDR intégré au jeu, désactivez cette option";
 "game.fullscreen.note" = "Remplit l'écran de cet appareil selon son format, et revient à 16:9 si l'image s'étire. Prend effet au prochain démarrage du jeu";

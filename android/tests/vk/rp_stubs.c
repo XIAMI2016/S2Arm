@@ -37,6 +37,9 @@ RP_STUB uint64_t rp_draw_resid_ns[11], rp_draw_resid_n[11];
 
 // ---- 夹具不该走到：具名中止 ----
 RP_STUB nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) { (void)last_sub; rp_stub_unreached(__func__, "rp_exec.c"); }
+RP_STUB int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    (void)addr; (void)len; (void)mem; (void)size; rp_stub_unreached(__func__, "rp_entry.c");
+}
 RP_STUB int rp_buf_alias_span(uint64_t addr, uint64_t len, uint64_t *phys) {
     (void)addr; (void)len; (void)phys; rp_stub_unreached(__func__, "rp_buf.c");
 }

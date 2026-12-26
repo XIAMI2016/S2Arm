@@ -41,6 +41,49 @@ static void fixture(NSString *key, NSString *source, NSString *entry) {
     NSData *json=[NSJSONSerialization dataWithJSONObject:metadata options:0 error:nil]; REQUIRE(json);
     REQUIRE([json writeToFile:[fallback stringByAppendingPathComponent:[key stringByAppendingString:@".json"]] atomically:YES]);
 }
+// Force the post-warm release between receiving the pair and using its functions.
+// Returning a miss also exercises the early return in the registration worker.
+static int pair_calls;
+static int release_during_lookup(const pso_key *k, NvShader *vs, NvShader *fs) {
+    pair_calls++;
+    __block int dropped = -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        pthread_mutex_lock(&g_hyd_mu);
+        dropped = sh_release(vs) + sh_release(fs);
+        pthread_mutex_unlock(&g_hyd_mu);
+        dispatch_semaphore_signal(done);
+    });
+    REQUIRE(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)));
+    CHECK(!dropped && vs->fn && fs->fn && vs->holds == 1 && fs->holds == 1,
+          "registration lookup retains both functions (released %d, holds %d/%d)", dropped, vs->holds, fs->holds);
+    return 0;
+}
+
+static void registration_lifetime(void) {
+    NSString *vkey = @"a3a3a3a3a3a3a3a3_b", *fkey = @"b4b4b4b4b4b4b4b4_b";
+    fixture(vkey, vertex_source, @"plain"); fixture(fkey, vertex_source, @"color");
+    NvShader *vs = shader_load(vkey, 0, 0), *fs = shader_load(fkey, 1, 0);
+    REQUIRE(vs && fs && vs->fn && fs->fn && !vs->s_rec && !fs->s_rec);
+    vs->warm_lib = vs->pkg_lib = fs->warm_lib = fs->pkg_lib = 1;
+    int result = pairpre_lookup(vs, fs, release_during_lookup);
+    CHECK(result == 0 && pair_calls == 1 && !vs->holds && !fs->holds && !vs->s_rec && !fs->s_rec,
+          "a lookup miss releases both holds and does not register a use");
+    pthread_mutex_lock(&g_hyd_mu);
+    int released = sh_release(fs);
+    pthread_mutex_unlock(&g_hyd_mu);
+    CHECK(released && fs->skel && !fs->fn && vs->fn, "a completed lookup allows the fragment library to be released");
+    result = pairpre_lookup(vs, fs, release_during_lookup);
+    CHECK(result < 0 && pair_calls == 1 && !vs->holds && !fs->holds && fs->skel && !fs->fn,
+          "an already released stage declines registration without loading it or pinning its peer");
+    pthread_mutex_lock(&g_hyd_mu);
+    released = sh_release(vs);
+    pthread_mutex_unlock(&g_hyd_mu);
+    CHECK(released && vs->skel && !vs->fn, "the vertex stage remains reclaimable");
+    CHECK(warm_shader(vkey, 0) == vs && warm_shader(fkey, 1) == fs && vs->fn && fs->fn,
+          "the ordinary warm path restores the same shaders after registration");
+}
+
 static NvShader *prefetch(NSString *key) {
     uint8_t md[8]; const char *s=key.UTF8String;
     for(int i=0;i<8;i++) { unsigned v; REQUIRE(sscanf(s+2*i,"%2x",&v)==1); md[i]=(uint8_t)v; }
@@ -247,6 +290,7 @@ int main(void) { @autoreleasepool {
       NvShader *h2=warm_shader(hk,0); REQUIRE(h2==h && h->fn);   // 骨架补回
       pthread_mutex_lock(&g_hyd_mu); h->warm_lib=1; h->pkg_lib=1; h->holds=1; h->holds=0; int r3=sh_release(h); pthread_mutex_unlock(&g_hyd_mu);   // 负对照：持有清 0
       CHECK(r3==1 && !h->fn,"negative control: without the hold count the release clears it under a user (sh_release %d, fn %s; expected 1, nil)",r3,h->fn?"kept":"nil"); }
+    registration_lifetime();
     NvShader *layer=shader_get_layer(runtime); CHECK(layer && layer!=runtime,"layer is part of identity"); vertex_gpu(layer,0.75f,1);
     // 12-10 图层版进种子键（nvn_pso_skey.h PSO_SKEY_LAYER）。期望按规则手写：普通版 vs_stage 0、图层版 0x80、键名相同；预热按带这一位的阶段取到的是运行时那个图层版对象（入口 layered）
     { pso_key pk; memset(&pk,0,sizeof pk); pso_skey a,b; pso_skey_from(&pk,runtime,nil,0,NULL,&a); pso_skey_from(&pk,layer,nil,0,NULL,&b);

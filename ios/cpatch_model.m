@@ -132,3 +132,68 @@ NSArray<NSDictionary *> *S2ACrashNarrow(NSArray<NSDictionary *> *on, NSSet<NSStr
     NSArray *unv = [on filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *it, id _) { return [it[@"kind"] isEqual:@"cheat"] || ![it[@"verified"] boolValue]; }]];
     return unv.count ? unv : on;
 }
+
+NSString *const S2AFullscreenModeKey = @"S2AWidescreenMode";
+BOOL S2AIsAspectPatch(NSString *ident) {
+    return [ident hasPrefix:@"wsauto:"] || [ident hasPrefix:@"widescreen:"];
+}
+
+@implementation S2AFullscreenPlan
++ (instancetype)planForGroups:(NSArray<S2ACPatchGroup *> *)groups
+                     defaults:(NSUserDefaults *)defaults enabled:(BOOL)enabled mode:(NSString *)mode {
+    S2AFullscreenPlan *p = [self new];
+    p->_mode = [mode isEqual:@"generic"] || [mode isEqual:@"community"] ? [mode copy] : @"auto";
+    id stored = [defaults objectForKey:S2ACPatchDefaultsKey];
+    NSArray *ids = [stored isKindOfClass:NSArray.class] ? stored :
+        [stored isKindOfClass:NSString.class] ? [stored componentsSeparatedByString:@","] : nil;
+    NSMutableOrderedSet<NSString *> *keep = [NSMutableOrderedSet orderedSet];
+    for (id token in ids) {
+        if (![token isKindOfClass:NSString.class] || ![token length] || [token isEqual:@"none"]) continue;
+        if (S2AIsAspectPatch(token)) p->_listedAspect = YES;
+        else [keep addObject:token];
+    }
+    NSString *adaptive = nil, *fixed = nil, *chosen = nil;
+    for (S2ACPatchGroup *group in groups) for (S2ACPatchItem *it in group.items) {
+        NSString *key = it.ident;
+        if (it.followsFullscreen) {
+            // Families follow the master switch, including old installs whose last action was turning it off.
+            if (!adaptive || [ids containsObject:key]) adaptive = key;
+        } else if ([key hasPrefix:@"widescreen:"]) {
+            if (!fixed || [key isEqual:@"widescreen:auto"]) fixed = key;
+            if (!chosen && (!ids || [ids containsObject:key])) chosen = key;
+        } else if (!ids && !it.followsFps60 && !it.loadDir && ![key hasPrefix:@"other:"]) {
+            // Mirror the default used by cpatch.c when a width filter requires an explicit list.
+            [keep addObject:key];
+        }
+    }
+    p->_available = adaptive != nil || fixed != nil;
+    BOOL requirePatch = [p.mode isEqual:@"community"];
+    if (enabled && ![p.mode isEqual:@"generic"])
+        p->_patchID = [(adaptive ?: chosen ?: (requirePatch ? fixed : nil)) copy];
+    p->_route = !enabled ? @"off" : p.patchID ? @"community" : requirePatch ? @"off" : @"generic";
+    if (p.patchID) [keep addObject:p.patchID];
+    if (ids || p.available)
+        p->_patchList = keep.count ? [keep.array componentsJoinedByString:@","] : @"none";
+    return p;
+}
+
+// The UI reflects what the next launch will use. A read must never turn an
+// inherited or legacy choice into an explicit per-game preference.
+- (NSString *)selection { return self.route; }
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)methods {
+    return @[@{@"value": @"off", @"label": S2AL(@"play.off")},
+             @{@"value": @"generic", @"label": S2AL(@"settings.fullscreen.generic")},
+             @{@"value": @"community", @"label": S2AL(@"settings.fullscreen.community")}];
+}
+
+- (NSString *)selectionLabel {
+    for (NSDictionary *row in self.methods) if ([row[@"value"] isEqual:self.selection]) return row[@"label"];
+    return S2AL(@"play.off");
+}
+
+- (NSString *)selectionNote {
+    if (!self.available) return S2AL(@"settings.fullscreen.missing");
+    return S2AL(@"settings.fullscreen.methodNote");
+}
+@end

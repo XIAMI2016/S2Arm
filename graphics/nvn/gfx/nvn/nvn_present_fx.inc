@@ -116,7 +116,11 @@ static BOOL present_fx_window(id cb, NvPresentFX *f, id<MTLTexture> src,
         const char *v = getenv("DM_NVN_FX_DIRECT");
         g_present_fx_direct = !(v && !strcmp(v, "0"));
     }
-    if (!g_present_fx_direct || flip || g_wd > 0 || g_present_fsr || s2a_cpatch_present_aspect() > 0 ||
+    // A widened scene can already fill the scaler input. Check the actual
+    // storage and crop below on every present, including aspect transitions.
+    // The final viewport and output colour handling still run unchanged.
+    if (!g_present_fx_direct || flip || (g_wd > 0 && g_wd != S2A_WIDEN_ALL) ||
+        g_present_fsr || s2a_cpatch_present_aspect() > 0 ||
         src.width != f->iw || src.height != f->ih || dst.width != f->ow || dst.height != f->oh ||
         dst.pixelFormat != MTLPixelFormatBGRA8Unorm || src == dst || src.parentTexture || src.framebufferOnly ||
         src.storageMode != MTLStorageModePrivate || src.textureType != MTLTextureType2D ||

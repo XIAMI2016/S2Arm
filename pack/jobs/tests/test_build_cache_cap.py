@@ -62,12 +62,9 @@ class BuildCacheCap(unittest.TestCase):
         self.assertFalse(a.exists()); self.assertFalse(b.exists()); self.assertTrue(c.exists())
         self.assertEqual(cr.BUILD_CACHE_CAP_BYTES, 30 * 1024 ** 3)
         with unittest.mock.patch.dict(os.environ):
-            os.environ.pop("S2A_BUILD_CACHE_CAP_GB", None)
-            r = cr.trim_build_caches(self.run, share=0.25, now=self.now, free_bytes=lambda: 10 ** 15)   # 缺省固定上限：比例上限 2.5e14 被压到 30 GiB
+            os.environ["S2A_BUILD_CACHE_CAP_GB"] = "100"   # 已删的旧开关：设了也不放宽，固定 30 GiB
+            r = cr.trim_build_caches(self.run, share=0.25, now=self.now, free_bytes=lambda: 10 ** 15)   # 比例上限 2.5e14 被压到 30 GiB
             self.assertEqual(r["capBytes"], 30 * 1024 ** 3)
-            os.environ["S2A_BUILD_CACHE_CAP_GB"] = "100"   # 出包机放宽：100 GiB
-            r = cr.trim_build_caches(self.run, share=0.25, now=self.now, free_bytes=lambda: 10 ** 15)
-            self.assertEqual(r["capBytes"], 100 * 1024 ** 3)
 
     def test_nxaot_and_shell_mirrors_count_locks_untouched(self):
         """11-16：NativeAOT 整机缓存与出壳按树镜像也进总量、最久没用的先删；.lock-* 取用锁目录不算、不删"""

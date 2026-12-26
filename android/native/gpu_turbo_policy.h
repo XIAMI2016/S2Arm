@@ -29,11 +29,14 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_BENEFIT_MIN_PCT   5            // 帧率至少比锁频前高 5%
 #define S2A_TURBO_NOGAIN_BACKOFF_NS      60000000000ull    // 没有收益后至少暂缓多久再试
 #define S2A_TURBO_NOGAIN_BACKOFF_MAX_NS 600000000000ull    // 连着没有收益：每次翻倍，封顶
+#define S2A_TURBO_GPU_BOUND_PERMILLE 750                   // 未锁频时：GPU 均耗时 < 目标帧预算的 75% = 瓶颈不在 GPU
+#define S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE 500              // 锁频中仍掉帧且 GPU 均耗时 < 实际帧时的 50% = 瓶颈不在 GPU
+#define S2A_TURBO_NOT_GPU_WINDOWS    5                     // 锁频中连续几个窗口瓶颈都不在 GPU 就松开
 
 enum { S2A_TURBO_WHY_NONE = 0, S2A_TURBO_WHY_GATE, S2A_TURBO_WHY_MODE, S2A_TURBO_WHY_DONE,
        S2A_TURBO_WHY_IDLE, S2A_TURBO_WHY_CAP_DROP, S2A_TURBO_WHY_NO_GAIN,
-       S2A_TURBO_WHY_PERIOD, S2A_TURBO_WHY_CALM };
-enum { S2A_TURBO_BLOCK_NONE = 0, S2A_TURBO_BLOCK_CEILING, S2A_TURBO_BLOCK_LATCHED, S2A_TURBO_BLOCK_BACKOFF };
+       S2A_TURBO_WHY_PERIOD, S2A_TURBO_WHY_CALM, S2A_TURBO_WHY_NOT_GPU };
+enum { S2A_TURBO_BLOCK_NONE = 0, S2A_TURBO_BLOCK_CEILING, S2A_TURBO_BLOCK_LATCHED, S2A_TURBO_BLOCK_BACKOFF, S2A_TURBO_BLOCK_NOT_GPU };
 enum { S2A_TURBO_BENCH_OFF = 0, S2A_TURBO_BENCH_SETTLE, S2A_TURBO_BENCH_MEASURE, S2A_TURBO_BENCH_DONE };
 
 struct s2a_turbo_in {
@@ -47,6 +50,7 @@ struct s2a_turbo_in {
     // 窗口内的均频 = Δ频率时间 / Δ时间。读不到时两者都不动（Δ时间 = 0 = 这个窗口没有读数）。
     uint64_t fq_work, fq_time;
     uint32_t max_khz;      // KGSL 当前频率上限（kHz）；0 = 没读到
+    uint64_t gpu_work_ns, gpu_samples;
 };
 
 // 一个收完的窗口的摘要
@@ -54,6 +58,7 @@ struct s2a_turbo_win {
     uint64_t df, dt;       // 窗口内出图帧数与时长（ns）
     uint64_t fw, ft;       // 窗口内 Δ(频率 × 时间)、Δ时间；ft == 0 = 没读到
     uint32_t cap;        // 窗口收尾时的 GPU 频率上限
+    uint64_t gw, gn;
 };
 
 struct s2a_turbo_state {
@@ -64,6 +69,7 @@ struct s2a_turbo_state {
     int late_run, idle_run;            // 连续慢窗口数 / 锁频中连续空窗口数
     uint64_t win_ns, win_frames;       // 当前窗口的起点时刻与起点处的累计帧数
     uint64_t win_fw, win_ft;           // 当前窗口起点处的累计频率时间 / 时间
+    uint64_t win_gw, win_gn;
     uint64_t since_ns, hold_ns;        // 本次锁频的起点（续期时更新）与保持时长
     uint64_t released_ns, prev_hold_ns;// 上次按「不慢了」松开的时刻与当时的保持时长（0 = 没有）
     struct s2a_turbo_win ring[S2A_TURBO_ENTER_WINDOWS];   // 最近收完的窗口，ring[0] 最旧
@@ -73,6 +79,8 @@ struct s2a_turbo_state {
     uint64_t nogain_backoff_ns;        // 上一次暂缓了多久（再没有收益就翻倍；量出收益清零；0 = 没有）
     int block, why;                    // 最近一次没出手的原因 / 最近一次松开的原因（日志用）
     int ceil_permille;                 // 最近一次「顶没顶在上限」的 均频 / 上限（千分数；-1 = 没读到）
+    int gpu_permille;
+    int not_gpu_run;
     // 锁频期间
     uint32_t base_cap;                 // 锁频前近几个窗口里上限的最小值
     int drop_run;
@@ -103,6 +111,7 @@ static inline void s2a_turbo_open_window(struct s2a_turbo_state *st, const struc
     st->win_changes = in->changes;
     st->win_ns = in->now_ns; st->win_frames = in->frames; st->win_valid = 1;
     st->win_fw = in->fq_work; st->win_ft = in->fq_time;
+    st->win_gw = in->gpu_work_ns; st->win_gn = in->gpu_samples;
 }
 
 static inline void s2a_turbo_ring_push(struct s2a_turbo_state *st, const struct s2a_turbo_win *w) {
@@ -127,6 +136,20 @@ static inline int s2a_turbo_ceil_permille(const struct s2a_turbo_state *st) {
     return r > 2000 ? 2000 : (int)r;
 }
 
+// 近几个窗口的 均 GPU 耗时 / 目标帧周期，千分数（封顶 2000）；没读到 GPU 耗时或周期 = -1。
+static inline int s2a_turbo_gpu_permille(const struct s2a_turbo_state *st, uint64_t period_ns) {
+    if (!period_ns) return -1;
+    uint64_t gw = 0, gn = 0;
+    for (int i = 0; i < st->ring_n; i++) {
+        if (st->ring[i].gn) { gw += st->ring[i].gw; gn += st->ring[i].gn; }
+    }
+    if (!gn) return -1;
+    const uint64_t avg_ns = gw / gn;
+    if (avg_ns > (UINT64_MAX / 1000ull)) return 2000;
+    const uint64_t r = avg_ns * 1000ull / period_ns;
+    return r > 2000 ? 2000 : (int)r;
+}
+
 // 两侧上限都可读且下降超过 5% 才算被压。
 static inline int s2a_turbo_cap_dropped(const struct s2a_turbo_state *st, const struct s2a_turbo_in *in) {
     return st->base_cap && in->max_khz &&
@@ -142,7 +165,7 @@ static inline uint64_t s2a_turbo_mfps(uint64_t df, uint64_t dt_ns) { return dt_n
 // 松开一次锁频（不洗掉窗口 / 环 / 本局的「不再出手」）
 static inline void s2a_turbo_release(struct s2a_turbo_state *st, int why) {
     st->calm_ns = 0;
-    st->active = 0; st->late_run = st->idle_run = 0; st->bench = S2A_TURBO_BENCH_OFF; st->drop_run = 0; st->why = why;
+    st->active = 0; st->late_run = st->idle_run = 0; st->bench = S2A_TURBO_BENCH_OFF; st->drop_run = 0; st->not_gpu_run = 0; st->why = why;
 }
 
 // 每个判定周期调一次，返回此刻该不该锁频；状态都在 st 里。
@@ -198,6 +221,9 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         w.fw = in->fq_work - st->win_fw; w.ft = in->fq_time - st->win_ft;
     }
     w.cap = in->max_khz;
+    if (in->gpu_samples > st->win_gn && in->gpu_work_ns >= st->win_gw) {
+        w.gw = in->gpu_work_ns - st->win_gw; w.gn = in->gpu_samples - st->win_gn;
+    }
     const int same_request = st->win_changes == in->changes;
     s2a_turbo_ring_push(st, &w);
     s2a_turbo_open_window(st, in);
@@ -210,6 +236,11 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         st->ceil_permille = s2a_turbo_ceil_permille(st);
         if (st->ceil_permille >= S2A_TURBO_CEIL_PERMILLE) {   // 已顶在上限：没有东西可托。慢窗口数留着，下个窗口接着判
             st->block = S2A_TURBO_BLOCK_CEILING;
+            return 0;
+        }
+        st->gpu_permille = s2a_turbo_gpu_permille(st, in->period_ns);
+        if (st->gpu_permille >= 0 && st->gpu_permille < S2A_TURBO_GPU_BOUND_PERMILLE) {   // GPU 耗时远低于目标帧预算：瓶颈在 CPU，锁 GPU 只增发热
+            st->block = S2A_TURBO_BLOCK_NOT_GPU;
             return 0;
         }
         st->block = S2A_TURBO_BLOCK_NONE;
@@ -233,6 +264,22 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
     if (st->idle_run >= S2A_TURBO_IDLE_WINDOWS) {      // 没在出图：松开，不算「反复」
         s2a_turbo_release(st, S2A_TURBO_WHY_IDLE); st->released_ns = st->prev_hold_ns = 0;
         return 0;
+    }
+    if (w.gn && w.df && in->period_ns) {        // 自检零：锁频中仍未达目标帧率，且 GPU 耗时既低于目标预算 75% 又低于实际帧时 50% ——松开，不算反复
+        const uint64_t avg_ns = w.gw / w.gn;
+        const uint64_t r = avg_ns > (UINT64_MAX / 1000ull) ? 2000 : avg_ns * 1000ull / in->period_ns;
+        st->gpu_permille = r > 2000 ? 2000 : (int)r;
+        const uint64_t actual_ns = w.dt / w.df;
+        const int not_gpu = late &&
+            st->gpu_permille < S2A_TURBO_GPU_BOUND_PERMILLE &&
+            actual_ns && (avg_ns <= (UINT64_MAX / 1000ull)) &&
+            avg_ns * 1000ull < actual_ns * S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE;
+        if (not_gpu) {
+            if (++st->not_gpu_run >= S2A_TURBO_NOT_GPU_WINDOWS) {
+                s2a_turbo_release(st, S2A_TURBO_WHY_NOT_GPU); st->released_ns = st->prev_hold_ns = 0;
+                return 0;
+            }
+        } else st->not_gpu_run = 0;
     }
     if (s2a_turbo_cap_dropped(st, in)) {        // 自检一：系统在压上限，多烧的核换来了降档——松开，本局不再出手
         if (++st->drop_run >= S2A_TURBO_CAP_DROP_WINDOWS) {

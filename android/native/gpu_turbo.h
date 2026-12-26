@@ -14,6 +14,8 @@ void s2a_gpu_turbo_set_surface(int present);
 void s2a_gpu_turbo_stop(void);
 // 回放后端接受主呈现时登记该帧的最终周期。
 void s2a_gpu_turbo_present(uint64_t period_ns);
+// 图形层汇报已完成帧的 GPU 渲染耗时（ns）；0 忽略。供自动锁频区分 CPU 瓶颈与 GPU 瓶颈。
+void s2a_gpu_turbo_gpu_time(uint64_t gpu_ns);
 #ifdef S2A_GPU_TURBO_TEST
 // 宿主测试：线程与判定的观测口，以及整套状态复位（必须在已停之后调）。
 uint64_t s2a_gpu_turbo_test_ticks(void);        // 已完成的判定周期数（一个周期的全部事做完才加）

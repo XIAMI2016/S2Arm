@@ -172,12 +172,13 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(community.launch_env(self.c, GID), {"S2A_CPATCH_ON": "gfx:bb,widescreen:aa", "S2A_WIDESCREEN": "0"})   # 没选过：包里的补丁全开（11-13），开着宽屏补丁 S2Arm 满屏让开；60 帧由宿主定
         self.c.r.update(settings={"widescreen": False, "fps60": False}, graphics={"gfx:bb": True})
         community.save(self.c)
-        self.assertEqual(community.launch_env(self.c, GID), {"S2A_WIDESCREEN": "0", "S2A_FPS60": "0", "DM_PRESENT_FI": "0", "S2A_CPATCH_ON": "gfx:bb,widescreen:aa"})   # 玩家明确关：写 0；没关过的补丁照开
+        self.assertEqual(community.launch_env(self.c, GID), {"S2A_WIDESCREEN": "0", "S2A_FPS60": "0", "DM_PRESENT_FI": "0", "S2A_CPATCH_ON": "gfx:bb"})   # 玩家明确关：写 0；没关过的补丁照开
         self.c.r = {"gameId": GID, "graphics": {"widescreen:aa": True}}
         r = community.save(self.c); g = {it["id"]: it for it in r["graphics"]}
         self.assertEqual((g["widescreen:aa"]["enabled"], g["gfx:bb"]["enabled"]), (True, True))
+        # With the master switch off, keep a fixed patch preference without applying it.
         self.assertEqual({k: v for k, v in community.launch_env(self.c, GID).items() if k in ("S2A_CPATCH_ON", "S2A_WIDESCREEN")},
-                         {"S2A_CPATCH_ON": "gfx:bb,widescreen:aa", "S2A_WIDESCREEN": "0"})   # 开着宽屏补丁：S2Arm 满屏让开
+                         {"S2A_CPATCH_ON": "gfx:bb", "S2A_WIDESCREEN": "0"})
         self.assertEqual((r["widescreen"]["enabled"], r["fps60"]["enabled"]), (False, False))       # 没带的项不变
         self.c.r = {"gameId": GID, "graphics": {"nope": True}}
         with self.assertRaises(Failure): community.save(self.c)
@@ -477,7 +478,7 @@ class MacDisplayTests(unittest.TestCase):
     def test_every_mac_item_of_the_table_is_on_the_page(self):
         # 定义表里 platforms 含 mac 的 bool / choice 项 = quality（11-15 取代 enhance）fps60 widescreen docked rumble rumbleLevel motion hud（11-13 widenForce 并进 widescreen）
         self.caps()
-        self.assertEqual(sorted(self.mac()), sorted(["quality", "fps60", "fpsPick", "resolutionScale", "fpsLimit", "widescreen", "docked", "language", "rumble", "rumbleLevel", "motion", "motionInvertY", "motionInvertX", "ldnMode", "ldnHost", "ldnAddress", "padFace", "hud", "snapshot", "pauseUnfocused", "audioLatency", "audioDevice", "vsSpeakers", "vsHeadphones", "diagRun"]))
+        self.assertEqual(sorted(self.mac()), sorted(["quality", "fps60", "fpsPick", "resolutionScale", "fpsLimit", "widescreen", "widescreenMode", "docked", "language", "rumble", "rumbleLevel", "motion", "motionInvertY", "motionInvertX", "ldnMode", "ldnHost", "ldnAddress", "padFace", "hud", "snapshot", "pauseUnfocused", "audioLatency", "audioDevice", "vsSpeakers", "vsHeadphones", "diagRun"]))
 
     def test_fps_pick_level(self):
         # 帧率档位（11-13）：包里帧率补丁（编号 fps:）目标帧率两档以上才出；没选过不写；选具体档 → S2A_FPS_PICK=档，明确选自动（"0"）写 0；表外取值拒收
@@ -584,6 +585,76 @@ class MacDisplayTests(unittest.TestCase):
                 self.assertEqual(community.launch_env(self.c, GID), {"S2A_CPATCH_ON": "gfx:dof,wsauto:fam", "S2A_WIDESCREEN": "0"})
                 self.save(widescreen=False)
                 self.assertEqual(community.launch_env(self.c, GID), {"S2A_CPATCH_ON": "gfx:dof", "S2A_WIDESCREEN": "0"})
+
+    def test_fullscreen_display_follows_launch_without_freezing_old_defaults(self):
+        self.caps()
+        tsv = layout.image_mac(self.c, GID) / "cpatch.tsv"
+        head = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\n"
+        adaptive = "wsauto:fam:w\tmain\t1\tultrawide\tAuto\t\tsrc\t\t0\t\t\n"
+        write(tsv, head)
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "off")
+        write(tsv, head + adaptive)
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "community")
+        self.assertNotIn("widescreenMode", community.load_launch(self.c, GID)["settings"])
+        self.save(widescreen=True, widescreenMode="auto")
+        prior = self.launch_file()
+        for data, expected in ((head, "generic"), (head + adaptive, "community")):
+            write(tsv, data)
+            self.assertEqual(self.mac()["widescreenMode"]["value"], expected)
+            self.assertEqual(self.launch_file(), prior)
+        self.save(widescreenMode="community")
+        write(tsv, head)
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "off")
+        self.assertEqual(self.launch_file()["settings"]["widescreenMode"], "community")
+        write(tsv, head + adaptive)
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "community")
+        self.save(widescreenMode="generic")
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "generic")
+        self.save(widescreenMode=None, widescreen=None)
+        self.assertEqual(self.mac()["widescreenMode"]["value"], "community")
+
+    def test_fullscreen_method_does_not_edit_other_patches_or_fps(self):
+        self.caps()
+        tsv = layout.image_mac(self.c, GID) / "cpatch.tsv"
+        head = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\n"
+        fixed = "widescreen:a\tmain\t1\tultrawide\tWide\t\tsrc\t\t0\t\t2.3\n"
+        extra = "gfx:ok\tmain\t2\tgfx\tDetail\t\tsrc\t\t0\t\t\nfps:a\tmain\t3\tfps\t60\t\tsrc\t\t0\t60\t\n"
+        adapt = "".join(f"wsauto:fam:{x}\tmain\t4\tultrawide\tAuto\t\tsrc\t\t0\t\t\n" for x in "wn")
+        write(tsv, head + extra)
+        self.assertEqual(self.mac()["widescreenMode"]["blocked"], ["community"])
+        self.save(widescreen=True, widescreenMode="generic", fps60=True)
+        self.assertEqual(community.launch_env(self.c, GID)["S2A_WIDESCREEN"], "1")
+        for rows, picked in ((fixed, "widescreen:auto"), (adapt, "wsauto:fam"), (fixed + adapt, "wsauto:fam")):
+            write(tsv, head + rows + extra)
+            for full, mode in ((True, "auto"), (True, "generic"), (True, "community"), (False, "community")):
+                with self.subTest(rows=rows, full=full, mode=mode):
+                    self.save(widescreen=full, widescreenMode=mode)
+                    saved = community.load_launch(self.c, GID)
+                    env = community.launch_env(self.c, GID)
+                    self.assertEqual(env["S2A_CPATCH_ON"], "gfx:ok," + picked if full and mode != "generic" else "gfx:ok")
+                    self.assertEqual(env["S2A_FPS60"], "1")
+                    self.assertEqual(env["S2A_WIDESCREEN"], "1" if full and mode == "generic" else "0")
+                    self.assertNotIn("S2A_WIDEN_DIRECT", env)
+                    self.assertEqual(community.load_launch(self.c, GID), saved)
+                    visible = ("generic" if mode == "generic" else "community") if full else "off"
+                    self.assertEqual(self.mac()["widescreenMode"]["value"], visible)
+            for mode in ("auto", "generic", "community"):
+                self.save(widescreenMode=mode)
+                self.assertEqual(self.mac()["widescreenMode"]["value"], "community" if mode == "auto" else mode)
+                env = community.launch_env(self.c, GID)
+                self.assertEqual(env["S2A_CPATCH_ON"], "gfx:ok" if mode == "generic" else "gfx:ok," + picked)
+                self.save(widescreenMode="off")
+                after = community.load_launch(self.c, GID)
+                self.assertFalse(after["settings"]["widescreen"])
+                self.assertEqual(after["settings"]["widescreenMode"], mode)
+                self.assertEqual(self.mac()["widescreenMode"]["value"], "off")
+                self.assertEqual(community.launch_env(self.c, GID)["S2A_CPATCH_ON"], "gfx:ok")
+                self.assertEqual(community.launch_env(self.c, GID)["S2A_FPS60"], "1")
+        write(tsv, head + extra)
+        self.save(widescreen=True)
+        self.assertEqual(community.launch_env(self.c, GID)["S2A_WIDESCREEN"], "0")
+        self.save(widescreenMode="auto")
+        self.assertEqual(community.launch_env(self.c, GID)["S2A_WIDESCREEN"], "1")
 
     def test_fixed_ratio_variants_are_one_item(self):
         # 定画幅宽屏变体（表「画幅」列，11-13）：几份并成一项 widescreen:auto（宿主按窗口比例开最近一份）；开着时 S2Arm 满屏让开；没画幅的单列

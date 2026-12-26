@@ -166,6 +166,8 @@ int s2a_widen_draw_info(const s2a_widen_draw_in *in, s2a_widen_draw_out *out, s2
 int s2a_widen_draw_light(const s2a_widen_draw_in *in, s2a_widen_draw_out *out);
 
 // 视口 / 裁剪换算（x、w 原地改；y、h 不变）。mode = 本笔 s2a_widen_draw 的结果。
+// In-place x, y, width, height. Either array may be NULL.
+void s2a_widen_map_rects(int mode, float *viewport, int32_t *scissor);
 void s2a_widen_map_viewport(int mode, float *x, float *w);
 void s2a_widen_map_scissor(int mode, int32_t *x, int32_t *w);
 

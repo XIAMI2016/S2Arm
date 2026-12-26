@@ -221,6 +221,28 @@ namespace S2Arm.Gfx.Widen
         [UnmanagedCallersOnly(EntryPoint = "s2a_widen_state_gen")]
         public static long StateGen() { try { return s_s?.StateGen ?? 0; } catch (Exception e) { Err(e); return 0; } }
 
+        // Share a single native-to-managed transition for the same draw.
+        [UnmanagedCallersOnly(EntryPoint = "s2a_widen_map_rects")]
+        public static void MapRects(int mode, float* v, int* s)
+        {
+            try
+            {
+                if (s_s == null || mode == (int)ViewportMode.Keep) return;
+                WidenFrame frame = s_s.Frame;
+                if (v != null)
+                {
+                    frame.MapViewport((ViewportMode)mode, ref v[0], ref v[2]);
+                    frame.MapViewportY((ViewportMode)mode, ref v[1], ref v[3]);
+                }
+                if (s != null)
+                {
+                    frame.MapScissor((ViewportMode)mode, ref s[0], ref s[2]);
+                    frame.MapScissorY((ViewportMode)mode, ref s[1], ref s[3]);
+                }
+            }
+            catch (Exception e) { Err(e); }
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "s2a_widen_map_viewport")]
         public static void MapViewport(int mode, float* x, float* w)
         {

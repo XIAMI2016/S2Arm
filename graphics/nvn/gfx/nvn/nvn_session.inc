@@ -115,6 +115,7 @@ static int nvn_be_shutdown_session_body(void) {
     nvn_hm_clear(&g_snap_texaddr, NULL); nvn_hm_clear(&g_snap_ghost_pend, session_resource_release);   // 这些贴图读进来时登记进了常驻集（snap_al_load），只放引用的话常驻集还攥着，每回一次快照留一批
     for (int i = 0; i < g_nsreg; i++) if (g_sview[i]) CFRelease(g_sview[i]);
     free(g_sreg); free(g_sreg_ok); free(g_sview); free(g_srid);
+    atomic_store(&g_se_any, 0);
     g_sreg = NULL; g_sreg_ok = NULL; g_sview = NULL; g_srid = NULL; g_nsreg = 0;
     for (size_t i = 0; i < sizeof g_tser / sizeof *g_tser; i++) atomic_store(&g_tser[i], 0);
     nvn_hm_clear(&g_vc, vc_set_free);
@@ -209,7 +210,7 @@ static int nvn_be_shutdown_session_body(void) {
     dsnap_stale();
     for (int i = 0; i < DSNAP_CACHE; i++) { g_dsnap_cache[i].snap = nil; g_dsnap_cache[i].use = nil; g_dsnap_cache[i].src = nil; g_dsnap_cache[i].base = nil; }
     g_nbcrt = g_ms_na = g_ts_na = g_fb_n = 0;
-    g_vt_valid = 0; memset(g_vt_addr, 0, sizeof g_vt_addr); memset(g_args_dirty, 1, sizeof g_args_dirty);
+    render_addresses_reset(); memset(g_vt_addr, 0, sizeof g_vt_addr); memset(g_args_dirty, 1, sizeof g_args_dirty);
     g_args_reg_seen = g_args_dirty_seen = 0; g_c0_dim_buf = nil;
     for (int i = 0; i < 3; i++) { g_m3_sent_enc[i] = nil; g_m3_sent_tab[i] = nil; }
     if (g_dev) {
@@ -228,7 +229,7 @@ static int nvn_be_shutdown_session_body(void) {
     for (NvArena *a in g_arenas) res_remove(a->buf);
     for (NvArena *a in g_sub_arenas) res_remove(a->buf);
     g_cur_arena = nil; g_sub_arenas = nil; g_arenas = nil;
-    size_abi_reset(); g_wd_rs_gpu = 0; g_wd_rs_data = NULL;
+    size_abi_reset();
     g_rs = -1; atomic_store(&g_rs_over, 0);   // 内部分辨率的比例：下一局按当时的 S2A_RES_SCALE 重读。只在第一次用时读一次，同一进程里改了设置重启游戏，直连层还按上一局的比例画（iOS 进程内重启会重写环境变量）
     res_remove(g_ubs_buf); g_ubs_buf = nil; g_ubs_off = g_ubs_size = 0;
     pthread_mutex_lock(&g_rb_mu);
@@ -237,12 +238,12 @@ static int nvn_be_shutdown_session_body(void) {
     g_rx_cb = g_rx_enc = nil;
     pthread_mutex_unlock(&g_rb_mu);
     // Native widening holds copied uniform buffers and per-shader core ids.
-    for (int s = 0; s < 6; s++) for (int b = 0; b < 16; b++) { free(g_wd_cbv[s][b]); g_wd_cbv[s][b] = NULL; g_wd_cbq[s][b] = 0; }
-    memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_gpu, 0, sizeof g_wd_gpu);
-    memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 0, sizeof g_wd_had); memset(g_wd_viewm, 0, sizeof g_wd_viewm);
+    for (int s = 0; s < 6; s++) for (int b = 0; b < 16; b++) { free(g_wd_cbv[s][b]); g_wd_cbv[s][b] = NULL; }
+    wd_reset_draw_state();
+    g_wd_community = g_wd_taller = g_wd_wider = g_wd_restore = 0;
     g_wd = -1; g_wd_sh = g_wd_sh_push = g_wd_nt = g_wd_npr = g_wd_npr_arm = 0;
     memset(g_wd_t, 0, sizeof g_wd_t); memset(g_wd_s3d, 0, sizeof g_wd_s3d); g_wd_s3d_n = 0;   // 表本身也清（上一行只清了条数）：按贴图序号查，同序号同尺寸直接返回旧局的值、不向新的宽屏核心会话登记
-    g_wd_c0 = 0; g_wd_d0 = ~0ull; g_wd_fskey = "-";
+    g_wd_fskey = "-";
     // All prefetch producers are drained. Compiled code stays resident, but
     // widening ids and the first-use recording bit belong to the retired run.
     os_unfair_lock_lock(&g_shader_lock);

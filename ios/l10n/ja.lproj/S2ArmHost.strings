@@ -122,6 +122,10 @@
 "settings.fps.pick.level" = "%ld fps";
 "settings.patchNote" = "コミュニティパッチ";
 "settings.fullscreen.patchNote" = "コミュニティ全画面パッチ";
+"settings.fullscreen.generic" = "汎用";
+"settings.fullscreen.community" = "コミュニティ";
+"settings.fullscreen.methodNote" = "このゲームにのみ適用されます。変更後はゲームを再起動してください。";
+"settings.fullscreen.missing" = "このバージョンには対応する全画面パッチがありません。汎用方式を選び、ゲームを再起動してください。";
 "game.fps.note" = "ゲームが対応している場合は 60 FPS で動作し、維持できない場合は元に戻ります。次回のゲーム起動時に有効になります";
 "game.hdrSdrMap.note" = "通常の映像を明るくして HDR 見た目にします。HDR 対応画面が必要です。映像内の白い文字も明るくなります。次回のゲーム起動時に有効になります。すべてのゲームで通常映像として明るくします。ゲーム本体の HDR を使いたい場合はこの項目をオフにしてください";
 "game.fullscreen.note" = "このデバイスの画面のアスペクト比で画面を埋めます。画像が引き伸ばされる場合は 16:9 に戻ります。次回のゲーム起動時に有効になります";

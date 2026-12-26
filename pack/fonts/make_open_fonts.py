@@ -17,7 +17,6 @@ import math
 import os
 import struct
 import sys
-import urllib.request
 import zipfile
 from importlib.metadata import version as pkg_version
 
@@ -42,6 +41,9 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen  # noqa: E402
 from fontTools.subset import Options, Subsetter  # noqa: E402
 from fontTools.ttLib import TTFont  # noqa: E402
 from fontTools.varLib import instancer  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fetch_retry import download  # noqa: E402  限流退避重试（没有第三方依赖，单测直接测它）
 
 FONT_KEY = 0x06186249
 BFTTF_MAGIC = 0x18029A7F
@@ -146,8 +148,7 @@ def fetch(key: str) -> str:
     if os.path.exists(path) and hashlib.sha256(open(path, "rb").read()).hexdigest() == sha:
         return path
     print(f"下载 {key}：{url}", flush=True)
-    with urllib.request.urlopen(url, timeout=120) as r:
-        data = r.read()
+    data = download(url)
     got = hashlib.sha256(data).hexdigest()
     if got != sha or len(data) != size:
         sys.exit(f"🔴 {key} 校验不符：sha256 {got}（要 {sha}）、{len(data)} 字节（要 {size}）")

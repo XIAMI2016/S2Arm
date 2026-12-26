@@ -36,7 +36,7 @@
     X(vkCmdSetCullModeEXT) X(vkCmdSetFrontFaceEXT) X(vkCmdSetDepthBiasEnableEXT) X(vkCmdSetPrimitiveRestartEnableEXT) X(vkCmdSetPatchControlPointsEXT) \
     X(vkCmdSetPolygonModeEXT) X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetDepthClampEnableEXT) X(vkCmdSetDepthClipNegativeOneToOneEXT) \
     X(vkCmdSetDepthTestEnableEXT) X(vkCmdSetDepthWriteEnableEXT) X(vkCmdSetDepthCompareOpEXT) X(vkCmdSetDepthBoundsTestEnableEXT) X(vkCmdSetStencilTestEnableEXT) X(vkCmdSetStencilOpEXT)
-#define DQ_SYNC(X) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkAllocateCommandBuffers) X(vkResetCommandPool) X(vkQueueSubmit) X(vkQueuePresentKHR) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
+#define DQ_SYNC(X) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkAllocateCommandBuffers) X(vkResetCommandPool) X(vkQueueSubmit) X(vkQueueBindSparse) X(vkQueuePresentKHR) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
     X(vkDestroyCommandPool) X(vkFreeCommandBuffers) X(vkResetCommandBuffer)
 #define DQ_REAL(f) static PFN_##f r_##f;
 DQ_CMDS(DQ_REAL)   // 命令缓冲之外的那几个入口（提交、呈现、池）直接调符号：它们没有版本 / 扩展的问题，宿主用例对其中几个打了桩
@@ -1239,7 +1239,9 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetCommandPool(VkDevice d, VkCo
     { DQ_BEGIN(OP_DQ_RESET_POOL, a_dq_pool, 0); *a = (a_dq_pool){d, p, f}; (void)at_; dq_rec_end(base_); return VK_SUCCESS; }
 direct: vk_dq_drain(); return vkResetCommandPool(d, p, f);
 }
-static VkResult dq_queue_submit_drained(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f, uint64_t *driver_ns) {
+typedef VkResult (*dq_submit_fn)(void *, VkQueue, const VkSubmitInfo *, VkFence);
+static VkResult dq_queue_submit_drained(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f, uint64_t *driver_ns,
+                                        dq_submit_fn submit_one, void *ctx) {
     if (__atomic_load_n(&g_dq_fatal, __ATOMIC_ACQUIRE) != VK_SUCCESS) {
         const struct dq_failure failure = dq_take_failure();
         if (failure.result != VK_SUCCESS) {
@@ -1250,7 +1252,7 @@ static VkResult dq_queue_submit_drained(VkQueue q, uint32_t n, const VkSubmitInf
     dq_poll();
     stage_mark mark = stage_enter(WD_SUBMIT);
     const uint64_t start = driver_ns ? dq_now_ns() : 0;
-    const VkResult result = vkQueueSubmit(q, n, si, f);
+    const VkResult result = submit_one ? submit_one(ctx, q, si, f) : vkQueueSubmit(q, n, si, f);
     if (driver_ns) *driver_ns = dq_now_ns() - start;
     stage_leave(mark);
     return result;
@@ -1260,7 +1262,11 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueSubmit(VkQueue q, uint32_t n
     NVK_NON_REPLAY_SUBMIT();   // 回放提交直接调用 dq_queue_submit_drained 或 dq_raw_queue_submit
 #endif
     vk_dq_drain();
-    return dq_queue_submit_drained(q, n, si, f, NULL);
+    return dq_queue_submit_drained(q, n, si, f, NULL, NULL, NULL);
+}
+static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueBindSparse(VkQueue q, uint32_t n, const VkBindSparseInfo *bi, VkFence f) {
+    vk_dq_drain();
+    return vkQueueBindSparse(q, n, bi, f);
 }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) { vk_dq_drain(); return vkQueuePresentKHR(q, pi); }
 // 真销毁经 NVK_OBJ_DESTROY（定义说明见下面 DQ_DESTROY_OC 那段）；命令池的包装在那段之前，兜底定义放这里
@@ -1400,7 +1406,12 @@ uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调�
     return 0;
 }
 // 原始直调出口（零 vk_dq_drain）：供完成线程回收已过 GPU 围栏、绝不在 DQ 环里的段私有资源使用
+static DQ_U VkResult dq_raw_queue_bind_sparse(VkQueue q, const VkBindSparseInfo *bi, VkFence f) {
+    return vkQueueBindSparse(q, 1, bi, f);
+}
 static DQ_U VkResult dq_raw_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { return vkQueueSubmit(q, n, si, f); }
+static DQ_U void dq_raw_destroy_semaphore(VkDevice d, VkSemaphore s) { vkDestroySemaphore(d, s, NULL); }
+static DQ_U void dq_raw_destroy_fence(VkDevice d, VkFence f) { vkDestroyFence(d, f, NULL); }
 static DQ_U VkResult dq_raw_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { return vkResetCommandPool(d, p, f); }
 static DQ_U void dq_raw_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vkDestroyCommandPool(d, p, a); }
 static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyDescriptorPool)(d, p, a); }
@@ -1450,6 +1461,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkAllocateCommandBuffers w_vkAllocateCommandBuffers
 #define vkResetCommandPool w_vkResetCommandPool
 #define vkQueueSubmit w_vkQueueSubmit
+#define vkQueueBindSparse w_vkQueueBindSparse
 #define vkQueuePresentKHR w_vkQueuePresentKHR
 #define vkQueueWaitIdle w_vkQueueWaitIdle
 #define vkDeviceWaitIdle w_vkDeviceWaitIdle

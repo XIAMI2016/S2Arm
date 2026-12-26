@@ -45,6 +45,10 @@ static void wd_s3d_set(uint64_t ser, int on) {
 static uint64_t g_wd_rs_gpu;   // 本笔片元阶段的支持缓冲副本（render_scale[0] = 片元坐标倍率），0 = 用静态那份（wd_rscale）
 static const uint8_t *g_wd_rs_data;   // CPU view of that same completed arena block; never survives submission/reset
 static float g_wd_fsc = 1.0f, g_wd_fsyc = 1.0f;   // 本笔片元坐标倍率（横 / 纵；wd_rscale 记，内部分辨率 rs_support 在它上面乘本遍比例）
+// Only the aspect category owns its layout. FPS and other patches leave generic adaptation enabled.
+double s2a_cpatch_present_aspect(void);   // same active aspect used at presentation, zero without a matching patch
+static int g_wd_community;
+static int g_wd_taller, g_wd_wider;
 static int g_wd = -1;          // -1 未定；0 关（OFF）；> 0 开（核心模式）
 static int32_t g_wd_sh, g_wd_sh_push;   // 没读法表时所有着色器共用的句柄；顶点着色器带外推尾段（NvShader.push，直连库 s2a_push）的用可外推句柄
 static int g_wd_mode;          // 本笔绘制的画法（s2a_widen_draw）
@@ -323,6 +327,13 @@ static uint32_t wd_tex_flags(uint64_t h) {
     int sid = (int)(h >> 20 & 0xfffff);
     return sid > 0 && sid < g_nsreg && g_sreg_ok[sid] && (g_sreg[sid].ws == 1 || g_sreg[sid].ws == 6) ? S2A_WIDEN_TEX_TILE_U : 0;
 }
+// The base canvas also corrects the HUD for narrow community templates. Only the
+// extra panel, grid and viewport rules belong to generic mode. Decide outside draw calls.
+static void wd_update_generic_axes(void) {
+    int generic = g_wd == S2A_WIDEN_ALL && !g_wd_community;
+    g_wd_taller = generic && s2a_widen_ky() > 1.0f;
+    g_wd_wider = generic && s2a_widen_k() > 1.0f;
+}
 static int wd_on(void) {
     if (__builtin_expect(g_wd >= 0, 1)) return g_wd;
     // 缺省开（10-26 维护者：「满屏是目标，不是可选项」，放宽存储 tex_widen 同支合入）；S2A_WIDEN_DIRECT=0 关（对照 / 排查用）。关时第二层（游戏自己出宽图）照旧
@@ -334,12 +345,50 @@ static int wd_on(void) {
         obs = S2A_WIDEN_OBSERVE; } }
     uint32_t fl = obs ? obs : (s2a_widen_game() ? S2A_WIDEN_GAME : 0) | (s2a_widen_layout() ? S2A_WIDEN_LAYOUT : 0) | (s2a_widen_full() ? S2A_WIDEN_FULL : 0);
     int m = s2a_widen_init(s2a_screen_w(), s2a_screen_h(), fl);
+    g_wd_community = s2a_cpatch_present_aspect() > 0;
     if (m != S2A_WIDEN_OFF) { g_wd_sh = s2a_widen_shader(0, NULL, 0); g_wd_sh_push = s2a_widen_shader(0, NULL, S2A_WIDEN_SH_PUSH); s2a_widen_set_geom_cb(wd_geom_cb); }   // 几何判据回调（nvn_mtl.m wd_geom_cb，11-06）
     g_wd = m == S2A_WIDEN_OFF ? 0 : m;
+    wd_update_generic_axes();
+    if (g_wd_community && g_wd == S2A_WIDEN_ALL)
+        MLOG("S2Arm widen: community aspect active, base canvas only");
     MLOG("S2Arm widen core: screen width %d, flags %#x, mode %d (0 off / 1 ui / 2 all / 3 pillar), k %.4f", s2a_screen_w(), fl, m, s2a_widen_k());
     return g_wd;
 }
 static unsigned wd_slot(uint64_t ser) { return (unsigned)((ser * 0x9E3779B97F4A7C15ull) >> 51) & (WD_T - 1); }
+// 两轴要用同一层级、同一个画布。rs_canvas 同时交回宽高，包括缩放视图的换算。
+static int wd_larger(id<MTLTexture> t, const tex_t *src) {
+    if (!t) return 0;
+    NSUInteger w, h;
+    rs_canvas(t, 0, &w, &h);
+    return w > src->d.width || h > src->d.height;
+}
+// 仅复用“存储没有扩大”这一项判断。显式布局的贴图在同一检查期内由
+// tex_mtl_ 直接返回已检查的存储。此处只记尺寸与代号，纹理绑定仍走正常路径。
+// 有放大、缩放、更新或不能确认来源时均重新核对。
+typedef struct {
+    uint64_t serial, epoch, storage, added, reg;
+    uint32_t w, h;
+} wd_plain;
+static wd_plain g_wd_plain[256];
+static int wd_sample_larger(const tex_t *t) {
+    if (!t->has_layout || !t->mem || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) ||
+        t->d.target != NVN_TEXTURE_TARGET_2D || !g_pkg_epoch || !g_cb || rs_on() || g_tp_active || !on_sub_thread())
+        return wd_larger(tex_mtl(t), t);
+    wd_plain *prior = &g_wd_plain[wd_slot(t->serial) & 255];
+    uint64_t storage = g_ser_gen, added = g_ser_new_gen, reg = g_reg_gen;
+    if (prior->serial == t->serial && prior->epoch == g_pkg_epoch && prior->storage == storage &&
+        prior->added == added && prior->reg == reg && prior->w == t->d.width && prior->h == t->d.height &&
+        !atomic_load_explicit(&g_pool_gpuw_new, memory_order_relaxed)) {
+        // 映射变动可能在清理时才使旧存储失效，与 tex_mtl_ 一样先处理。
+        vpsh_sweep();
+        if (storage == g_ser_gen && added == g_ser_new_gen && reg == g_reg_gen) return 0;
+    }
+    id<MTLTexture> mt = tex_mtl(t);
+    int enlarged = wd_larger(mt, t);
+    if (mt && !enlarged && storage == g_ser_gen && added == g_ser_new_gen && reg == g_reg_gen && !rs_on())
+        *prior = (wd_plain){t->serial, g_pkg_epoch, storage, added, reg, t->d.width, t->d.height};
+    return enlarged;
+}
 static int wd_rt_seen(uint64_t ser) {   // 持 g_wd_mu
     if (!ser) return 0; unsigned k = wd_slot(ser);
     for (int i = 0; i < WD_T; i++, k = (k + 1) & (WD_T - 1)) { if (g_wd_t[k].ser == ser) return 1; if (!g_wd_t[k].ser) return 0; }
@@ -422,17 +471,34 @@ static void wd_reaspect_sim(void) {
         while (e && *e && n < 8) { unsigned long long f; int w, h, k = 0; if (sscanf(e, "%llu:%dx%d%n", &f, &w, &h, &k) != 3) break; at[n].f = f; at[n].w = w; at[n].h = h; n++; e += k; if (*e == ',') e++; } }
     for (int i = 0; i < n; i++) if (at[i].f && g_wd_frame >= at[i].f) { s2a_screen_switch(at[i].w, at[i].h); at[i].f = 0; }
 }
+// 只在换画幅或销毁会话时调用。关掉宽屏后不再进 wd_draw_，下一笔普通绘制仍会
+// 读取采样方式和清边标记。同步丢掉旧副本的地址、代次和缩放，避免同址新绑定误用。
+static void wd_reset_draw_state(void) {
+    memset(g_wd_plain, 0, sizeof g_wd_plain);
+    g_wd_mode = S2A_WIDEN_KEEP;
+    g_wd_side_on = g_wd_row_on = g_wd_uvx = 0;
+    g_wd_uvext = 0; g_wd_fsc = g_wd_fsyc = 1;
+    g_wd_rs_gpu = 0; g_wd_rs_data = NULL;
+    memset(g_wd_push, 0, sizeof g_wd_push);
+    memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b);
+    memset(g_wd_gpu, 0, sizeof g_wd_gpu); memset(g_wd_bound, 0, sizeof g_wd_bound);
+    memset(g_wd_had, 0, sizeof g_wd_had); memset(g_wd_viewm, 0, sizeof g_wd_viewm);
+    memset(g_wd_vsame, 0, sizeof g_wd_vsame); memset(g_wd_cbq, 0, sizeof g_wd_cbq);
+    memset(g_wd_cp, 0, sizeof g_wd_cp); memset(g_wd_cn, 0, sizeof g_wd_cn);
+    memset(g_wd_ug, 0, sizeof g_wd_ug); memset(g_wd_us, 0, sizeof g_wd_us);
+    g_wd_c0 = 0; g_wd_d0 = ~0ull;
+}
 // 换到 sw × sh（单测直接调，同生产 wd_reaspect）
 static void wd_reaspect_to(int sw, int sh) {
     pthread_mutex_lock(&g_wd_mu);
     int was = g_wd, m = s2a_widen_reaspect(sw, sh);
     memset(g_wd_t, 0, sizeof g_wd_t); g_wd_nt = 0;
-    memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 1, sizeof g_wd_had);
-    g_wd_c0 = 0; g_wd_d0 = ~0ull;
+    wd_reset_draw_state();
     if (m != S2A_WIDEN_OFF && !g_wd_sh) { g_wd_sh = s2a_widen_shader(0, NULL, 0); g_wd_sh_push = s2a_widen_shader(0, NULL, S2A_WIDEN_SH_PUSH); }
     g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = (was > 0 || g_wd_restore) && g_wd == 0;
+    wd_update_generic_axes();
     pthread_mutex_unlock(&g_wd_mu);
-    g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
+    g_wd_reaspects++; args_dirty_all();
     // Back to 16:9 (core off): wd_draw no longer runs, so the per-draw 16:9 sampling remap would keep the last widened draw's value and uvx_fill would read the centre rows
     //   of a game-size storage (12-06 title 01007960049A0000 Duo cutscene, picture shifting 90 rows per pass; t_nvn_wdrevert ②)
     //   Storages tex_widen grew go back to the game size now, keeping their centre region (tex_shrink_native): the refit below as each target is next
@@ -444,8 +510,12 @@ static void wd_reaspect_to(int sw, int sh) {
 static void wd_reaspect(void) {
     wd_reaspect_sim();
     unsigned gen = s2a_screen_gen(); if (gen == g_wd_gen || g_wd < 0) return;
+    // Fixed-ratio profiles can enter or leave the active set on an orientation change.
+    g_wd_community = s2a_cpatch_present_aspect() > 0;
     wd_reaspect_to(s2a_screen_w(), s2a_screen_h()); g_wd_gen = gen;
 }
+#include "gfx/nvn/nvn_panel_math.h"
+
 static void wd_widen_rts(void) {
     wd_reaspect();
     if (g_wd <= 0) {
@@ -455,10 +525,13 @@ static void wd_widen_rts(void) {
     for (int i = -1; i < R.rt.n && i < 8; i++) {
         const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i]; if (!t) continue;
         pthread_mutex_lock(&g_wd_mu); g_wd_src = 0; uint32_t r = wd_tex(t, 0, 0), rh = wd_tex_h(t); pthread_mutex_unlock(&g_wd_mu);
-        id<MTLTexture> mt = g_wd_reaspects ? tex_mtl(t) : nil;   // 换过屏才查：把当前请求交给既有只增容量策略
-        if (r > t->d.width || rh > t->d.height || (mt && (rs_cw(mt) != t->d.width || rs_ch(mt) != t->d.height))) {
-            id<MTLTexture> was = tex_mtl(t);
-            if (tex_resize(t, r, rh, g_wd_reaspects != 0) && tex_mtl(t) != was) wd_pclr_apply(t);   // 这次刚换成放宽存储：本帧放宽前那次整张清除在新存储上再清一遍（右侧放宽条带也是清除值，见 nvn_mtl.m wd_pclr_note）
+        int exact = g_wd_reaspects != 0;
+        id<MTLTexture> was = exact ? tex_mtl(t) : nil;
+        if (r > t->d.width || rh > t->d.height || (was && (rs_cw(was) != t->d.width || rs_ch(was) != t->d.height))) {
+            if (!was) was = tex_mtl(t);
+            // 已满足本次请求时，tex_resize 也只会查同一份画布。换存储仍须重取并核实身份。
+            if (was && tex_canvas_fits(t, was, r, rh, exact)) continue;
+            if (tex_resize(t, r, rh, exact) && tex_mtl(t) != was) wd_pclr_apply(t);   // 这次刚换成放宽存储：本帧放宽前那次整张清除在新存储上再清一遍（右侧放宽条带也是清除值，见 nvn_mtl.m wd_pclr_note）
         }
     }
 }
@@ -478,7 +551,7 @@ static void wd_widen_resolve_dst(const tex_t *src, const tex_t *dst) {
     //   上下条带露出底下拉满的场景，第 90 / 810 行两条接缝。加高与放宽同一口径（同 ⑪ 同尺寸拷贝目的随源放宽）
     id<MTLTexture> s = tex_mtl(src); if (!s) return;
     uint32_t r = dst->d.width, rh = dst->d.height;
-    if (g_wd > 0 && (rs_cw(s) > src->d.width || rs_ch(s) > src->d.height)) {
+    if (g_wd > 0 && wd_larger(s, src)) {
         pthread_mutex_lock(&g_wd_mu); g_wd_src = 1; r = wd_tex(dst, 0, 0); rh = wd_tex_h(dst); g_wd_src = 0; pthread_mutex_unlock(&g_wd_mu);
         if (!ex && r <= dst->d.width && rh <= dst->d.height) return;
     } else if (!ex) return;   // the source is neither widened nor made taller
@@ -706,7 +779,7 @@ static int wd_samples_wide(const NvShader *sh, int st) {
         if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok || !g_treg[tid].t.d.width) continue;
         void *tv = NULL; tex_fast_rid(tid, &tv);
         id<MTLTexture> m = (__bridge id<MTLTexture>)tv;   // 横向放宽或窄屏加高过（11-07 小小梦魇3 Duo：源只加高不加宽，原先只认宽，泛光链从没进 LayerWiden）
-        hit = m && (rs_cw(m) > g_treg[tid].t.d.width || rs_ch(m) > g_treg[tid].t.d.height) && !wd_fmt_ds(m.pixelFormat); }
+        hit = wd_larger(m, &g_treg[tid].t) && !wd_fmt_ds(m.pixelFormat); }
     rmu_unlock();
     return hit;
 }
@@ -878,7 +951,9 @@ static void wd_draw_(NvProg *pr) {
     s2a_widen_draw_in in; memset(&in, 0, sizeof in);
     if (S.has_vp) { in.vp_x = S.vp[0][0]; in.vp_y = S.vp[0][1]; in.vp_w = S.vp[0][2]; in.vp_h = S.vp[0][3]; }
     else { NSUInteger tw = 0, th = 0; rt_dims(&tw, &th); id<MTLTexture> ra = c0 ? tex_mtl(c0) : d0 ? tex_mtl(d0) : nil;   // canvas units (internal resolution), each axis by the target's own storage ÷ canvas
-           double rsx = ra && rs_cw(ra) ? (double)ra.width / rs_cw(ra) : 1.0, rsy = ra && rs_ch(ra) ? (double)ra.height / rs_ch(ra) : 1.0; in.vp_w = (float)(tw / rsx); in.vp_h = (float)(th / rsy); }
+           NSUInteger cw = 0, ch = 0;
+           if (ra) rs_canvas(ra, 0, &cw, &ch);
+           double rsx = cw ? (double)ra.width / cw : 1.0, rsy = ch ? (double)ra.height / ch : 1.0; in.vp_w = (float)(tw / rsx); in.vp_h = (float)(th / rsy); }
     float vpr = in.vp_x + fabsf(in.vp_w), vpb = in.vp_y + fabsf(in.vp_h); g_wd_src = 0; wd_tex(c0, vpr, vpb); wd_tex(d0, vpr, vpb);   // 视口右边 / 下边：存储放不宽的目标按它定登不登记成可放宽（见 wd_tex）
     if (cs != g_wd_c0 || ds != g_wd_d0) { s2a_widen_targets((uint32_t)cs, (uint32_t)ds); g_wd_c0 = cs; g_wd_d0 = ds; }
     g_wd_draws++;
@@ -908,7 +983,7 @@ static void wd_draw_(NvProg *pr) {
         //   同一组贴图（序号逐个相同）且 g_ser_gen 与换屏代 g_wd_reaspects 均没变：上一笔已按同样的存储与会话表登记过，不再逐张取 MTLTexture
         static uint64_t fl_ser[64], fl_gen = ~0ull, fl_ra = ~0ull; static int fl_n = -1;
         int fl_same = ntx == fl_n && fl_gen == g_ser_gen && fl_ra == g_wd_reaspects; for (int i = 0; fl_same && i < ntx; i++) fl_same = fl_ser[i] == txt[i].serial;
-        if (!fl_same) { for (int i = 0; i < ntx; i++) { id<MTLTexture> mt = tex_mtl(&txt[i]); if (mt && (rs_cw(mt) > txt[i].d.width || rs_ch(mt) > txt[i].d.height)) { g_wd_src = 3; wd_tex(&txt[i], 0, 0); g_wd_src = 0; } fl_ser[i] = txt[i].serial; }
+        if (!fl_same) { for (int i = 0; i < ntx; i++) { if (wd_sample_larger(&txt[i])) { g_wd_src = 3; wd_tex(&txt[i], 0, 0); g_wd_src = 0; } fl_ser[i] = txt[i].serial; }
                         fl_n = ntx; fl_gen = g_ser_gen; fl_ra = g_wd_reaspects; } }
     in.tex = tx; in.ntex = ntx;
     // 写深度 3D 笔旁路（核心 WidenSession.DrawLight，满屏线审）：游戏自出宽图、原生宽场景目标、开深度测试且写深度 → 核心只记账、画法 ScaleK、出数 0，

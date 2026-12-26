@@ -49,11 +49,43 @@ int main(void) {
         REQUIRE(A.L.tileH == 0 && A.L.tileD == 0 && B.L.tileH == 0 && B.L.tileD == 0 && A.L.size == B.L.size);
         id<MTLTexture> ma = tex_mtl(&A);
         REQUIRE(ma != nil && [tex_get(A.serial) isKindOfClass:[NvPkg class]]);
+        // 同一检查期、显式布局的原尺寸贴图只解析一次。改轴长、换代和新提交必须重查。
+        REQUIRE(ma.width == 260 && ma.height == 260);
+        uint64_t start = g_tex_mtl_n;
+        CHECK(!wd_sample_larger(&A) && !wd_sample_larger(&A) && g_tex_mtl_n == start + 1,
+              "⑦ 原尺寸贴图重复采样，解析 %llu 次（期望 1）", (unsigned long long)(g_tex_mtl_n - start));
+        tex_t short_side = A;
+        short_side.d.width = 259;
+        CHECK(wd_sample_larger(&short_side), "⑦ 同序号宽度 259，存储宽 260");
+        short_side.d.width = 260; short_side.d.height = 259;
+        CHECK(wd_sample_larger(&short_side) && wd_sample_larger(&short_side),
+              "⑦ 同序号高度 259，重复采样仍需补登记");
+        start = g_tex_mtl_n;
+        g_ser_gen++;
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 存储换代后重新解析");
+        start = g_tex_mtl_n;
+        g_reg_gen++;
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 描述换代后重新解析");
+        start = g_tex_mtl_n;
+        g_ser_new_gen++;
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 新存储登记后重新解析");
+        start = g_tex_mtl_n;
+        g_pkg_epoch++;
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 队列等待换期后重新解析");
+        start = g_tex_mtl_n;
+        wd_reset_draw_state();
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 清空绘制状态后重新解析");
+        submit();
+        start = g_tex_mtl_n;
+        CHECK(!wd_sample_larger(&A) && g_tex_mtl_n == start + 1, "⑦ 新提交重新解析");
         gpw_mark(&A, 0, 0, 1, 0, 0, 0, 0);
         submit();
         nvn_be_tex_release(&A);
         settle();
         id<MTLTexture> mb = tex_mtl(&B);
+        start = g_tex_mtl_n;
+        CHECK(!wd_sample_larger(&B) && !wd_sample_larger(&B) && g_tex_mtl_n == start + 2,
+              "⑦ 无随包布局的共享贴图逐次解析");
         CHECK(mb != nil && mb == ma, "① 随包贴图被 GPU 写过后重建非随包（等价 1-GOB 布局）：复用同一张 Metal 贴图（%p / %p）", (__bridge void *)ma, (__bridge void *)mb);
 
         // ② 非随包同存储：pkg_layout=1 与 pkg_layout=0 + MINIMAL_LAYOUT 有效布局一致 → 同一张；无 MINIMAL_LAYOUT（自动块高不同）→ 另一张

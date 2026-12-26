@@ -214,7 +214,7 @@ static void desw_batch_flush(struct nvn_gpu_cmd_s *c) {
     for (uint32_t i = 0; i < n && rc_is(c->sticky, NVN_GPU_OK); i++) {
         copy_buf_tex_impl(c, out_buf, out_base + items[i].out_off, items[i].row, items[i].linear,
                           items[i].tex, items[i].level, items[i].layer, &items[i].region,
-                          COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE);
+                          COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE_BATCH);
     }
 }
 // 校验 / 暂存失败不回 sticky（不粘滞整条命令缓冲）：报 rc 交回放层走 CPU 上传，本行日志带原因

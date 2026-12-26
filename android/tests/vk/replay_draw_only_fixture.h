@@ -22,3 +22,8 @@ uint64_t rp_buf_thread_ev_ser(void) { return 0; }
 // 虚拟池连续物理别名（rp_buf.c）：本夹具不链 rp_buf.c，没有别名
 int rp_buf_has_aliases(void) { return 0; }
 uint64_t rp_buf_alias_seq(void) { return 0; }   // 别名发布序号（rp_draw_same.inc 核它）：没有别名发布，恒为偶数
+// 可复用证书（rp_buf.c）：本夹具不链 rp_buf.c，开了也不出证（同 rp_buf_reuse_ok 恒 0），没有拒因可取
+struct rp_buf_cert_rej;   // rp_exec.h 里定义；本头可能先于它被收进来，先声明到文件作用域，签名才与 rp_exec.h 的声明一致
+void rp_buf_cert_open(int diag) { (void)diag; }
+int rp_buf_cert_close(void) { return 0; }
+int rp_buf_cert_rejects(struct rp_buf_cert_rej *out, int n) { (void)out; (void)n; return 0; }

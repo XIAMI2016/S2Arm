@@ -293,6 +293,32 @@ nonisolated(unsafe) private var lastPlayed = ""
     S2ArmGameSettings.apply(id: "G1", setting: "cheat.a.txt/Coins", value: "on", stores: stores)
     S2ArmGameSettings.apply(id: "G5", setting: "fpsPick", value: "60", stores: stores)
     #expect(sets == ["G1 fps  false", "G1 fullscreen  true", "G1 patch wsauto:1 true", "G1 cheat a.txt/Coins true", "G5 fpspick 60 true"])
+    #expect(row(s2, "widescreenMode") == nil)
+    S2ArmGameSettings.apply(id: "G1", setting: "widescreenMode", value: "generic", stores: stores)
+    S2ArmGameSettings.apply(id: "G1", setting: "widescreenMode", value: "bogus", stores: stores)
+    S2ArmGameSettings.apply(id: "G1", setting: "widescreenMode", value: "auto", stores: stores)
+    #expect(sets.last == "G1 widescreenMode generic true" && sets.count == 6)
+    // An older host can send a four-choice payload. Never expose its legacy auto option.
+    let mode = S2ArmGameSettings.Options.parse(#"{"fullscreen":{"on":true,"levelsTitle":"Method","levelsNote":"After restart","pick":"generic","levels":[{"value":"off","label":"Off"},{"value":"auto","label":"Auto"},{"value":"generic","label":"Built-in"},{"value":"community","label":"Community","enabled":false}]}}"#)
+    #expect(mode?.fullscreen.pick == "generic" && mode?.fullscreen.levelsNote == "After restart")
+    opts["G7"] = mode
+    let methods = S2ArmGameSettings.sections(for: "G7", stores: stores, state: .init(selected: "default", hasMine: false))
+    let choice = row(methods, "widescreenMode")
+    #expect(choice?.value == "generic" && choice?.note == "After restart" && choice?.enabled == true)
+    if case .choice(let options) = choice?.kind {
+        #expect(options.map(\.id) == ["off", "generic", "community"])
+        #expect(options.map(\.enabled) == [true, true, false])
+    } else { Issue.record("Missing full screen choices") }
+    #expect(row(methods, "fullscreen") == nil && row(s2, "widescreenMode") == nil)
+    S2ArmGameSettings.apply(id: "G7", setting: "widescreenMode", value: "off", stores: stores)
+    #expect(sets.last == "G7 widescreenMode off false")
+    opts["G7"]?.fullscreen.pick = "auto"
+    let legacy = S2ArmGameSettings.sections(for: "G7", stores: stores, state: .init(selected: "default", hasMine: false))
+    #expect(row(legacy, "widescreenMode")?.value == "generic")
+    opts["G7"]?.fullscreen.on = false
+    opts["G7"]?.fullscreen.pick = "off"
+    let offRows = S2ArmGameSettings.sections(for: "G7", stores: stores, state: .init(selected: "default", hasMine: false))
+    #expect(row(offRows, "widescreenMode")?.value == "off" && row(offRows, "fullscreen") == nil)
     // 透明度全局：40 → 0.4，钳在 10–100：给 5 存成 0.1
     S2ArmGameSettings.apply(id: "G1", setting: "vpadOpacity", value: "40.0", stores: stores)
     #expect(abs((app.object(forKey: "S2AVPadOpacity") as? Double ?? 0) - 0.4) < 1e-9)

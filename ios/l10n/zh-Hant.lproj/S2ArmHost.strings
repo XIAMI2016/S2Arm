@@ -623,6 +623,10 @@
 "settings.fps.pick.level" = "%ld 幀";
 "settings.patchNote" = "社區補丁接管";
 "settings.fullscreen.patchNote" = "社區滿屏補丁接管";
+"settings.fullscreen.generic" = "通用";
+"settings.fullscreen.community" = "社群";
+"settings.fullscreen.methodNote" = "僅套用至此遊戲。變更後請重新啟動遊戲。";
+"settings.fullscreen.missing" = "此遊戲版本未內建社群滿螢幕補丁。可選通用滿螢幕，重新啟動遊戲後生效。";
 "game.fps.note" = "遊戲支援時以 60 幀執行；跑不動會自動降回原幀率。下次進遊戲生效";
 "game.hdrSdrMap.note" = "把普通畫面提亮成 HDR 效果；需要 HDR 螢幕；畫面裡的白色文字也會變亮；下次進遊戲生效。對所有遊戲都按普通畫面提亮；想用遊戲自帶的 HDR，請關掉這一項。";
 "game.fullscreen.note" = "按這臺裝置的螢幕比例鋪滿；畫面被拉伸會自動退回 16:9。下次進遊戲生效";

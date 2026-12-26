@@ -134,13 +134,54 @@ static unsigned depth_blit_slot(uint32_t nvn_format) {
     }
 }
 
+// 布局按整图跟踪；同图即使跨级 / 层也先取源矩形快照，重叠时深度和八次模板绘制都读写入前的值。
+static nvn_gpu_view depth_blit_snapshot(nvn_gpu_cmd c, nvn_gpu_view sv, VkOffset3D so, VkExtent3D se) {
+    nvn_gpu_tex s = sv->tex;
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = s->nvn_format;
+    td.d.width = se.width; td.d.height = se.height; td.d.depth = td.d.levels = td.d.samples = 1;
+    td.usage = NVN_GPU_TEX_SAMPLED;
+    nvn_gpu_tex tex = NULL;
+    nvn_gpu_view view = NULL;
+    nvn_gpu_err err = {0};
+    nvn_gpu_rc r = nvn_gpu_tex_create(&td, &tex, &err);
+    if (nvn_gpu_ok(r) && (tex->format != s->format || tex->aspect != s->aspect))
+        r = fail(&err, NVN_GPU_E_UNSUPPORTED, "快照与源格式不符 vk=%d/%d aspect=%#x/%#x",
+                 (int)tex->format, (int)s->format, tex->aspect, s->aspect);
+    if (nvn_gpu_ok(r)) r = nvn_gpu_view_create(tex, NULL, &view, &err);
+    if (!nvn_gpu_ok(r)) {
+        set_sticky(c, r.code, "深度模板缩放：创建同图快照失败：%s", err.why);
+        nvn_gpu_tex_release(tex);
+        return NULL;
+    }
+    // 源由视图保活；调用方可能已经 release 了贴图句柄，不能用 copy_tex 再对它取 REF_TEX。
+    cmd_ref(c, sv, REF_VIEW);
+    cmd_ref(c, tex, REF_TEX);
+    if (rc_is(c->sticky, NVN_GPU_OK)) xfer_images_begin(c, s, tex, 1);
+    if (rc_is(c->sticky, NVN_GPU_OK)) {
+        VkImageCopy copy = {0};
+        copy.srcSubresource = (VkImageSubresourceLayers){s->aspect, sv->base_level, sv->base_layer, 1};
+        copy.srcOffset = so; copy.extent = se;
+        copy.dstSubresource = (VkImageSubresourceLayers){s->aspect, 0, 0, 1};
+        vkCmdCopyImage(c->cb, s->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                       tex->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &copy);
+        pd_stamp(c, tex);
+        xfer_images_end(c, s, tex);
+    }
+    nvn_gpu_tex_release(tex);
+    if (!rc_is(c->sticky, NVN_GPU_OK)) { nvn_gpu_view_release(view); return NULL; }
+    return view;
+}
+
 static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const NVNcopyRegion *sr, struct nvn_gpu_view_s *dv, const NVNcopyRegion *dr, int linear) {
     struct nvn_gpu_tex_s *s = sv->tex, *d = dv->tex;
     const unsigned slot = depth_blit_slot(d->nvn_format); const int has_stencil = slot < 2;
     const VkImageAspectFlags want = has_stencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (linear || s == d || s->samples != 1 || d->samples != 1 || slot > 3 || s->aspect != want || d->aspect != want ||
+    if (linear || s->samples != 1 || d->samples != 1 || slot > 3 || s->aspect != want || d->aspect != want ||
         s->nvn_format != d->nvn_format || s->format != d->format || s->target == NVN_TEXTURE_TARGET_3D || d->target == NVN_TEXTURE_TARGET_3D) {
-        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：须不同图像、同 D24S8/D32FS8/D32F/D16 格式、单采样二维及最近点过滤"); return;
+        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：须同格式单采样二维最近点 linear=%d samples=%u/%u fmt=%#x/%#x vk=%d/%d aspect=%#x/%#x target=%u/%u",
+                   linear, s->samples, d->samples, s->nvn_format, d->nvn_format, (int)s->format, (int)d->format, s->aspect, d->aspect, s->target, d->target);
+        return;
     }
     VkOffset3D so, dof; VkExtent3D se, de;
     if (sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0 || sr->depth != 1 || dr->depth != 1 || sr->zoffset || dr->zoffset ||
@@ -148,24 +189,37 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
         set_sticky(c, NVN_GPU_E_ARG, "深度模板缩放区域越界"); return;
     }
     VkFormatProperties features; vkGetPhysicalDeviceFormatProperties(g.phys, s->format, &features);
-    if (!(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(d->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：源图缺采样用途或目标图缺附件用途"); return;
+    const VkImageUsageFlags src_usage = s == d ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!(s->usage & src_usage) || !(d->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：源图缺%s用途或目标图缺附件用途", s == d ? "传输源" : "采样"); return;
     }
-    if (!(features.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) || !(features.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：格式缺采样或附件能力"); return;
+    VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (s == d) needed |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((features.optimalTilingFeatures & needed) != needed) {
+        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放：格式缺少必要能力 vk=%d 缺=%#x",
+                   (int)s->format, needed & ~features.optimalTilingFeatures); return;
     }
     pthread_mutex_lock(&g_dsb_mu); int ready = depth_blit_pipelines(d->nvn_format, slot); pthread_mutex_unlock(&g_dsb_mu);
     if (!ready) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放管线创建失败"); return; }
     VkDescriptorImageInfo images[2] = {{0}}; VkWriteDescriptorSet writes[2] = {{0}}; VkDescriptorSet set;
     if (!alloc_sets(c, &g_dsb.dsl, 1, &set, NULL, 0, 0)) return;
+    if (s == d) {
+        sv = depth_blit_snapshot(c, sv, so, se);
+        if (!sv) return;
+        so = (VkOffset3D){0};
+    }
     for (unsigned i = 0; i < 2; i++) {
         images[i].sampler = g_dsb.sampler; images[i].imageView = depth_blit_view(sv, has_stencil ? i : 0); images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;   // 只有深度：模板绑定位填深度视图占位（depth.frag 只读绑定 0）
-        if (!images[i].imageView) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放源视图创建失败"); return; }
+        if (!images[i].imageView) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放源视图创建失败"); break; }
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = set; writes[i].dstBinding = i;
         writes[i].descriptorCount = 1; writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[i].pImageInfo = &images[i];
     }
+    if (rc_is(c->sticky, NVN_GPU_OK)) {
+        full_barrier(c); image_barrier(c, sv->tex, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
+    }
+    if (s == d) nvn_gpu_view_release(sv);   // 段持有快照视图（含两个分面视图），完成 / 丢弃时归还
+    if (!rc_is(c->sticky, NVN_GPU_OK)) return;
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
-    full_barrier(c); image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
     nvn_gpu_pass_desc pass = {0}; pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
     pass.depth.view = dv; pass.depth.load = NVN_GPU_LOAD_LOAD; pass.depth.store = NVN_GPU_STORE_STORE;
     if (has_stencil) { pass.stencil.view = dv; pass.stencil.load = NVN_GPU_LOAD_LOAD; pass.stencil.store = NVN_GPU_STORE_STORE; }
@@ -173,7 +227,7 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     pass_materialize(c);
     VkViewport vp = {(float)dr->xoffset, (float)dr->yoffset, (float)dr->width, (float)dr->height, 0, 1};
     VkRect2D sc = {{dr->xoffset, dr->yoffset}, {(uint32_t)dr->width, (uint32_t)dr->height}};
-    struct { float origin_scale[4], destination[4]; uint32_t bit; } push = {{(float)sr->xoffset, (float)sr->yoffset, (float)sr->width / dr->width, (float)sr->height / dr->height}, {(float)dr->xoffset, (float)dr->yoffset, 0, 0}, 0};
+    struct { float origin_scale[4], destination[4]; uint32_t bit; } push = {{(float)so.x, (float)so.y, (float)sr->width / dr->width, (float)sr->height / dr->height}, {(float)dr->xoffset, (float)dr->yoffset, 0, 0}, 0};
     vkCmdSetViewport(c->cb, 0, 1, &vp); vkCmdSetScissor(c->cb, 0, 1, &sc);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dsb.layout, 0, 1, &set, 0, NULL);
     xfb_pause(c);   // 捕获进行中不能换管线（下一笔游戏绘制前续上）

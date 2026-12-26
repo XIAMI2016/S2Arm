@@ -4752,7 +4752,39 @@ int fill_facts_case(int phase, FILE *bytes, int bench);
 void shader_input_sig_advance_registry(void) { fake_reg_generation++; }
 #endif
 
+#ifdef S2A_TEST_MARK_BAD
+// 「不可用」计数按程序身份：8 条线程同时标同一份程序只算 1 个，再标不再算，另一份程序算第 2 个；坏表照旧两份都在。
+void nvk_test_libpack_mark_bad(const uint8_t identity[32]);
+uint64_t nvk_test_libpack_bad_count(void);
+int nvk_test_libpack_is_bad(const uint8_t identity[32]);
+static void *mark_bad_thread(void *identity) {
+    nvk_test_libpack_mark_bad(identity);
+    return NULL;
+}
+static int mark_bad_dedup_test(void) {
+    uint8_t a[32], b[32];
+    memset(a, 0xa5, sizeof a);
+    memset(b, 0x5a, sizeof b);
+    const uint64_t before = nvk_test_libpack_bad_count();
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) CHECK(pthread_create(&th[i], NULL, mark_bad_thread, a) == 0, "start marking thread %d", i);
+    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+    CHECK(nvk_test_libpack_bad_count() - before == 1, "8 threads marking one program count once (got %llu)",
+          (unsigned long long)(nvk_test_libpack_bad_count() - before));
+    nvk_test_libpack_mark_bad(a);
+    CHECK(nvk_test_libpack_bad_count() - before == 1, "marking a known bad program again does not count");
+    nvk_test_libpack_mark_bad(b);
+    CHECK(nvk_test_libpack_bad_count() - before == 2, "a second program counts once");
+    CHECK(nvk_test_libpack_is_bad(a) && nvk_test_libpack_is_bad(b), "both programs stay marked bad");
+    printf("libpack mark_bad dedup: checks=%d failures=%d\n", checks, failures);
+    return failures != 0;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_MARK_BAD
+    if (argc == 2 && !strcmp(argv[1], "--mark-bad-dedup")) return mark_bad_dedup_test();
+#endif
 #ifdef S2A_TEST_PEEK_QUEUE
     if (argc == 2 && !strcmp(argv[1], "--peek-queue")) {
         extern int shader_peek_queue_test(void);

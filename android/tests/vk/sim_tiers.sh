@@ -25,7 +25,7 @@ tiers_json="$repo/android/tests/vk/profiles/s2a_sim_tiers.json"
 profiles_sha=b502e9b0d7508e06e6300af272548cf0ee32f380
 profiles_url=https://github.com/KhronosGroup/Vulkan-Profiles.git
 
-all=(no_bc no_d24 no_vertex_stores no_clip_distance no_int16 no_dual_src_blend no_calibrated_timestamps no_mirror_clamp no_exact16 no_depth_clamp no_vertex_divisor no_custom_border no_minmax ssbo_align_256 no_fmt_filter_blend)
+all=(no_bc no_d24 no_vertex_stores no_clip_distance no_int16 no_dual_src_blend no_calibrated_timestamps no_mirror_clamp no_exact16 no_depth_clamp no_vertex_divisor no_custom_border no_minmax ssbo_align_256 no_fmt_filter_blend no_sparse)
 list=; if [ "${1:-}" = --list ]; then list=1; shift; fi
 want=("$@"); [ ${#want[@]} -gt 0 ] || want=("${all[@]}")
 for t in "${want[@]}"; do
@@ -263,6 +263,9 @@ check_main() {
         no_fmt_filter_blend)
             [ "$rc" -eq 0 ] || red no_fmt_filter_blend "run.sh rc=$rc"
             has "$log" "sim fmt caps: RGBA16 filter=0 R32F blend=0" || red no_fmt_filter_blend "后端没如实报 RGBA16 不能过滤 / R32F 不能混合（核心据此退最近点 / 关混合）" ;;
+        no_sparse)
+            [ "$rc" -eq 0 ] || red no_sparse "run.sh rc=${rc}，缺稀疏驻留仍应建得了设备"
+            grep -qE "vk sparse: binding=.* image2D=0 .* enabled=0 alias_enabled=0" "$log" || red no_sparse "未观察到稀疏特性关闭" ;;
         no_depth_clamp)
             [ "$rc" -eq 0 ] || red no_depth_clamp "run.sh rc=${rc}，缺 depthClamp 仍应建得了设备、契约绿"
             has "$log" "vk depthClamp: 设备不支持深度夹取，要夹深度的绘制按不夹照画" || red no_depth_clamp "没看到设备对缺 depthClamp 的具名说明（D-BYB9 / D-7QBR）" ;;

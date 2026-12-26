@@ -37,6 +37,20 @@ int main(void) {
         }
         VERIFY(!memcmp(got, want, sizeof want), "存储缓冲可写判定：rw 真 / rw 假但非 const / rw 假且 const / 无 rw 且 const / 都没有 → 1 1 0 0 1（实得 %d %d %d %d %d）", got[0], got[1], got[2], got[3], got[4]);
 
+        // 带原始内存池表的着色器：查表留的「用到了」位（原子）让 SPIRV-Cross 把每个存储缓冲的 const 都去掉，类型不再说明问题。池表带 "rw" 的包按各自的 "rw"：
+        //   rw 假、类型 "device _23*" → 只读；rw 真 → 可写；没有 rw → 仍按类型（可写）。池表没有 "rw" 的旧包照旧按类型（反证：改前第一格是 1）
+        {
+            NSArray *cases = @[ @[ @{ @"rw": @NO }, @{ @"rw": @NO } ], @[ @{ @"rw": @NO }, @{ @"rw": @YES } ], @[ @{ @"rw": @NO }, @{} ], @[ @{}, @{ @"rw": @NO } ] ];
+            const int wantg[4] = {0, 1, 1, 1}; int gotg[4];
+            for (int i = 0; i < 4; i++) {
+                NSMutableDictionary *m = [cases[i][0] mutableCopy], *b = [cases[i][1] mutableCopy];
+                [m addEntriesFromDictionary:@{ @"kind": @"gmem_map", @"reg": @0, @"arg_id": @0, @"msl_name": @"gm" }];
+                [b addEntriesFromDictionary:@{ @"kind": @"sbuf", @"reg": @1, @"arg_id": @1, @"msl_name": @"fp_s1", @"msl_type": @"device _23*" }];
+                NvShader *u = [NvShader new]; err[0] = 0; int r2 = nvn_refl_from_json(@{ @"route": @"B", @"bindings": @[b, m] }, &u->rf, err, sizeof err);   // 池表排在后面也认
+                gotg[i] = r2 == 0 && u->rf.nb == 2 ? u->rf.b[0].rw : -1;
+            }
+            VERIFY(!memcmp(gotg, wantg, sizeof wantg), "带池表的着色器里存储缓冲按 rw 判：0 1 1 1（实得 %d %d %d %d，%s）", gotg[0], gotg[1], gotg[2], gotg[3], err);
+        }
         // 地址推在 NVN2 推常量槽里的存储缓冲（Dsh.cs sbuf_push → SBUFQ）。期望手写：① 槽 1 + 0x10、rw 真 → SBUFQ / reg 1 / off 0x10 / 可写；
         //   ② 槽 7 + 0xf8（末尾 8 字节）→ 成功；③ 槽 8、④ 偏移 0xf9（8 字节越出 256）、⑤ 没给槽 → 拒（错误写明推常量槽）。反证：同一单测编改前的 nvn_refl.m，① 报「kind sbuf_push not implemented」
         {

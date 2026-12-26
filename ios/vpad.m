@@ -553,14 +553,37 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     for (S2ACPatchGroup *g in pg) for (S2ACPatchItem *it in g.items) if (it.followsFps60) { fpsPatch = YES; target = MAX(target, it.targetFps); }
     NSString *(^when)(NSDate *) = ^NSString *(NSDate *w) { return [NSDateFormatter localizedStringFromDate:w dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle]; };
     NSMutableArray<UIMenuElement *> *rows = [NSMutableArray array];
-    // 满屏：没有社区满屏补丁的款一律走 S2Arm 通用满屏；包内清单判满屏坏（blocked）才置灰
-    BOOL fs = NO; BOOL blocked = s2a_ios_fullscreen_state(nil, &fs) != 0;
-    UIAction *wide = [UIAction actionWithTitle:S2AL(@"cpatch.group.widescreen") image:gold identifier:@"vp.sg.fullscreen" handler:^(__unused UIAction *x) {
-        BOOL on = NO; s2a_ios_fullscreen_state(nil, &on); s2a_ios_set_fullscreen(nil, !on); [ws afterMenu:^{ [ws sgradeRestartPrompt]; }]; }];
-    wide.state = fs ? UIMenuElementStateOn : UIMenuElementStateOff;
-    wide.subtitle = blocked ? S2AL(@"settings.widen.blocked") : s2a_sgrade_row_note(@"widescreen", sg[@"widescreen"], 0, NO, NO, YES, when, NULL);
-    if (blocked) wide.attributes = UIMenuElementAttributesDisabled;
-    [rows addObject:wide];
+    // 只有一行满屏，选择关闭也走同一个重启提示。
+    BOOL fs = NO;
+    if (s2a_ios_fullscreen_state(nil, &fs)) {
+        UIAction *wide = [UIAction actionWithTitle:S2AL(@"cpatch.group.widescreen") image:gold
+            identifier:@"vp.sg.fullscreen" handler:^(__unused UIAction *action) {}];
+        wide.subtitle = S2AL(@"settings.widen.blocked");
+        wide.attributes = UIMenuElementAttributesDisabled;
+        [rows addObject:wide];
+    } else {
+        S2AFullscreenPlan *plan = s2a_ios_fullscreen_plan(nil);
+        NSMutableArray<UIMenuElement *> *methods = [NSMutableArray array];
+        for (NSDictionary *entry in plan.methods) {
+            NSString *mode = entry[@"value"];
+            UIAction *pick = [UIAction actionWithTitle:entry[@"label"] image:nil
+                identifier:[@"vp.sg.fullscreen." stringByAppendingString:mode] handler:^(__unused UIAction *action) {
+                    // Selecting the resolved default pins it for this game, even if it already has a checkmark.
+                    BOOL changed = ![s2a_ios_fullscreen_plan(nil).selection isEqual:mode];
+                    if (s2a_ios_set_fullscreen_mode(nil, mode) && changed) [ws afterMenu:^{ [ws sgradeRestartPrompt]; }];
+                }];
+            pick.state = [plan.selection isEqual:mode] ? UIMenuElementStateOn : UIMenuElementStateOff;
+            if (!plan.available && [mode isEqual:@"community"]) {
+                pick.attributes = UIMenuElementAttributesDisabled;
+                pick.subtitle = S2AL(@"settings.fullscreen.missing");
+            }
+            [methods addObject:pick];
+        }
+        UIMenu *menu = [UIMenu menuWithTitle:S2AL(@"cpatch.group.widescreen") image:gold
+            identifier:@"vp.sg.fullscreen" options:UIMenuOptionsSingleSelection children:methods];
+        menu.subtitle = plan.selectionLabel;
+        [rows addObject:menu];
+    }
     // 帧率解锁：一个开关取最好的来源（有社区帧率补丁用补丁，没有用补帧，不叠加）；开关显示的是帧率此刻有没有被解锁
     //   开关只写 S2AFps60（settings.m s2a_ios_fi_on 跟着它：明确关 = 补丁和补帧一起关、回原帧率；没选过 = 补帧照旧开）；补帧当场切，补丁下次起局
     BOOL fiOk = vp_fi_supported();

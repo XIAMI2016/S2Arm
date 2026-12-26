@@ -34,6 +34,9 @@ DRIVER = r"""
 #include <stdlib.h>
 struct rp_pool_range { uint64_t guest, cpu, bytes; };
 typedef struct buf_s *nvn_gpu_buf;
+#include <pthread.h>
+struct rp_gm_span { uint64_t lo, hi, seq, reg; nvn_gpu_buf buf; int unaligned; };
+struct rp_gm_spans { struct rp_gm_span *v; int n, cap; };
 typedef struct { uint64_t max_ssbo_range, max_buf_bytes; } nvn_gpu_caps;
 static struct gm_piece *gm_history; static int gm_count; static uint64_t gm_serial;
 @BODY@

@@ -43,6 +43,14 @@ VkResult s2a_vk_wait_fences(VkDevice device, uint32_t n, const VkFence *fences, 
 extern "C" {
 #endif
 
+// 未驻留读零是回放契约的一部分。只查实际使用的队列，不能拿另一个族的稀疏位。
+static inline void s2a_vk_sparse_features(VkPhysicalDeviceFeatures *on, const VkPhysicalDeviceFeatures *hw,
+                                          VkQueueFlags queue, VkBool32 strict) {
+    on->sparseBinding = on->sparseResidencyImage2D =
+        hw->sparseBinding && hw->sparseResidencyImage2D && strict && (queue & VK_QUEUE_SPARSE_BINDING_BIT);
+    on->sparseResidencyAliased = on->sparseBinding && hw->sparseResidencyAliased;
+}
+
 struct s2a_vk_device {
     VkInstance instance;
     VkPhysicalDevice physical;
@@ -51,6 +59,8 @@ struct s2a_vk_device {
     VkDevice device;
     VkQueue queue;
     uint32_t queue_family;
+    PFN_vkGetDeviceImageMemoryRequirementsKHR sparse_memory_req;
+    PFN_vkGetDeviceImageSparseMemoryRequirementsKHR sparse_image_req;
     VkCommandPool command_pool;
     char driver_name[128];
     char driver_info[128];
@@ -133,6 +143,7 @@ struct s2a_vk_device {
     uint32_t device_extension_count;
     int pipe_exec_props_enabled;   // VK_KHR_pipeline_executable_properties 已启用（pipelineExecutableInfo）：建管线可带 CAPTURE_STATISTICS 读驱动自报的寄存器 / 私有内存（诊断）
     int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
+    int shader_viewport_index_layer_enabled;   // VK_EXT_shader_viewport_index_layer 已启用（SPIR-V 能力 5254）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。
     int descriptor_indexing_ext_state, descriptor_indexing_enabled;

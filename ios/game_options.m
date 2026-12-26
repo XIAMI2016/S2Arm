@@ -81,10 +81,10 @@ void s2a_ios_sgrade_counts(NSString *gid, NSInteger *cheatOn, NSInteger *cheatAl
     NSString *dir = s2a_ios_cheats_dir_for(gid); NSSet *con = cheats_enabled(dir); NSArray *ce = s2a_ios_cheat_entries(dir);
     *cheatAll = (NSInteger)ce.count; *cheatOn = 0; for (NSDictionary *e in ce) if ([con containsObject:e[@"key"]]) (*cheatOn)++;
     NSArray<S2ACPatchGroup *> *groups = patch_groups(gid); NSSet *pon = S2ACPatchEnabled(groups, s2a_ios_settings_defaults_for(gid));
-    *patchAll = 0; *patchOn = 0; BOOL fs = NO; s2a_ios_fullscreen_state(gid, &fs);
+    *patchAll = 0; *patchOn = 0; NSString *aspect = s2a_ios_fullscreen_plan(gid).patchID;
     for (S2ACPatchGroup *g in groups) for (S2ACPatchItem *it in g.items) {
         (*patchAll)++;
-        if (it.followsFps60 ? s2a_ios_fps60_on_for(gid) : it.followsFullscreen ? fs : [pon containsObject:it.ident]) (*patchOn)++;
+        if (it.followsFps60 ? s2a_ios_fps60_on_for(gid) : S2AIsAspectPatch(it.ident) ? [aspect isEqual:it.ident] : [pon containsObject:it.ident]) (*patchOn)++;
     }
 }
 BOOL s2a_ios_cheats_write_enabled(NSString *dir, NSSet<NSString *> *on) {
@@ -130,12 +130,13 @@ char *s2a_shell_game_options_json(const char *game_id) {
             for (NSString *l in [caps componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"fps60\t0"]) fps[@"note"] = S2AL(@"settings.fps.knownIssue");
         }
         BOOL fs = NO; int blocked = s2a_ios_fullscreen_state(gid, &fs);
+        S2AFullscreenPlan *plan = s2a_ios_fullscreen_plan(gid);
         // S4「SDR 转 HDR」（#625 第二阶段 PR-B，评审终稿：只放这一处——App 设置页不出行；#1252「开局前选好进游戏直接生效」
         //   先例口径，布尔行类型照 fps60 行同款接入）：没拨过 = 关（缺省关，字节级回现状）；title / note 都在这边给
         //   （已按当前语言，note = 维护者终稿整句——技术细节在 docs/画面设置.md），Swift 壳只画不译
         NSMutableDictionary *hdrSdrMap = [@{@"on": @(s2a_ios_hdr_sdr_map_on_for(gid)), @"enabled": @YES,
                                              @"title": S2AL(@"gfx.hdrSdrMap"), @"note": S2AL(@"game.hdrSdrMap.note")} mutableCopy];
-        NSMutableDictionary *full = [@{@"on": @(fs), @"enabled": @(!blocked), @"note": blocked ? S2AL(@"settings.widen.blocked") : S2AL(@"game.fullscreen.note")} mutableCopy];   // 下面补丁结果可能追加
+        NSMutableDictionary *full = [@{@"on": @(![plan.route isEqual:@"off"]), @"enabled": @(!blocked), @"note": blocked ? S2AL(@"settings.widen.blocked") : S2AL(@"game.fullscreen.note")} mutableCopy];   // 下面补丁结果可能追加
         NSArray<S2ACPatchGroup *> *groups = patch_groups(gid);
         // 补丁优先（11-13 维护者，同整页设置 app_settings.m）：带帧率补丁的款「60 帧」改名「帧率」、写补丁目标，原生 60 帧也不再锁死（补丁可以到 120）；
         //   带满屏补丁的款满屏写「社区满屏补丁接管」
@@ -159,7 +160,19 @@ char *s2a_shell_game_options_json(const char *game_id) {
                     fps[@"levels"] = opts; fps[@"levelsTitle"] = S2AL(@"settings.fps.pick"); fps[@"pick"] = [sorted containsObject:@(pick)] ? @(pick).stringValue : @"0";
                 }
             }
-            if (wsP && !blocked) full[@"note"] = S2AL(@"settings.fullscreen.patchNote");
+            if (wsP && !blocked && plan.patchID) full[@"note"] = S2AL(@"settings.fullscreen.patchNote");
+        }
+        if (!blocked) {
+            NSMutableArray *methods = [NSMutableArray array];
+            for (NSDictionary *method in plan.methods) {
+                NSMutableDictionary *choice = [method mutableCopy];
+                choice[@"enabled"] = @(plan.available || ![choice[@"value"] isEqual:@"community"]);
+                [methods addObject:choice];
+            }
+            full[@"levels"] = methods;
+            full[@"levelsTitle"] = S2AL(@"cpatch.group.widescreen");
+            full[@"levelsNote"] = plan.selectionNote;
+            full[@"pick"] = plan.selection;
         }
         NSSet *pon = S2ACPatchEnabled(groups, d);
         NSDictionary *st = s2a_ios_cpatch_status_for(gid);
@@ -167,7 +180,7 @@ char *s2a_shell_game_options_json(const char *game_id) {
         for (S2ACPatchGroup *g in groups) for (S2ACPatchItem *it in g.items) {
             NSString *res = s2a_ios_cpatch_result(st[it.ident]);
             if (it.followsFps60 && res) fps[@"note"] = [NSString stringWithFormat:@"%@ · %@", fps[@"note"], res];   // 帧率补丁的结果记在 60 帧那行
-            if (it.followsFullscreen && res) full[@"note"] = [NSString stringWithFormat:@"%@ · %@", full[@"note"], res];
+            if ([plan.patchID isEqual:it.ident] && res) full[@"note"] = [NSString stringWithFormat:@"%@ · %@", full[@"note"], res];
             if (it.followsFps60 || it.followsFullscreen) continue;   // 帧率类跟 60 帧、自适应满屏跟满屏开关，不单列
             NSString *note = [NSString stringWithFormat:@"%@ · %@", g.title, it.defaultOn ? S2AL(@"cpatch.tag.verified") : S2AL(@"cpatch.tag.unverified")];
             [patches addObject:@{@"id": it.ident, @"title": it.title, @"on": @([pon containsObject:it.ident]), @"note": res ? [note stringByAppendingFormat:@" · %@", res] : note}];
@@ -190,7 +203,7 @@ char *s2a_shell_game_options_json(const char *game_id) {
     }
 }
 
-// kind = fps / fpspick / fullscreen / patch / cheat / volume / language / audiodevice / audiovs / hdrsdrmap；key = 补丁编号 / 「文件名/条目名」（fps、fullscreen、hdrsdrmap 不看）。返回 1 存成 / 0 没存成
+// kind = fps / fpspick / fullscreen / widescreenMode / patch / cheat / volume / language / audiodevice / audiovs / hdrsdrmap；key = 补丁编号 / 「文件名/条目名」（fps、fullscreen、hdrsdrmap 不看）。返回 1 存成 / 0 没存成
 int s2a_shell_game_option_set(const char *game_id, const char *kind, const char *key, int on) {
     @autoreleasepool {
         if (!gid_ok(game_id) || !kind) return 0;
@@ -216,6 +229,7 @@ int s2a_shell_game_option_set(const char *game_id, const char *kind, const char 
             return 1;
         }
         if ([k isEqual:@"fpspick"]) { [s2a_ios_settings_defaults_for(gid) setInteger:MAX(0, item.integerValue) forKey:@"S2AFpsPick"]; return 1; }   // 帧率档位：key = 目标帧率（"0" = 自动），on 不看
+        if ([k isEqual:@"widescreenMode"]) return s2a_ios_set_fullscreen_mode(gid, item);
         if ([k isEqual:@"fullscreen"]) { BOOL now; if (s2a_ios_fullscreen_state(gid, &now)) return 0; s2a_ios_set_fullscreen(gid, on != 0); return 1; }
         if ([k isEqual:@"patch"]) { S2ACPatchSetEnabled(patch_groups(gid), s2a_ios_settings_defaults_for(gid), item, on != 0); return 1; }
         if ([k isEqual:@"cheat"]) {
@@ -356,6 +370,12 @@ NSDictionary *s2a_ios_sgrade_state(NSString *gid) {
     NSString *src = (fam || wsIds.count) ? @"patch" : [kit[@"widescreen"][@"source"] isEqual:@"own"] ? @"own" : @"none";
     NSDictionary *wsAuto = autoOff[@"fs\tfullscreen"]; for (NSString *k in wsIds) if (!wsAuto) wsAuto = autoOff[[@"patch\t" stringByAppendingString:k]];
     NSArray *wsSt = nil; for (NSString *k in st) if ([k hasPrefix:@"wsauto:"] || [k hasPrefix:@"widescreen:"]) { wsSt = st[k]; if ([wsSt[0] isEqual:@"开"]) break; }   // 非玩家句
+    S2AFullscreenPlan *plan = s2a_ios_fullscreen_plan(gid);
+    if ([plan.route isEqual:@"generic"] || [plan.mode isEqual:@"generic"]) {
+        src = @"own"; wsSt = nil; fam = NO; [wsIds removeAllObjects];
+    } else if ([plan.mode isEqual:@"community"] && !plan.available) {
+        src = @"none"; wsSt = nil;
+    }
     NSString *s = opted ? @"opted_out" : [src isEqual:@"none"] ? missing(@"widescreen") : (blocked || !fs) ? (wsAuto ? @"off_auto" : @"off_user") : bad(wsSt) ? @"ineffective" : @"on";
     out[@"widescreen"] = @{@"state": s, @"source": src, @"active": fam ? @"adaptive" : wsIds.count ? @"fixed" : [src isEqual:@"own"] ? @"own" : @"",
                            @"lastRun": s2a_ios_cpatch_result(wsSt) ?: @"", @"autoOff": wsAuto ?: NSNull.null, @"versions": kit[@"widescreen"][@"versions"] ?: @{}};

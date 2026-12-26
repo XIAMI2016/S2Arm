@@ -1163,6 +1163,14 @@ def pipeline_failures(c, root):
     return dest
 
 
+def compute_failures(log):
+    """失败原文里计算管线的段数（cs_pipelines.py fail_record 段头「=== 计算管线 <键>…」）；没有原文 → 0"""
+    try:
+        return sum(1 for line in Path(log).read_text(encoding="utf-8", errors="replace").splitlines() if line.startswith("=== 计算管线 ")) if log else 0   # 非玩家句
+    except OSError:
+        return 0
+
+
 def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     """出包收尾：这款有 Metal 直连库、包里却一份随包基础管线都没有 → 完成页明说没带上、为什么（不拦出包）；
     Windows 出包机的 Metal 工具出不了某个系统大版本（12-02：Windows 出包机的 32023.850 出不了 iOS 27）→ 明说缺了哪个大版本；
@@ -1173,7 +1181,12 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         return None
     have = {p.name for p in d.glob("pipelines*") if any(p.glob("p*.mtl4archive*"))}
     out, flog = [], pipeline_failures(c, root)
+    cs = compute_failures(flog)
     flog = {"log": flog} if flog else {}   # 有失败原文才指过去：没有时照旧指本任务日志
+    if cs:   # 计算管线没编成：基础管线计数（.stage_direct_cpso.count）只记基础管线，原先只有计算管线失败时完成页一句不提
+        cs = f"这次有 {cs} 支计算管线没编成，用到它们的画面第一次遇到要手机现编"
+        c.diagnostic(cs, code="base_pipelines_partial", severity="warning", **flog)
+    cs = [cs] if cs else []
     win = os.name == "nt" if win is None else win
     try:
         rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
@@ -1184,7 +1197,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     if tgts and none:
         tgts = [t for t in tgts if not {f"pipelines.ios{int(t.get('os') or 0)}", "pipelines"} & none]
         if not tgts and not have:
-            return None
+            return "；".join(cs) or None
     if tgts and (win or have):   # 要的系统大版本里有没出的（全没出走下面那几句）
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
@@ -1213,7 +1226,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         why = f"这次随包管线只出了一部分（{' · '.join(part)}），没编成的画面第一次遇到要手机现编"
         c.diagnostic(why, code="base_pipelines_partial", severity="warning", **flog); out.append(why)
     if have or out:
-        return "；".join(out) or None
+        return "；".join(out + cs) or None
     if unknown and not tgts:
         why = "这款没带上随包管线：电脑上的 Xcode 认不出要装的设备的 GPU，请把 Xcode 更新到最新版"
     elif not tgts:
@@ -1221,7 +1234,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     else:
         why = NO_PIPELINES
     c.diagnostic(why, code="base_pipelines_missing", severity="warning", **flog)
-    return why
+    return "；".join([why] + cs)
 
 
 def resolve_target(c):

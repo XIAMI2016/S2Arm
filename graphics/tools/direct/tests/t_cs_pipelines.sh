@@ -16,6 +16,7 @@
 #      头一次：退出 3、出 B 不出 A、A 调 1 次、缓存里恰 1 个超时标记 .t、内容是当时的上限 1；
 #      同上限再跑：A 不再调（仍 1 次）、退出 3、读数「上次超时跳过 1 支」、打一行黄；上限放宽到 2 再跑：A 重新调（2 次）、标记改记 2
 #   ⑥ 阶段 pack/stage_direct_cpso.sh（假产物根、S2A_PACK_PLAT=macos、S2A_PSO_ARCHS=本机架构）：现行根出 pipelines/ 两个文件、记键；再跑跳过；目标架构变了重跑
+#   ⑨ 计算函数有常量：未赋值取默认；原生偏置 106 也打包显式 true，两种都要从归档命中并读回。
 set -u; H=$(cd "$(dirname "$0")/../../../.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_cs_pipelines.XXXXXX"); trap 'rm -rf "$T"' EXIT
 n=0; fail=0
 ck() { n=$((n + 1)); if eval "$2"; then echo "✓ $1"; else echo "✗ $1"; fail=$((fail + 1)); fi; }
@@ -30,10 +31,19 @@ OTHER=$(awk -F'\t' -v v="$MAJ" -v a="$ARCH" '$1 == "macos" && $2 == v && $5 == "
 A=00000a0000000001 B=00000b0000000002 P=00000c0000000003 D=00000d0000000004
 F=$T/fx/shaders/direct; mkdir -p "$F/b-t1"
 printf '#include <metal_stdlib>\nusing namespace metal;\nkernel void s%s_main0(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += 1.0; }\nkernel void s%s_main0(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += 2.0; }\n' $A $B > "$T/batch.metal"
+E=00000e0000000005 F6=00000f0000000006
+cat >> "$T/batch.metal" <<EOF
+constant bool LOD [[function_constant(106)]];
+constant bool USE_LOD = is_function_constant_defined(LOD) ? LOD : false;
+constant uint OFFSET [[function_constant(17)]];
+constant uint INC = is_function_constant_defined(OFFSET) ? OFFSET : 7u;
+kernel void s${E}_main0(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += USE_LOD ? 5.0 : 3.0; }
+kernel void s${F6}_main0(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += INC; }
+EOF
 xcrun -sdk macosx metal -mmacosx-version-min=15.0 -c "$T/batch.metal" -o "$T/batch.air" && xcrun -sdk macosx metallib "$T/batch.air" -o "$T/batch.metallib" \
   || { echo "✗ 夹具批库编不出"; echo "t_cs_pipelines：0 项，失败 1"; exit 1; }
 printf 'cs.bin\t0\tcompute\t%s\tfx\ncs.bin\t1\tcompute\t%s\tfx\nps.bin\t0\tpixel\t%s\tfx\ncs.bin\t2\tcompute\t%s\tfx\n' $A $B $P $D > "$F/shader_map.tsv"
-python3 - "$F/b-t1" "$T/batch.metallib" $A $B $P <<'EOF'
+python3 - "$F/b-t1" "$T/batch.metallib" $A $B $P $E $F6 <<'EOF'
 import json, struct, sys
 out, seg, keys = sys.argv[1], open(sys.argv[2], 'rb').read(), sys.argv[3:]
 pak, recs = bytearray(seg), []
@@ -116,5 +126,16 @@ k1=$(cat "$(cur)/.stage_direct_cpso"); o=$(ST "$ARCH"); r=$?
 ck "⑥ 同目标再跑：跳过（$(tail -1 <<< "$o" | cut -c1-80)）" '[ $r = 0 ] && [[ "$(tail -1 <<< "$o")" == *跳过* ]] && [ "$(cat "$(cur)/.stage_direct_cpso")" = "$k1" ]'
 if [ -n "$OTHER" ]; then o=$(ST "$ARCH $OTHER"); r=$?
   ck "⑥ 目标多一个架构：重跑、键变（$(tail -1 <<< "$o" | cut -c1-80)）" '[ $r = 0 ] && [[ "$(tail -1 <<< "$o")" != *跳过* ]] && [ "$(cat "$(cur)/.stage_direct_cpso")" != "$k1" ]'; fi
+# 沿用同一批库，单独选择两支声明了常量的函数，避免把其他函数的常量算进来。
+printf 'cs.bin\t3\tcompute\t%s\tfx\ncs.bin\t4\tcompute\t%s\tfx\n' "$E" "$F6" > "$F/shader_map.tsv"
+FE=$(cfile "$E"); FG=$(cfile "$F6")
+o=$(CS "$T/o9" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 2>&1); r=$?
+ck "⑨ 有常量的两条计算管线都出归档（退出 ${r}）" '[ $r = 0 ] && [ -s "$T/o9/$FE" ] && [ -s "$T/o9/$FG" ]'
+ck "⑨ 106 未赋值，默认派发各 +3" '[ "$(probe "$T/o9/$FE" "$E" 3)" = "hit=1 run=1" ]'
+ck "⑨ 106 为真，原生偏置派发各 +5" '[ "$(S2A_TEST_NATIVE_LOD=1 probe "$T/o9/$FE" "$E" 5)" = "hit=1 run=1" ]'
+ck "⑨ 仅有其他常量时派发各 +7" '[ "$(probe "$T/o9/$FG" "$F6" 7)" = "hit=1 run=1" ]'
+ck "⑨ 跨函数的归档不能误命中" '[ "$(probe "$T/o9/$FG" "$E" 3)" = "hit=0 run=-" ]'
+o=$(CS "$T/o9b" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 2>&1); r=$?
+ck "⑨ 常量归档缓存再次使用" '[ $r = 0 ] && [[ "$o" == *"缓存命中 2、现编 0"* ]] && cmp -s "$T/o9/$FE" "$T/o9b/$FE" && cmp -s "$T/o9/$FG" "$T/o9b/$FG"'
 echo "t_cs_pipelines：$n 项，失败 $fail"
 [ $fail = 0 ]

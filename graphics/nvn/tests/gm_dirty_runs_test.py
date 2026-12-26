@@ -10,7 +10,7 @@
 ⑤ 脏 {P0,P2}、上限 1 段 → -1（退整片）
 ⑥ 片恰好一整页 [0x20000,0x21000) 且脏 → [0x20000,0x21000)
 ⑦ 结构：gm_sync 的 CPU 分支里整片判据不含 rp_cpu_write_gen / rp_buf_epoch（cpu_gen / buf_gen），含 nvn_dirty_tracking_unreliable，首次按片判（继承片不算首次）；gm_prepare 先继承再首次同步；
-   布防 nvn_dirty_protect_armed 在 gm_copy_run 与 rp_cpu_peek 之前；GPU 在途分支的跳过判据仍含 gen == s->buf_gen（那里源是镜像，写跟踪看不见）
+   布防 nvn_dirty_protect_armed 在 gm_copy_run 与 rp_cpu_peek 之前；GPU 在途分支按片版本、回放自写和脏页判定，先布防、再解析镜像
 ⑧ 负对照：段尾取法改成 rhi = hi（不管本页脏不脏）→ ① 红；把布防挪到拷贝之后 → ⑦ 红
 """
 import re, subprocess, sys, tempfile
@@ -62,22 +62,28 @@ def structure(src):
     m = re.search(r"static const char \*gm_sync\(.*?\n}\n", src, re.S)
     if not m: return ["找不到 gm_sync"]
     body = m.group(0); errs = []
-    gpu = body[body.index("if (rp_buf_gpu_pending(a, size)) {"):body.index("} else {")]
-    if "gen == s->buf_gen" not in gpu: errs.append("GPU 在途分支丢了 buf_gen 判据")
+    gpu = body[body.index("uint64_t a = v->r.cpu"):body.index("} else {")]
+    if not re.search(r"const int global = fallback && [^;]*gen == s->buf_gen && cpu_gen == s->cpu_gen;", gpu):
+        errs.append("无片版本回退必须核对全局代号")
+    if re.search(r"const int refresh = [^;]*!ver", gpu): errs.append("片版本缺失不能强制作废镜像页")
+    for guard in ("rp_buf_gpu_pending_gmem(", "ver == v->gpu_ver", "rp_write_touched(", "nvn_dirty_since("):
+        if guard not in gpu: errs.append(f"GPU 在途分支缺 {guard}")
+    if not 0 <= gpu.find("nvn_dirty_protect_armed(src") < gpu.rfind("continue;") < gpu.find("rp_pass_flush(c)") < gpu.find("rp_buf_copy_gmem("):
+        errs.append("GPU 在途分支没有先布防再切遍、解析镜像")
     cpu = body[body.index("} else {"):]
     fm = re.search(r"int full = ([^;]*);", cpu)
     if not fm: errs.append("CPU 分支没有 full 判据")
     else:
-        if re.search(r"cpu_gen|buf_gen|rp_cpu_write_gen|rp_buf_epoch", fm.group(1)): errs.append("整片判据还在用全局代号")
+        if re.search(r"cpu_gen|buf_gen|rp_cpu_write_gen|rp_buf_epoch|v->gpu", fm.group(1)): errs.append("不能因全局代号或曾有在途写重传整片")
         unrel_ok = "nvn_dirty_tracking_unreliable()" in fm.group(1) or (re.search(r"\bunrel\b", fm.group(1)) and "unrel = nvn_dirty_tracking_unreliable()" in cpu)
         if not unrel_ok: errs.append("整片判据缺写跟踪不可靠")
         if not re.search(r"\bpf\b", fm.group(1)) or "pf = first && !v->inherit" not in cpu: errs.append("首次没按片判（继承片要按非首次）")
     arm = cpu.find("nvn_dirty_protect_armed(src")
-    for k in ("gm_copy_run(", "rp_cpu_peek("):
+    for k in ("if (!full && !nr)", "gm_copy_run(", "rp_cpu_peek("):
         i = cpu.find(k)
         if arm < 0 or i < 0 or i < arm: errs.append(f"{k} 不在布防之后")
     pm = re.search(r"static const char \*gm_prepare\(.*?\n}\n", src, re.S)
-    if not pm or not re.search(r"gm_inherit\(c, s, prev\);\n    const char \*why = gm_sync\(c, s, 1\);", pm.group(0)): errs.append("gm_prepare 没在首次同步前继承上一槽")
+    if not pm or not re.search(r"gm_inherit\(c, s, prev\);\n    const char \*why = gm_sync\(c, s, 1, writes\);", pm.group(0)): errs.append("gm_prepare 没在首次同步前继承上一槽")
     return errs
 
 src = HDR.read_text()
@@ -86,7 +92,7 @@ r = run(f) if f else None
 ck("编译并跑起", r is not None)
 if r:
     for k, w in WANT.items(): ck(f"例 {k}：期望「{w}」读到「{r.get(k)}」", r.get(k) == w)
-e = structure(src); ck("⑦ 结构：" + ("；".join(e) if e else "整片不看全局代号、含不可靠回退、先布防后读、GPU 在途分支判据不变"), not e)
+e = structure(src); ck("⑦ 结构：" + ("；".join(e) if e else "整片不看全局代号、含不可靠回退、先布防后读、GPU 在途分支按片判"), not e)
 print("【负对照开始】", flush=True)
 mf, n = re.subn(r"rhi\[nr\] = d \? hi : lo;", "rhi[nr] = hi;", f or "")
 ck("负对照一生成", n == 1)
@@ -94,8 +100,8 @@ mr = run(mf) if n == 1 else None
 ck(f"⑧ 负对照一：段尾恒取 hi → 例 1 红（变异体读到「{mr and mr.get('1')}」）", mr is not None and mr.get("1") != WANT["1"])
 arm_line = "            v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_protect_armed(src, (size_t)size);\n"
 ms = src.replace(arm_line, "", 1)
-ms = ms.replace("                if (why) return why;\n            }\n        }\n    }\n", "                if (why) return why;\n            }\n" + arm_line + "        }\n    }\n", 1)
-ck(f"⑧ 负对照二：布防挪到拷贝之后 → ⑦ 红", ms != src and bool(structure(ms)))
+ms = ms.replace("    // 只发布入口快照", arm_line + "    // 只发布入口快照", 1)
+ck(f"⑧ 负对照二：布防挪到拷贝之后 → ⑦ 红", ms != src and ms.count(arm_line) == 1 and bool(structure(ms)))
 print("【负对照结束】", flush=True)
 print("全部通过" if not bad else f"有 {bad} 项红")
 sys.exit(1 if bad else 0)

@@ -174,18 +174,13 @@ static char *png_new(void) {   // 新的临时 PNG 路径（/tmp；mkstemp 只�
 // Compare both Metal 4 paths in the same slot. Separate destinations and a patterned source
 // make a skipped draw, wrong channel order or a retained input observable.
 API_AVAILABLE(macos(26.0), ios(26.0))
-static void check_fx_window(void) {
-    if (g_m3 || !present_fx_class()) return;
-    present_options();
-    int savedOrigin = atomic_load(&g_present_ll);
-    int fx = g_present_fx, direct = g_present_fx_direct;
-    g_present_fx = 1;
-    enum { W = 512, H = 288, OW = 768, OH = 432 };
+static void check_fx_size(int W, int H, int OW, int OH, int tests) {
+    int eligible = g_wd <= 0 || g_wd == S2A_WIDEN_ALL;
     id<MTLBuffer> b = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
     for (int i = 0; i < W * H; i++) ((uint32_t *)b.contents)[i] = (uint32_t)i * 0x9e3779b9u;
     // Only cases 0 and 1 qualify. Exercise the same slot with cropping, sRGB, a flip, a view,
     // non-private input and a letterboxed output before switching back to a direct frame.
-    for (int test = 0; test < 9; test++) {
+    for (int test = 0; test < tests; test++) @autoreleasepool {
         int n = test == 8 ? 0 : test;
         const int dw = n == 7 ? OW + 16 : OW;
         nvn_be_set_present_lower_left(n == 4);
@@ -234,7 +229,8 @@ static void check_fx_window(void) {
             NvPresentFX *slot = g_present_fx_slots[0];
             id<MTLFXSpatialScalerBase> reader = slot ? slot->directScaler : nil;
             int bound = reader && reader.colorTexture == src;
-            CHECK(ok && bound == (mode && n < 2), "MetalFX case %d path %d direct=%d", n, mode, bound);
+            CHECK(ok && bound == (eligible && mode && n < 2),
+                  "MetalFX %dx%d to %dx%d mode %d case %d path %d direct=%d", W, H, dw, OH, g_wd, n, mode, bound);
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             __block NSError *error = nil;
             id f = fb_new();
@@ -250,9 +246,30 @@ static void check_fx_window(void) {
         }
         size_t sz = (size_t)dw * OH * 4;
         CHECK(pixels[0] && pixels[1] && memcmp(pixels[0], pixels[0]+4, sz-4) && !memcmp(pixels[0], pixels[1], sz),
-              "MetalFX case %d: %d pixels agree", n, dw * OH);
+              "MetalFX %dx%d to %dx%d mode %d case %d, %d pixels agree", W, H, dw, OH, g_wd, n, dw * OH);
         free(pixels[0]); free(pixels[1]); res_remove(src);
     }
+}
+API_AVAILABLE(macos(26.0), ios(26.0))
+static void check_fx_window(void) {
+    if (g_m3 || !present_fx_class()) return;
+    present_options();
+    int savedOrigin = atomic_load(&g_present_ll);
+    int fx = g_present_fx, direct = g_present_fx_direct, wd = g_wd;
+    g_present_fx = 1;
+    g_wd = S2A_WIDEN_OFF;
+    check_fx_size(512, 288, 768, 432, 9);
+    g_wd = S2A_WIDEN_ALL;
+    check_fx_size(512, 288, 768, 432, 9);
+    // Tall and wide inputs, including fractional scaling and a crop.
+    check_fx_size(1920, 1252, 2316, 1512, 3);
+    check_fx_size(2346, 1080, 2868, 1320, 3);
+    check_fx_size(1920, 1252, 3472, 2266, 3);
+    g_wd = S2A_WIDEN_UI;
+    check_fx_size(512, 288, 768, 432, 2);
+    g_wd = S2A_WIDEN_PILLAR;
+    check_fx_size(512, 288, 768, 432, 2);
+    g_wd = wd;
     atomic_store(&g_present_ll, savedOrigin);
     g_present_fx = fx; g_present_fx_direct = direct;
 }

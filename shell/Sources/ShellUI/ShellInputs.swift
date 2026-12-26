@@ -138,6 +138,8 @@ public struct GameTile: Identifiable, Equatable, Sendable {
 }
 
 public struct SettingOption: Identifiable, Equatable, Sendable {
+    /// An unavailable choice remains discoverable without being selectable by touch or controller.
+    public var enabled = true
     public var id: String
     public var label: String
     /// The label is a text of the game's launcher.json: it is shown in the player's language when the catalog has it.

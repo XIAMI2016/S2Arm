@@ -41,8 +41,23 @@ static uint32_t px_at(id<MTLTexture> t, NSUInteger x, NSUInteger y) {
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
     return *(uint32_t *)b.contents;
 }
+static uint64_t sizing_lookups;
+static unsigned last_clears;
+static NSUInteger cleared_x, cleared_y, cleared_w, cleared_h;
 static id<MTLTexture> open_pass(tex_t *t) {   // the production path that sizes a target as its pass opens
-    nvn_be_sub_begin(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = t; R.has_rt = 1; wd_widen_rts(); rp_end();
+    nvn_be_sub_begin(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = t; R.has_rt = 1;
+    uint64_t start = g_tex_mtl_n;
+    wd_widen_rts();
+    sizing_lookups = g_tex_mtl_n - start;
+    id<MTLTexture> target = tex_mtl(t);
+    last_clears = 0;
+    for (int i = 0; i < g_nup_blits; ++i) if (g_up_blits[i].dst == target) {
+        up_blit *u = &g_up_blits[i];
+        last_clears++;
+        cleared_x = u->x0; cleared_y = u->y0;
+        cleared_w = u->size.width; cleared_h = u->size.height;
+    }
+    rp_end();
     uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
     return tex_mtl(t);
 }
@@ -68,11 +83,24 @@ int main(void) {
         g_wd = s2a_widen_init(1920, 1814, S2A_WIDEN_FULL); REQUIRE(g_wd == S2A_WIDEN_ALL);
         id<MTLTexture> m = open_pass(&a);
         VERIFY(m.width == 1280 && m.height == 1210, "① 竖屏 1920×1814 开遍：A 存储 %lux%lu（期望 1280x1210）", (unsigned long)m.width, (unsigned long)m.height);
+        VERIFY(last_clears == 1 && !cleared_x && cleared_y == 720 && cleared_w == 1280 && cleared_h == 490,
+               "加高的初始化只写新增 490 行，实测 %u 次 (%lu,%lu) %lux%lu", last_clears,
+               (unsigned long)cleared_x, (unsigned long)cleared_y, (unsigned long)cleared_w, (unsigned long)cleared_h);
         fill(m, m.width, m.height, GREEN);
+        id<MTLTexture> same = open_pass(&a);
+        VERIFY(same == m && sizing_lookups == 1 && px_at(same, 1270, 1200) == GREEN,
+               "加高后再开遍，保留边带，尺寸检查解析 %llu 次（期望 1）", (unsigned long long)sizing_lookups);
 
         wd_reaspect_to(2346, 1080); m = open_pass(&a);
         VERIFY(m.width == 1564 && m.height == 720, "② 转横屏 2346×1080 开遍：A 存储 %lux%lu（期望 1564x720；只增容量时 1564x1210）", (unsigned long)m.width, (unsigned long)m.height);
+        VERIFY(last_clears == 1 && cleared_x == 1280 && !cleared_y && cleared_w == 284 && cleared_h == 720,
+               "横向扩展和纵向收缩同时发生，初始化仅覆盖右侧新列");
+        VERIFY(px_at(m, 1279, 719) == GREEN && px_at(m, 1280, 719) == (wd_poison() ? 0x3c3c3c3cu : 0) &&
+               px_at(m, 1563, 0) == (wd_poison() ? 0x3c3c3c3cu : 0), "左右边界精确分隔，重叠区仍是原来的绿色");
         fill(m, 1564, 720, RED);
+        same = open_pass(&a);
+        VERIFY(same == m && sizing_lookups == 1 && px_at(same, 1550, 700) == RED,
+               "换屏并放宽后再开遍，保留边带，尺寸检查解析 %llu 次（期望 1）", (unsigned long long)sizing_lookups);
         id<MTLTexture> dm = copy_whole(&a, &d);
         { uint32_t p0 = px_at(dm, 800, 100), p1 = px_at(dm, 800, 700);
           VERIFY(dm.width == 1564 && dm.height == 720 && p0 == RED && p1 == RED, "③ 横屏整张拷进 D：存储 %lux%lu（期望 1564x720），(800, 100) = %08x、(800, 700) = %08x（期望都红 %08x：没有竖屏旧行）",
@@ -93,7 +121,42 @@ int main(void) {
           uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
           REQUIRE(tex_mtl(&ci).width == 1280 && tex_mtl(&ci).height == 1210); }
 
-        wd_reaspect_to(1920, 1080); m = open_pass(&a);
+        // The top 245 rows are outside the 720-row native picture.
+        // A top-left copy would leave a green stripe after the revert.
+        m = tex_mtl(&a);
+        REQUIRE(m.width == 1280 && m.height == 1210);
+        fill(m, m.width, 245, GREEN);
+        REQUIRE(px_at(m, 0, 244) == GREEN && px_at(m, 0, 245) == RED);
+        // Reverting can enqueue a copy of the centre region. As in
+        // wd_widen_rts, keep a live command buffer during the transition.
+        nvn_be_sub_begin();
+        // The last draw may leave a sampler extension.
+        g_wd_taller = g_wd_row_on = g_wd_side_on = g_wd_uvx = 1;
+        g_wd_uvext = 1.25f; g_wd_fsc = 1.25f; g_wd_fsyc = 1.16f;
+        g_wd_cp[0][1] = 0x2000; g_wd_cn[0][1] = 64; g_wd_vsame[0] = 2;
+        g_wd_ug[0][1] = 67; g_wd_us[0][1] = 5; g_wd_gpu[0][1] = 0x4000;
+        wd_reaspect_to(1920, 1080);
+        VERIFY(!g_wd_side_on && !g_wd_row_on && !g_wd_uvx && !g_wd_uvext,
+              "切回 16:9 后不能残留加高时的清边和采样方式");
+        VERIFY(!g_wd_taller && g_wd_fsc == 1 && g_wd_fsyc == 1,
+              "切回 16:9 后恢复原始片元倍率");
+        VERIFY(!g_wd_gpu[0][1] && !g_wd_cp[0][1] && !g_wd_cn[0][1] &&
+              !g_wd_vsame[0] && !g_wd_ug[0][1] && !g_wd_us[0][1],
+              "加高时的常量副本及更新代号不再可用");
+        VERIFY(g_wd == 0 && g_wd_restore, "切回 16:9 仍需恢复之前放宽的纹理尺寸");
+        id<MTLTexture> restored = tex_mtl(&a);
+        unsigned restored_clears = 0;
+        for (int i = 0; i < g_nup_blits; ++i)
+            if (g_up_blits[i].dst == restored) ++restored_clears;
+        uint64_t transition = nvn_be_sub_commit();
+        REQUIRE(nvn_be_wait(transition, 10000000000ull) && !mtl_last_commit_error());
+        VERIFY(restored.width == 1280 && restored.height == 720 && !restored_clears &&
+               px_at(restored, 0, 0) == RED && px_at(restored, 1279, 719) == RED,
+               "重新绑定前已完成中央区域复制，未给恢复的纹理追加清零上传");
+
+        m = open_pass(&a);
+        VERIFY(last_clears == 0 && px_at(m, 1279, 719) == RED,
+               "两轴不增大时，重叠拷贝覆盖全部目标，不再发起清零上传");
         VERIFY(m.width == 1280 && m.height == 720, "⑥ 换到 16:9 开遍：A 存储 %lux%lu（期望 1280x720）", (unsigned long)m.width, (unsigned long)m.height);
 
         { uint32_t gx = 160, gy = 90; nvn_be_sub_begin(); wd_dispatch(cs, &gx, &gy, 0); rp_end();
@@ -105,6 +168,33 @@ int main(void) {
         { id<MTLTexture> bm = open_pass(&b);
           VERIFY(bm.width == 1280 && bm.height == 720, "⑧ 退回 16:9 后再次换屏（0→0）：尚未恢复的渲染目标 B 开遍后存储 %lux%lu（期望 1280x720；改前 g_wd_restore 被清零、仍留 1280x1210）", (unsigned long)bm.width, (unsigned long)bm.height); }
         S.img[5][0] = 0; nvn_be_reg_tex(1, NULL, NULL); memset(&S, 0, sizeof S);
+
+        // 两轴同时扩展不能漏掉右下角。这里用奇数尺寸覆盖紧密行跨度。
+        nvn_be_sub_begin();
+        REQUIRE(tex_resize(&a, 1301, 733, 1));
+        rp_end();
+        uint64_t corner = nvn_be_sub_commit();
+        REQUIRE(nvn_be_wait(corner, 10000000000ull) && !mtl_last_commit_error());
+        m = tex_mtl(&a);
+        uint32_t blank = wd_poison() ? 0x3c3c3c3cu : 0;
+        VERIFY(m.width == 1301 && m.height == 733 && px_at(m, 1279, 719) == RED &&
+               px_at(m, 1280, 719) == blank && px_at(m, 1279, 720) == blank && px_at(m, 1300, 732) == blank,
+               "两轴扩展的右边、下边和角落都已初始化，重叠区仍有内容");
+
+        // Community owns layout but still needs the base canvas. A change of orientation must
+        // not re-enable the generic panel/grid policy. A subsequent unpatched run must get it back.
+        for (int pass = 0; pass < 3; ++pass) {
+            int aspect_patch = pass == 1;
+            g_wd_community = aspect_patch;
+            wd_reaspect_to(1920, 1252);
+            VERIFY(g_wd == S2A_WIDEN_ALL && s2a_widen_ky() > 1.15f && !g_wd_wider && g_wd_taller == !aspect_patch,
+                   "窄屏画布照常加高，社区画幅不套通用界面规则（社区 %d，纵向适配 %d）", aspect_patch, g_wd_taller);
+            wd_reaspect_to(2346, 1080);
+            VERIFY(g_wd == S2A_WIDEN_ALL && s2a_widen_k() > 1.2f && !g_wd_taller && g_wd_wider == !aspect_patch,
+                   "切换横向画布仍按当前画幅来源选择界面规则（社区 %d，横向适配 %d）", aspect_patch, g_wd_wider);
+            wd_reaspect_to(1920, 1080);
+            VERIFY(!g_wd && !g_wd_taller && !g_wd_wider, "原生比例不启用界面改写（社区 %d）", aspect_patch);
+        }
 
         printf("%s t_nvn_wdreaspect：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
     }

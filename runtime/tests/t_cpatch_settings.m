@@ -130,6 +130,30 @@ int main(int argc, char **argv) {
         S2ACPatchSetEnabled(lg, d, @"gfx:L", YES);
         ck([S2ACPatchEnabled(lg, d) isEqual:[NSSet setWithObject:@"gfx:L"]] && [[d objectForKey:S2ACPatchDefaultsKey] isEqual:@[@"gfx:L"]],
            [NSString stringWithFormat:@"⑯ 玩家开了 gfx:L → 写回 %@", [d objectForKey:S2ACPatchDefaultsKey]]);
+        NSString *wideTable = @"编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\n"
+                              "widescreen:a\tmain\t1\tultrawide\tWide\t\ttest\t\t0\t\t2.3\n"
+                              "fps:f\tmain\t2\tfps\tFast\t\ttest\t\t1\t60\t\n";
+        NSArray *fixed = S2ACPatchGroupsFromTSV(wideTable);
+        NSArray *mixed = S2ACPatchGroupsFromTSV([wideTable stringByAppendingString:@"wsauto:x:w\tmain\t3\tultrawide\tAuto\t\ttest\t\t0\nwsauto:x:n\tmain\t4\tultrawide\tAuto\t\ttest\t\t0\n"]);
+        [d setObject:@[@"widescreen:auto", @"gfx:B", @"fps:f", @"wsauto:x"] forKey:S2ACPatchDefaultsKey];
+        for (NSArray *g in @[fixed, mixed]) {
+            S2AFullscreenPlan *unified = [S2AFullscreenPlan planForGroups:g defaults:d enabled:YES mode:@"generic"];
+            ck(unified.available && [unified.patchList isEqual:@"gfx:B,fps:f"], @"通用排除固定和自适应补丁，也能保留已有帧率项");
+            S2AFullscreenPlan *community = [S2AFullscreenPlan planForGroups:g defaults:d enabled:YES mode:@"community"];
+            ck([community.patchID isEqual:g == mixed ? @"wsauto:x" : @"widescreen:auto"], @"有自适应优先，否则由定画幅匹配");
+            ck([community.patchList componentsSeparatedByString:@","].count == 3, @"一次只加一个画幅族");
+            ck([[[S2AFullscreenPlan planForGroups:g defaults:d enabled:NO mode:@"community"] patchList] isEqual:@"gfx:B,fps:f"], @"总关也过滤固定画幅");
+        }
+        S2AFullscreenPlan *none = [S2AFullscreenPlan planForGroups:@[] defaults:d enabled:YES mode:@"community"];
+        ck(!none.available && [none.route isEqual:@"off"] && [none.patchList isEqual:@"gfx:B,fps:f"], @"缺失社区时不偷偷换方式");
+        ck([none.selection isEqual:@"off"] && [none.mode isEqual:@"community"], @"无补丁时区分实际显示与持久偏好");
+        [d setObject:@"none" forKey:S2ACPatchDefaultsKey];
+        S2AFullscreenPlan *implicit = [S2AFullscreenPlan planForGroups:fixed defaults:d enabled:YES mode:nil];
+        S2AFullscreenPlan *manual = [S2AFullscreenPlan planForGroups:fixed defaults:d enabled:YES mode:@"generic"];
+        ck([implicit.mode isEqual:@"auto"] && [implicit.selection isEqual:@"generic"] &&
+           [implicit.selectionLabel isEqual:manual.selectionLabel], @"未勾选的固定画幅不参与自动选择");
+        ck([[[S2AFullscreenPlan planForGroups:fixed defaults:d enabled:YES mode:@"bad"] route] isEqual:@"generic"], @"未知旧值按自动，关闭的固定补丁不会抢占");
+        ck([[[S2AFullscreenPlan planForGroups:fixed defaults:d enabled:YES mode:@"community"] route] isEqual:@"community"], @"用户明确要求社区时可以使用包内画幅变体");
         [d removePersistentDomainForName:@"s2a.t_cpatch_settings"];
         if (bad) { fprintf(stderr, "✗ t_cpatch_settings：%d/%d 项不符\n", bad, n); return 1; }
         printf("✓ t_cpatch_settings：%d 项全符（真 cpatch.tsv 夹具 xc3 / mk8d / acnh：名字分组（与类别交叉）、中文名、缺省开、写回值、帧率项不写、旧写法、组序、同编号去重）\n", n);

@@ -3421,6 +3421,7 @@ static class T
             Check("页来源：采样从没当过目标的 1280×720 CPU 图片 → 起页", "True", $"{m2 == ViewportMode.Page}");
         }
         DirectSession();
+        FieldOfViewCheck.Run(Check);
         // 只比更新段（CbufShadow.WriteRanges，11-02 怪猎直连宽屏胶水按影子续拼的更新段喂核心）：与整段比（Write）逐项相同；前提不满足退回 false
         {
             const ulong KA = 7; const int N = 4096;

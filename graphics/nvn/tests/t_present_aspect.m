@@ -13,6 +13,8 @@
 static unsigned checks, failures;
 #define CHECK(c, ...) do { checks++; int ok=!!(c); failures+=!ok; printf("%s ",ok?"PASS":"FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while(0)
 void s2a_cpatch_load(module_t *m, const char *dir); void s2a_cpatch_aspect(double A);
+void s2a_cpatch_session_reset(void);
+void s2a_cpatch_load_source(module_t *m, const void *bytes, size_t length);
 
 static id<MTLTexture> tex(NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
@@ -22,7 +24,78 @@ static id<MTLTexture> tex(NSUInteger w, NSUInteger h) {
 static uint32_t px(id<MTLTexture> t, NSUInteger x, NSUInteger y) { uint32_t v = 0; [t getBytes:&v bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0]; return v; }
 static id<MTLTexture> run(id<MTLTexture> src, NSUInteger w, NSUInteger h, int screen) {
     id<MTLTexture> dst = tex(w, h); id<MTLCommandBuffer> cb = [g_q commandBuffer];
-    present_blit(cb, src, dst, NULL, NO, screen); [cb commit]; [cb waitUntilCompleted]; return dst;
+    if (!present_blit(cb, src, dst, NULL, NO, screen)) { fprintf(stderr, "上屏编码失败\n"); exit(2); }
+    [cb commit]; [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "上屏提交失败：%s\n", cb.error.description.UTF8String); exit(2); }
+    return dst;
+}
+
+// run 只走经典编码器。自适应画幅还要实测 Metal 4 的独立上屏实现。
+static id<MTLTexture> screen_edges(id<MTLTexture> src, int w, int h) {
+    if (g_m3) return run(src, w, h, 1);
+    id<MTLTexture> dst = tex(w, h);
+    res_add(src); res_add(dst);
+    [g_present_alloc4[0] reset];
+    id<MTL4CommandBuffer> cb = g_present_cb[0];
+    [cb beginCommandBufferWithAllocator:g_present_alloc4[0]];
+    int ok = present_blit_m4(cb, src, dst, NULL, g_present_uv[0], g_present_args, NO, 1);
+    [cb endCommandBuffer];
+    if (!ok) { fprintf(stderr, "Metal 4 上屏编码失败\n"); exit(2); }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *error = nil;
+    id options = fb_new();
+    fb_add(options, ^(id<MTL4CommitFeedback> f) { error = f.error; dispatch_semaphore_signal(done); });
+    res_commit();
+    id<MTL4CommandBuffer> buffers[] = { cb };
+    [g_q4 commit:buffers count:1 options:options];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) || error) {
+        fprintf(stderr, "Metal 4 上屏失败：%s\n", error ? error.description.UTF8String : "超时"); exit(2);
+    }
+    res_remove(dst); res_remove(src);
+    return dst;
+}
+
+// #2906 这里只验自适应模板选择与上屏保边。源图是游戏交给上屏层的结果，
+// 四边色标全在也不能推出相机没裁景，视锥另在 widen_unit 里量。
+static void adaptive_edges(module_t *m) {
+    static const char table[] =
+        "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\n"
+        "wsauto:edges:w\tmain\t10\twidescreen\t宽\t\tw.pchtxt\t3100:00:01\t1\n"
+        "wsauto:edges:n\tmain\t11\twidescreen\t窄\t\tn.pchtxt\t3100:00:02\t1\n";
+    s2a_cpatch_session_reset();
+    memset(m->base, 0, m->size);
+    s2a_cpatch_load_source(m, table, sizeof table - 1);
+
+    // 原图 160×90，四边各放 4 像素宽的色标。测第一行、最后一行和首尾列的中点。
+    id<MTLTexture> src = tex(160, 90);
+    uint32_t pixels[90][160];
+    for (int y = 0; y < 90; y++) for (int x = 0; x < 160; x++)
+        pixels[y][x] = x < 4 ? 0xffff0000 : x >= 156 ? 0xff00ff00 :
+                       y < 4 ? 0xff0000ff : y >= 86 ? 0xffffff00 : 0xff000000;
+    [src replaceRegion:MTLRegionMake2D(0, 0, 160, 90) mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof pixels[0]];
+    // 与投影用例同画幅，依次切换窄、宽、原生。最后一步应撤回模板。
+    const int cases[][3] = {{480, 313, 2}, {630, 270, 1}, {480, 270, 0}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int w = cases[i][0], h = cases[i][1], expected = cases[i][2];
+        s2a_cpatch_aspect((double)w / h);
+        double a = s2a_cpatch_present_aspect();
+        CHECK(m->base[0x3100] == expected && fabs(a - (expected ? (double)w / h : 0)) < 1e-6,
+              "%dx%d 模板（0 关、1 宽、2 窄）期望 %d，实得 %u，上屏画幅 %.6f", w, h, expected, m->base[0x3100], a);
+        id<MTLTexture> dst = screen_edges(src, w, h);
+        uint32_t l = px(dst, 0, h / 2), r = px(dst, w - 1, h / 2), t = px(dst, w / 2, 0), b = px(dst, w / 2, h - 1);
+        CHECK(l == 0xffff0000 && r == 0xff00ff00 && t == 0xff0000ff && b == 0xffffff00,
+              "%dx%d 期望左红右绿上蓝下黄，实得 %08x %08x %08x %08x", w, h, l, r, t, b);
+    }
+    // 回到原画幅后，未扩展的 16:9 片源仍等比居中。480×270 在高屏上从第 21 行开始，
+    // 在宽屏上从第 75 列开始。各取边界两侧相邻像素，避免只检查外沿黑色而漏掉内侧裁剪。
+    id<MTLTexture> tall = screen_edges(src, 480, 313), wide = screen_edges(src, 630, 270);
+    CHECK(!(px(tall, 240, 20) & 0xffffff) && px(tall, 240, 21) == 0xff0000ff &&
+          px(tall, 240, 290) == 0xffffff00 && !(px(tall, 240, 291) & 0xffffff),
+          "高屏未扩展片源：第 20/21 和 290/291 行应为黑/蓝、黄/黑");
+    CHECK(!(px(wide, 74, 135) & 0xffffff) && px(wide, 75, 135) == 0xffff0000 &&
+          px(wide, 554, 135) == 0xff00ff00 && !(px(wide, 555, 135) & 0xffffff),
+          "宽屏未扩展片源：第 74/75 和 554/555 列应为黑/红、绿/黑");
+    s2a_cpatch_session_reset();
 }
 
 int main(void) { @autoreleasepool {
@@ -58,6 +131,8 @@ int main(void) { @autoreleasepool {
         present_now(&pt, 0, 3, 3, NULL, nil, 0);
         nvn_be_present_out_size(&ow, &oh);
         CHECK(ow == 2560 && oh == 1440, "④d 无裁切上屏后 nvn_be_present_out_size = 2560x1440（实得 %dx%d）", ow, oh);
+        adaptive_edges(&m);
+        munmap(m.base, m.size);
         nvn_be_present_shutdown();
         nvn_be_present_out_size(&ow, &oh);
         CHECK(ow == 0 && oh == 0, "④e nvn_be_present_shutdown 后归零为 0x0（实得 %dx%d）", ow, oh);
