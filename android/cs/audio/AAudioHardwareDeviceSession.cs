@@ -190,7 +190,7 @@ namespace S2A.Audio.AAudio
             }
         }
 
-        // 10 s window: frames_padded vs peak/clip distinguishes ring underrun padding from
+        // 10 s window: frames_padded vs write-side peak/clip distinguishes ring underrun padding from
         // damaged PCM. take_levels resets the window; stats() does not, because this feeder
         // already reads stats for FramesOut on every wakeup.
         private void MaybeLogLevelsLocked(in AAudioSink.Stats stats)
@@ -214,7 +214,7 @@ namespace S2A.Audio.AAudio
             double padMs = RequestedSampleRate > 0 ? dpad * 1000.0 / RequestedSampleRate : 0;
             long rendererNan = Interlocked.Read(ref Ryujinx.Audio.Renderer.Dsp.Command.DeviceSinkCommand.S2ANaNSamples);
             Console.Error.WriteLine(
-                $"[声] 输出 #{_index} {window}：交设备 {dout} 帧、环形缓冲补零 {dpad} 帧（{padMs:F1} ms）、峰值 {peak}（int16 绝对值，已乘音量）、削波 {clip} 样本、输出 NaN {nan}、渲染 NaN 累计 {rendererNan}、xruns {dx}");
+                $"[声] 输出 #{_index} {window}：交设备 {dout} 帧、环形缓冲补零 {dpad} 帧（{padMs:F1} ms）、写入峰值 {peak}（int16 绝对值，s2a_aaudio_write）、写入削波 {clip} 样本、写入 NaN {nan}、渲染 NaN 累计 {rendererNan}、xruns {dx}");
             _repOut = stats.FramesOut;
             _repPad = stats.FramesPadded;
             _repXruns = stats.Xruns;
