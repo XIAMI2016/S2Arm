@@ -43,27 +43,27 @@ int main(void) {
     actual_format=AAUDIO_FORMAT_PCM_I16;
     assert(s2a_aaudio_open(S2A_PCM_I16, 48000, 2, 10, &a)==0 && a);
     assert(s2a_aaudio_start(a)==0 && starts==1);
-    /* Level window: known i16 peak/clip, then empty-ring padding. Expected values are
-     * the samples themselves, not the scanner's own output. */
+    /* Level window: known i16 peak/clip at s2a_aaudio_write, then empty-ring padding.
+     * Expected values are the samples themselves, not the scanner's own output. */
     {
         int16_t quiet[2] = {1234, -1234}, loud[4] = {1000, -2000, 32767, -32768};
         int16_t got[6];
         struct s2a_aaudio_stats st;
         uint64_t peak = 0, clip = 0, nan = 0;
         assert(s2a_aaudio_write(a, quiet, sizeof quiet) == sizeof quiet);
-        data_callback(&stream, data_user, got, 1);
-        assert(got[0] == 1234 && got[1] == -1234);
         s2a_aaudio_stats(a, &st);
         assert(st.peak == 1234 && st.clip_samples == 0 && st.nan_samples == 0);
+        data_callback(&stream, data_user, got, 1);
+        assert(got[0] == 1234 && got[1] == -1234);
         s2a_aaudio_take_levels(a, &peak, &clip, &nan);
         assert(peak == 1234 && clip == 0 && nan == 0);
         s2a_aaudio_stats(a, &st);
         assert(st.peak == 0 && st.clip_samples == 0 && st.nan_samples == 0);
         assert(s2a_aaudio_write(a, loud, sizeof loud) == sizeof loud);
-        data_callback(&stream, data_user, got, 2);
-        assert(got[0] == 1000 && got[1] == -2000 && got[2] == 32767 && got[3] == -32768);
         s2a_aaudio_stats(a, &st);
         assert(st.peak == 32768 && st.clip_samples == 2 && st.nan_samples == 0);
+        data_callback(&stream, data_user, got, 2);
+        assert(got[0] == 1000 && got[1] == -2000 && got[2] == 32767 && got[3] == -32768);
         s2a_aaudio_take_levels(a, &peak, &clip, &nan);
         assert(peak == 32768 && clip == 2 && nan == 0);
         s2a_aaudio_stats(a, &st);
@@ -124,9 +124,9 @@ int main(void) {
         s2a_aaudio_set_output_allowed(1);
         assert(s2a_aaudio_start(a) == 0);
         assert(s2a_aaudio_write(a, in, sizeof in) == sizeof in);
-        data_callback(&stream, data_user, out, 2);
         s2a_aaudio_stats(a, &st);
         assert(st.peak == 32768 && st.clip_samples == 1 && st.nan_samples == 1);
+        data_callback(&stream, data_user, out, 2);
         assert(s2a_aaudio_pause(a) == 0);
     }
     // 同步启动失败没有错误回调。核对直接启动和前台恢复都由 service 重开旧流。
