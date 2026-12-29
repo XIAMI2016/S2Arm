@@ -28,7 +28,7 @@ struct s2a_aaudio_stats {
     int32_t burst_frames, buffer_frames, sample_rate;
     int32_t sharing;          // AAUDIO_SHARING_MODE_* in use
     uint32_t reopens;         // after a disconnect (route change, headset)
-    uint64_t peak;            // window max abs since last take_levels; i16 scale, after volume
+    uint64_t peak;            // window max abs since last take_levels; i16 scale, at s2a_aaudio_write
     uint64_t clip_samples;    // window samples at i16 full scale or |f32| >= 1
     uint64_t nan_samples;     // window NaN samples (f32 only)
 };

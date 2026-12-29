@@ -26,9 +26,9 @@ struct s2a_aaudio {
     _Atomic uint64_t level_peak, level_clip, level_nan;   // window since last take_levels
 };
 
-/* Peak / clip / NaN of the PCM the ring just produced (after volume, before a focus mute).
+/* Peak / clip / NaN of the PCM s2a_aaudio_write just accepted (before ring volume).
  * i16: abs, -32768 counts as 32768; clip at mag >= 32767. f32: NaN counted separately;
- * clip at |x| >= 1 or Inf; peak scaled to i16 (1.0 -> 32768). Real-time callback: no alloc. */
+ * clip at |x| >= 1 or Inf; peak scaled to i16 (1.0 -> 32768). No alloc. */
 static void scan_levels(struct s2a_aaudio *a, const void *audio, int32_t frames) {
     if (frames <= 0 || a->channels <= 0) return;
     uint32_t samples = (uint32_t)frames * (uint32_t)a->channels;
@@ -94,7 +94,6 @@ static aaudio_data_callback_result_t on_data(AAudioStream *stream, void *user, v
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     s2a_pcm_ring_read(&a->ring, audio, (uint32_t)frames);
-    scan_levels(a, audio, frames);
     /* A foreground game must keep consuming buffers while it lacks focus. */
     if (!atomic_load(&output_allowed) || !atomic_load(&app_foreground))
         memset(audio, 0, (size_t)frames * a->ring.frame_bytes);
@@ -264,7 +263,11 @@ int s2a_aaudio_wait(s2a_aaudio *a, int timeout_ms) {
 }
 
 uint32_t s2a_aaudio_space(s2a_aaudio *a) { return s2a_pcm_ring_space(&a->ring); }
-uint32_t s2a_aaudio_write(s2a_aaudio *a, const void *pcm, uint32_t bytes) { return s2a_pcm_ring_write(&a->ring, pcm, bytes); }
+uint32_t s2a_aaudio_write(s2a_aaudio *a, const void *pcm, uint32_t bytes) {
+    uint32_t n = s2a_pcm_ring_write(&a->ring, pcm, bytes);
+    if (n && a->ring.frame_bytes) scan_levels(a, pcm, (int32_t)(n / a->ring.frame_bytes));
+    return n;
+}
 void s2a_aaudio_set_volume(s2a_aaudio *a, float volume) { s2a_pcm_ring_set_volume(&a->ring, volume); }
 
 void s2a_aaudio_stats(s2a_aaudio *a, struct s2a_aaudio_stats *out) {
