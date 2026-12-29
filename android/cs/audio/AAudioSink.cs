@@ -18,6 +18,7 @@ namespace S2A.Audio.AAudio
             public uint Xruns;
             public int BurstFrames, BufferFrames, SampleRate, Sharing;
             public uint Reopens;
+            public ulong Peak, ClipSamples, NanSamples;
         }
 
         [DllImport(Lib)] public static extern int s2a_aaudio_open(int format, int sampleRate, int channels, int ringMs, nint* sink);
@@ -33,6 +34,7 @@ namespace S2A.Audio.AAudio
         // runtime/src/game_volume.c (linked into the single library): game volume 0-100, 100 = unchanged.
         [DllImport(Lib)] public static extern int s2a_audio_volume();
         [DllImport(Lib)] public static extern void s2a_aaudio_stats(nint sink, Stats* stats);
+        [DllImport(Lib)] public static extern void s2a_aaudio_take_levels(nint sink, ulong* peak, ulong* clipSamples, ulong* nanSamples);
         [DllImport(Lib)] public static extern void s2a_aaudio_close(nint sink);
     }
 }

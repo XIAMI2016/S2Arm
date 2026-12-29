@@ -44,6 +44,11 @@ namespace S2A.Audio.AAudio
         private ulong _playedSampleCount;
         private bool _started;
         private float _volume = 1f;
+        private static int _nextIndex;
+        private readonly int _index = Interlocked.Increment(ref _nextIndex) - 1;
+        private long _levelAt = Environment.TickCount64;
+        private ulong _repOut, _repPad;
+        private uint _repXruns;
 
         public AAudioHardwareDeviceSession(AAudioHardwareDeviceDriver driver, IVirtualMemoryManager memoryManager,
             SampleFormat sampleFormat, uint sampleRate, uint channelCount)
@@ -114,6 +119,7 @@ namespace S2A.Audio.AAudio
                     AAudioSink.s2a_aaudio_stats(_sink, &stats);
                     played = stats.FramesOut - _framesAccounted;
                     _framesAccounted = stats.FramesOut;
+                    MaybeLogLevelsLocked(stats);
                 }
 
                 if (played > 0)
@@ -123,6 +129,37 @@ namespace S2A.Audio.AAudio
 
                 Arm();
             }
+        }
+
+        // 10 s window: frames_padded vs peak/clip distinguishes ring underrun padding from
+        // damaged PCM. take_levels resets the window; stats() does not, because this feeder
+        // already reads stats for FramesOut on every wakeup.
+        private void MaybeLogLevelsLocked(in AAudioSink.Stats stats)
+        {
+            long now = Environment.TickCount64;
+            if (now - _levelAt < 10000)
+            {
+                return;
+            }
+
+            LogLevelsLocked(stats, now, "10 秒");
+        }
+
+        private void LogLevelsLocked(in AAudioSink.Stats stats, long now, string window)
+        {
+            ulong peak = 0, clip = 0, nan = 0;
+            AAudioSink.s2a_aaudio_take_levels(_sink, &peak, &clip, &nan);
+            ulong dout = stats.FramesOut - _repOut;
+            ulong dpad = stats.FramesPadded - _repPad;
+            uint dx = stats.Xruns >= _repXruns ? stats.Xruns - _repXruns : stats.Xruns;
+            double padMs = RequestedSampleRate > 0 ? dpad * 1000.0 / RequestedSampleRate : 0;
+            long rendererNan = Interlocked.Read(ref Ryujinx.Audio.Renderer.Dsp.Command.DeviceSinkCommand.S2ANaNSamples);
+            Console.Error.WriteLine(
+                $"[声] 输出 #{_index} {window}：交设备 {dout} 帧、环形缓冲补零 {dpad} 帧（{padMs:F1} ms）、峰值 {peak}（int16 绝对值，已乘音量）、削波 {clip} 样本、输出 NaN {nan}、渲染 NaN 累计 {rendererNan}、xruns {dx}");
+            _repOut = stats.FramesOut;
+            _repPad = stats.FramesPadded;
+            _repXruns = stats.Xruns;
+            _levelAt = now;
         }
 
         // Ask the callback to wake this thread when the head buffer has played, or when the
@@ -366,6 +403,9 @@ namespace S2A.Audio.AAudio
             {
                 if (_sink != 0)
                 {
+                    AAudioSink.Stats stats;
+                    AAudioSink.s2a_aaudio_stats(_sink, &stats);
+                    LogLevelsLocked(stats, Environment.TickCount64, "收局");
                     AAudioSink.s2a_aaudio_close(_sink);
                     _sink = 0;
                 }
