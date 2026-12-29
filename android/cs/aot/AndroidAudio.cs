@@ -68,7 +68,7 @@ namespace S2A.Android.Aot
 
                 report = $"driver={driver.GetType().Name}; played {samples}/{Frames} frames in {ms} ms (400 ms of audio); "
                     + $"update event {(signalled ? "set" : "NOT set")}; burst {st.BurstFrames}, device buffer {st.BufferFrames} frames, "
-                    + $"{(st.Sharing == 0 ? "exclusive" : "shared")}; padded {st.FramesPadded} frames, xruns {st.Xruns}; "
+                    + $"{(st.Sharing == 0 ? "exclusive" : "shared")}; padded {st.FramesPadded} frames, peak {st.Peak}, clip {st.ClipSamples}, nan {st.NanSamples}, xruns {st.Xruns}; "
                     + $"feeder wakeups {wakePlaying} while playing, {wakePaused} in 300 ms paused";
             }
             catch (Exception e)

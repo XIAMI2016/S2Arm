@@ -28,6 +28,9 @@ struct s2a_aaudio_stats {
     int32_t burst_frames, buffer_frames, sample_rate;
     int32_t sharing;          // AAUDIO_SHARING_MODE_* in use
     uint32_t reopens;         // after a disconnect (route change, headset)
+    uint64_t peak;            // window max abs since last take_levels; i16 scale, after volume
+    uint64_t clip_samples;    // window samples at i16 full scale or |f32| >= 1
+    uint64_t nan_samples;     // window NaN samples (f32 only)
 };
 
 // format: S2A_PCM_I16 or S2A_PCM_F32 (pcm_ring.h). Returns 0 or an AAudio error (< 0).
@@ -45,6 +48,9 @@ uint32_t s2a_aaudio_space(s2a_aaudio *a);
 uint32_t s2a_aaudio_write(s2a_aaudio *a, const void *pcm, uint32_t bytes);
 void s2a_aaudio_set_volume(s2a_aaudio *a, float volume);
 void s2a_aaudio_stats(s2a_aaudio *a, struct s2a_aaudio_stats *out);
+// Copies the current peak / clip / NaN window and zeros it. stats() itself does not reset,
+// because the feeder already reads stats on every wakeup for FramesOut.
+void s2a_aaudio_take_levels(s2a_aaudio *a, uint64_t *peak, uint64_t *clip_samples, uint64_t *nan_samples);
 void s2a_aaudio_close(s2a_aaudio *a);
 
 #ifdef __cplusplus

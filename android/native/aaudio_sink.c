@@ -23,7 +23,42 @@ struct s2a_aaudio {
     uint32_t reopens;
     int wake_fd;                  // eventfd the managed thread sleeps on
     _Atomic uint64_t notify_at;   // frames_out that wakes it; UINT64_MAX = disarmed
+    _Atomic uint64_t level_peak, level_clip, level_nan;   // window since last take_levels
 };
+
+/* Peak / clip / NaN of the PCM the ring just produced (after volume, before a focus mute).
+ * i16: abs, -32768 counts as 32768; clip at mag >= 32767. f32: NaN counted separately;
+ * clip at |x| >= 1 or Inf; peak scaled to i16 (1.0 -> 32768). Real-time callback: no alloc. */
+static void scan_levels(struct s2a_aaudio *a, const void *audio, int32_t frames) {
+    if (frames <= 0 || a->channels <= 0) return;
+    uint32_t samples = (uint32_t)frames * (uint32_t)a->channels;
+    uint32_t peak = 0;
+    uint64_t clip = 0, nan = 0;
+    if (a->format == S2A_PCM_I16) {
+        const int16_t *s = audio;
+        for (uint32_t i = 0; i < samples; i++) {
+            int16_t v = s[i];
+            uint32_t mag = v == -32768 ? 32768u : (uint32_t)(v < 0 ? -v : v);
+            if (mag > peak) peak = mag;
+            if (mag >= 32767) clip++;
+        }
+    } else {
+        const float *f = audio;
+        for (uint32_t i = 0; i < samples; i++) {
+            float v = f[i];
+            if (v != v) { nan++; continue; }
+            float mag = v < 0 ? -v : v;
+            if (mag >= 1.0f) clip++;
+            uint32_t scaled = mag >= 1.0f ? 32768u : (uint32_t)(mag * 32768.0f);
+            if (scaled > peak) peak = scaled;
+        }
+    }
+    uint64_t prev = atomic_load_explicit(&a->level_peak, memory_order_relaxed);
+    while (peak > prev && !atomic_compare_exchange_weak_explicit(
+               &a->level_peak, &prev, peak, memory_order_relaxed, memory_order_relaxed)) {}
+    if (clip) atomic_fetch_add_explicit(&a->level_clip, clip, memory_order_relaxed);
+    if (nan) atomic_fetch_add_explicit(&a->level_nan, nan, memory_order_relaxed);
+}
 
 /* The activity only changes this policy and wakes the owner thread. All AAudio
  * stream operations remain serialized by the managed session lock. */
@@ -59,6 +94,7 @@ static aaudio_data_callback_result_t on_data(AAudioStream *stream, void *user, v
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     s2a_pcm_ring_read(&a->ring, audio, (uint32_t)frames);
+    scan_levels(a, audio, frames);
     /* A foreground game must keep consuming buffers while it lacks focus. */
     if (!atomic_load(&output_allowed) || !atomic_load(&app_foreground))
         memset(audio, 0, (size_t)frames * a->ring.frame_bytes);
@@ -237,11 +273,26 @@ void s2a_aaudio_stats(s2a_aaudio *a, struct s2a_aaudio_stats *out) {
     out->frames_padded = atomic_load(&a->ring.frames_padded);
     out->sample_rate = a->sample_rate;
     out->reopens = a->reopens;
+    out->peak = atomic_load_explicit(&a->level_peak, memory_order_relaxed);
+    out->clip_samples = atomic_load_explicit(&a->level_clip, memory_order_relaxed);
+    out->nan_samples = atomic_load_explicit(&a->level_nan, memory_order_relaxed);
     if (!a->stream) return;
     out->xruns = (uint32_t)AAudioStream_getXRunCount(a->stream);
     out->burst_frames = AAudioStream_getFramesPerBurst(a->stream);
     out->buffer_frames = AAudioStream_getBufferSizeInFrames(a->stream);
     out->sharing = AAudioStream_getSharingMode(a->stream);
+}
+
+void s2a_aaudio_take_levels(s2a_aaudio *a, uint64_t *peak, uint64_t *clip_samples, uint64_t *nan_samples) {
+    uint64_t p = 0, c = 0, n = 0;
+    if (a) {
+        p = atomic_exchange_explicit(&a->level_peak, 0, memory_order_relaxed);
+        c = atomic_exchange_explicit(&a->level_clip, 0, memory_order_relaxed);
+        n = atomic_exchange_explicit(&a->level_nan, 0, memory_order_relaxed);
+    }
+    if (peak) *peak = p;
+    if (clip_samples) *clip_samples = c;
+    if (nan_samples) *nan_samples = n;
 }
 
 void s2a_aaudio_close(s2a_aaudio *a) {

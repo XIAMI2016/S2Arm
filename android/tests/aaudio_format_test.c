@@ -1,6 +1,7 @@
 // Host fixture: fake Android API, but exercise the production open and reconnect paths.
 #include <assert.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <aaudio/AAudio.h>
 #include "../native/aaudio_sink.h"
@@ -42,6 +43,39 @@ int main(void) {
     actual_format=AAUDIO_FORMAT_PCM_I16;
     assert(s2a_aaudio_open(S2A_PCM_I16, 48000, 2, 10, &a)==0 && a);
     assert(s2a_aaudio_start(a)==0 && starts==1);
+    /* Level window: known i16 peak/clip, then empty-ring padding. Expected values are
+     * the samples themselves, not the scanner's own output. */
+    {
+        int16_t quiet[2] = {1234, -1234}, loud[4] = {1000, -2000, 32767, -32768};
+        int16_t got[6];
+        struct s2a_aaudio_stats st;
+        uint64_t peak = 0, clip = 0, nan = 0;
+        assert(s2a_aaudio_write(a, quiet, sizeof quiet) == sizeof quiet);
+        data_callback(&stream, data_user, got, 1);
+        assert(got[0] == 1234 && got[1] == -1234);
+        s2a_aaudio_stats(a, &st);
+        assert(st.peak == 1234 && st.clip_samples == 0 && st.nan_samples == 0);
+        s2a_aaudio_take_levels(a, &peak, &clip, &nan);
+        assert(peak == 1234 && clip == 0 && nan == 0);
+        s2a_aaudio_stats(a, &st);
+        assert(st.peak == 0 && st.clip_samples == 0 && st.nan_samples == 0);
+        assert(s2a_aaudio_write(a, loud, sizeof loud) == sizeof loud);
+        data_callback(&stream, data_user, got, 2);
+        assert(got[0] == 1000 && got[1] == -2000 && got[2] == 32767 && got[3] == -32768);
+        s2a_aaudio_stats(a, &st);
+        assert(st.peak == 32768 && st.clip_samples == 2 && st.nan_samples == 0);
+        s2a_aaudio_take_levels(a, &peak, &clip, &nan);
+        assert(peak == 32768 && clip == 2 && nan == 0);
+        s2a_aaudio_stats(a, &st);
+        data_callback(&stream, data_user, got, 3);
+        {
+            struct s2a_aaudio_stats after_pad;
+            s2a_aaudio_stats(a, &after_pad);
+            assert(after_pad.frames_padded == st.frames_padded + 3);
+            assert(after_pad.peak == 0 && after_pad.clip_samples == 0);
+        }
+        assert(got[0] == 0 && got[1] == 0 && got[2] == 0 && got[3] == 0 && got[4] == 0 && got[5] == 0);
+    }
     /* Foreground focus loss mutes but must return queued frames to the guest. */
     s2a_aaudio_set_output_allowed(0);
     int16_t queued[2]={1234,-1234}, actual[2]={1,1};
@@ -83,6 +117,18 @@ int main(void) {
     s2a_aaudio_close(a);
     actual_format=AAUDIO_FORMAT_PCM_FLOAT;
     assert(s2a_aaudio_open(S2A_PCM_F32, 48000, 2, 10, &a)==0);
+    {
+        float in[4] = {0.5f, -0.25f, 1.0f, __builtin_nanf("")}, out[4];
+        struct s2a_aaudio_stats st;
+        s2a_aaudio_set_foreground(1);
+        s2a_aaudio_set_output_allowed(1);
+        assert(s2a_aaudio_start(a) == 0);
+        assert(s2a_aaudio_write(a, in, sizeof in) == sizeof in);
+        data_callback(&stream, data_user, out, 2);
+        s2a_aaudio_stats(a, &st);
+        assert(st.peak == 32768 && st.clip_samples == 1 && st.nan_samples == 1);
+        assert(s2a_aaudio_pause(a) == 0);
+    }
     // 同步启动失败没有错误回调。核对直接启动和前台恢复都由 service 重开旧流。
     for (int resume = 0; resume < 2; resume++) {
         s2a_aaudio_set_foreground(!resume);
