@@ -3,6 +3,7 @@ using Ryujinx.Audio.Common;
 using Ryujinx.Audio.Integration;
 using Ryujinx.Memory;
 using System;
+using System.Diagnostics;
 using System.Threading;
 
 namespace S2A.Audio.AAudio
@@ -17,6 +18,9 @@ namespace S2A.Audio.AAudio
     // The feeder sleeps until the callback reports that the head buffer finished (the frame
     // position it arms), like the Apple session's per-buffer hand-back: while paused or with
     // nothing queued it does not wake, except for an idle timeout.
+    // PlaybackCredit (same constants as the Apple session): a buffer counts as played one device
+    // pull before the callback has taken it, so a guest that refills only on release can queue the
+    // next block before a 960-frame Bluetooth pull. Samples count only after they are in the ring.
     public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase, IS2AOutputDepth
     {
         // More than everything a game keeps queued (witcher3: about 85 ms; the Apple pool takes 32 x 50 ms).
@@ -24,6 +28,9 @@ namespace S2A.Audio.AAudio
         // Safety nets only: wakeups normally come from the callback or from queueing.
         private const int ArmedTimeoutMilliseconds = 250;
         private const int IdleTimeoutMilliseconds = 1000;
+        private const int CreditBurstGapMicroseconds = 2000;
+        private const int CreditMaxLeadMilliseconds = 100;
+        private const int CreditStallMilliseconds = 40;
 
         private readonly AAudioHardwareDeviceDriver _driver;
         private readonly AudioSampleQueue _samples;
@@ -44,6 +51,9 @@ namespace S2A.Audio.AAudio
         private ulong _framesAccounted;
         private ulong _playedSampleCount;
         private long _fedFrames;   // frames put into the native ring (S2ABufferedFrames in-flight side)
+        private ulong _handedSampleCount;   // frames the callback has taken; depth uses this, not the credit lead
+        private readonly PlaybackCredit _credit;
+        private long _submittedBytes;
         private bool _started;
         private float _volume = 1f;
         private static int _nextIndex;
@@ -79,6 +89,10 @@ namespace S2A.Audio.AAudio
             }
 
             _sink = sink;
+            _credit = new PlaybackCredit(_bytesPerFrame, (long)_bytesPerFrame * sampleRate,
+                (long)_bytesPerFrame * sampleRate * CreditMaxLeadMilliseconds / 1000,
+                Stopwatch.Frequency * CreditBurstGapMicroseconds / 1_000_000,
+                Stopwatch.Frequency * CreditStallMilliseconds / 1000);
             _feeder = new Thread(FeedLoop) { IsBackground = true, Name = "S2A.AAudio" };
             _feeder.Start();
         }
@@ -115,7 +129,8 @@ namespace S2A.Audio.AAudio
                 }
 
                 long queued = _samples.Length / _bytesPerFrame;
-                long inFlight = Interlocked.Read(ref _fedFrames) - (long)Interlocked.Read(ref _playedSampleCount);
+                // Credit releases buffers one pull early. Depth stays the frames the callback has not taken.
+                long inFlight = Interlocked.Read(ref _fedFrames) - (long)Interlocked.Read(ref _handedSampleCount);
 
                 return queued + Math.Max(0, inFlight);
             }
@@ -151,6 +166,7 @@ namespace S2A.Audio.AAudio
                 // 丢掉的样本从排队里出去、又按已播记账：同时记成「已入环」，在途（入环 − 已播）不变，深度只少这一次。
                 //   不记的话深度被减两遍（丢 51067 帧后深度 28933 而不是保留量 80000，单测 audio-focus-managed）。先加入环再记已播：读者最多短暂多看到一点深度，不会少看
                 Interlocked.Add(ref _fedFrames, dropped / _bytesPerFrame);
+                Interlocked.Add(ref _handedSampleCount, (ulong)(dropped / _bytesPerFrame));
                 ProcessPlayedSamples((ulong)dropped);
             }
 
@@ -162,7 +178,7 @@ namespace S2A.Audio.AAudio
             while (!_closing)
             {
                 // The sink outlives this thread (Dispose joins it before closing the sink).
-                AAudioSink.s2a_aaudio_wait(_sink, _armed ? ArmedTimeoutMilliseconds : IdleTimeoutMilliseconds);
+                AAudioSink.s2a_aaudio_wait(_sink, WaitMilliseconds());
                 Interlocked.Increment(ref _wakeups);
                 if (_closing)
                 {
@@ -188,9 +204,11 @@ namespace S2A.Audio.AAudio
 
                 if (played > 0)
                 {
-                    ProcessPlayedSamples(played * (ulong)_bytesPerFrame);
+                    Interlocked.Add(ref _handedSampleCount, played);
+                    _credit.Returned((int)(played * (ulong)_bytesPerFrame), Stopwatch.GetTimestamp());
                 }
 
+                Credit();
                 Arm();
             }
         }
@@ -347,7 +365,51 @@ namespace S2A.Audio.AAudio
                 {
                     Interlocked.Add(ref _shortFrames, (read - (int)wrote) / _bytesPerFrame);
                 }
+
+                if (wrote > 0)
+                {
+                    Interlocked.Add(ref _submittedBytes, wrote);
+                }
             }
+        }
+
+        // Release what the play head now counts as played: handed back, or submitted and within one pull.
+        private void Credit()
+        {
+            int bytes = _credit.Take(Interlocked.Read(ref _submittedBytes), Stopwatch.GetTimestamp());
+            if (bytes > 0)
+            {
+                ProcessPlayedSamples((ulong)bytes);
+            }
+        }
+
+        private int WaitMilliseconds()
+        {
+            if (!_armed)
+            {
+                return IdleTimeoutMilliseconds;
+            }
+
+            long rest;
+            lock (_queueLock)
+            {
+                rest = _queuedCount == 0 ? -1 : (long)(_queued[_queuedHead].SampleCount - _headPlayed) * _bytesPerFrame;
+            }
+
+            if (rest < 0)
+            {
+                return ArmedTimeoutMilliseconds;
+            }
+
+            long ticks = _credit.TicksUntil(rest, Interlocked.Read(ref _submittedBytes), Stopwatch.GetTimestamp());
+            if (ticks == long.MaxValue)
+            {
+                return ArmedTimeoutMilliseconds;
+            }
+
+            int ms = (int)((ticks * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+            if (ms < 1) ms = 1;
+            return Math.Min(ms, ArmedTimeoutMilliseconds);
         }
 
         private void ProcessPlayedSamples(ulong bytesPlayed)
@@ -431,6 +493,8 @@ namespace S2A.Audio.AAudio
                         }
                     }
                 }
+
+                Credit();
             }
         }
 
