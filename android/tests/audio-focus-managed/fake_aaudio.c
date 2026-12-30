@@ -27,3 +27,13 @@ int AAudioStream_requestStart(AAudioStream *s) { (void)s;return 0; }
 int AAudioStream_requestPause(AAudioStream *s) { (void)s;return 0; }
 int AAudioStream_requestStop(AAudioStream *s) { (void)s;return 0; }
 int test_emit_frame(void) { int16_t audio[2]={123,123}; if (!callback) return -1; callback(&stream,callback_user,audio,1); return audio[0]==0 && audio[1]==0; }
+/* One device pull. Returns frames whose stereo sample is not silence. */
+int test_pull(int frames) {
+    int16_t audio[960 * 2];
+    if (!callback || frames <= 0 || frames > 960) return -1;
+    memset(audio, 0, (size_t)frames * 2 * sizeof(int16_t));
+    callback(&stream, callback_user, audio, frames);
+    int real = 0;
+    for (int i = 0; i < frames; i++) if (audio[i * 2] != 0 || audio[i * 2 + 1] != 0) real++;
+    return real;
+}
