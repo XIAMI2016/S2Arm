@@ -51,6 +51,11 @@ namespace S2A.Audio.AAudio
         private long _levelAt = Environment.TickCount64;
         private ulong _repOut, _repPad;
         private uint _repXruns;
+        // Producer pace for the 10 s line: frames/buffers handed to QueueBuffer, buffers whose
+        // samples the callback has taken, the low-water queued depth, and frames the ring refused.
+        private long _appendedFrames, _appendedBuffers, _releasedBuffers, _shortFrames;
+        private long _repAppendedFrames, _repAppendedBuffers, _repReleasedBuffers, _repShortFrames;
+        private int _queuedNow, _minQueued = int.MaxValue, _lastBufferFrames;
 
         public AAudioHardwareDeviceSession(AAudioHardwareDeviceDriver driver, IVirtualMemoryManager memoryManager,
             SampleFormat sampleFormat, uint sampleRate, uint channelCount)
@@ -213,12 +218,39 @@ namespace S2A.Audio.AAudio
             uint dx = stats.Xruns >= _repXruns ? stats.Xruns - _repXruns : stats.Xruns;
             double padMs = RequestedSampleRate > 0 ? dpad * 1000.0 / RequestedSampleRate : 0;
             long rendererNan = Interlocked.Read(ref Ryujinx.Audio.Renderer.Dsp.Command.DeviceSinkCommand.S2ANaNSamples);
+            long appF = Interlocked.Read(ref _appendedFrames), appB = Interlocked.Read(ref _appendedBuffers);
+            long rel = Interlocked.Read(ref _releasedBuffers), sh = Interlocked.Read(ref _shortFrames);
+            int minQ = Interlocked.Exchange(ref _minQueued, int.MaxValue);
+            int nowQ = Volatile.Read(ref _queuedNow);
+            if (minQ == int.MaxValue || nowQ < minQ) minQ = nowQ;
+            int last = Volatile.Read(ref _lastBufferFrames);
             Console.Error.WriteLine(
-                $"[声] 输出 #{_index} {window}：交设备 {dout} 帧、环形缓冲补零 {dpad} 帧（{padMs:F1} ms）、写入峰值 {peak}（int16 绝对值，s2a_aaudio_write）、写入削波 {clip} 样本、写入 NaN {nan}、渲染 NaN 累计 {rendererNan}、xruns {dx}");
+                $"[声] 输出 #{_index} {window}：交设备 {dout} 帧、环形缓冲补零 {dpad} 帧（{padMs:F1} ms）、写入峰值 {peak}（int16 绝对值，s2a_aaudio_write）、写入削波 {clip} 样本、写入 NaN {nan}、渲染 NaN 累计 {rendererNan}、xruns {dx}、追加 {appF - _repAppendedFrames} 帧 / {appB - _repAppendedBuffers} 块、放回 {rel - _repReleasedBuffers} 块、最少在途 {minQ} 块、末块 {last} 帧、写入短少 {sh - _repShortFrames} 帧");
             _repOut = stats.FramesOut;
             _repPad = stats.FramesPadded;
             _repXruns = stats.Xruns;
+            _repAppendedFrames = appF;
+            _repAppendedBuffers = appB;
+            _repReleasedBuffers = rel;
+            _repShortFrames = sh;
             _levelAt = now;
+        }
+
+        /// <summary>Lifetime producer counters. The 10 s line prints the window deltas of the same counters.</summary>
+        public (long AppendedFrames, long AppendedBuffers, long ReleasedBuffers, int Queued, int LastBufferFrames, long ShortFrames) PaceCounters =>
+            (Interlocked.Read(ref _appendedFrames), Interlocked.Read(ref _appendedBuffers), Interlocked.Read(ref _releasedBuffers),
+             Volatile.Read(ref _queuedNow), Volatile.Read(ref _lastBufferFrames), Interlocked.Read(ref _shortFrames));
+
+        private void NoteQueued(int queued)
+        {
+            Volatile.Write(ref _queuedNow, queued);
+            int seen = Volatile.Read(ref _minQueued);
+            while (queued < seen)
+            {
+                int prev = Interlocked.CompareExchange(ref _minQueued, queued, seen);
+                if (prev == seen) return;
+                seen = prev;
+            }
         }
 
         // Ask the callback to wake this thread when the head buffer has played, or when the
@@ -303,10 +335,17 @@ namespace S2A.Audio.AAudio
                     return;
                 }
 
+                uint wrote;
                 fixed (byte* p = chunk)
                 {
-                    uint written = AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
-                    Interlocked.Add(ref _fedFrames, written / _bytesPerFrame);
+                    wrote = AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                }
+
+                Interlocked.Add(ref _fedFrames, wrote / (uint)_bytesPerFrame);
+
+                if (wrote < (uint)read && _bytesPerFrame > 0)
+                {
+                    Interlocked.Add(ref _shortFrames, (read - (int)wrote) / _bytesPerFrame);
                 }
             }
         }
@@ -332,6 +371,8 @@ namespace S2A.Audio.AAudio
                         _queuedCount--;
                         _headPlayed = 0;
                         needUpdate = true;
+                        Interlocked.Increment(ref _releasedBuffers);
+                        NoteQueued(_queuedCount);
                     }
 
                     Interlocked.Add(ref _playedSampleCount, take);
@@ -369,6 +410,10 @@ namespace S2A.Audio.AAudio
 
                 _queued[(_queuedHead + _queuedCount) % _queued.Length] = (buffer.DataPointer, sampleCount);
                 _queuedCount++;
+                Interlocked.Add(ref _appendedFrames, (long)sampleCount);
+                Interlocked.Increment(ref _appendedBuffers);
+                Volatile.Write(ref _lastBufferFrames, sampleCount > int.MaxValue ? int.MaxValue : (int)sampleCount);
+                NoteQueued(_queuedCount);
             }
 
             _samples.Enqueue(buffer);
